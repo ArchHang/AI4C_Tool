@@ -28,31 +28,38 @@ def state_digest(session):
 
 def export_session(session, output_dir, prefix="ai_model", precision="int8",
                    input_scale=1 / 255, input_zero_point=0, weight_scaling="maxabs",
-                   bundle_runtime=True, validation=None, cache_policy="none"):
+                   bundle_runtime=True, validation=None, cache_policy="none", cache_budget_bytes=None,
+                   recurrent_block=1, activation_policy="dynamic", calibration_data=None,
+                   calibration_samples=256, calibration_method="minmax", runtime_target="auto",
+                   calibration_protected_classes=None):
     """Publish a complete new directory; never reload the original checkpoint."""
     if session.spec is None:
         raise ConversionError("当前仅能查看张量；缺少受支持的计算图，不能生成 C。")
+    from library_sources import RUNTIME_TARGETS
+    if runtime_target not in RUNTIME_TARGETS:
+        raise ConversionError("未知部署目标：" + str(runtime_target))
+    if runtime_target != "auto" and cache_policy == "packed":
+        raise ConversionError("当前目标使用可移植 C，请选择常量直读或复制到 RAM。")
+    bundle_runtime = bundle_runtime or runtime_target != "auto"
     destination = Path(output_dir).expanduser().resolve()
     if destination.exists() or destination.is_symlink():
         raise ConversionError("导出目录已存在，请选择一个新的子目录；不会覆盖已有内容。")
-    analysis = analyze_session(session, precision=precision, weight_scaling=weight_scaling,
-                               cache_policy=cache_policy)
+    deployment = dict(precision=precision, weight_scaling=weight_scaling, cache_policy=cache_policy,
+                      cache_budget_bytes=cache_budget_bytes, recurrent_block=recurrent_block,
+                      activation_policy=activation_policy)
+    analysis = analyze_session(session, **deployment)
     destination.parent.mkdir(parents=True, exist_ok=True)
     # The owned temporary directory is a sibling, so commit does not cross volumes.
     with tempfile.TemporaryDirectory(prefix=".studio-export-", dir=destination.parent) as temporary:
         staging = Path(temporary)
-        manifest = emit_model(session.spec, staging, prefix=prefix, precision=precision,
+        manifest = emit_model(session.spec, staging, prefix=prefix,
                               input_scale=input_scale, input_zero_point=input_zero_point,
                               checkpoint_sha256=session.sha256 if not session.changes else None,
-                              weight_scaling=weight_scaling, cache_policy=cache_policy)
-        if bundle_runtime:
-            from library_sources import export_runtime
-            components = ("cnn",) if session.spec.architecture == "cnn" else ("cnn", session.spec.architecture)
-            runtime = export_runtime(staging / "runtime", components=components)
-            source = staging / "model.c"
-            source.write_text(source.read_text(encoding="utf-8").replace('"ai_baseon_c/', '"runtime/'),
-                              encoding="utf-8")
-            manifest["bundled_runtime"] = runtime
+                              calibration_data=calibration_data, calibration_samples=calibration_samples,
+                              calibration_method=calibration_method,
+                              calibration_protected_classes=calibration_protected_classes,
+                              bundled_target=runtime_target if bundle_runtime else None,
+                              **deployment)
         manifest["studio_provenance"] = {
             "source_checkpoint": str(session.source) if session.source else None,
             "source_checkpoint_sha256": session.sha256,
@@ -69,14 +76,10 @@ def export_session(session, output_dir, prefix="ai_model", precision="int8",
         (staging / "analysis.json").write_text(
             json.dumps(analysis, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
         readme = staging / "README.txt"
-        text = readme.read_text(encoding="utf-8").replace("docs/model_conversion.md", "docs/guide.md#model-studio")
+        text = readme.read_text(encoding="utf-8")
         text += ("\nModel Studio: exports the current candidate. MAC counts are theoretical.\n"
                  "Pruning comparison, when present, compares PyTorch FP32 candidates only;\n"
                  "it does not validate generated INT8 C or target performance.\n")
-        if bundle_runtime:
-            sources = " ".join("runtime/" + name for name in manifest["bundled_runtime"]["sources"])
-            text += ("\nSelf-contained hosted build:\n"
-                     f"  cc -std=c99 -O3 -ffp-contract=off -fno-fast-math -Iruntime model.c example.c {sources} -lm -o model_example\n")
         readme.write_text(text, encoding="utf-8")
         if destination.exists() or destination.is_symlink():
             raise ConversionError("导出期间目标目录被创建，已停止，未覆盖该目录。")

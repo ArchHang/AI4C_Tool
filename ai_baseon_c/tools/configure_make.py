@@ -12,7 +12,7 @@ LIBRARY = Path(os.path.abspath(__file__)).parents[1]
 LEGACY_PRODUCTS = (
     "cnn.o", "rnn.o", "lstm.o", "platform.o", "libai_baseon_c.a",
     "test_kernels.exe", "test_fused.exe", "test_rnn.exe", "test_lstm.exe",
-    "test_backend.exe",
+    "test_backend.exe", "test_weight_cache.exe",
 )
 
 

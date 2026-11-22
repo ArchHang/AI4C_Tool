@@ -29,6 +29,39 @@ static inline uint32_t nn_arm_uxtb16(uint32_t value)
     return (uint32_t)__uxtb16((uint8x4_t)value);
 }
 
+/* DSP sign/zero extension accepts the rotation as an operand. */
+static inline uint32_t nn_arm_sxtb16_odd(uint32_t packed)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    uint32_t result;
+    __asm__("sxtb16 %0, %1, ror #8" : "=r"(result) : "r"(packed));
+    return result;
+#else
+    return nn_arm_sxtb16(nn_arm_ror8(packed));
+#endif
+}
+
+/* DSP sign/zero extension accepts the rotation as an operand. */
+static inline uint32_t nn_arm_uxtb16_odd(uint32_t packed)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    uint32_t result;
+    __asm__("uxtb16 %0, %1, ror #8" : "=r"(result) : "r"(packed));
+    return result;
+#else
+    return nn_arm_uxtb16(nn_arm_ror8(packed));
+#endif
+}
+
+
+#if defined(NN_RECURRENT_DSP_ROTATE) && NN_RECURRENT_DSP_ROTATE
+#define NN_ARM_DOT_ODD_INPUT(x) nn_arm_uxtb16_odd(x)
+#define NN_ARM_DOT_ODD_WEIGHT(w) nn_arm_sxtb16_odd(w)
+#else
+#define NN_ARM_DOT_ODD_INPUT(x) nn_arm_uxtb16(nn_arm_ror8(x))
+#define NN_ARM_DOT_ODD_WEIGHT(w) nn_arm_sxtb16(nn_arm_ror8(w))
+#endif
+
 static inline uint32_t nn_arm_ssub16(uint32_t first, uint32_t second)
 {
     return (uint32_t)__ssub16((int16x2_t)first, (int16x2_t)second);
@@ -44,7 +77,7 @@ static inline int32_t nn_arm_mac4(uint32_t input_even, uint32_t input_odd,
 {
     const uint32_t packed = nn_read_u32(weights);
     const uint32_t even = nn_arm_sxtb16(packed);
-    const uint32_t odd = nn_arm_sxtb16(nn_arm_ror8(packed));
+    const uint32_t odd = NN_ARM_DOT_ODD_WEIGHT(packed);
     sum = nn_arm_smlad(input_even, even, sum);
     return nn_arm_smlad(input_odd, odd, sum);
 }
@@ -56,7 +89,7 @@ static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights,
     int32_t sum = 0;
     for (; size - index >= 4; index += 4) {
         const uint32_t packed = nn_read_u32(input + index);
-        sum = nn_arm_mac4(nn_arm_uxtb16(packed), nn_arm_uxtb16(nn_arm_ror8(packed)),
+        sum = nn_arm_mac4(nn_arm_uxtb16(packed), NN_ARM_DOT_ODD_INPUT(packed),
                          weights + index, sum);
     }
     for (; index < size; index++) {
@@ -79,7 +112,7 @@ static inline void nn_dot4_u8_s8_centered(const uint8_t *input,
         for (; size - index >= 4; index += 4) {
             const uint32_t packed = nn_read_u32(input + index);
             const uint32_t even = nn_arm_uxtb16(packed);
-            const uint32_t odd = nn_arm_uxtb16(nn_arm_ror8(packed));
+            const uint32_t odd = NN_ARM_DOT_ODD_INPUT(packed);
             sum0 = nn_arm_mac4(even, odd, weights[0] + index, sum0);
             sum1 = nn_arm_mac4(even, odd, weights[1] + index, sum1);
             sum2 = nn_arm_mac4(even, odd, weights[2] + index, sum2);
@@ -90,7 +123,7 @@ static inline void nn_dot4_u8_s8_centered(const uint8_t *input,
         for (; size - index >= 4; index += 4) {
             const uint32_t packed = nn_read_u32(input + index);
             const uint32_t even = nn_arm_ssub16(nn_arm_uxtb16(packed), offset);
-            const uint32_t odd = nn_arm_ssub16(nn_arm_uxtb16(nn_arm_ror8(packed)), offset);
+            const uint32_t odd = nn_arm_ssub16(NN_ARM_DOT_ODD_INPUT(packed), offset);
             sum0 = nn_arm_mac4(even, odd, weights[0] + index, sum0);
             sum1 = nn_arm_mac4(even, odd, weights[1] + index, sum1);
             sum2 = nn_arm_mac4(even, odd, weights[2] + index, sum2);

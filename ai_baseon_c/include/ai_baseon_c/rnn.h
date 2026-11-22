@@ -55,6 +55,7 @@
 #ifndef AI_BASEON_C_RNN_H_
 #define AI_BASEON_C_RNN_H_
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -156,6 +157,26 @@ int rnn_forward_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out, const
                      uint32_t seq_len, float x_scale, int x_zp, uint8_t * h_q_seq,
                      float * h_scale_seq, int * h_zp_seq, float * h_work,
                      float * logits);
+
+/**
+ * @brief Classify with min(seq_len, 2) * hidden_size floats for the rolling state.
+ * Supply disjoint buffers. Capacities count elements.
+ * Returns the same logits and error codes as the full-sequence API.
+ */
+int rnn_classify_fp32(const rnn_fp32_param_t *p, const rnn_out_fp32_t *out,
+                      const float *x, uint32_t seq_len, float *hidden,
+                      size_t hidden_capacity, float *logits);
+
+/**
+ * @brief Classify using H hidden bytes and H work floats, H = hidden_size.
+ * Buffers must be disjoint, with capacities in elements. Pass NULL, 0 for
+ * one frame at a time, or supply 2H int32_t for shared two-frame input projection.
+ * Odd trailing frames use the ordinary row kernel. Returns CNN status codes.
+ */
+int rnn_classify_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out,
+                      const uint8_t *x_q, uint32_t seq_len, float x_scale, int x_zp,
+                      uint8_t *hidden, size_t hidden_capacity, float *work, size_t work_capacity,
+                      int32_t *projection, size_t projection_capacity, float *logits);
 
 #ifdef __cplusplus
 }

@@ -30,7 +30,7 @@ NN_CPPFLAGS += -DNN_BACKEND=$(BACKEND_DEFINE)
 
 SOURCES = src/cnn.c src/rnn.c src/lstm.c src/platform.c
 OBJECTS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
-TEST_NAMES = kernels fused rnn lstm backend
+TEST_NAMES = kernels fused rnn lstm backend weight_cache folded_pool recurrent_compact
 TEST_EXES = $(addprefix $(BUILD_DIR)/test_,$(addsuffix .exe,$(TEST_NAMES)))
 TEST_OBJECTS = $(addprefix $(BUILD_DIR)/test_,$(addsuffix .o,$(TEST_NAMES)))
 LIBRARY = $(BUILD_DIR)/libai_baseon_c.a
@@ -59,7 +59,7 @@ $(BUILD_DIR)/test_%.exe: $(BUILD_DIR)/test_%.o $(LIBRARY)
 	"$(CC)" $(CFLAGS) $(FP_FLAGS) $(ARCH_FLAGS) $(NN_ARCH_FLAGS) -o "$@" $< "$(LIBRARY)" $(LDLIBS)
 
 # Keep existing scripts usable when they explicitly request historical paths.
-.PHONY: libai_baseon_c.a test_rnn.exe test_lstm.exe test_kernels.exe test_fused.exe test_backend.exe
+.PHONY: libai_baseon_c.a $(addprefix test_,$(addsuffix .exe,$(TEST_NAMES)))
 libai_baseon_c.a: $(LIBRARY)
 	$(PYTHON) -c "import shutil; shutil.copy2(r'$(LIBRARY)', 'libai_baseon_c.a')"
 
@@ -72,6 +72,9 @@ check: tests
 	"$(BUILD_DIR)/test_backend.exe"
 	"$(BUILD_DIR)/test_kernels.exe"
 	"$(BUILD_DIR)/test_fused.exe"
+	"$(BUILD_DIR)/test_weight_cache.exe"
+	"$(BUILD_DIR)/test_folded_pool.exe"
+	"$(BUILD_DIR)/test_recurrent_compact.exe"
 	$(PYTHON) tools/test_robustness.py --exe "$(BUILD_DIR)/test_kernels.exe" --scratch
 
 check-models: tests

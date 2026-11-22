@@ -64,7 +64,7 @@ def _structured_cnn(state, spec, amount, scores=None):
             "kept": selected.numel(), "removed": original - selected.numel(),
             "selected_indices": selected.tolist()}
         previous = selected
-    pooled_width = spec.dimensions["conv_shapes"][-1][-1]
+    pooled_width = spec.dimensions["flatten_size"] // spec.dimensions["conv_shapes"][-1][0]
     columns = (previous[:, None] * pooled_width + torch.arange(pooled_width)).reshape(-1)
     _slice(state, "fc1.weight", columns, 1)
     original = state["fc1.weight"].shape[0]
@@ -117,12 +117,12 @@ def prune_session(session, amount, method="structured", *, data_path=None,
         raise ConversionError("Pruning amount must be a finite number in [0, 1]") from error
     if not math.isfinite(amount) or not 0 <= amount <= 1:
         raise ConversionError("Pruning amount must be a finite number in [0, 1]")
-    if method not in ("structured", "unstructured", "fpgm", "taylor", "svd", "reconstruction"):
-        raise ConversionError("Pruning method must be structured, unstructured, fpgm, taylor, svd or reconstruction")
+    if method not in ("structured", "unstructured", "fpgm", "taylor", "svd", "reconstruction", "distillation"):
+        raise ConversionError("Unknown pruning method: expected structured, unstructured, fpgm, taylor, svd, reconstruction or distillation")
     spec = _validated_spec(session)
-    if method in ("fpgm", "svd"):
+    if method in ("fpgm", "svd", "distillation"):
         from .advanced_pruning import validate_advanced_budget
-        validate_advanced_budget(spec, method, amount)
+        validate_advanced_budget(spec, "fpgm" if method == "distillation" else method, amount)
     elif method == "reconstruction":
         from .reconstruction_pruning import validate_reconstruction_budget
         validate_reconstruction_budget(spec, amount)
@@ -140,12 +140,12 @@ def prune_session(session, amount, method="structured", *, data_path=None,
         from .advanced_pruning import compress_linear_head
         units, details = compress_linear_head(state, spec, amount)
         sparse = "The two linear CNN heads are refactorized; dense arrays and MACs can decrease."
-    elif method in ("structured", "fpgm", "taylor"):
+    elif method in ("structured", "fpgm", "taylor", "distillation"):
         scores = None
-        if method == "fpgm" and amount > 0:
+        if method in ("fpgm", "distillation") and amount > 0:
             from .advanced_pruning import geometric_scores
             scores, details = geometric_scores(state, spec)
-        elif method == "fpgm":
+        elif method in ("fpgm", "distillation"):
             details = {"criterion": "FPGM; zero ratio is identity without distance calculation"}
         elif method == "taylor":
             from .advanced_pruning import taylor_scores
@@ -186,6 +186,12 @@ def prune_session(session, amount, method="structured", *, data_path=None,
         from .advanced_pruning import reconstruct_head
         details["head_reconstruction"] = reconstruct_head(session, result, calibration)
         result.spec = parse_spec(result.state, result.metadata, spec.architecture)
+    elif method == "distillation" and after < before:
+        from .distillation import distill_student
+        details.update(distill_student(session, result, data_path, max_samples, input_scale, input_zero_point))
+        result.spec = parse_spec(result.state, result.metadata, spec.architecture)
+    elif method == "distillation":
+        details.update(criterion="No dense unit removed; original parameters retained", calibration=None)
     report.update(details)
     report["zero_weights_after"] = sum(int((value == 0).sum()) for _, value in _weights(result.state))
     result.changes[-1] = deepcopy(report)

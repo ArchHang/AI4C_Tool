@@ -203,6 +203,28 @@ uint32_t cal_conv_out_len(uint32_t raw_len, uint32_t pad_len, uint32_t filter_le
  */
 int conv2d_bn_no_bias(conv2d_data_t* input_feat, conv2d_config_t* param, conv2d_data_t* output_feat);
 
+/** @brief Folded valid Conv1d weights in [output][input][tap] order and per-output bias. */
+typedef struct conv1d_folded_filter {
+    uint32_t kernel;
+    uint32_t input_channels;
+    uint32_t output_channels;
+    const float *weights;
+    const float *bias;
+} conv1d_folded_filter_t;
+
+/**
+ * @brief Execute folded Conv1d (stride 1), ReLU and valid max pooling (width/stride 2).
+ * @param input Read-only feature descriptor, row=1, channel-major contiguous float data.
+ * @param filter Folded weights and final bias with the lengths implied by the descriptor.
+ * @param output Writable descriptor and float buffer, disjoint from all inputs and metadata.
+ * @param output_capacity Available floats in output->data.
+ * @return CNN_NORMAL, CNN_POINTER_NULL or CNN_DATA_EXCEPTION. On success the output width
+ * is floor((input width - kernel + 1)/2). An unpaired final position is discarded.
+ */
+int32_t conv1d_fp32_relu_maxpool2(const conv2d_data_t *input,
+                                 const conv1d_folded_filter_t *filter,
+                                 conv2d_data_t *output, size_t output_capacity);
+
 /**
  * @brief LeakyReLU 激活函数
  *
@@ -311,6 +333,40 @@ typedef struct conv2d_packed_context {
     int32_t *scratch;       ///< 可在层间复用的池化后 int32 累加值。
     size_t scratch_size;    ///< scratch 容量，字节。
 } conv2d_packed_context_t;
+
+/** @brief One affine uint8 output row. Bias includes the output zero point in Q28. */
+typedef struct cnn_requant_q28 {
+    int64_t multiplier;
+    int64_t bias;
+} cnn_requant_q28_t;
+
+typedef struct cnn_static_conv_params {
+    const cnn_requant_q28_t *coefficients;
+    size_t rows;
+    const int16_t *packed_weights;  /**< NULL or initialized by conv2d_int8_pack_weights. */
+    size_t packed_bytes;
+} cnn_static_conv_params_t;
+
+/**
+ * @brief Valid 1-D Conv, ReLU and 2-wide maxpool with exporter-calibrated coefficients.
+ * Set config.dynamic to zero and output zero point to zero. Filter scale/bias are
+ * unused. Supply one coefficient pair per output channel and disjoint input/output
+ * buffers. output_capacity counts writable bytes. Optional packed weights select the
+ * two-position packed kernel; pass NULL/0 for the native contiguous-weight path.
+ */
+int32_t conv2d_int8_maxpool2_run_static(const conv2d_data_i8_t *input,
+                                       const conv2d_config_i8_t *config,
+                                       conv2d_data_i8_t *output, size_t output_capacity,
+                                       const cnn_static_conv_params_t *params);
+
+/**
+ * @brief Compute unsigned-input, signed-weight dense rows directly into calibrated uint8.
+ * Input zero point must be zero. Supply rows * columns row-major weights, rows
+ * coefficient pairs and rows output bytes. Input, weights, coefficients and output
+ * must occupy disjoint storage.
+ */
+int32_t linear_int8_q28(const uint8_t *input, uint32_t columns, const int8_t *weights,
+                        const cnn_requant_q28_t *coefficients, uint32_t rows, uint8_t *output);
 
 /**
  * @brief 查询受支持卷积核预展开后的字节数，不分配内存。
@@ -768,6 +824,15 @@ int linear_layer_dsp(float* inp, linear_param_t* linear_config, float* output);
  * @param size [input]     长度
  */
 void sigmoid(float* x, uint32_t size);
+
+/** Collapse a contiguous [channel][time] FP32 tensor into its first channels elements.
+ * Capacity counts elements. Invalid shape, span or nonfinite input leaves values unchanged. */
+int32_t cnn_global_avgpool1d_f32(float *values, uint32_t channels, uint32_t width,
+                                 size_t capacity);
+
+/** Average unsigned affine codes in place, preserving scale and zero point (ties to even). */
+int32_t cnn_global_avgpool1d_u8(uint8_t *values, uint32_t channels, uint32_t width,
+                                size_t capacity);
 
 #ifdef __cplusplus
 }

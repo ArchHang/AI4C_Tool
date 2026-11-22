@@ -58,6 +58,8 @@ def build_model(session):
             epsilon = session.metadata.get("bn_eps", [1e-5] * 3)[ordinal]
             layers.extend((nn.Conv1d(inputs, outputs, kernel, bias=f"model.{index}.bias" in state),
                            nn.BatchNorm1d(outputs, eps=float(epsilon)), nn.ReLU(), nn.MaxPool1d(2)))
+        if spec.schema == "cnn_voice_gap_v1":
+            layers.append(nn.AdaptiveAvgPool1d(1))
         model.model = nn.Sequential(*layers, nn.Flatten())
         model.fc1 = nn.Linear(spec.dimensions["flatten_size"], spec.dimensions["hidden_size"])
         model.fc2 = nn.Linear(spec.dimensions["hidden_size"], spec.dimensions["num_classes"])
@@ -182,7 +184,26 @@ def _labels(values, count, classes):
     return values.astype(np.int64, copy=False)
 
 
-def _arrays(inputs, labels, spec, limit, plan=None):
+def _balanced_indices(labels, limit):
+    """Equal class budgets with unused slots redistributed, spread across file order."""
+    ids, sizes = np.unique(labels, return_counts=True)
+    count = min(limit, len(labels))
+    lo, hi = 0, count
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if np.minimum(sizes, mid).sum() <= count:
+            lo = mid
+        else:
+            hi = mid - 1
+    quotas = np.minimum(sizes, lo)
+    spare = count - int(quotas.sum())
+    quotas[np.flatnonzero(quotas < sizes)[:spare]] += 1
+    groups = [np.flatnonzero(labels == cls)[np.linspace(0, size - 1, quota, dtype=int)]
+              for cls, size, quota in zip(ids, sizes, quotas) if quota]
+    return np.sort(np.concatenate(groups))
+
+
+def _arrays(inputs, labels, spec, limit, plan=None, *, balanced=False):
     expected = _shape(spec)
     elements = spec.dimensions["input_elements"]
     if (inputs.ndim not in (2, 3) or tuple(inputs.shape[1:]) not in ((elements,), expected)):
@@ -205,8 +226,10 @@ def _arrays(inputs, labels, spec, limit, plan=None):
     # data to the model's FP32 type here also avoids retaining a second float64
     # dataset or making another whole-array copy when reshaping Fortran data.
     dtype = np.uint8 if inputs.dtype == np.uint8 else np.float32
-    return np.array(inputs[:count], dtype=dtype, copy=True, order="C").reshape(count, *expected), (
-        None if labels is None else labels[:count].copy())
+    selected = (_balanced_indices(labels, count) if balanced and labels is not None and count < len(labels)
+                else slice(0, count))
+    return np.array(inputs[selected], dtype=dtype, copy=True, order="C").reshape(count, *expected), (
+        None if labels is None else labels[selected].copy())
 
 
 def _read_numpy_header(stream, size):
@@ -283,7 +306,7 @@ def _inspect_numpy_header(stream, size, spec, labels=False, count=None):
     return shape
 
 
-def _numpy_data(path, spec, limit, plan=None):
+def _numpy_data(path, spec, limit, plan=None, *, balanced=False):
     if path.stat().st_size > MAX_DATA_BYTES:
         raise ConversionError(f"Dataset file exceeds the {MAX_DATA_BYTES}-byte capacity")
     if path.suffix.lower() == ".npy":
@@ -292,7 +315,7 @@ def _numpy_data(path, spec, limit, plan=None):
         _check_evaluation_count(shape[0], limit, plan)
         inputs = np.load(path, allow_pickle=False, mmap_mode="r")
         try:
-            return _arrays(inputs, None, spec, limit, plan)
+            return _arrays(inputs, None, spec, limit, plan, balanced=balanced)
         finally:
             mapping = getattr(inputs, "_mmap", None)
             if mapping is not None:
@@ -316,10 +339,10 @@ def _numpy_data(path, spec, limit, plan=None):
         if "inputs" not in archive.files:
             raise ConversionError("npz dataset requires an inputs array (and optional labels)")
         return _arrays(archive["inputs"], archive["labels"] if "labels" in archive.files else None,
-                       spec, limit, plan)
+                       spec, limit, plan, balanced=balanced)
 
 
-def _manifest_data(path, spec, limit, plan=None):
+def _manifest_data(path, spec, limit, plan=None, *, balanced=False):
     if path.stat().st_size > 16 * 1024 * 1024:
         raise ConversionError("Evaluation manifest exceeds the 16 MiB capacity")
     elements = spec.dimensions["input_elements"]
@@ -360,6 +383,22 @@ def _manifest_data(path, spec, limit, plan=None):
     count = min(total, limit)
     inputs = np.empty((count, elements), np.uint8)
     labels = np.empty(count, np.int64)
+    if balanced and count < total:
+        all_labels = np.repeat([label for _,label,_ in files], [rows for _,_,rows in files])
+        selected = _balanced_indices(all_labels, count)
+        start = 0
+        for feature_path, _, rows in files:
+            begin, end = np.searchsorted(selected, (start, start + rows))
+            if begin < end:
+                if feature_path.stat().st_size != rows * elements:
+                    raise ConversionError(f"Feature file changed while reading: {feature_path}")
+                mapped = np.memmap(feature_path, mode="r", dtype=np.uint8, shape=(rows,elements))
+                try:
+                    inputs[begin:end] = mapped[selected[begin:end] - start]
+                finally:
+                    mapped._mmap.close()
+            start += rows
+        return inputs.reshape(count, *_shape(spec)), all_labels[selected]
     cursor = 0
     for feature_path, label, frames in files:
         take = min(frames, count - cursor)

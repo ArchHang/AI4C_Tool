@@ -87,8 +87,12 @@ def require_keys(state, required, optional=()):
 
 
 def cnn_spec(state, metadata, input_length=None):
-    if metadata.get("schema", "cnn_voice_v1") != "cnn_voice_v1":
-        raise ConversionError("Only schema=cnn_voice_v1 is supported for CNN")
+    schema = metadata.get("schema", "cnn_voice_v1")
+    if schema not in ("cnn_voice_v1", "cnn_voice_gap_v1"):
+        raise ConversionError("CNN requires schema=cnn_voice_v1 or cnn_voice_gap_v1")
+    pooling = "global_avg" if schema == "cnn_voice_gap_v1" else "flatten"
+    if metadata.get("head_pooling", pooling) != pooling:
+        raise ConversionError(f"{schema} requires {pooling} head_pooling")
     required = []
     optional = []
     for index in (0, 4, 8):
@@ -151,11 +155,12 @@ def cnn_spec(state, metadata, input_length=None):
         conv_shapes.append([output_channels, channels, 5, width, width // 2])
         widths.append(width // 2)
         channels = output_channels
-    flat_size = channels * widths[-1]
+    flat_size = channels if schema == "cnn_voice_gap_v1" else channels * widths[-1]
     hidden_weight = tensor_array(state, "fc1.weight")
     if hidden_weight.ndim != 2 or hidden_weight.shape[1] != flat_size:
-        raise ConversionError(f"fc1 input must equal channels*pooled_width={flat_size}; "
-                              "set --input-length to the actual graph input, not a flatten guess")
+        head_shape = "channels after global average pooling" if schema == "cnn_voice_gap_v1" else "channels*pooled_width"
+        raise ConversionError(f"fc1 input must equal {head_shape}={flat_size}; "
+                              "specify the actual schema and input length")
     hidden = positive_dimension(hidden_weight.shape[0], "FC hidden size")
     classes_weight = tensor_array(state, "fc2.weight")
     if classes_weight.ndim != 2 or classes_weight.shape[1] != hidden:
@@ -165,7 +170,7 @@ def cnn_spec(state, metadata, input_length=None):
         raise ConversionError("FC dot product exceeds int32 MAC safety limit 32896")
     arrays.update(fc1_weight=hidden_weight, fc1_bias=tensor_array(state, "fc1.bias", (hidden,)),
                   fc2_weight=classes_weight, fc2_bias=tensor_array(state, "fc2.bias", (classes,)))
-    return ModelSpec("cnn", "cnn_voice_v1", {"input_channels": input_channels,
+    return ModelSpec("cnn", schema, {"input_channels": input_channels,
                      "input_length": length, "input_elements": input_channels * length,
                      "num_classes": classes, "hidden_size": hidden, "flatten_size": flat_size,
                      "conv_shapes": conv_shapes}, arrays, dict(metadata))
@@ -225,6 +230,9 @@ def recurrent_spec(state, metadata, architecture, seq_length=None, explicit=Fals
 def parse_spec(state, metadata, architecture="auto", input_length=None, seq_length=None):
     if architecture not in ("auto", "cnn", "rnn", "lstm"):
         raise ConversionError(f"Unsupported architecture {architecture}")
+    if metadata.get("schema") == "cnn_voice_rep_v1":
+        from .repconv import fold_rep_checkpoint
+        state, metadata = fold_rep_checkpoint(state, metadata)
     if architecture == "auto":
         if "model.0.weight" in state:
             architecture = "cnn"

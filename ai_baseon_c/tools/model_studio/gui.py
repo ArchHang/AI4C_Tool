@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import sys
 import tkinter as tk
 from tkinter import filedialog, font, messagebox, ttk
 import traceback
@@ -21,10 +22,12 @@ from .presentation import (ARCHITECTURES, CACHE_POLICIES, HELP, METHODS, METHOD_
                            PRECISIONS, SCALINGS, change_description, reduction, validation_view)
 
 
-BACKGROUND = "#f4f7fb"
-INK = "#182b45"
-ACCENT = "#087f8c"
-SIDEBAR = "#172b46"
+BACKGROUND = "#f3f6f7"
+INK = "#173438"
+ACCENT = "#087c71"
+SIDEBAR = "#17373b"
+TARGETS = {"自动选择后端": "auto", "通用 C · 标量内核": "portable",
+           "STM32F407 · 严格无 DSP": "stm32f407-no-dsp"}
 
 
 def number(value):
@@ -72,6 +75,15 @@ class ModelStudio:
         self.precision = tk.StringVar(root, "int8")
         self.scaling = tk.StringVar(root, "maxabs")
         self.cache_policy = tk.StringVar(root, "none")
+        self.cache_budget = tk.StringVar(root)
+        self.recurrent_block = tk.StringVar(root, "1")
+        self.activation_policy = tk.StringVar(root, "dynamic")
+        self.runtime_target = tk.StringVar(root, "auto")
+        self.calibration_method = tk.StringVar(root, "minmax")
+        self.protected_classes = tk.StringVar(root)
+        self.export_location = tk.StringVar(root)
+        self.ptq_data = tk.StringVar(root)
+        self.ptq_samples = tk.StringVar(root, "256")
         self.prefix = tk.StringVar(root, "ai_model")
         self.scale = tk.StringVar(root, str(1 / 255))
         self.zero_point = tk.StringVar(root, "0")
@@ -86,16 +98,28 @@ class ModelStudio:
         self._build()
         for variable in (self.scale, self.zero_point, self.dataset, self.samples):
             variable.trace_add("write", self._invalidate_validation)
-        for variable in (self.precision, self.scaling, self.cache_policy):
+        for variable in (self.precision, self.scaling, self.cache_policy, self.cache_budget,
+                         self.recurrent_block, self.activation_policy):
             variable.trace_add("write", self._mark_estimate_pending)
         self.pruning.trace_add("write", self._sync_method_options)
+        self.amount.trace_add("write", self._sync_method_options)
+        self.activation_policy.trace_add("write", self._sync_ptq_options)
+        self.calibration_method.trace_add("write", self._sync_ptq_options)
+        for variable in (self.runtime_target, self.precision, self.prefix, self.activation_policy, self.cache_policy,
+                         self.calibration_method, self.recurrent_block, self.ptq_data):
+            variable.trace_add("write", self._refresh_deployment)
+        for variable in (self.runtime_target, self.precision):
+            variable.trace_add("write", self._sync_graph_controls)
+        self.root.bind("<Control-o>", lambda event: self._open_checkpoint())
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.poll_id = self.root.after(80, self._poll)
 
     def _build(self):
         self.root.title("Model Studio · 模型分析与 C 部署")
-        self.root.geometry("1420x900")
-        self.root.minsize(1120, 740)
+        width = min(1420, max(880, self.root.winfo_screenwidth() - 60))
+        height = min(900, max(600, self.root.winfo_screenheight() - 95))
+        self.root.geometry(f"{width}x{height}")
+        self.root.minsize(880, 600)
         self.root.configure(background=BACKGROUND)
         for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont"):
             font.nametofont(name).configure(family="Microsoft YaHei UI", size=10)
@@ -126,13 +150,13 @@ class ModelStudio:
         main.pack(side="left", fill="both", expand=True)
         head = ttk.Frame(main)
         head.pack(fill="x")
-        ttk.Label(head, text="模型工作台", font=("Microsoft YaHei UI", 21, "bold")).pack(side="left")
+        self.workspace_heading = tk.StringVar(self.root, "模型工作台")
+        ttk.Label(head, textvariable=self.workspace_heading, font=("Microsoft YaHei UI", 20, "bold")).pack(side="left")
         ttk.Label(head, textvariable=self.quality, foreground=ACCENT, wraplength=310,
                   justify="right").pack(side="right")
         self.subtitle = ttk.Label(main, text="导入模型，查看结构和资源，再比较优化候选。", wraplength=950)
         self.subtitle.pack(fill="x", pady=(5, 15))
-        cards = ttk.Frame(main)
-        cards.pack(fill="x", pady=(0, 14))
+        cards = self.metric_cards = ttk.Frame(main)
         self.card_values = {}
         for index, (key, title, hint) in enumerate((
             ("total_parameters", "可训练参数", "不含批归一化运行统计"),
@@ -149,23 +173,48 @@ class ModelStudio:
             self.card_values[key] = value
             tk.Label(card, textvariable=value, bg="white", fg=INK, font=("Segoe UI", 21, "bold"),
                      anchor="w").pack(fill="x", pady=5)
-            tk.Label(card, text=hint, bg="white", fg="#75859a", anchor="w", font=("Microsoft YaHei UI", 8),
-                     wraplength=160).pack(fill="x")
+            caption = tk.Label(card, text=hint, bg="white", fg="#596e75", anchor="w", justify="left",
+                               font=("Microsoft YaHei UI", 8), wraplength=160)
+            caption.pack(fill="x")
+            card.bind("<Configure>", lambda event, item=caption: item.configure(wraplength=max(60, event.width - 28)))
         self.tabs = ttk.Notebook(main)
         self.tabs.pack(fill="both", expand=True)
-        graph_tab, layers_tab, tensors_tab, compare_tab, verify_tab = [ttk.Frame(self.tabs) for _ in range(5)]
-        for tab, title in zip((graph_tab, layers_tab, tensors_tab, compare_tab, verify_tab),
-                              ("模型结构", "逐层分析", "张量参数", "优化对比", "验证结果")):
+        graph_tab, layers_tab, tensors_tab, compare_tab, verify_tab, deploy_tab = [ttk.Frame(self.tabs) for _ in range(6)]
+        for tab, title in zip((graph_tab, layers_tab, tensors_tab, compare_tab, verify_tab, deploy_tab),
+                              ("模型结构", "逐层分析", "张量参数", "优化对比", "验证结果", "部署预览")):
             self.tabs.add(tab, text=title)
-        self.graph_tab, self.verify_tab = graph_tab, verify_tab
-        self.graph = tk.Canvas(graph_tab, bg="white", highlightthickness=0, width=440)
-        graph_scroll = ttk.Scrollbar(graph_tab, orient="vertical", command=self.graph.yview)
+        self.graph_tab, self.verify_tab, self.compare_tab = graph_tab, verify_tab, compare_tab
+        self.deploy_tab = deploy_tab
+        self._build_deployment_preview(deploy_tab)
+        compare_tab = self._scroll_body(compare_tab)
+        verify_tab = self._scroll_body(verify_tab)
+        split = ttk.Panedwindow(graph_tab, orient="horizontal")
+        split.pack(fill="both", expand=True)
+        flow, inspector = ttk.Frame(split), ttk.Frame(split)
+        split.add(flow, weight=3)
+        split.add(inspector, weight=2)
+        self.graph = tk.Canvas(flow, bg="white", highlightthickness=0, width=300, takefocus=True)
+        graph_scroll = ttk.Scrollbar(flow, orient="vertical", command=self.graph.yview)
         self.graph.configure(yscrollcommand=graph_scroll.set)
         self.graph.pack(side="left", fill="both", expand=True)
         graph_scroll.pack(side="left", fill="y")
-        self.details = self._text(graph_tab, width=30)
-        self.details.pack(side="right", fill="both", expand=True, padx=(10, 0))
+        self.details = self._text(inspector, width=20)
+        self.details.pack(fill="both", expand=True)
+        self.graph.bind("<Configure>", lambda _: self._draw_graph() if self.analysis else None)
         self.graph.bind("<MouseWheel>", lambda event: self.graph.yview_scroll(int(-event.delta / 120), "units"))
+        self.welcome = tk.Frame(graph_tab, bg="white")
+        welcome_body = tk.Frame(self.welcome, bg="white")
+        welcome_body.place(relx=.5, rely=.48, anchor="center")
+        tk.Label(welcome_body, text="打开模型", bg="white", fg=INK,
+                 font=("Microsoft YaHei UI", 22, "bold")).pack()
+        tk.Label(welcome_body, text="选择 PyTorch 检查点，查看计算图、逐层参数和部署开销。",
+                 bg="white", fg="#52696b", wraplength=360).pack(pady=(7, 18))
+        open_button = ttk.Button(welcome_body, text="选择并分析模型…", style="Accent.TButton",
+                                 command=self._open_checkpoint)
+        open_button.pack()
+        self.controls.append((open_button, "normal"))
+        tk.Label(welcome_body, text=".pth  /  .pt     ·     Ctrl + O", bg="white", fg="#586f71").pack(pady=(10, 0))
+        self.welcome.place(relwidth=1, relheight=1)
         self.layers = self._tree(layers_tab, (
             ("name", "层", 130), ("op", "算子", 150), ("input", "输入", 125),
             ("output", "输出", 125), ("params", "参数", 90), ("macs", "MAC", 110),
@@ -221,7 +270,6 @@ class ModelStudio:
         self._help(note, HELP["metrics"])
         self.compare = self._text(compare_tab, height=3)
         self.compare.pack(fill="both", expand=True, padx=10, pady=(0, 9))
-        self.compare_tab = compare_tab
         ttk.Label(verify_tab, text="独立数据验证", font=("Microsoft YaHei UI", 13, "bold"),
                   padding=(10, 12)).pack(anchor="w")
         data = ttk.Frame(verify_tab, padding=10)
@@ -261,7 +309,7 @@ class ModelStudio:
         self.validation_errors = tk.StringVar(self.root)
         ttk.Label(verify_tab, textvariable=self.validation_scope, padding=(10, 8), wraplength=900).pack(fill="x")
         ttk.Label(verify_tab, textvariable=self.validation_errors, padding=(10, 0), foreground="#65778c").pack(fill="x")
-        ttk.Label(verify_tab, text="验证范围：CPU 上的 PyTorch FP32 原模型 / 候选。INT8 C 输出与实板速度需另行验收。",
+        ttk.Label(verify_tab, text=f"PyTorch FP32 候选验证使用 CPU，无需 CUDA。当前解释器为 {sys.executable}",
                   padding=10, foreground="#65778c").pack(fill="x")
         history_head = ttk.Frame(verify_tab, padding=(10, 3))
         history_head.pack(fill="x")
@@ -277,9 +325,8 @@ class ModelStudio:
         footer = ttk.Frame(main)
         footer.pack(side="bottom", fill="x", pady=(9, 0), before=self.tabs)
         self.progress = ttk.Progressbar(footer, mode="indeterminate", length=110)
-        self.progress.pack(side="right")
         ttk.Label(footer, textvariable=self.status).pack(side="left")
-        self._set_text(self.details, "选择文件后点击“导入并分析”。\n\n已支持三种项目图：\n• CNN voice v1\n• 单层 tanh RNN\n• 单层 IFGO LSTM\n\n其他 state_dict 可查看张量，完整结构与计算量需要已知图语义。")
+        self._set_text(self.details, "支持时域 CNN、GAP 分类头、Rep 分支折叠，以及单层 tanh RNN 和 IFGO LSTM。")
         self._draw_empty("导入模型开始分析")
         # Tk does not bubble wheel events through parent frames. Give every
         # sidebar child a shared bindtag so entries/buttons also scroll it.
@@ -291,23 +338,29 @@ class ModelStudio:
                 tag_children(child)
         tag_children(self.side_host)
         self._select_step("import")
+        self.root.bind("<Configure>", self._responsive_sidebar, add="+")
+
+    def _responsive_sidebar(self, event):
+        if event.widget is self.root:
+            width = 242 if event.width < 1050 else 286
+            if int(self.side_host.cget("width")) != width:
+                self.side_host.configure(width=width)
+                self.brand_label.configure(font=("Segoe UI", 14 if width == 242 else 16, "bold"))
 
     def _build_sidebar(self, outer):
         """Only the current step scrolls; its primary actions stay visible."""
-        self.side_host = tk.Frame(outer, bg=SIDEBAR, width=305)
+        self.side_host = tk.Frame(outer, bg=SIDEBAR, width=286)
         self.side_host.pack(side="left", fill="y")
         self.side_host.pack_propagate(False)
         brand = tk.Frame(self.side_host, bg=SIDEBAR, padx=18, pady=18)
         brand.pack(fill="x")
-        tk.Label(brand, text="MODEL STUDIO", font=("Segoe UI", 18, "bold"),
-                 bg=SIDEBAR, fg="white", anchor="w").pack(fill="x")
-        tk.Label(brand, text="从模型到嵌入式 C", bg=SIDEBAR, fg="#99cbd2",
-                 anchor="w").pack(fill="x", pady=(4, 0))
+        self.brand_label = tk.Label(brand, text="AI4C / Model Studio", font=("Segoe UI", 16, "bold"),
+                                    bg=SIDEBAR, fg="white", anchor="w")
+        self.brand_label.pack(fill="x")
         navigation = tk.Frame(self.side_host, bg=SIDEBAR, padx=12)
         navigation.pack(fill="x", pady=(0, 12))
         self.step_buttons = {}
-        for key, label in (("import", "01   导入与分析"), ("optimize", "02   压缩与验证"),
-                           ("export", "03   量化与导出")):
+        for key, label in (("import", "导入与分析"), ("optimize", "压缩与验证"), ("export", "量化与导出")):
             button = tk.Button(navigation, text=label, command=lambda step=key: self._select_step(step),
                                anchor="w", relief="flat", borderwidth=0, padx=14, pady=9,
                                bg=SIDEBAR, fg="#b7c9da", activebackground="#29435f", activeforeground="white",
@@ -368,9 +421,25 @@ class ModelStudio:
                  fg="#a5bdce", justify="left", anchor="w", font=("Microsoft YaHei UI", 9)).pack(fill="x", pady=13)
 
         deploy = self.side_pages["export"]
+        self._field(deploy, "部署平台", self.runtime_target, TARGETS, help_text=HELP["target"])
         self._field(deploy, "导出精度", self.precision, PRECISIONS, help_text=HELP["precision"])
-        self._field(deploy, "权重量化方法", self.scaling, SCALINGS, help_text=lambda: HELP[self.scaling.get()])
-        self._field(deploy, "卷积权重读取策略", self.cache_policy, CACHE_POLICIES, help_text=HELP["cache"])
+        self.scaling_box = self._field(deploy, "权重量化方法", self.scaling, SCALINGS, help_text=lambda: HELP[self.scaling.get()])
+        self.ptq_anchor = self._field(deploy, "激活量化", self.activation_policy,
+            {"动态 · 逐样本": "dynamic", "静态 · 校准 INT8 CNN": "static"}, help_text=HELP["activations"])
+        self.ptq_panel = tk.Frame(deploy, bg=SIDEBAR)
+        self._field(self.ptq_panel, "校准方法", self.calibration_method,
+                    {"范围定标 · MinMax": "minmax", "均衡校准 · 需标签": "balanced"},
+                    help_text=HELP["calibration_method"])
+        self.protection_panel = tk.Frame(self.ptq_panel, bg=SIDEBAR)
+        self._field(self.protection_panel, "保护类别（可选，如 2,3）", self.protected_classes)
+        self._field(self.ptq_panel, "训练集或代表性校准子集", self.ptq_data)
+        self._button(self.ptq_panel, "选择量化校准文件…", self.choose_ptq_data)
+        self._field(self.ptq_panel, "最多使用样本数", self.ptq_samples)
+        kernel_options = self._foldout(deploy, "kernels", "内存与算子设置")
+        self.cache_box = self._field(kernel_options, "INT8 卷积权重读取", self.cache_policy, CACHE_POLICIES, help_text=HELP["cache"])
+        self.cache_budget_box = self._field(kernel_options, "权重缓存预算（字节，留空用默认值）", self.cache_budget)
+        self.recurrent_box = self._field(kernel_options, "INT8 循环层的输入投影", self.recurrent_block,
+                    {"逐步 · 最小工作区": "1", "两步 · 复用权重": "2"}, help_text=HELP["recurrent_block"])
         self._button(deploy, "更新资源估算", self.reanalyze)
         self._field(deploy, "C 符号前缀", self.prefix)
         input_options = self._foldout(deploy, "export", "输入预处理设置")
@@ -423,12 +492,96 @@ class ModelStudio:
         self.side_secondary.configure(text=secondary[0], command=secondary[1])
         self.step_action_hint.set(hint)
         self.side_canvas.yview_moveto(0)
-        self.tabs.select(self.graph_tab if step == "import" else self.compare_tab)
+        self.tabs.select({"import": self.graph_tab, "optimize": self.compare_tab, "export": self.deploy_tab}[step])
+        self._refresh_deployment()
+
+    def _scroll_body(self, tab):
+        canvas = tk.Canvas(tab, bg="white", highlightthickness=0, height=1)
+        scrollbar = ttk.Scrollbar(tab, orient="vertical", command=canvas.yview)
+        scrollbar.pack(side="right", fill="y")
+        canvas.pack(fill="both", expand=True)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        body = tk.Frame(canvas, bg="white")
+        window = canvas.create_window(0, 0, window=body, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(window, width=e.width))
+        body.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox(window)))
+        tag = f"StudioPageWheel{tab.winfo_id()}"
+        def wheel(event):
+            if canvas.yview() != (0.0, 1.0):
+                canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+                return "break"
+        self.root.bind_class(tag, "<MouseWheel>", wheel)
+        def attach(widget):
+            widget.bindtags((tag,) + widget.bindtags())
+            for child in widget.winfo_children():
+                attach(child)
+        self.root.after_idle(lambda: attach(body) if body.winfo_exists() else None)
+        return body
+
+    def _build_deployment_preview(self, tab):
+        panel = tk.Frame(self._scroll_body(tab), bg="white", padx=24, pady=16)
+        panel.pack(fill="both", expand=True)
+        tk.Label(panel, text="导出配置", bg="white", fg=INK, anchor="w",
+                 font=("Microsoft YaHei UI", 15, "bold")).pack(fill="x", pady=(0, 8))
+        self.deploy_values = {}
+        for key, title in (("model", "当前模型"), ("target", "目标平台"), ("precision", "数值格式"),
+                           ("kernel", "算子设置"), ("files", "生成文件")):
+            line = tk.Frame(panel, bg="white")
+            line.pack(fill="x", pady=4)
+            tk.Label(line, text=title, bg="white", fg="#536b70", width=9, anchor="w").pack(side="left")
+            var = tk.StringVar(self.root)
+            self.deploy_values[key] = var
+            tk.Label(line, textvariable=var, anchor="w", bg="white", fg=INK, justify="left",
+                     wraplength=460).pack(side="left", fill="x", expand=True)
+        self.deploy_guidance = tk.StringVar(self.root)
+        tk.Label(panel, textvariable=self.deploy_guidance, bg="#e6f1ed", fg="#205747", justify="left",
+                 padx=12, pady=8, anchor="w", wraplength=470).pack(fill="x", pady=(10, 4))
+        self.open_export = ttk.Button(panel, text="复制上次导出目录", command=self._copy_export_path)
+
+    def _copy_export_path(self):
+        path = self.export_location.get()
+        if path:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(path)
+            self.status.set("已复制导出目录")
+
+    def _refresh_deployment(self, *args):
+        display = lambda mapping, value: next((label for label, code in mapping.items() if code == value), value)
+        target, precision = self.runtime_target.get(), self.precision.get()
+        static = self.activation_policy.get() == "static" and precision != "fp32"
+        arch = self.current.spec.architecture if self.current and self.current.spec else None
+        cache = self.cache_policy.get()
+        info = {"model": Path(self.current.source).name if self.current and self.current.source else "待导入",
+                "target": display(TARGETS, target), "precision": display(PRECISIONS, precision),
+                "kernel": "FP32" if precision == "fp32" else
+                          (("静态 " + self.calibration_method.get() if static else "动态定标") + " · " +
+                           display(CACHE_POLICIES, cache) if arch == "cnn" else
+                           (self.recurrent_block.get() + " 步输入投影" if arch else "按模型结构选择")),
+                "files": "model.c、model.h、runtime/、README.txt、manifest.json"}
+        for key, value in info.items():
+            self.deploy_values[key].set(value)
+        if not arch:
+            note = "先导入具有已知计算图的模型，再选择目标平台和导出精度。"
+        elif target != "auto" and cache == "packed":
+            note = "当前目标使用标量内核。请在内核设置中选择常量直读或复制到 RAM。"
+        elif static and not self.ptq_data.get().strip():
+            note = "静态量化需要训练校准数据。请选择与推理相同预处理的样本。"
+        elif target == "stm32f407-no-dsp":
+            note = "F407 使用标量 Thumb-2。按导出 README 中的 CPU 和软浮点 ABI 参数编译、链接整个固件。"
+        else:
+            note = "导出后按 README 编译运行库，再用独立输入核对 C 模型输出。"
+        self.deploy_guidance.set(note)
 
     def _sync_method_options(self, *args):
         method = METHODS.get(self.pruning.get(), self.pruning.get())
         self.method_hint.set(METHOD_HINTS.get(method, "请查看方法帮助，并验证候选精度。"))
-        if method in ("taylor", "reconstruction"):
+        try:
+            zero_ratio = float(self.amount.get()) == 0
+        except ValueError:
+            zero_ratio = False  # The user may still be typing the percentage.
+        if zero_ratio and method in ("taylor", "reconstruction", "distillation"):
+            self.method_hint.set("0% 保留当前权重与结构，此次不需要校准数据。")
+        if not zero_ratio and method in ("taylor", "reconstruction", "distillation"):
             self.calibration_panel.pack(fill="x", after=self.calibration_anchor)
         else:
             self.calibration_panel.pack_forget()
@@ -539,8 +692,45 @@ class ModelStudio:
             raise ConversionError("当前为张量查看模式；需要受支持的图语义才能剪枝、验证或导出 C。")
 
     def _report_options(self):
+        budget = self.cache_budget.get().strip()
         return {"precision": self.precision.get(), "weight_scaling": self.scaling.get(),
-                "cache_policy": self.cache_policy.get()}
+                "cache_policy": self.cache_policy.get(), "cache_budget_bytes": int(budget) if budget else None,
+                "recurrent_block": int(self.recurrent_block.get()), "activation_policy": self.activation_policy.get()}
+
+    def _sync_ptq_options(self, *args):
+        if self.calibration_method.get() == "balanced":
+            self.protection_panel.pack(fill="x")
+        else:
+            self.protection_panel.pack_forget()
+        if self.activation_policy.get() == "static":
+            self.ptq_panel.pack(fill="x", after=self.ptq_anchor)
+        else:
+            self.ptq_panel.pack_forget()
+
+    def _sync_graph_controls(self, *args):
+        arch = self.current.spec.architecture if self.current and self.current.spec else None
+        quantized = self.precision.get() != "fp32"
+        convolution = quantized and arch in (None, "cnn")
+        recurrent = quantized and arch != "cnn"
+        if not convolution:
+            if self.activation_policy.get() != "dynamic":
+                self.activation_policy.set("dynamic")
+            if self.cache_budget.get():
+                self.cache_budget.set("")
+        if not convolution or (self.runtime_target.get() != "auto" and self.cache_policy.get() == "packed"):
+            if self.cache_policy.get() != "none":
+                self.cache_policy.set("none")
+        if not recurrent and self.recurrent_block.get() != "1":
+            self.recurrent_block.set("1")
+        self.cache_box.configure(values=tuple(label for label, value in CACHE_POLICIES.items()
+                                             if self.runtime_target.get() == "auto" or value != "packed"))
+        for widget, enabled, state in ((self.scaling_box, quantized, "readonly"),
+                                       (self.ptq_anchor, convolution, "readonly"),
+                                       (self.cache_box, convolution, "readonly"),
+                                       (self.cache_budget_box, convolution, "normal"),
+                                       (self.recurrent_box, recurrent, "readonly")):
+            widget.configure(state=state if enabled and not self.busy else "disabled")
+        self._sync_ptq_options()
 
     def _start(self, title, work, complete):
         if self.busy or self.closed:
@@ -549,6 +739,7 @@ class ModelStudio:
         self.status.set(title + "…")
         for control, _ in self.controls:
             control.configure(state="disabled")
+        self.progress.pack(side="right")
         self.progress.start(14)
         future = self.executor.submit(work)
 
@@ -570,6 +761,7 @@ class ModelStudio:
             return
         self.busy = False
         self.progress.stop()
+        self.progress.pack_forget()
         for control, state in self.controls:
             control.configure(state=state)
         try:
@@ -583,6 +775,7 @@ class ModelStudio:
             self.append_log("界面更新失败：" + str(error), detail=traceback.format_exc())
             self.status.set("界面更新失败")
             messagebox.showerror("界面更新失败", str(error), parent=self.root)
+        self._sync_graph_controls()
         self.poll_id = self.root.after(80, self._poll)
 
     def _guard(self, action):
@@ -597,6 +790,12 @@ class ModelStudio:
                                          filetypes=[("PyTorch checkpoint", "*.pth *.pt"), ("所有文件", "*.*")])
         if path:
             self.model_path.set(path)
+        return path
+
+    def _open_checkpoint(self):
+        if not self.busy and self.choose_model():
+            self.import_model()
+        return "break"
 
     def choose_dataset(self):
         path = filedialog.askopenfilename(parent=self.root, title="选择验证输入",
@@ -609,6 +808,12 @@ class ModelStudio:
                                          filetypes=[("校准数据", "*.npy *.npz *.csv"), ("所有文件", "*.*")])
         if path:
             self.calibration.set(path)
+
+    def choose_ptq_data(self):
+        path = filedialog.askopenfilename(parent=self.root, title="选择量化校准样本",
+                                         filetypes=[("校准输入", "*.npy *.npz *.csv")])
+        if path:
+            self.ptq_data.set(path)
 
     def import_model(self):
         if self.busy:
@@ -625,13 +830,25 @@ class ModelStudio:
 
             def work():
                 session = load_session(path, **options)
-                return session, analyze_session(session, **report_options)
+                settings = dict(report_options)
+                if session.spec and (session.spec.architecture != "cnn" or settings["precision"] == "fp32"):
+                    settings["activation_policy"] = "dynamic"
+                    settings.update(cache_policy="none", cache_budget_bytes=None)
+                if session.spec and (session.spec.architecture == "cnn" or settings["precision"] == "fp32"):
+                    settings["recurrent_block"] = 1
+                return session, analyze_session(session, **settings), settings
 
             def done(result):
                 self.original = self.current = result[0]
+                self.activation_policy.set(result[2]["activation_policy"])
+                self.recurrent_block.set(str(result[2]["recurrent_block"]))
+                self.cache_policy.set(result[2]["cache_policy"])
+                if result[2]["cache_budget_bytes"] is None:
+                    self.cache_budget.set("")
                 self.analysis = self.baseline = result[1]
                 self.import_identity = identity
-                if self.current.spec and self.current.spec.architecture != "cnn" and METHODS.get(self.pruning.get()) == "svd":
+                method = METHODS.get(self.pruning.get(), self.pruning.get())
+                if self.current.spec and self.current.spec.architecture != "cnn" and method in ("svd", "reconstruction"):
                     self.pruning.set("FPGM 冗余通道")
                 self._render()
                 self.tabs.select(self.graph_tab)
@@ -642,6 +859,12 @@ class ModelStudio:
         self._guard(begin)
 
     def _clear(self):
+        self.metric_cards.pack_forget()
+        self.welcome.place(relwidth=1, relheight=1)
+        self.workspace_heading.set("模型工作台")
+        self.export_location.set("")
+        self.open_export.pack_forget()
+        self._refresh_deployment()
         for value in self.card_values.values():
             value.set("—")
         for value in self.benefit_values.values():
@@ -696,16 +919,19 @@ class ModelStudio:
         def begin():
             self._require_model()
             amount = float(self.amount.get()) / 100
+            if not 0 <= amount <= 1:
+                raise ValueError("请求压缩比例必须在 0%～100% 之间。")
             method = METHODS.get(self.pruning.get(), self.pruning.get())
             calibration_options = {}
             if method == "reconstruction" and self.current.spec.architecture != "cnn":
                 raise ValueError("重建引导通道剪枝当前仅支持本工程 CNN；RNN/LSTM 请使用其他结构化方法。")
-            if method in ("taylor", "reconstruction"):
+            if amount > 0 and method in ("taylor", "reconstruction", "distillation"):
                 if not self.calibration.get().strip():
                     raise ValueError("此方法需要独立校准输入，请先在左侧选择校准数据。")
                 count = int(self.calibration_samples.get())
-                if not 1 <= count <= 128:
-                    raise ValueError("校准样本数必须在 1～128 之间。")
+                minimum = 8 if method == "distillation" else 1
+                if not minimum <= count <= 128:
+                    raise ValueError(f"校准样本数必须在 {minimum}～128 之间。")
                 calibration_options = {"data_path": self.calibration.get(),
                     "max_samples": count,
                     "input_scale": float(self.scale.get()), "input_zero_point": int(self.zero_point.get())}
@@ -784,29 +1010,60 @@ class ModelStudio:
     def export_c(self):
         def begin():
             self._require_model()
+            options = self._report_options()
+            calibration = {}
+            target = self.runtime_target.get()
+            if target != "auto" and options["cache_policy"] == "packed":
+                raise ConversionError("无 DSP 目标请使用常量直读或复制到 RAM。")
+            if options["activation_policy"] == "static":
+                path = self.ptq_data.get().strip()
+                if not path:
+                    raise ConversionError("静态激活量化需要显式提供代表性校准数据。")
+                calibration = dict(calibration_data=path, calibration_samples=int(self.ptq_samples.get()))
+                if self.calibration_method.get() == "balanced":
+                    calibration["calibration_method"] = "balanced"
+                    protected = self.protected_classes.get().strip()
+                    if protected:
+                        values = [part.strip() for part in protected.replace("，", ",").split(",")]
+                        if any(not part.isascii() or not part.isdecimal() for part in values):
+                            raise ConversionError("请输入从 0 开始的类别索引，用逗号分隔。")
+                        calibration["calibration_protected_classes"] = tuple(map(int, values))
+                if self._same_dataset(path, self.dataset.get()):
+                    self.append_log("量化校准与验证使用同一文件。要衡量泛化误差，请另选独立验证样本。")
             parent = filedialog.askdirectory(parent=self.root, title="选择导出父目录（将创建独立子目录）")
             if not parent:
                 return
-            precision, scaling = self.precision.get(), self.scaling.get()
-            cache_policy = self.cache_policy.get()
+            precision = options["precision"]
             name = f"model_{self.current.spec.architecture}_{precision}_{datetime.now():%Y%m%d_%H%M%S_%f}"
             destination = Path(parent) / name
             candidate, reference, validation = self.current, self.original, self.validation
             prefix, scale, zp = self.prefix.get(), float(self.scale.get()), int(self.zero_point.get())
             def work():
                 result = export_session(candidate, destination, prefix=prefix,
-                        precision=precision, input_scale=scale, input_zero_point=zp,
-                        weight_scaling=scaling, validation=validation, cache_policy=cache_policy)
-                result["baseline"] = analyze_session(reference, precision=precision, weight_scaling=scaling,
-                                                     cache_policy=cache_policy)
+                        input_scale=scale, input_zero_point=zp, validation=validation, runtime_target=target,
+                        **options, **calibration)
+                result["baseline"] = analyze_session(reference, **options)
                 return result
             def done(result):
                 self.analysis = result["analysis"]
                 self.baseline = result["baseline"]
                 self._render()
-                self.append_log("导出目录：" + result["directory"] + "\n候选质量：" + result["manifest"]["quality_status"])
+                manifest = result["manifest"]
+                self.export_location.set(result["directory"])
+                self.open_export.pack(anchor="w", pady=(4, 0))
+                self.tabs.select(self.deploy_tab)
+                calibration_note = ""
+                if "activation_calibration" in manifest:
+                    record = manifest["activation_calibration"]
+                    calibration_note = (f"\n\n静态校准使用了 {record['samples']} 个样本。逐层范围和尺度见 manifest.json。"
+                                        "\n请使用独立标注数据比较 INT8 的准确率与逐类召回。")
+                    if record.get("warnings"):
+                        calibration_note += "\n" + "\n".join(record["warnings"])
+                self.append_log("导出目录：" + result["directory"] + "\n候选质量：" + manifest["quality_status"],
+                                detail=manifest.get("activation_calibration"))
                 self.status.set("C 与运行库已导出 · 不代表已完成 C/设备验收")
-                messagebox.showinfo("导出完成", result["directory"] + "\n\n含 model.c / model.h / example.c / runtime / 分析与清单。", parent=self.root)
+                messagebox.showinfo("导出完成", result["directory"] + "\n\n含 model.c / model.h / example.c / runtime / 分析与清单。"
+                                    + calibration_note, parent=self.root)
             self._start("生成候选 C 模型", work, done)
         self._guard(begin)
 
@@ -837,6 +1094,11 @@ class ModelStudio:
 
     def _render(self):
         report = self.analysis
+        if not self.metric_cards.winfo_manager():
+            self.metric_cards.pack(fill="x", before=self.tabs, pady=(0, 10))
+        self.welcome.place_forget()
+        self.workspace_heading.set(Path(self.current.source).stem if self.current.source else "当前模型")
+        self._refresh_deployment()
         summary = report["summary"]
         for key, variable in self.card_values.items():
             variable.set(size_text(summary[key]) if "bytes" in key else number(summary[key]))
@@ -845,6 +1107,10 @@ class ModelStudio:
         deployment = report.get("deployment", {})
         changed = report_precision != self.precision.get() or deployment.get("cache_policy", "none") != self.cache_policy.get()
         changed = changed or deployment.get("weight_scaling", self.scaling.get()) != self.scaling.get()
+        budget = self.cache_budget.get().strip()
+        changed |= budget != ("" if deployment.get("cache_budget_bytes") is None else str(deployment["cache_budget_bytes"]))
+        changed |= str(deployment.get("recurrent_block", 1)) != self.recurrent_block.get()
+        changed |= deployment.get("activation_policy", "dynamic") != self.activation_policy.get()
         pending = "（部署设置已改，请更新估算）" if changed else ""
         self.subtitle.configure(text=f"{title}  /  {report.get('schema') or '图未知 · 仅张量'}  /  "
                                      f"报告 {report_precision}{pending}  /  已应用 {len(self.current.changes)} 次优化")
@@ -898,8 +1164,9 @@ class ModelStudio:
         self.compare_quality_label.configure(foreground={"warning": "#b04b22", "good": ACCENT,
                                                         "pending": INK}[view["tone"]])
         cache = deployment.get("weight_cache") or {}
-        if deployment.get("cache_policy") == "packed":
-            cache_note = f"SRAM 预打包：卷积权重缓存 {size_text(cache.get('bytes'))} 已含在工作区下界。"
+        if deployment.get("cache_policy") in ("packed", "copy"):
+            strategy = "SRAM 预打包" if deployment["cache_policy"] == "packed" else "工作区原样复制"
+            cache_note = f"{strategy}：卷积权重缓存 {size_text(cache.get('bytes'))} 已含在工作区下界。"
         else:
             cache_note = "常量直读：未增加卷积权重缓存。"
         self.deployment_note.set(cache_note + " 设备速度与完整 Flash / RAM 需编译、实测。")
@@ -940,24 +1207,25 @@ class ModelStudio:
             return
         self.graph.delete("all")
         total = self.analysis["summary"]["macs"] or 1
+        right = max(200, self.graph.winfo_width() - 16)
         for index, layer in enumerate(layers):
-            y = 20 + 115 * index
+            y = 14 + 83 * index
             tag = f"layer_{index}"
             if index:
-                self.graph.create_line(210, y - 20, 210, y - 3, fill="#a9b9cc", width=2, arrow="last")
+                self.graph.create_line(26, y - 11, 26, y, fill="#b0ccc5", width=2)
             color = "#e8f6f4" if layer["macs"] else "#f5f7fb"
-            self.graph.create_rectangle(30, y, 390, y + 94, fill=color, outline="#d3e2e9", width=1, tags=tag)
-            self.graph.create_text(44, y + 18, text=f"{index + 1:02d}   {layer['name']}  ·  {layer['op']}",
+            self.graph.create_rectangle(14, y, right, y + 72, fill=color, outline="#d3e2e9", tags=tag)
+            self.graph.create_text(26, y + 14, text=f"{layer['name']}  ·  {layer['op']}",
                                    anchor="w", fill=INK, font=("Microsoft YaHei UI", 10, "bold"), tags=tag)
-            self.graph.create_text(44, y + 43, text=f"{shape_text(layer['input_shape'])}  →  {shape_text(layer['output_shape'])}",
+            self.graph.create_text(26, y + 35, text=f"{shape_text(layer['input_shape'])}  →  {shape_text(layer['output_shape'])}",
                                    anchor="w", fill="#52657d", font=("Segoe UI", 10), tags=tag)
-            self.graph.create_text(44, y + 70, text=f"MAC  {number(layer['macs'])}     参数  {number(layer['parameters'])}",
+            self.graph.create_text(26, y + 54, text=f"MAC  {number(layer['macs'])}     参数  {number(layer['parameters'])}",
                                    anchor="w", fill=ACCENT, font=("Segoe UI", 10), tags=tag)
-            width = min(80, 80 * (layer["macs"] or 0) / total)
+            width = (right - 14) * (layer["macs"] or 0) / total
             if width:
-                self.graph.create_rectangle(290, y + 65, 290 + width, y + 75, fill=ACCENT, outline="", tags=tag)
+                self.graph.create_rectangle(14, y + 69, 14 + width, y + 72, fill=ACCENT, outline="", tags=tag)
             self.graph.tag_bind(tag, "<Button-1>", lambda event, i=index: self.show_layer(i))
-        self.graph.configure(scrollregion=(0, 0, 420, 115 * len(layers) + 25))
+        self.graph.configure(scrollregion=(0, 0, right + 16, 83 * len(layers) + 18))
 
     def show_layer(self, index):
         if self.analysis:

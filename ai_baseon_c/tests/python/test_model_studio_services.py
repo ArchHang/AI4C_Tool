@@ -62,8 +62,13 @@ class ServicesTests(unittest.TestCase):
         self.assertEqual(manifest["target_performance"], "not_measured")
         self.assertEqual(result["analysis"]["summary"], manifest["studio_analysis"])
         self.assertIn('"runtime/cnn.h"', (destination / "model.c").read_text(encoding="utf-8"))
+        readme = (destination / "README.txt").read_text(encoding="utf-8")
+        self.assertIn("docs/guide.md#gui ", readme)
+        self.assertNotIn("libai_baseon_c.a", readme)
+        self.assertNotIn("/path/to/", readme)
         for name in manifest["bundled_runtime"]["sources"]:
             self.assertTrue((destination / "runtime" / name).is_file())
+            self.assertIn("runtime/" + name, readme)
         self.assertEqual(self.source.read_bytes(), self.original_bytes)
         self.assertFalse(list(self.directory.glob(".studio-export-*")))
 

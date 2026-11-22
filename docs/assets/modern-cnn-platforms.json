@@ -1,0 +1,286 @@
+{
+  "schema": "cnn_voice_gap_v1",
+  "activation_policy": "static",
+  "runtime_target": "auto",
+  "real_frame_indices": [
+    0,
+    777,
+    1768
+  ],
+  "precision_order": [
+    "int8",
+    "fp32"
+  ],
+  "emulator": "2.1.4",
+  "backend_ids": {
+    "1": "portable",
+    "2": "Arm DSP",
+    "3": "Arm NEON",
+    "4": "x86 AVX2"
+  },
+  "exported_source_sha256": {
+    "model.c": "03168985c3cd90d90dd889bfacd6a1cf590ffaf87d598e6d823060b23141f03b",
+    "runtime/cnn.c": "d3ff67d906d99ed9aef0b5874e24234139bc651c80be0e657ccdc25228f07827",
+    "runtime/platform.c": "7a9dd4263c2cf0cac1bfd422018a72e98d49064f3a70d56324a3013b4c7d27e4"
+  },
+  "profiles": {
+    "host_portable": {
+      "backend_id": 1,
+      "reference": true,
+      "frames_by_precision": [
+        3,
+        3
+      ]
+    },
+    "host_avx2": {
+      "backend_id": 4,
+      "bit_exact_frames": [
+        3,
+        3
+      ],
+      "matching_labels": [
+        3,
+        3
+      ],
+      "max_abs_logit_error": [
+        0.0,
+        0.0
+      ]
+    },
+    "m4_portable": {
+      "backend_id": 1,
+      "flags": [
+        "-mcpu=cortex-m4",
+        "-mthumb",
+        "-mfpu=fpv4-sp-d16",
+        "-mfloat-abi=hard",
+        "-DNN_FORCE_PORTABLE=1"
+      ],
+      "emulator_cpu": "M4",
+      "compiler_version": "14.3.1",
+      "binary_sha256": "6301b1248852cb4eb6ea5bd689db6a54d4541cc14d9668bf3fadd77207cc4fa3",
+      "bit_exact_frames": [
+        3,
+        3
+      ],
+      "matching_labels": [
+        3,
+        3
+      ],
+      "max_abs_logit_error": [
+        0.0,
+        0.0
+      ]
+    },
+    "m4_dsp": {
+      "backend_id": 2,
+      "flags": [
+        "-mcpu=cortex-m4",
+        "-mthumb",
+        "-mfpu=fpv4-sp-d16",
+        "-mfloat-abi=hard"
+      ],
+      "emulator_cpu": "M4",
+      "compiler_version": "14.3.1",
+      "binary_sha256": "34c08a817980a53c8a9a668d1f7485020b8efcaf75d30f0db167953ef1bbe2c8",
+      "bit_exact_frames": [
+        3,
+        3
+      ],
+      "matching_labels": [
+        3,
+        3
+      ],
+      "max_abs_logit_error": [
+        0.0,
+        0.0
+      ]
+    },
+    "m7_dsp": {
+      "backend_id": 2,
+      "flags": [
+        "-mcpu=cortex-m7",
+        "-mthumb",
+        "-mfpu=fpv5-sp-d16",
+        "-mfloat-abi=hard"
+      ],
+      "emulator_cpu": "M7",
+      "compiler_version": "14.3.1",
+      "binary_sha256": "3b68de415e32434e3ac0de8b2871590ee39e4f5daf8125075eaaa9262215643f",
+      "bit_exact_frames": [
+        3,
+        3
+      ],
+      "matching_labels": [
+        3,
+        3
+      ],
+      "max_abs_logit_error": [
+        0.0,
+        0.0
+      ]
+    },
+    "a7_a32_neon": {
+      "backend_id": 3,
+      "flags": [
+        "-mcpu=cortex-a7",
+        "-marm",
+        "-mfpu=neon-vfpv4",
+        "-mfloat-abi=hard"
+      ],
+      "emulator_cpu": "A7",
+      "compiler_version": "14.3.1",
+      "binary_sha256": "dd8c1ecc6ea4e5af1110da3c45c121de26e1d6941a01e7b769aa3ce824f1b4be",
+      "bit_exact_frames": [
+        3,
+        3
+      ],
+      "matching_labels": [
+        3,
+        3
+      ],
+      "max_abs_logit_error": [
+        0.0,
+        0.0
+      ]
+    },
+    "a9_a32_neon": {
+      "backend_id": 3,
+      "flags": [
+        "-mcpu=cortex-a9",
+        "-marm",
+        "-mfpu=neon",
+        "-mfloat-abi=hard"
+      ],
+      "emulator_cpu": "A9",
+      "compiler_version": "14.3.1",
+      "binary_sha256": "f7722eb89e874f896fa4dfc0ced5c836a31b67e863d8aa08158fab1a70663b5e",
+      "bit_exact_frames": [
+        3,
+        3
+      ],
+      "matching_labels": [
+        3,
+        3
+      ],
+      "max_abs_logit_error": [
+        0.0,
+        0.0
+      ]
+    },
+    "a9_a32_scalar": {
+      "backend_id": 1,
+      "flags": [
+        "-mcpu=cortex-a9",
+        "-marm",
+        "-mfpu=vfpv3-d16",
+        "-mfloat-abi=hard"
+      ],
+      "emulator_cpu": "A9",
+      "compiler_version": "14.3.1",
+      "binary_sha256": "3a1262adc9dee9f9228bebaf174907242036b5985c4c5c9d21169d2c5366e482",
+      "bit_exact_frames": [
+        3,
+        3
+      ],
+      "matching_labels": [
+        3,
+        3
+      ],
+      "max_abs_logit_error": [
+        0.0,
+        0.0
+      ]
+    },
+    "a35_a32_neon": {
+      "backend_id": 3,
+      "flags": [
+        "-mcpu=cortex-a35",
+        "-marm",
+        "-mfpu=neon-fp-armv8",
+        "-mfloat-abi=hard"
+      ],
+      "emulator_cpu": "ARM32 MAX",
+      "compiler_version": "14.3.1",
+      "binary_sha256": "f50d6a0e52eb7e2db522f84254c646d9e279b1746cfe93f46d3c4a991b1776aa",
+      "bit_exact_frames": [
+        3,
+        3
+      ],
+      "matching_labels": [
+        3,
+        3
+      ],
+      "max_abs_logit_error": [
+        0.0,
+        0.0
+      ]
+    },
+    "a53_a32_neon": {
+      "backend_id": 3,
+      "flags": [
+        "-mcpu=cortex-a53",
+        "-marm",
+        "-mfpu=neon-fp-armv8",
+        "-mfloat-abi=hard"
+      ],
+      "emulator_cpu": "ARM32 MAX",
+      "compiler_version": "14.3.1",
+      "binary_sha256": "b1272399467303ce7dc29942cd566d7b77ad878f9a096993f16c9870c779b7f0",
+      "bit_exact_frames": [
+        3,
+        3
+      ],
+      "matching_labels": [
+        3,
+        3
+      ],
+      "max_abs_logit_error": [
+        0.0,
+        0.0
+      ]
+    },
+    "a35_a64_neon": {
+      "backend_id": 3,
+      "flags": [
+        "-mcpu=cortex-a35"
+      ],
+      "emulator_cpu": "A53",
+      "compiler_version": "14.3.1",
+      "binary_sha256": "9613def94984ab6f7c6d02851bbcf120f2ee701b6af6c86a8cc674b35310250c",
+      "bit_exact_frames": [
+        3,
+        3
+      ],
+      "matching_labels": [
+        3,
+        3
+      ],
+      "max_abs_logit_error": [
+        0.0,
+        0.0
+      ]
+    },
+    "a53_a64_neon": {
+      "backend_id": 3,
+      "flags": [
+        "-mcpu=cortex-a53"
+      ],
+      "emulator_cpu": "A53",
+      "compiler_version": "14.3.1",
+      "binary_sha256": "5077b2c79cea6827375c654cc6fe750efb9c4e748c71ee4de595936d9dd4070a",
+      "bit_exact_frames": [
+        3,
+        3
+      ],
+      "matching_labels": [
+        3,
+        3
+      ],
+      "max_abs_logit_error": [
+        0.0,
+        0.0
+      ]
+    }
+  }
+}

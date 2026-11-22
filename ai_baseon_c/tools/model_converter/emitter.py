@@ -6,6 +6,7 @@ import re
 
 import numpy as np
 
+from library_sources import RUNTIME_TARGETS, bundled_build_notes, export_runtime
 from .quantization import quantize_rows
 from .schema import ConversionError, validate_portable_storage
 
@@ -43,32 +44,62 @@ def quantize_parameters(spec, weight_scaling="maxabs", mse_min_ratio=0.5, mse_st
     return quantized, metrics
 
 
-def weight_cache_plan(spec, precision, cache_policy="none"):
-    """Select small Conv kernels; larger or recurrent layers retain Flash weights."""
-    if cache_policy not in ("none", "packed"):
-        raise ConversionError("cache_policy must be none or packed")
+DEFAULT_COPY_BUDGET_BYTES = 4096
+
+
+def weight_cache_plan(spec, precision, cache_policy="none", cache_budget_bytes=None):
+    """Select whole Conv tensors in execution order, bounded by the total payload budget."""
+    if cache_policy not in ("none", "copy", "packed"):
+        raise ConversionError("cache_policy must be none, copy or packed")
+    if cache_budget_bytes is not None and (type(cache_budget_bytes) is not int
+                                           or not 0 <= cache_budget_bytes <= 0x7fffffff):
+        raise ConversionError("cache_budget_bytes must be an integer in [0, 2147483647]")
     if cache_policy == "none" or precision == "fp32" or spec.architecture != "cnn":
         return []
+    remaining = cache_budget_bytes
+    if remaining is None and cache_policy == "copy":
+        remaining = DEFAULT_COPY_BUDGET_BYTES
     layers = []
     for index, shape in enumerate(spec.dimensions["conv_shapes"]):
         outputs, inputs = shape[:2]
         kernel = inputs * 5
-        if 1 <= kernel <= 64 and 1 <= outputs <= 32:
+        if cache_policy == "packed":
+            if not (1 <= kernel <= 64 and 1 <= outputs <= 32):
+                continue
             elements = ((kernel + 3) & ~3) * outputs
-            layers.append({"layer": index, "kernel_elements": kernel,
-                           "output_channels": outputs, "elements": elements,
-                           "bytes": elements * 2})
+            size = elements * 2
+        else:
+            elements = size = kernel * outputs
+        if remaining is not None:
+            if size > remaining:
+                continue
+            remaining -= size
+        layers.append({"layer": index, "kernel_elements": kernel, "policy": cache_policy,
+                       "output_channels": outputs, "elements": elements, "bytes": size})
     return layers
 
 
-def weight_cache_metadata(spec, precision, cache_policy="none"):
-    layers = weight_cache_plan(spec, precision, cache_policy)
+def weight_cache_metadata(spec, precision, cache_policy="none", cache_budget_bytes=None):
+    layers = weight_cache_plan(spec, precision, cache_policy, cache_budget_bytes)
+    budget = (DEFAULT_COPY_BUDGET_BYTES if cache_policy == "copy" and cache_budget_bytes is None
+              else cache_budget_bytes)
     return {"policy": cache_policy, "bytes": sum(layer["bytes"] for layer in layers),
+            "budget_bytes": budget,
             "state_bytes": 4 if layers else 0, "layers": layers,
-            "accelerated_backend": "arm_dsp", "other_backends": "native fallback"}
+            "accelerated_backend": "arm_dsp" if cache_policy == "packed" else None,
+            "other_backends": "native fallback" if cache_policy == "packed" else "native"}
 
 
-def workspace_members(spec, precision, cache_policy="none"):
+def workspace_members(spec, precision, cache_policy="none", cache_budget_bytes=None,
+                      activation_policy="dynamic", recurrent_block=1):
+    if activation_policy not in ("dynamic", "static"):
+        raise ConversionError("activation_policy must be dynamic or static")
+    if activation_policy == "static" and (spec.architecture != "cnn" or precision == "fp32"):
+        raise ConversionError("Static activation calibration requires a CNN with an INT8 graph")
+    if type(recurrent_block) is not int or recurrent_block not in (1, 2):
+        raise ConversionError("recurrent_block must be 1 or 2")
+    if recurrent_block == 2 and (spec.architecture == "cnn" or precision == "fp32"):
+        raise ConversionError("recurrent_block=2 requires an INT8 RNN or LSTM graph")
     d = spec.dimensions
     members = []
     if precision in ("int8", "both"):
@@ -76,30 +107,33 @@ def workspace_members(spec, precision, cache_policy="none"):
         if spec.architecture == "cnn":
             pooled = [s[0] * s[4] for s in d["conv_shapes"]]
             members.extend((("uint8_t", "q_a", max(pooled[::2])),
-                            ("uint8_t", "q_b", pooled[1]),
-                            ("int32_t", "accumulators", max(pooled)),
-                            ("float", "fc_hidden", d["hidden_size"]),
-                            ("uint8_t", "fc_hidden_q", d["hidden_size"])))
+                            ("uint8_t", "q_b", max(pooled[1::2]))))
+            if activation_policy == "dynamic":
+                members.extend((("int32_t", "accumulators", max(pooled)),
+                                ("float", "fc_hidden", d["hidden_size"])))
+            members.append(("uint8_t", "fc_hidden_q", d["hidden_size"]))
         else:
             h, t = d["hidden_size"], d["seq_length"]
-            members.extend((("uint8_t", "hidden_q", h * t),
-                            ("float", "hidden_scales", t), ("int", "hidden_zero_points", t),
-                            ("float", "int8_work", h if spec.architecture == "rnn" else h * 6)))
+            members.extend((("uint8_t", "hidden_q", h),
+                            ("float", "int8_work", h if spec.architecture == "rnn" else h * 2)))
+            if recurrent_block == 2 and t >= 2:
+                rows = h if spec.architecture == "rnn" else 4 * h
+                members.append(("int32_t", "input_projection", 2 * rows))
     if precision in ("fp32", "both"):
         if spec.architecture == "cnn":
-            sizes = [s[0] * s[3] for s in d["conv_shapes"]]
+            sizes = [s[0] * s[4] for s in d["conv_shapes"]]
             members.extend((("float", "f_a", max(sizes[::2])),
-                            ("float", "f_b", sizes[1]),
+                            ("float", "f_b", max(sizes[1::2])),
                             ("float", "float_hidden", d["hidden_size"])))
         else:
-            members.append(("float", "hidden", d["seq_length"] * d["hidden_size"]))
+            members.append(("float", "hidden", min(d["seq_length"], 2) * d["hidden_size"]))
             if spec.architecture == "lstm":
                 members.append(("float", "cell", d["hidden_size"]))
-    cache = weight_cache_plan(spec, precision, cache_policy)
+    cache = weight_cache_plan(spec, precision, cache_policy, cache_budget_bytes)
     if cache:
-        # The aligned word and arrays of four int16s keep cache starts four-byte aligned.
         members.append(("int32_t", "weight_cache_ready", 1))
-        members.extend(("int16_t", f"conv{layer['layer']}_packed", layer["elements"])
+        ctype = "int16_t" if cache_policy == "packed" else "int8_t"
+        members.extend((ctype, f"conv{layer['layer']}_{cache_policy}", layer["elements"])
                        for layer in cache)
     return members
 
@@ -190,10 +224,13 @@ def emit_common(prefix, cache=()):
         calls = []
         for layer in cache:
             index = layer["layer"]
+            if layer["policy"] == "copy":
+                calls.append(f"    memcpy(workspace->conv{index}_copy, {prefix}_conv{index}_weight_q, "
+                             f"sizeof(workspace->conv{index}_copy));")
+                continue
             calls.append(f'''    {{
         const conv2d_filter_i8_t filter = {{1u, 5u, {layer['kernel_elements'] // 5}u,
-            {layer['output_channels']}u, {prefix}_conv{index}_weight_q,
-            {prefix}_conv{index}_weight_scale, {prefix}_conv{index}_bias}};
+            {layer['output_channels']}u, {prefix}_conv{index}_weight_q, NULL, NULL}};
         const int32_t status = conv2d_int8_pack_weights(&filter,
             workspace->conv{index}_packed, sizeof(workspace->conv{index}_packed));
         if (status != CNN_NORMAL) {{
@@ -281,15 +318,16 @@ static int32_t {prefix}_finite(const float *values, size_t elements)
 '''
 
 
-def emit_cnn(spec, prefix, precision, scale, zero_point, cache=()):
+def emit_cnn(spec, prefix, precision, scale, zero_point, cache=(), calibration=None):
     d, code = spec.dimensions, []
     p = prefix
     if precision in ("int8", "both"):
         for i, shape in enumerate(d["conv_shapes"]):
             out_ch, in_ch = shape[:2]
+            params = "NULL, NULL" if calibration else f"{p}_conv{i}_weight_scale, {p}_conv{i}_bias"
             code.append(f"static const conv2d_filter_i8_t {p}_conv{i} = "
                         f"{{1u, 5u, {in_ch}u, {out_ch}u, {p}_conv{i}_weight_q, "
-                        f"{p}_conv{i}_weight_scale, {p}_conv{i}_bias}};")
+                        f"{params}}};")
         code.append(f'''
 int32_t {p}_run_int8(const uint8_t *input, size_t input_elements,
                     float *logits, size_t logits_capacity, {p}_workspace_t *workspace)
@@ -299,7 +337,7 @@ int32_t {p}_run_int8(const uint8_t *input, size_t input_elements,
     conv2d_data_i8_t feature = {{1u, {d['input_length']}u, {d['input_channels']}u,
                                 (uint8_t *)input}};
     conv2d_data_i8_t output = {{0u, 0u, 0u, workspace != NULL ? workspace->q_a : NULL}};
-    conv2d_config_i8_t config = {{1u, 0u, &{p}_conv0, activation, 1, &activation}};
+    conv2d_config_i8_t config = {{1u, 0u, &{p}_conv0, activation, {0 if calibration else 1}, &activation}};
     if (input_elements != {p.upper()}_INPUT_ELEMENTS) {{
         return CNN_DATA_EXCEPTION;
     }}
@@ -312,10 +350,22 @@ int32_t {p}_run_int8(const uint8_t *input, size_t input_elements,
             code.append('''    if (workspace->weight_cache_ready[0] != 1) {
         return CNN_DATA_EXCEPTION;
     }''')
-        cached_layers = {layer["layer"] for layer in cache}
+        packed_layers = {layer["layer"] for layer in cache if layer["policy"] == "packed"}
+        copy_layers = {layer["layer"] for layer in cache if layer["policy"] == "copy"}
         for i in range(3):
             target = "q_a" if i % 2 == 0 else "q_b"
-            if i in cached_layers:
+            if calibration:
+                out_scale = float_literal(calibration["layers"][f"conv{i}"]["scale"])
+                packed = (f"NN_HAS_ARM_DSP ? workspace->conv{i}_packed : NULL, "
+                          f"NN_HAS_ARM_DSP ? sizeof(workspace->conv{i}_packed) : 0u"
+                          if i in packed_layers else "NULL, 0u")
+                call = f'''    const cnn_static_conv_params_t params{i} =
+        {{{p}_conv{i}_q28, {d['conv_shapes'][i][0]}u, {packed}}};
+    activation.scale = {out_scale};
+    activation.zp = 0;
+    status = conv2d_int8_maxpool2_run_static(&feature, &config, &output,
+                                            sizeof(workspace->{target}), &params{i});'''
+            elif i in packed_layers:
                 call = f'''    {{
         const conv2d_packed_context_t packed = {{workspace->conv{i}_packed,
             sizeof(workspace->conv{i}_packed), workspace->accumulators,
@@ -326,7 +376,13 @@ int32_t {p}_run_int8(const uint8_t *input, size_t input_elements,
                 call = '''    status = conv2d_int8_maxpool2_run_with_scratch(&feature, &config, &output,
                                                  workspace->accumulators,
                                                  sizeof(workspace->accumulators));'''
-            code.append(f'''    config.filter = &{p}_conv{i};
+            if i in copy_layers:
+                filter_setup = (f"    conv2d_filter_i8_t ram_conv{i} = {p}_conv{i};\n"
+                                f"    ram_conv{i}.data = workspace->conv{i}_copy;\n"
+                                f"    config.filter = &ram_conv{i};")
+            else:
+                filter_setup = f"    config.filter = &{p}_conv{i};"
+            code.append(f'''{filter_setup}
     config.in_act = activation;
     output.data = workspace->{target};
 {call}
@@ -334,7 +390,23 @@ int32_t {p}_run_int8(const uint8_t *input, size_t input_elements,
         return status;
     }}
     feature = output;''')
-        code.append(f'''    status = linear_int8(feature.data, {d['flatten_size']}u, {p}_fc1_weight_q,
+        if spec.schema == "cnn_voice_gap_v1":
+            code.append('''    status = cnn_global_avgpool1d_u8(feature.data, feature.channel, feature.col,
+                                     sizeof(workspace->q_a));
+    if (status != CNN_NORMAL) {
+        return status;
+    }''')
+        if calibration:
+            head = calibration["layers"]["fc1"]
+            code.append(f'''    status = linear_int8_q28(feature.data, {d['flatten_size']}u, {p}_fc1_weight_q,
+                             {p}_fc1_q28, {d['hidden_size']}u, workspace->fc_hidden_q);
+    if (status != CNN_NORMAL) {{
+        return status;
+    }}
+    activation.scale = {float_literal(head['scale'])};
+    activation.zp = {head['zero_point']};''')
+        else:
+            code.append(f'''    status = linear_int8(feature.data, {d['flatten_size']}u, {p}_fc1_weight_q,
                          {p}_fc1_weight_scale, {p}_fc1_bias, {d['hidden_size']}u,
                          activation.scale, activation.zp, workspace->fc_hidden);
     if (status != CNN_NORMAL) {{
@@ -373,26 +445,19 @@ int32_t {p}_run_int8(const uint8_t *input, size_t input_elements,
         activation.zp = (int)lrintf(zero_point);
     }}
     quantize_u8(workspace->fc_hidden, {d['hidden_size']}u, activation.scale, activation.zp,
-                workspace->fc_hidden_q);
-    status = linear_int8(workspace->fc_hidden_q, {d['hidden_size']}u, {p}_fc2_weight_q,
-                         {p}_fc2_weight_scale, {p}_fc2_bias, {d['num_classes']}u,
+                workspace->fc_hidden_q);''')
+        head_bias = "fc2_bias_static" if calibration and "classifier_bias_adjustment" in calibration else "fc2_bias"
+        code.append(f'''    status = linear_int8(workspace->fc_hidden_q, {d['hidden_size']}u, {p}_fc2_weight_q,
+                         {p}_fc2_weight_scale, {p}_{head_bias}, {d['num_classes']}u,
                          activation.scale, activation.zp, logits);
     return status == CNN_NORMAL ? {p}_finite(logits, {p.upper()}_OUTPUT_ELEMENTS) : status;
 }}
 ''')
     if precision in ("fp32", "both"):
-        # Folded parameters are evaluated through the existing vectorizable float convolution.
-        # gamma=sqrt(BN_EPS), variance=0 make its normalization factor exactly one.
         for i, shape in enumerate(d["conv_shapes"]):
             out_ch, in_ch = shape[:2]
-            code.append(c_array(f"{p}_conv{i}_zeros", np.zeros(out_ch, np.float32)))
-            code.append(c_array(f"{p}_conv{i}_identity", np.full(out_ch,
-                                         np.sqrt(np.float32(1e-5)), np.float32)))
-            code.append(f'''static const conv2d_filter_t {p}_float_conv{i} =
-    {{1u, 5u, {in_ch}u, {out_ch}u, (float *){p}_conv{i}_weight}};
-static const batch_norm2d_t {p}_float_bn{i} =
-    {{{out_ch}u, (float *){p}_conv{i}_zeros, (float *){p}_conv{i}_zeros,
-      (float *){p}_conv{i}_identity, (float *){p}_conv{i}_bias}};''')
+            code.append(f'''static const conv1d_folded_filter_t {p}_float_conv{i} =
+    {{5u, {in_ch}u, {out_ch}u, {p}_conv{i}_weight, {p}_conv{i}_bias}};''')
         code.append(f'''
 int32_t {p}_run_fp32(const float *input, size_t input_elements,
                     float *logits, size_t logits_capacity, {p}_workspace_t *workspace)
@@ -400,8 +465,6 @@ int32_t {p}_run_fp32(const float *input, size_t input_elements,
     int32_t status;
     conv2d_data_t feature = {{1u, {d['input_length']}u, {d['input_channels']}u, (float *)input}};
     conv2d_data_t output = {{0u, 0u, 0u, NULL}};
-    max_pool_config_t pool = {{1u, 2u, 2u, 0u}};
-    conv2d_config_t config = {{1u, 0u, NULL, NULL}};
     if (input_elements != {p.upper()}_INPUT_ELEMENTS) {{
         return CNN_DATA_EXCEPTION;
     }}
@@ -411,23 +474,20 @@ int32_t {p}_run_fp32(const float *input, size_t input_elements,
     }}
 ''')
         for i in range(3):
-            code.append(f'''    config.filter = (conv2d_filter_t *)&{p}_float_conv{i};
-    config.bn = (batch_norm2d_t *)&{p}_float_bn{i};
-    output.data = workspace->{'f_a' if i % 2 == 0 else 'f_b'};
-    status = conv2d_bn_no_bias(&feature, &config, &output);
-    if (status != CNN_NORMAL) {{
-        return status;
-    }}
-    status = leaky_relu(0.0f, output.data, output.channel * output.col, output.data);
-    if (status != CNN_NORMAL) {{
-        return status;
-    }}
-    feature = output;
-    status = maxpool(&feature, &pool, &output);
+            target = "f_a" if i % 2 == 0 else "f_b"
+            code.append(f'''    output.data = workspace->{target};
+    status = conv1d_fp32_relu_maxpool2(&feature, &{p}_float_conv{i}, &output,
+                                       sizeof(workspace->{target}) / sizeof(float));
     if (status != CNN_NORMAL) {{
         return status;
     }}
     feature = output;''')
+        if spec.schema == "cnn_voice_gap_v1":
+            code.append('''    status = cnn_global_avgpool1d_f32(feature.data, feature.channel, feature.col,
+                                      sizeof(workspace->f_a) / sizeof(float));
+    if (status != CNN_NORMAL) {
+        return status;
+    }''')
         code.append(f'''    linear_param_t head1 = {{{d['flatten_size']}u, {d['hidden_size']}u,
                              (float *){p}_fc1_weight, (float *){p}_fc1_bias}};
     linear_param_t head2 = {{{d['hidden_size']}u, {d['num_classes']}u,
@@ -443,7 +503,7 @@ int32_t {p}_run_fp32(const float *input, size_t input_elements,
     return "\n".join(code)
 
 
-def emit_recurrent(spec, prefix, precision, scale, zero_point):
+def emit_recurrent(spec, prefix, precision, scale, zero_point, recurrent_block=1):
     d, p, kind = spec.dimensions, prefix, spec.architecture
     i, h, c, t = (d[key] for key in ("input_size", "hidden_size", "num_classes", "seq_length"))
     code = []
@@ -465,8 +525,9 @@ int32_t {p}_run_fp32(const float *input, size_t input_elements,
     if (status != CNN_NORMAL || {p}_finite(input, input_elements) != CNN_NORMAL) {{
         return status != CNN_NORMAL ? status : CNN_DATA_EXCEPTION;
     }}
-    status = {kind}_forward_fp32(&{p}_float_parameters, &{p}_float_head, input, {t}u,
-                                 {"workspace->cell, " if kind == "lstm" else ""}workspace->hidden, logits);
+    status = {kind}_classify_fp32(&{p}_float_parameters, &{p}_float_head, input, {t}u,
+                                 {f"workspace->cell, {h}u, " if kind == "lstm" else ""}workspace->hidden,
+                                 {min(t, 2) * h}u, logits);
     return status == CNN_NORMAL ? {p}_finite(logits, {p.upper()}_OUTPUT_ELEMENTS) : status;
 }}
 ''')
@@ -474,6 +535,8 @@ int32_t {p}_run_fp32(const float *input, size_t input_elements,
         biases = (f"{p}_b_ih, {p}_w_hh_q, {p}_w_hh_scale, {p}_w_hh_rowsum, {p}_b_hh"
                   if kind == "rnn" else
                   f"{p}_w_hh_q, {p}_w_hh_scale, {p}_w_hh_rowsum, {p}_bias")
+        projection = (f"workspace->input_projection, {h * (2 if kind == 'rnn' else 8)}u"
+                      if recurrent_block == 2 and t >= 2 else "NULL, 0u")
         code.append(f'''static const {kind}_int8_param_t {p}_int8_parameters =
     {{{i}u, {h}u, {p}_w_ih_q, {p}_w_ih_scale, {p}_w_ih_rowsum, {biases}}};
 static const {kind}_out_int8_t {p}_int8_head =
@@ -490,11 +553,10 @@ int32_t {p}_run_int8(const uint8_t *input, size_t input_elements,
     if (status != CNN_NORMAL) {{
         return status;
     }}
-    status = {kind}_forward_int8(&{p}_int8_parameters, &{p}_int8_head, input, {t}u,
-                                 {float_literal(scale)}, {zero_point},
-                                 {"workspace->int8_work, " if kind == "lstm" else ""}workspace->hidden_q,
-                                 workspace->hidden_scales, workspace->hidden_zero_points,
-                                 {"workspace->int8_work, " if kind == "rnn" else ""}logits);
+    status = {kind}_classify_int8(&{p}_int8_parameters, &{p}_int8_head, input, {t}u,
+                                 {float_literal(scale)}, {zero_point}, workspace->hidden_q, {h}u,
+                                 workspace->int8_work, {h if kind == "rnn" else 2*h}u,
+                                 {projection}, logits);
     return status == CNN_NORMAL ? {p}_finite(logits, {p.upper()}_OUTPUT_ELEMENTS) : status;
 }}
 ''')
@@ -558,21 +620,33 @@ int32_t {p}_run(const float *input, size_t input_elements,
 
 def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scale=1 / 255,
                input_zero_point=0, checkpoint_sha256=None, weight_scaling="maxabs",
-               mse_min_ratio=0.5, mse_steps=101, cache_policy="none"):
+               mse_min_ratio=0.5, mse_steps=101, cache_policy="none", cache_budget_bytes=None,
+               activation_policy="dynamic", calibration_data=None, calibration_samples=256,
+               recurrent_block=1, calibration_method="minmax", calibration_protected_classes=None,
+               bundled_target=None):
+    if bundled_target is not None and bundled_target not in RUNTIME_TARGETS:
+        raise ConversionError("Unknown runtime target: " + str(bundled_target))
+    if bundled_target not in (None, "auto") and cache_policy == "packed":
+        raise ConversionError("DSP-packed weights require the automatic target.")
     if not re.fullmatch(r"[a-z][a-z0-9_]*", prefix):
         raise ConversionError("prefix must be a lowercase C identifier beginning with a letter")
     if precision not in ("int8", "fp32", "both"):
         raise ConversionError("precision must be int8, fp32 or both")
+    if activation_policy == "dynamic" and calibration_data is not None:
+        raise ConversionError("Calibration data requires activation_policy=static")
+    if calibration_method not in ("minmax", "balanced") or ((calibration_method == "balanced" or calibration_protected_classes) and activation_policy != "static"):
+        raise ConversionError("Balanced calibration requires activation_policy=static")
     validate_portable_storage(spec)
     scale = np.float32(input_scale)
     if (not np.isfinite(scale) or scale <= 0 or not isinstance(input_zero_point, int)
             or isinstance(input_zero_point, bool) or not 0 <= input_zero_point <= 255):
         raise ConversionError("Input quantization requires finite positive float32 scale and zp in [0,255]")
-    cache = weight_cache_plan(spec, precision, cache_policy)
-    members = workspace_members(spec, precision, cache_policy)
+    cache = weight_cache_plan(spec, precision, cache_policy, cache_budget_bytes)
+    members = workspace_members(spec, precision, cache_policy, cache_budget_bytes=cache_budget_bytes,
+                                activation_policy=activation_policy, recurrent_block=recurrent_block)
     if any(count <= 0 or count > 0x1fffffff for _, _, count in members):
         raise ConversionError("Generated buffer dimensions exceed portable 32-bit address-space bounds")
-    workspace_lower_bound = sum(count * {"uint8_t": 1, "int16_t": 2}.get(ctype, 4)
+    workspace_lower_bound = sum(count * {"uint8_t": 1, "int8_t": 1, "int16_t": 2}.get(ctype, 4)
                                 for ctype, _, count in members)
     if workspace_lower_bound > 0x7fffff00:
         raise ConversionError("Combined workspace exceeds portable signed 32-bit size bounds")
@@ -586,6 +660,23 @@ def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scal
             arrays[name] = value
     if precision in ("int8", "both"):
         arrays.update(quantized)
+    calibration, tables = None, {}
+    if activation_policy == "static":
+        from .calibration import calibrate_cnn
+        calibration, tables = calibrate_cnn(spec, quantized, calibration_data, calibration_samples,
+                                            scale, input_zero_point, calibration_method, calibration_protected_classes)
+        if "classifier_bias_adjustment" in calibration:
+            adjustment = np.asarray(calibration["classifier_bias_adjustment"]["offsets"], dtype=np.float32)
+            arrays["fc2_bias_static"] = spec.arrays["fc2_bias"] + adjustment
+            if not np.all(np.isfinite(arrays["fc2_bias_static"])):
+                raise ConversionError("Calibrated classifier bias exceeds float32 limits")
+            if precision == "int8":
+                del arrays["fc2_bias"]
+        for layer in tables:
+            del arrays[layer + "_weight_scale"]
+            if precision == "int8":
+                del arrays[layer + "_bias"]
+    include_dir = "runtime" if bundled_target is not None else "ai_baseon_c"
     source = [f'''/** @file model.c @brief Generated {spec.schema} parameters and graph. */
 #include "model.h"
 
@@ -594,12 +685,18 @@ def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scal
 #include <stdint.h>
 #include <string.h>
 
-#include "ai_baseon_c/cnn.h"
-''' + (f'#include "ai_baseon_c/{spec.architecture}.h"\n' if spec.architecture != "cnn" else "")]
+#include "{include_dir}/cnn.h"
+#include "{include_dir}/nn_platform.h"
+''' + (f'#include "{include_dir}/{spec.architecture}.h"\n' if spec.architecture != "cnn" else "")]
     source.extend(c_array(prefix + "_" + name, value) for name, value in arrays.items())
+    for layer, table in tables.items():
+        source.append(f"static const cnn_requant_q28_t {prefix}_{layer}_q28[{len(table)}] = {{")
+        source.extend(f"    {{{int(a)}LL, {int(b)}LL}}," for a, b in table)
+        source.append("};")
     source.append(emit_common(prefix, cache))
-    graph = (emit_cnn(spec, prefix, precision, scale, input_zero_point, cache) if spec.architecture == "cnn"
-             else emit_recurrent(spec, prefix, precision, scale, input_zero_point))
+    graph = (emit_cnn(spec, prefix, precision, scale, input_zero_point, cache, calibration)
+             if spec.architecture == "cnn"
+             else emit_recurrent(spec, prefix, precision, scale, input_zero_point, recurrent_block=recurrent_block))
     if precision in ("int8", "both"):
         # Expose a strict checked public API and use an internal graph for float->q dispatch.
         graph = graph.replace(f"int32_t {prefix}_run_int8(", f"static int32_t {prefix}_infer_int8(", 1)
@@ -654,7 +751,7 @@ int main(void)
 }}
 '''
     (output / "example.c").write_text(example, encoding="utf-8")
-    parameter_bytes = sum(value.nbytes for value in arrays.values())
+    parameter_bytes = sum(value.nbytes for value in arrays.values()) + sum(t.nbytes for t in tables.values())
     manifest = {"format_version": 1, "architecture": spec.architecture, "schema": spec.schema,
                 "prefix": prefix, "precision": precision, "checkpoint_sha256": checkpoint_sha256,
                 "dimensions": spec.dimensions, "input_quantization": {"scale": float(scale),
@@ -663,7 +760,8 @@ int main(void)
                                       for ctype, name, count in members],
                 "workspace_size": "query <prefix>_workspace_size() on target ABI",
                 "workspace_alignment": "query <prefix>_workspace_alignment() on target ABI",
-                "weight_cache": weight_cache_metadata(spec, precision, cache_policy),
+                "weight_cache": weight_cache_metadata(spec, precision, cache_policy, cache_budget_bytes),
+                "activation_policy": activation_policy,
                 "weight_quantization_error": metrics,
                 "weight_quantization": {"scale_selection": weight_scaling,
                     "mse_min_ratio": mse_min_ratio if weight_scaling == "mse" else None,
@@ -675,33 +773,55 @@ int main(void)
                 "with ties-even zp and magnitude/128 constant fallback; "
                 "recurrent hidden affine per time step with runtime's truncating zp",
                 "bn_eps": spec.metadata.get("bn_eps", [1e-5] * 3) if spec.architecture == "cnn" else None}
-    (output / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
-                                         encoding="utf-8")
-    readme = f'''Generated graph: {spec.schema}, precision: {precision}.
-
-Build with the portable library (path below is relative to this directory; adapt it):
+    if spec.metadata.get("source_schema") == "cnn_voice_rep_v1":
+        manifest["source_schema"] = "cnn_voice_rep_v1"
+        manifest["branch_folding"] = "Three parallel temporal Conv5/BN and centered Conv1/BN pairs merged before PTQ."
+    if calibration:
+        manifest["activation_calibration"] = calibration
+        manifest["activation_quantization"] = "Dataset min/max including zero; per-channel Q28 Conv and FC1."
+        if calibration_method == "balanced":
+            manifest["activation_quantization"] = ("Class-balanced activation reconstruction MSE; per-channel Q28 "
+                                                   "Conv and FC1; calibrated FP32 classifier bias on the INT8 path.")
+    if spec.architecture in ("rnn", "lstm") and precision in ("int8", "both"):
+        manifest["recurrent_block"] = recurrent_block
+    if bundled_target is not None:
+        manifest["bundled_runtime"] = export_runtime(
+            output / "runtime", (spec.architecture,), target=bundled_target,
+            recurrent_block=manifest.get("recurrent_block"))
+        build_notes = bundled_build_notes(manifest["bundled_runtime"])
+    else:
+        build_notes = f'''Build with the portable library (replace the library path below):
   cc -std=c99 -O3 -ffp-contract=off -fno-fast-math -I/path/to/ai_baseon_c/include -I. \\
      model.c example.c /path/to/ai_baseon_c/src/cnn.c \\
      {('/path/to/ai_baseon_c/src/' + spec.architecture + '.c ') if spec.architecture != 'cnn' else ''}/path/to/ai_baseon_c/src/platform.c -lm -o model_example
 
-Or link libai_baseon_c.a. Automatic backend selection follows compiler target macros.
+Or link libai_baseon_c.a. Automatic backend selection follows compiler target macros.'''
+    (output / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+                                         encoding="utf-8")
+    readme = f'''Generated graph: {spec.schema}, precision: {precision}.
+
+{build_notes}
+
 Use static {prefix}_workspace_t storage (or separately aligned caller storage), initialize it,
 then call {prefix}_run with exact input elements and output capacity. Separate workspaces
 are reentrant. No runtime heap, OS, UART or preprocessing is required.
-Weight cache policy: {cache_policy}; expanded Conv weights use {sum(layer['bytes'] for layer in cache)}
+Weight cache policy: {cache_policy}; cached Conv weights use {sum(layer['bytes'] for layer in cache)}
 bytes plus {4 if cache else 0} bytes of initialization state (workspace query includes ABI padding).
-Call init once before inference, and again after modifying workspace storage. The packed cache
+Call init once before inference, and again after modifying workspace storage. The copy policy
+copies the original int8 bytes into ordinary writable workspace arrays once and computes from
+those arrays on every backend. The packed cache
 accelerates supported Cortex-M DSP Conv layers; other platforms keep their native backend.
 The original immutable int8 weights remain in Flash. Fully connected weights are not cached.
 int8 inputs represent x = (q - {input_zero_point}) * {float(scale):.9g}.
 Floating-point quantized input saturates values outside that range. Use --input-scale and
 --input-zero-point for a different preprocessing contract. This exporter does not calculate FFT.
-For recurrent models, *_run* resets state for each fixed-length sequence; hidden outputs,
-per-time-step scales and zero points remain in the public workspace for verification.
+Activation policy: {activation_policy}. For calibrated CNNs, manifest.json records the ranges,
+selected feature digest and sample count. Out-of-range values saturate; compare with the
+dynamic export on independent validation data. Recurrent graphs reset state for each sequence.
 --precision both includes both paths and both sets of buffers/weights for validation;
 use int8 for a compact deployment. Preserve ordinary IEEE float semantics; do not use fast-math.
 Source schema validation cannot infer arbitrary Python control flow from tensor names.
-See ai_baseon_c/docs/model_conversion.md for schemas, safe loading and accuracy verification.
+See docs/guide.md#gui in the source repository for the Model Studio workflow and verification instructions.
 '''
     (output / "README.txt").write_text(readme, encoding="utf-8")
     return manifest

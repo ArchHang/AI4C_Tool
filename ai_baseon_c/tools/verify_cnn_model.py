@@ -1,8 +1,8 @@
 """Verify the existing trained VAD/speaker CNN against independent integer and float references.
 
-Reuses dataset features, model/model_int8.npz and the existing native layer-dump format.
-The scalar chain references originate in demo/scripts/verify_dynamic_layers.py; half-even
-rounding is corrected with an independent quotient/remainder oracle. No model is trained.
+Reuses dataset features, speech/weights/model_int8.npz and the native layer-dump format.
+The scalar chain follows integration/demo/scripts/verify_dynamic_layers.py, with an
+independent quotient/remainder oracle for half-even rounding. No model is trained.
 Only NumPy is required. --exe must explicitly link ai_baseon_c/cnn.c.
 """
 import argparse
@@ -250,11 +250,16 @@ def main():
     parser.add_argument("--frames", type=int, default=100)
     parser.add_argument("--manifest", type=Path,
                         default=ROOT / "datasets/test_int8/manifest.csv")
+    default_model = ROOT / "speech/weights/model_int8.npz"
+    legacy_model = ROOT / "model/model_int8.npz"
+    if not default_model.is_file() and legacy_model.is_file():
+        default_model = legacy_model
+    parser.add_argument("--model", type=Path, default=default_model)
     parser.add_argument("--output-dir", type=Path,
                         default=ROOT / "results/performance_20261013/cnn_model")
     args = parser.parse_args()
     frames, metadata = select_frames(args.manifest, args.frames)
-    params = np.load(ROOT / "model/model_int8.npz")
+    params = np.load(args.model)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     inputs = args.output_dir / "selected_features.bin"
     dump = args.output_dir / "optimized_layers.bin"
@@ -272,7 +277,7 @@ def main():
         "frames": args.frames,
         "selection_seed": 20261013,
         "input_sha256": hashlib.sha256(frames.tobytes()).hexdigest(),
-        "model_sha256": hashlib.sha256((ROOT / "model/model_int8.npz").read_bytes()).hexdigest(),
+        "model_sha256": hashlib.sha256(args.model.read_bytes()).hexdigest(),
         "integer_layer_elements": 0,
         "float_max_error": {"f1": 0.0, "logits": 0.0},
         "float_reference_prediction_matches": 0,

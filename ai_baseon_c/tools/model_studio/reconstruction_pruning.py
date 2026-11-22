@@ -292,7 +292,10 @@ def reconstruct_channels(session, state, amount, data_path, max_samples, input_s
     effective = session.state["fc2.weight"].double() @ session.state["fc1.weight"].double()
     intercept = (session.state["fc2.weight"].double() @ session.state["fc1.bias"].double()
                  + session.state["fc2.bias"].double())
-    teacher_logits = _finite(teacher_blocks[-1].flatten(1).double() @ effective.t() + intercept, "teacher logits")
+    teacher_features = teacher_blocks[-1]
+    if spec.schema == "cnn_voice_gap_v1":
+        teacher_features = F.adaptive_avg_pool1d(teacher_features, 1)
+    teacher_logits = _finite(teacher_features.flatten(1).double() @ effective.t() + intercept, "teacher logits")
     values = inputs
     layers = []
     for ordinal, (outputs, _, _, _, _) in enumerate(shapes):
@@ -312,6 +315,8 @@ def reconstruct_channels(session, state, amount, data_path, max_samples, input_s
             # Each column is one channel's contribution to ALL class logits.
             # This small surrogate allows channel-scale compensation during
             # selection; the subsequent fit frees all retained FC coefficients.
+            if spec.schema == "cnn_voice_gap_v1":
+                values = F.adaptive_avg_pool1d(values, 1)
             contribution = torch.einsum("nct,oct->nco", values.double(),
                 effective.reshape(effective.shape[0], outputs, values.shape[-1]))
             centered = contribution - contribution.mean(0)

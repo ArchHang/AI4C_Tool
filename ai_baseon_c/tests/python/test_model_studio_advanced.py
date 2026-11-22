@@ -33,6 +33,66 @@ class AdvancedCompressionTests(unittest.TestCase):
         for key in original:
             self.assertTrue(torch.equal(original[key], session.state[key]), key)
 
+    def test_distilled_pruning_deterministic_no_labels_and_all_schemas(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fit.npy"
+            for kind in ("cnn", "rnn", "lstm"):
+                # Noncanonical prefixes also have to map trained parameters
+                # back into the externally supplied checkpoint correctly.
+                session, _ = make_session(kind, recurrent_prefix="core.", head_prefix="fc.")
+                original = deepcopy(session.state)
+                shape = (16, 1, 64) if kind == "cnn" else (16, 5, 3)
+                np.save(path, np.random.default_rng(73).normal(size=shape).astype(np.float32))
+                first, report = prune_session(session, 0.5, "distillation", data_path=path)
+                with torch.inference_mode():
+                    second, _ = prune_session(session, 0.5, "distillation", data_path=path)
+                self.unchanged(first.state, second)
+                self.unchanged(original, session)
+                self.assertEqual(report["calibration"]["holdout_samples"], 4)
+                self.assertFalse(report["calibration"]["labels_used"])
+                self.assertLessEqual(report["holdout_kl_after"], report["holdout_kl_before"])
+                self.assertGreater(report["weights_before"], report["weights_after"])
+                self.assertEqual(build_model(first)(torch.from_numpy(np.load(path))).shape, (16, 3))
+                json.dumps(report, allow_nan=False)
+
+    def test_distillation_identity_missing_inputs_and_fitting_budget(self):
+        session, _ = make_session()
+        original = deepcopy(session.state)
+        for ratio in (0, 0.001):
+            identity, report = prune_session(session, ratio, "distillation")
+            self.unchanged(original, identity)
+            self.assertIsNone(report["calibration"])
+        with self.assertRaisesRegex(ConversionError, "calibration"):
+            prune_session(session, 0.5, "distillation")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "training.npy"
+            np.save(path, np.ones((8, 1, 64), dtype=np.float32))
+            with self.assertRaisesRegex(ConversionError, "at least 8"):
+                prune_session(session, 0.5, "distillation", data_path=path, max_samples=7)
+            with patch("model_studio.distillation.MAX_CPU_TOTAL_MACS", 1):
+                with self.assertRaisesRegex(ConversionError, "budget"):
+                    prune_session(session, 0.5, "distillation", data_path=path)
+        self.unchanged(original, session)
+
+    def test_gap_head_preserves_one_classifier_column_per_retained_channel(self):
+        from model_converter.schema import parse_spec
+        session, _ = make_session()
+        channels = session.spec.dimensions["conv_shapes"][-1][0]
+        session.metadata["schema"] = "cnn_voice_gap_v1"
+        head = session.state["fc1.weight"]
+        session.state["fc1.weight"] = head.reshape(head.shape[0], channels, -1).sum(2)
+        session.spec = parse_spec(session.state, session.metadata, "cnn")
+        values = np.random.default_rng(17).normal(size=(12, 1, 64)).astype(np.float32)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "train.npy"
+            np.save(path, values)
+            for method in ("structured", "fpgm", "svd", "taylor", "reconstruction", "distillation", "unstructured"):
+                with self.subTest(method=method):
+                    candidate, _ = prune_session(session, 0.5, method, data_path=path)
+                    retained = candidate.spec.dimensions["conv_shapes"][-1][0]
+                    self.assertEqual(candidate.state["fc1.weight"].shape[1], retained)
+                    self.assertEqual(build_model(candidate)(torch.from_numpy(values)).shape, (12, 3))
+
     def test_fpgm_removes_geometric_center_not_minimum_norm(self):
         score = _distance_score(torch.tensor([[0.0], [2.0], [3.0]]))
         torch.testing.assert_close(score, torch.tensor([5.0, 3.0, 4.0], dtype=torch.float64))

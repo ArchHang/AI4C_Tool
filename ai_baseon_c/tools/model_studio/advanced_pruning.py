@@ -149,7 +149,7 @@ def compress_linear_head(state, spec, amount):
         "algorithm_scope": "Only this schema's consecutive affine heads; not valid across an activation or training dropout"}
 
 
-def _calibration(session, data_path, max_samples, input_scale, input_zero_point):
+def _calibration(session, data_path, max_samples, input_scale, input_zero_point, *, ridge_head=True):
     from .validation import (_validated_spec, _evaluation_plan, _manifest_data,
                              _numpy_data, _check_evaluation_count,
                              MAX_CPU_WORKING_BYTES, MAX_CPU_MODEL_BYTES)
@@ -174,14 +174,14 @@ def _calibration(session, data_path, max_samples, input_scale, input_zero_point)
     # is also explicitly admitted before dataset reading/model construction.
     plan = _evaluation_plan(*([spec] * 6))
     if plan["estimated_working_bytes_per_sample"] > MAX_CPU_WORKING_BYTES:
-        raise ConversionError("Taylor gradient working-memory CPU budget exceeded")
+        raise ConversionError("Data-driven pruning working-memory budget exceeded")
     if plan["estimated_model_reconstruction_bytes"] > MAX_CPU_MODEL_BYTES:
-        raise ConversionError("Taylor gradient model-memory CPU budget exceeded")
+        raise ConversionError("Data-driven pruning model-memory budget exceeded")
     if max_samples * max(spec.dimensions["hidden_size"], spec.dimensions["num_classes"]) > MAX_FIT_ELEMENTS:
-        raise ConversionError("Taylor feature reconstruction memory budget exceeded")
+        raise ConversionError("Calibration feature memory budget exceeded")
     hidden = spec.dimensions["hidden_size"]
-    if (hidden * hidden > MAX_DISTANCE_ELEMENTS
-            or hidden ** 3 + max_samples * hidden * hidden > MAX_FIT_OPERATIONS):
+    if ridge_head and (hidden * hidden > MAX_DISTANCE_ELEMENTS
+                       or hidden ** 3 + max_samples * hidden * hidden > MAX_FIT_OPERATIONS):
         raise ConversionError("Taylor ridge reconstruction CPU/memory budget exceeded")
     path = Path(data_path).expanduser().resolve()
     if path.is_dir():

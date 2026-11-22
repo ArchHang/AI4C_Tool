@@ -81,6 +81,24 @@ class RepositoryToolsTests(unittest.TestCase):
         self.assertLess(text.index("MODEL_STUDIO_PYTHON"), text.index(".venv"))
         self.assertLess(text.index(".venv"), text.index('STUDIO_PYTHON=python'))
 
+    def test_environment_chooser_forwards_arguments_to_checked_interpreter(self):
+        from model_studio_gui import main
+        with patch("tkinter.Tk") as root, patch("tkinter.filedialog.askopenfilename", return_value=sys.executable), \
+             patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as check, \
+             patch("subprocess.Popen") as launch:
+            self.assertEqual(main(["--choose-python", "a model.pth", "--seq-length", "7"]), 0)
+            self.assertEqual(check.call_args.args[0][-1], "--check-environment")
+            command = launch.call_args.args[0]
+            self.assertEqual(command[0], sys.executable)
+            self.assertEqual(command[-3:], ["a model.pth", "--seq-length", "7"])
+            root.return_value.destroy.assert_called_once()
+        with patch("tkinter.Tk"), patch("tkinter.filedialog.askopenfilename", return_value="bad python"), \
+             patch("subprocess.run", return_value=subprocess.CompletedProcess([], 2, "", "missing PyTorch")), \
+             patch("tkinter.messagebox.showerror") as error, patch("subprocess.Popen") as launch:
+            self.assertEqual(main(["--choose-python"]), 2)
+            launch.assert_not_called()
+            self.assertIn("missing PyTorch", error.call_args.args[1])
+
     def test_failed_child_stdout_and_stderr_are_visible_without_json(self):
         failure = subprocess.CompletedProcess(["synthetic-fixture"], 1,
             stdout="Traceback: synthetic child failure\n", stderr="AssertionError: preserved diagnostic\n")

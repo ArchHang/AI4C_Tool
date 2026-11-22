@@ -288,6 +288,39 @@ class GuiControllerTests(unittest.TestCase):
         self.app.pruning.set("FPGM 冗余通道")
         self.assertFalse(self.app.calibration_panel.winfo_manager())
 
+    def test_zero_percent_data_driven_methods_skip_calibration(self):
+        self.load_fixture()
+        self.app.amount.set("0.0")
+        self.app.calibration_samples.set("unused")
+        for method in ("taylor", "reconstruction", "distillation"):
+            with self.subTest(method=method):
+                self.app.pruning.set(method)
+                self.assertFalse(self.app.calibration_panel.winfo_manager())
+                session = self.app.current
+                with patch("model_studio.gui.prune_session", return_value=(session, {"method": method})) as prune, \
+                        patch("model_studio.gui.analyze_session", side_effect=report_fixture):
+                    self.app.prune()
+                    self.wait_idle()
+                prune.assert_called_once_with(session, 0, method)
+                self.assertFalse(self.errors)
+
+    def test_recurrent_import_replaces_cnn_only_pruning_choices(self):
+        self.load_fixture()
+        for architecture in ("rnn", "lstm"):
+            for method in ("svd", "reconstruction"):
+                with self.subTest(architecture=architecture, method=method):
+                    self.app.pruning.set(method)
+                    self.app.model_path.set(architecture + ".pth")
+                    recurrent = session_fixture()
+                    recurrent.spec.architecture = architecture
+                    with patch("model_studio.gui.load_session", return_value=recurrent), \
+                            patch("model_studio.gui.analyze_session", side_effect=report_fixture):
+                        self.app.import_model()
+                        self.wait_idle()
+                    self.assertEqual(self.app.pruning.get(), "FPGM 冗余通道")
+                    self.assertFalse(self.app.calibration_panel.winfo_manager())
+                    self.assertFalse(self.errors)
+
     def test_reconstruction_rejects_wrong_graph_and_calibration_limits(self):
         self.load_fixture()
         self.app.pruning.set("重建引导通道剪枝（CNN，需校准）")
@@ -350,6 +383,35 @@ class GuiControllerTests(unittest.TestCase):
         self.app._toggle_activity()
         self.assertFalse(self.app.activity_panel.winfo_manager())
         self.assertFalse(self.app.show_diagnostics.get())
+
+    def test_static_export_requires_data_and_forwards_explicit_options(self):
+        self.load_fixture()
+        self.app.activation_policy.set("static")
+        self.assertEqual(self.app.ptq_panel.winfo_manager(), "pack")
+        self.app.export_c()
+        self.assertFalse(self.app.busy)
+        self.assertIn("校准数据", str(self.errors[-1]))
+        self.app.ptq_data.set("training-subset.npz")
+        self.app.ptq_samples.set("12")
+        self.app.calibration_method.set("balanced")
+        self.app.protected_classes.set("2，3")
+        self.app.runtime_target.set("stm32f407-no-dsp")
+        self.app.cache_policy.set("copy")
+        self.app.cache_budget.set("256")
+        result = {"directory": "fixture", "analysis": report_fixture(), "manifest": {"quality_status": "pending"}}
+        with patch("model_studio.gui.filedialog.askdirectory", return_value="fixture"), \
+             patch("model_studio.gui.export_session", return_value=result) as export, \
+             patch("model_studio.gui.analyze_session", side_effect=report_fixture), \
+             patch("model_studio.gui.messagebox.showinfo"):
+            self.app.export_c()
+            self.wait_idle()
+        for key, value in {"calibration_data": "training-subset.npz", "calibration_samples": 12,
+                           "runtime_target": "stm32f407-no-dsp", "calibration_method": "balanced",
+                           "calibration_protected_classes": (2, 3),
+                           "activation_policy": "static", "cache_policy": "copy", "cache_budget_bytes": 256}.items():
+            self.assertEqual(export.call_args.kwargs[key], value)
+        self.app.activation_policy.set("dynamic")
+        self.assertFalse(self.app.ptq_panel.winfo_manager())
 
     def test_overview_is_brief_and_does_not_show_raw_warnings(self):
         self.load_fixture()

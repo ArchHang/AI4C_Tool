@@ -51,13 +51,12 @@
 #include <stddef.h>
 
 #include "../include/ai_baseon_c/cnn.h"
-#include "kernels/nn_dot.h"
+#include "kernels/nn_recurrent_projection.h"
 #include "quantization.h"
 #include "nn_activations.h"
 
 /* 覆盖 raw dot 与零点校正的最坏中间值，包括合法的 -128 权重。 */
-enum { RNN_MAX_DOT_SIZE = NN_MAX_MACS,
-       RNN_SIMD_MIN_SIZE = NN_HAS_AVX2 ? 64 : (NN_HAS_NEON ? 32 : 16) };
+enum { RNN_MAX_DOT_SIZE = NN_MAX_MACS };
 
 static bool rnn_shape_is_valid(uint32_t input_size, uint32_t hidden_size,
                                uint32_t seq_len, uint32_t num_classes)
@@ -96,8 +95,8 @@ static bool rnn_rows_are_valid(const float *scales, const float *bias,
  * 与 cnn 库 linear_layer 的优化手法一致）；每行内的累加顺序与朴素实现
  * 相同（b_ih+b_hh -> x 维度 -> h 维度），结果与 Python 严格复现一致。
  */
-int rnn_forward_fp32(const rnn_fp32_param_t *p, const rnn_out_fp32_t *out, const float *restrict x,
-                     uint32_t seq_len, float *restrict h_seq, float *restrict logits)
+static int rnn_run_fp32(const rnn_fp32_param_t *p, const rnn_out_fp32_t *out, const float *restrict x,
+                     uint32_t seq_len, float *restrict h_seq, float *restrict logits, uint32_t row_mask)
 {
     uint32_t i, j, t;
     const uint32_t in = p ? p->input_size : 0;
@@ -114,8 +113,8 @@ int rnn_forward_fp32(const rnn_fp32_param_t *p, const rnn_out_fp32_t *out, const
 
     for (t = 0; t < seq_len; t++) {
         const float *restrict xt = x + (size_t)t * in;
-        const float *restrict hp = (t == 0) ? NULL : h_seq + (size_t)(t - 1) * hid;
-        float *restrict ht = h_seq + (size_t)t * hid;
+        const float *restrict hp = (t == 0) ? NULL : h_seq + (size_t)((t - 1u) & row_mask) * hid;
+        float *restrict ht = h_seq + (size_t)(t & row_mask) * hid;
 
         // 4 行分块：4 个独立累加器同时累加，编译器可向量化；保持无 FMA 的固定浮点求值顺序。
         for (j = 0; j + 4 <= hid; j += 4) {
@@ -179,7 +178,7 @@ int rnn_forward_fp32(const rnn_fp32_param_t *p, const rnn_out_fp32_t *out, const
     }
 
     if (out) {
-        const float *h_last = h_seq + (size_t)(seq_len - 1) * hid;
+        const float *h_last = h_seq + (size_t)((seq_len - 1u) & row_mask) * hid;
         for (j = 0; j < out->num_classes; j++) {
             const float *wj = out->w + (size_t)j * hid;
             float acc = out->b[j];
@@ -207,12 +206,12 @@ int rnn_forward_fp32(const rnn_fp32_param_t *p, const rnn_out_fp32_t *out, const
  *   3) h = tanh(y)（float32），同时跟踪 min/max；
  *   4) 对 h 做 uint8 非对称动态量化（min/max -> scale/zp）供下一时间步使用。
  */
-int rnn_forward_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out, const uint8_t *restrict x_q,
+static int rnn_run_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out, const uint8_t *restrict x_q,
                      uint32_t seq_len, float x_scale, int x_zp, uint8_t *restrict h_q_seq,
                      float *restrict h_scale_seq, int *restrict h_zp_seq, float *restrict h_work,
-                     float *restrict logits)
+                     float *restrict logits, uint32_t row_mask, int32_t *restrict projection)
 {
-    uint32_t i, j, t;
+    uint32_t j, t;
     const uint32_t in = p ? p->input_size : 0;
     const uint32_t hid = p ? p->hidden_size : 0;
 
@@ -237,10 +236,15 @@ int rnn_forward_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out, const
 
     for (t = 0; t < seq_len; t++) {
         const uint8_t *restrict xt = x_q + (size_t)t * in;
-        const uint8_t *restrict hp = (t == 0) ? NULL : h_q_seq + (size_t)(t - 1) * hid;
-        const float hprev_scale = (t == 0) ? 1.0f : h_scale_seq[t - 1];
-        const int hprev_zp = (t == 0) ? 0 : h_zp_seq[t - 1];
-        uint8_t *restrict hq = h_q_seq + (size_t)t * hid;
+        const uint32_t row = t & row_mask;
+        const uint32_t prev_row = (t - 1u) & row_mask;
+        /* In compact mode the previous row is read completely before hq is written. */
+        const uint8_t *hp = (t == 0) ? NULL : h_q_seq + (size_t)prev_row * hid;
+        const float hprev_scale = (t == 0) ? 1.0f : h_scale_seq[prev_row];
+        const int hprev_zp = (t == 0) ? 0 : h_zp_seq[prev_row];
+        uint8_t *hq = h_q_seq + (size_t)row * hid;
+        const int32_t *projected = nn_frame_projection(xt, p->w_ih, in, hid,
+                                                       t, seq_len, projection);
         float mn, mx, scale;
         int32_t zp;
 
@@ -266,8 +270,12 @@ int rnn_forward_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out, const
             int32_t b2 = -hprev_zp * p->w_hh_rowsum[j + 2];
             int32_t b3 = -hprev_zp * p->w_hh_rowsum[j + 3];
 
-#if NN_HAS_VECTOR_DOT
-            if (in >= RNN_SIMD_MIN_SIZE) {
+            if (projected) {
+                a0 += projected[j + 0];
+                a1 += projected[j + 1];
+                a2 += projected[j + 2];
+                a3 += projected[j + 3];
+            } else {
                 const int8_t *const weights[4] = {w_ih_0, w_ih_1, w_ih_2, w_ih_3};
                 int32_t sums[4];
                 nn_dot4_u8_s8(xt, weights, in, sums);
@@ -275,38 +283,15 @@ int rnn_forward_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out, const
                 a1 += sums[1];
                 a2 += sums[2];
                 a3 += sums[3];
-            } else
-#endif
-            {
-                for (i = 0; i < in; i++) {
-                    const int32_t xv = (int32_t)xt[i];
-                    a0 += (int32_t)w_ih_0[i] * xv;
-                    a1 += (int32_t)w_ih_1[i] * xv;
-                    a2 += (int32_t)w_ih_2[i] * xv;
-                    a3 += (int32_t)w_ih_3[i] * xv;
-                }
             }
             if (hp) {
-#if NN_HAS_VECTOR_DOT
-                if (hid >= RNN_SIMD_MIN_SIZE) {
-                    const int8_t *const weights[4] = {w_hh_0, w_hh_1, w_hh_2, w_hh_3};
-                    int32_t sums[4];
-                    nn_dot4_u8_s8(hp, weights, hid, sums);
-                    b0 += sums[0];
-                    b1 += sums[1];
-                    b2 += sums[2];
-                    b3 += sums[3];
-                } else
-#endif
-                {
-                    for (i = 0; i < hid; i++) {
-                        const int32_t hv = (int32_t)hp[i];
-                        b0 += (int32_t)w_hh_0[i] * hv;
-                        b1 += (int32_t)w_hh_1[i] * hv;
-                        b2 += (int32_t)w_hh_2[i] * hv;
-                        b3 += (int32_t)w_hh_3[i] * hv;
-                    }
-                }
+                const int8_t *const weights[4] = {w_hh_0, w_hh_1, w_hh_2, w_hh_3};
+                int32_t sums[4];
+                nn_dot4_u8_s8(hp, weights, hid, sums);
+                b0 += sums[0];
+                b1 += sums[1];
+                b2 += sums[2];
+                b3 += sums[3];
             }
             {
                 const float y0 = (float)a0 * (p->w_ih_scale[j + 0] * x_scale) + p->b_ih[j + 0] +
@@ -361,27 +346,13 @@ int rnn_forward_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out, const
             const int8_t *w_hh_j = p->w_hh + (size_t)j * hid;
             int32_t acc_ih = -x_zp * p->w_ih_rowsum[j];
             int32_t acc_hh = -hprev_zp * p->w_hh_rowsum[j];
-#if NN_HAS_VECTOR_DOT
-            if (in >= RNN_SIMD_MIN_SIZE) {
+            if (projected) {
+                acc_ih += projected[j];
+            } else {
                 acc_ih += nn_dot_u8_s8(xt, w_ih_j, in);
-            } else
-#endif
-            {
-                for (i = 0; i < in; i++) {
-                    acc_ih += (int32_t)w_ih_j[i] * (int32_t)xt[i];
-                }
             }
             if (hp) {
-#if NN_HAS_VECTOR_DOT
-                if (hid >= RNN_SIMD_MIN_SIZE) {
-                    acc_hh += nn_dot_u8_s8(hp, w_hh_j, hid);
-                } else
-#endif
-                {
-                    for (i = 0; i < hid; i++) {
-                        acc_hh += (int32_t)w_hh_j[i] * (int32_t)hp[i];
-                    }
-                }
+                acc_hh += nn_dot_u8_s8(hp, w_hh_j, hid);
             }
             {
                 const float y = (float)acc_ih * (p->w_ih_scale[j] * x_scale) + p->b_ih[j] +
@@ -403,14 +374,61 @@ int rnn_forward_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out, const
         // mn<0 时 zp=255，否则 zp=0；近常数向量仍存在量化误差。
         nn_recurrent_quant_params(mn, mx, &scale, &zp);
         quantize_u8(h_work, hid, scale, zp, hq);
-        h_scale_seq[t] = scale;
-        h_zp_seq[t] = zp;
+        h_scale_seq[row] = scale;
+        h_zp_seq[row] = zp;
     }
 
     if (out) {
-        return linear_int8(h_q_seq + (size_t)(seq_len - 1) * hid, hid, out->w, out->w_scale, out->b,
-                           out->num_classes, h_scale_seq[seq_len - 1], h_zp_seq[seq_len - 1],
-                           logits);
+        const uint32_t last = (seq_len - 1u) & row_mask;
+        return linear_int8(h_q_seq + (size_t)last * hid, hid, out->w, out->w_scale, out->b,
+                           out->num_classes, h_scale_seq[last], h_zp_seq[last], logits);
     }
     return CNN_NORMAL;
+}
+
+int rnn_forward_fp32(const rnn_fp32_param_t *p, const rnn_out_fp32_t *out, const float *restrict x,
+                     uint32_t seq_len, float *restrict h_seq, float *restrict logits)
+{
+    return rnn_run_fp32(p, out, x, seq_len, h_seq, logits, UINT32_MAX);
+}
+
+int rnn_classify_fp32(const rnn_fp32_param_t *p, const rnn_out_fp32_t *out,
+                      const float *x, uint32_t seq_len, float *hidden,
+                      size_t hidden_capacity, float *logits)
+{
+    if (!p || !out || !logits) {
+        return CNN_POINTER_NULL;
+    }
+    if (p->hidden_size > hidden_capacity / (seq_len > 1u ? 2u : 1u)) {
+        return CNN_DATA_EXCEPTION;
+    }
+    return rnn_run_fp32(p, out, x, seq_len, hidden, logits, 1u);
+}
+
+int rnn_forward_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out, const uint8_t *restrict x_q,
+                     uint32_t seq_len, float x_scale, int x_zp, uint8_t *restrict h_q_seq,
+                     float *restrict h_scale_seq, int *restrict h_zp_seq, float *restrict h_work,
+                     float *restrict logits)
+{
+    return rnn_run_int8(p, out, x_q, seq_len, x_scale, x_zp,
+                        h_q_seq, h_scale_seq, h_zp_seq, h_work, logits, UINT32_MAX, NULL);
+}
+
+int rnn_classify_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out,
+                      const uint8_t *x_q, uint32_t seq_len, float x_scale, int x_zp,
+                      uint8_t *hidden, size_t hidden_capacity, float *work, size_t work_capacity,
+                      int32_t *projection, size_t projection_capacity, float *logits)
+{
+    float scale = 0.0f;
+    int zero_point = 0;
+    if (!p || !out || !logits) {
+        return CNN_POINTER_NULL;
+    }
+    if (p->hidden_size > hidden_capacity || p->hidden_size > work_capacity ||
+        (!projection && projection_capacity != 0u) ||
+        (projection && p->hidden_size > projection_capacity / 2u)) {
+        return CNN_DATA_EXCEPTION;
+    }
+    return rnn_run_int8(p, out, x_q, seq_len, x_scale, x_zp,
+                        hidden, &scale, &zero_point, work, logits, 0u, projection);
 }

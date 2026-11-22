@@ -1,0 +1,165 @@
+{
+  "flags": [
+    "-mthumb",
+    "-march=armv7-m",
+    "-mtune=cortex-m4",
+    "-mfloat-abi=soft"
+  ],
+  "precision_order": [
+    "int8",
+    "fp32"
+  ],
+  "real_frame_indices": [
+    0,
+    777,
+    1768
+  ],
+  "emulator": "Unicorn 2.1.4",
+  "method": "Instruction emulation, no physical F407 timing.",
+  "cases": {
+    "cnn_gap": {
+      "schema": "cnn_voice_gap_v1",
+      "compiler": "14.3.1",
+      "backend": "portable",
+      "flash_image_bytes": 113904,
+      "flash_sha256": "26dc290683eefd0caf36018c828f287249a3aae5f291d71e7f12f949d8488a65",
+      "disassembled_instructions": 6075,
+      "optional_dsp_or_fpu_mnemonics": [],
+      "emulation": {
+        "cortex-m4": {
+          "exact_frames_by_precision": [
+            3,
+            3
+          ],
+          "max_abs_error": 0.0
+        },
+        "cortex-m3": {
+          "exact_frames_by_precision": [
+            3,
+            3
+          ],
+          "max_abs_error": 0.0
+        }
+      },
+      "wrong_target_negative_controls": {
+        "armv7e_m_dsp": {
+          "flags": [
+            "-mthumb",
+            "-mcpu=cortex-m4",
+            "-mfloat-abi=soft"
+          ],
+          "rejected_by_exported_header": true
+        },
+        "armv7_m_softfp": {
+          "flags": [
+            "-mthumb",
+            "-march=armv7-m",
+            "-mfpu=fpv4-sp-d16",
+            "-mfloat-abi=softfp"
+          ],
+          "rejected_by_exported_header": true
+        }
+      }
+    },
+    "cnn_rep_static": {
+      "schema": "cnn_voice_v1",
+      "compiler": "14.3.1",
+      "backend": "portable",
+      "flash_image_bytes": 146256,
+      "flash_sha256": "2d50b0398abe3e5c73f6109e3c1d373350f42246ef28c00a6f215faf4da5d799",
+      "disassembled_instructions": 4615,
+      "optional_dsp_or_fpu_mnemonics": [],
+      "emulation": {
+        "cortex-m4": {
+          "exact_frames_by_precision": [
+            3,
+            3
+          ],
+          "max_abs_error": 0.0
+        },
+        "cortex-m3": {
+          "exact_frames_by_precision": [
+            3,
+            3
+          ],
+          "max_abs_error": 0.0
+        }
+      }
+    },
+    "rnn": {
+      "schema": "rnn_tanh_v1",
+      "compiler": "14.3.1",
+      "backend": "portable",
+      "flash_image_bytes": 132932,
+      "flash_sha256": "e5980ab3437100dbdc3d4c8cc41dd7d6e43c7365eaa93bfd14e76b07f378526d",
+      "disassembled_instructions": 5136,
+      "optional_dsp_or_fpu_mnemonics": [],
+      "emulation": {
+        "cortex-m4": {
+          "exact_frames_by_precision": [
+            3,
+            3
+          ],
+          "max_abs_error": 0.0
+        },
+        "cortex-m3": {
+          "exact_frames_by_precision": [
+            3,
+            3
+          ],
+          "max_abs_error": 0.0
+        }
+      }
+    },
+    "lstm": {
+      "schema": "lstm_ifgo_v1",
+      "compiler": "14.3.1",
+      "backend": "portable",
+      "flash_image_bytes": 199928,
+      "flash_sha256": "156fe47a0a75c0fd1d0dfd0629dafd6c59762f8f7b711d3759def9fab525f462",
+      "disassembled_instructions": 7825,
+      "optional_dsp_or_fpu_mnemonics": [],
+      "emulation": {
+        "cortex-m4": {
+          "exact_frames_by_precision": [
+            3,
+            3
+          ],
+          "max_abs_error": 0.0
+        },
+        "cortex-m3": {
+          "exact_frames_by_precision": [
+            3,
+            3
+          ],
+          "max_abs_error": 0.0
+        }
+      }
+    },
+    "cnn_gap_static": {
+      "schema": "cnn_voice_gap_v1",
+      "compiler": "14.3.1",
+      "backend": "portable",
+      "flash_image_bytes": 114296,
+      "flash_sha256": "1dd705ffb77ee13a567c3d62978d78a672ddd7d934940229c6996b3d69ceb65c",
+      "disassembled_instructions": 5456,
+      "optional_dsp_or_fpu_mnemonics": [],
+      "emulation": {
+        "cortex-m4": {
+          "exact_frames_by_precision": [
+            3,
+            3
+          ],
+          "max_abs_error": 0.0
+        },
+        "cortex-m3": {
+          "exact_frames_by_precision": [
+            3,
+            3
+          ],
+          "max_abs_error": 0.0
+        }
+      }
+    }
+  }
+}

@@ -21,11 +21,15 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 CORE_TEST_MODULES = (
     "test_model_converter", "test_weight_cache_converter", "test_model_studio_analysis",
+    "test_model_static_activation", "test_model_cnn_portable_workspace",
     "test_model_studio_compatibility", "test_model_studio_compression", "test_model_studio_advanced",
     "test_model_studio_reconstruction", "test_model_studio_services", "test_model_studio_cache",
     "test_model_studio_calibration_data", "test_model_studio_system", "test_repository_tools",
 )
 EXTERNAL_TESTS = frozenset((
+    # Run separately with an Arm cross compiler and Unicorn; the host suite requires neither.
+    "test_model_static_activation.StaticActivationTests.test_cortex_m4_static_packed_instructions",
+    "test_model_static_activation.StaticActivationTests.test_cortex_m4_static_windows_with_odd_tails_and_fallback",
     "test_model_converter.ConverterTests.test_real_cnn_all_dataset_frames",
     "test_model_converter.ConverterTests.test_real_repository_cnn_checkpoint",
 ))
@@ -164,7 +168,7 @@ def check_repository(root=ROOT, *, build_system="cmake", compiler="gcc", cmake="
                 checked("make_build", [executable, "-C", library, "all", "BACKEND=portable",
                     "BUILD_DIR=" + binary_dir.relative_to(library).as_posix(),
                     "CC=" + compiler.name, "PYTHON=" + Path(sys.executable).name])
-                for test in ("kernels", "fused", "backend"):
+                for test in ("kernels", "fused", "backend", "weight_cache", "folded_pool", "recurrent_compact"):
                     checked("native_" + test, [binary_dir / ("test_" + test + ".exe")])
                 checked("native_robustness", python + [tools / "test_robustness.py", "--exe",
                     binary_dir / "test_kernels.exe", "--scratch"])

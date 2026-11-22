@@ -83,7 +83,8 @@ def rebuild_cnn(state, metadata):
 
 
 class ExportedModel:
-    def __init__(self, directory, spec, precision="both", extra_flags=(), cache_policy="none"):
+    def __init__(self, directory, spec, precision="both", extra_flags=(), cache_policy="none",
+                 recurrent_block=1):
         suffix = ".dll" if os.name == "nt" else ".so"
         destination = directory / ("inference" + suffix)
         cmd = ["gcc", "-std=c99", "-O3", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",
@@ -97,9 +98,10 @@ class ExportedModel:
             cmd.append(str(LIBRARY / "src" / (spec.architecture + ".c")))
         subprocess.run(cmd + ["-lm", "-o", str(destination)], check=True, capture_output=True, text=True)
         self.library = ct.CDLL(str(destination))
-        types = {"uint8_t": ct.c_uint8, "int16_t": ct.c_int16, "int32_t": ct.c_int32,
+        types = {"uint8_t": ct.c_uint8, "int8_t": ct.c_int8, "int16_t": ct.c_int16, "int32_t": ct.c_int32,
                  "int": ct.c_int, "float": ct.c_float}
-        members = workspace_members(spec, precision, cache_policy)
+        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        members = [(item["type"], item["name"], item["elements"]) for item in manifest["workspace_members"]]
         self.workspace_type = type("Workspace", (ct.Structure,),
                                    {"_fields_": [(name, types[ctype] * size) for ctype, name, size in members]})
         self.workspace = self.workspace_type()
@@ -157,6 +159,8 @@ def cnn_reference(spec, q_input, weight_scaling="maxabs"):
         feature, scale = cnn_oracle.dyn_conv_quant(feature, arrays[f"conv{layer}_weight_q"],
                           arrays[f"conv{layer}_weight_scale"], arrays[f"conv{layer}_bias"], scale)
         feature = cnn_oracle.pool_u8(feature)
+    if spec.schema == "cnn_voice_gap_v1":
+        feature = np.rint(np.mean(feature, axis=1)).astype(np.uint8)
     hidden = ((feature.reshape(-1).astype(np.int64) @ arrays["fc1_weight_q"].astype(np.int64).T)
               .astype(np.float32) * (arrays["fc1_weight_scale"] * scale) + arrays["fc1_bias"])
     fc_scale = max(np.float32((hidden.max() - hidden.min()) / np.float32(255)), np.float32(1e-9))
@@ -195,7 +199,7 @@ class ConverterTests(unittest.TestCase):
         manifest = convert_checkpoint(checkpoint, destination, precision=precision, **options)
         spec = parse_spec(state, metadata, options.get("architecture", "auto"),
                           options.get("input_length"), options.get("seq_length"))
-        native = ExportedModel(destination, spec, precision)
+        native = ExportedModel(destination, spec, precision, recurrent_block=options.get("recurrent_block", 1))
         self.native_models.append(native)
         return native, spec, manifest
 
@@ -212,6 +216,98 @@ class ConverterTests(unittest.TestCase):
             np.testing.assert_allclose(native.run(q), cnn_reference(spec, q), rtol=0, atol=1e-7)
             np.testing.assert_array_equal(native.run(x, "run_quantized"), native.run(q))
 
+    def test_parallel_training_branches_and_global_pool_match_exported_models(self):
+        from model_converter.repconv import RepVoiceCNN
+        from model_studio.analysis import analyze_session, load_session
+        from test_model_static_activation import reference as static_reference
+
+        rng = np.random.default_rng(192)
+        frames = rng.integers(0, 256, (11, 3, 53), dtype=np.uint8)
+        path = self.directory / "calibration.npz"
+        np.savez(path, inputs=frames, labels=np.arange(len(frames)) % 3)
+        for pooling in (False, True):
+            torch.manual_seed(97)
+            net = RepVoiceCNN(3, 53, (5, 4, 7), 8, 3, global_average=pooling).eval()
+            with torch.no_grad():
+                for layer in net.modules():
+                    if isinstance(layer, nn.BatchNorm1d):
+                        layer.weight.uniform_(-0.8, 1.4)
+                        layer.bias.uniform_(-0.25, 0.5)
+                        layer.running_mean.uniform_(-0.3, 0.3)
+                        layer.running_var.uniform_(0.1, 2)
+            graph = net.checkpoint()
+            native, spec, _ = self.export(graph["state_dict"], graph["metadata"])
+            inferred = load_session(self.directory / f"{len(self.native_models)-1}.pth")
+            report = analyze_session(inferred)
+            self.assertEqual(spec.schema, "cnn_voice_gap_v1" if pooling else "cnn_voice_v1")
+            self.assertEqual(sum(layer["op"] == "AdaptiveAvgPool1d" for layer in
+                                 report["layers"]), int(pooling))
+            for q in frames:
+                x = q.astype(np.float32) / 255
+                expected = net(torch.from_numpy(x[None])).detach().numpy()[0]
+                np.testing.assert_allclose(native.run(x, "run_fp32"), expected, atol=3e-6, rtol=3e-6)
+                np.testing.assert_allclose(native.run(q), cnn_reference(spec, q), atol=2e-7, rtol=0)
+            fixed, _, manifest = self.export(graph["state_dict"], graph["metadata"], precision="int8",
+                                             activation_policy="static", calibration_data=path)
+            for q in frames[::3]:
+                np.testing.assert_allclose(fixed.run(q), static_reference(spec, q, manifest)[1],
+                                           atol=2e-7, rtol=0)
+            if pooling:
+                average = native.library.cnn_global_avgpool1d_u8
+                average.argtypes = [ct.c_void_p, ct.c_uint32, ct.c_uint32, ct.c_size_t]
+                data = np.array([[1, 2], [2, 3], [0, 1], [254, 255]], np.uint8)
+                self.assertNotEqual(average(data.ctypes.data, 4, 2, 7), 0)
+                self.assertNotEqual(average(data.ctypes.data, 0, 2, 8), 0)
+                self.assertNotEqual(average(None, 4, 2, 8), 0)
+                self.assertEqual(average(data.ctypes.data, 4, 2, 8), 0)
+                np.testing.assert_array_equal(data.ravel()[:4], [2, 2, 0, 254])
+            wrong = dict(graph["state_dict"])
+            del wrong["pointwise.1.0.weight"]
+            with self.assertRaises(ConversionError):
+                parse_spec(wrong, graph["metadata"])
+
+    def test_global_pool_capacity_alias_and_wide_sum(self):
+        state = make_cnn().state_dict()
+        native, _, _ = self.export(state, {"schema": "cnn_voice_v1", "input_length": 64})
+        fp32 = native.library.cnn_global_avgpool1d_f32
+        u8 = native.library.cnn_global_avgpool1d_u8
+        for func in (fp32, u8):
+            func.argtypes = [ct.c_void_p, ct.c_uint32, ct.c_uint32, ct.c_size_t]
+            self.assertNotEqual(func(None, 1, 1, 1), 0)
+            self.assertNotEqual(func(ct.c_void_p(-4), 1, 8, 8), 0)
+        for dtype, func in ((np.float32, fp32), (np.uint8, u8)):
+            # Sentinel elements straddle the exact writable input span.
+            data = np.array([9, 1, 2, 3, 4, 5, 6, 7], dtype)
+            before = data.copy()
+            ptr = data[1:7].ctypes.data
+            for channels, width, capacity in ((0, 2, 6), (2, 0, 6), (2, 3, 5),
+                                              (2**31, 2, 2**32-1)):
+                self.assertNotEqual(func(ptr, channels, width, capacity), 0)
+                np.testing.assert_array_equal(data, before)
+            self.assertEqual(func(ptr, 6, 1, 6), 0)
+            np.testing.assert_array_equal(data, before)
+            self.assertEqual(func(ptr, 2, 3, 6), 0)
+            np.testing.assert_array_equal(data, [9, 2, 5, 3, 4, 5, 6, 7])
+        for bad in (np.nan, np.inf, -np.inf):
+            data = np.array([2, 8, 1, bad], np.float32)
+            bits = data.view("u4").copy()
+            self.assertNotEqual(fp32(data.ctypes.data, 2, 2, 4), 0)
+            np.testing.assert_array_equal(data.view("u4"), bits)
+        data = np.full(4, np.finfo(np.float32).max, np.float32)
+        self.assertNotEqual(fp32(data.ctypes.data + 1, 1, 1, 1), 0)
+        self.assertEqual(fp32(data.ctypes.data, 1, 4, 4), 0)
+        self.assertEqual(data[0], np.finfo(np.float32).max)
+        # Width just over the largest row whose 255 * width fits uint32.
+        wide = np.full(2**32 // 255 + 1, 255, np.uint8)
+        self.assertEqual(u8(wide.ctypes.data, 1, wide.size, wide.size), 0)
+        self.assertEqual(wide[0], 255)
+        for metadata in ({"schema": "cnn_voice_gap_v1"}, {"schema": "cnn_voice_gap_v2"},
+                         {"schema": "cnn_voice_v1", "head_pooling": "global_avg"},
+                         {"schema": "cnn_voice_gap_v1", "head_pooling": "flatten"},
+                         {"schema": "cnn_voice_rep_v1", "pointwise_bn_eps": [1e-5]}):
+            with self.assertRaises(ConversionError):
+                parse_spec(state, dict(metadata, input_length=64))
+
     def test_recurrent_float_hidden_integer_oracles(self):
         for kind in ("rnn", "lstm"):
             state, recurrent, head = make_recurrent(kind)
@@ -226,16 +322,32 @@ class ConverterTests(unittest.TestCase):
                     hidden, _ = recurrent(torch.from_numpy(x[None]))
                     expected = head(hidden[:, -1]).numpy().reshape(-1)
                 np.testing.assert_allclose(native.run(x, "run_fp32"), expected, rtol=2e-6, atol=2e-6)
-                c_hidden = np.ctypeslib.as_array(native.workspace.hidden).reshape(7, 5)
-                np.testing.assert_allclose(c_hidden, hidden.numpy()[0], rtol=2e-6, atol=2e-6)
+                c_hidden = np.ctypeslib.as_array(native.workspace.hidden).reshape(2, 5)
+                np.testing.assert_allclose(c_hidden[[1, 0]], hidden.numpy()[0, -2:], rtol=2e-6, atol=2e-6)
                 expected_q, expected_scale, expected_zp, _ = getattr(recurrent_oracle, kind + "_int8_ref")(q, p)
                 expected_logits = recurrent_oracle.linear_int8_ref(expected_q[-1], expected_scale[-1], expected_zp[-1], p)
                 actual_logits = native.run(q)
                 np.testing.assert_allclose(actual_logits, expected_logits, rtol=0, atol=2e-7)
-                np.testing.assert_array_equal(np.ctypeslib.as_array(native.workspace.hidden_q).reshape(7, 5), expected_q)
-                np.testing.assert_allclose(np.ctypeslib.as_array(native.workspace.hidden_scales), expected_scale,
-                                           rtol=2e-6, atol=2e-9)
-                np.testing.assert_array_equal(np.ctypeslib.as_array(native.workspace.hidden_zero_points), expected_zp)
+                np.testing.assert_array_equal(np.ctypeslib.as_array(native.workspace.hidden_q), expected_q[-1])
+
+    def test_recurrent_pair_export_and_odd_tail(self):
+        for kind in ("rnn", "lstm"):
+            state, _, _ = make_recurrent(kind, hidden=5, width=17)
+            for steps in (1, 5):
+                with self.subTest(kind=kind, steps=steps):
+                    metadata = {"seq_length": steps, "schema": (
+                        "rnn_tanh_v1" if kind == "rnn" else "lstm_ifgo_v1")}
+                    native, spec, _ = self.export(state, metadata, precision="int8", recurrent_block=2)
+                    self.assertEqual(hasattr(native.workspace, "input_projection"), steps >= 2)
+                    if steps >= 2:
+                        self.assertEqual(len(native.workspace.input_projection),
+                                         spec.dimensions["hidden_size"] * (2 if kind == "rnn" else 8))
+                    q = np.random.default_rng(75).integers(0, 256, (steps, 17), dtype=np.uint8)
+                    parameters = oracle_parameters(spec)
+                    hidden, scale, zp, _ = getattr(recurrent_oracle, kind + "_int8_ref")(q, parameters)
+                    expected = recurrent_oracle.linear_int8_ref(hidden[-1], scale[-1], zp[-1], parameters)
+                    np.testing.assert_allclose(native.run(q), expected, rtol=0, atol=2e-7)
+                    np.testing.assert_array_equal(native.workspace.hidden_q, hidden[-1])
 
     def test_api_rejects_invalid_buffers_and_nonfinite(self):
         model = make_cnn()
@@ -401,6 +513,58 @@ class ConverterTests(unittest.TestCase):
                 self.assertTrue(np.all(np.isfinite(native.run(values, "run"))))
                 self.assertEqual(manifest["precision"], precision)
 
+    def test_export_scopes_dsp_kernels_to_recurrent_int8(self):
+        models = {
+            "cnn": (make_cnn().state_dict(), {"schema": "cnn_voice_v1", "input_length": 64}),
+            "rnn": (make_recurrent("rnn")[0], {"schema": "rnn_tanh_v1", "seq_length": 5}),
+            "lstm": (make_recurrent("lstm")[0], {"schema": "lstm_ifgo_v1", "seq_length": 5}),
+        }
+        for arch, (state, metadata) in models.items():
+            checkpoint = self.directory / f"{arch}.pth"
+            torch.save({"state_dict": state, "metadata": metadata}, checkpoint)
+            cases = (("int8", 1),) if arch == "cnn" else (("fp32", 1), ("int8", 1), ("int8", 2))
+            for precision, block in cases:
+                with self.subTest(arch=arch, precision=precision, block=block):
+                    output = self.directory / f"{arch}_{precision}_{block}"
+                    convert_checkpoint(checkpoint, output, precision=precision, recurrent_block=block,
+                                       bundle_runtime=True)
+                    header = (output / "runtime/nn_platform.h").read_text(encoding="utf-8")
+                    prefix = "#define NN_RECURRENT_DSP_"
+                    flags = {line[len(prefix):].split()[0] for line in header.splitlines()
+                             if line.startswith(prefix)}
+                    optimized = arch in ("rnn", "lstm") and precision == "int8"
+                    self.assertEqual(bool(flags), optimized)
+                    self.assertEqual("TILE" in flags, optimized and arch == "lstm")
+                    self.assertEqual("PAIR" in flags, optimized and block == 2)
+                    self.assertEqual("FOLD" in flags, optimized and block == 2)
+
+    def test_f407_profile_bundles_scalar_sources_and_abi_flags(self):
+        from library_sources import F407_FLAGS
+        state, _, _ = make_recurrent("lstm")
+        checkpoint = self.directory / "lstm.pth"
+        torch.save({"state_dict": state, "metadata": {"schema": "lstm_ifgo_v1", "seq_length": 5}}, checkpoint)
+        destination = self.directory / "scalar"
+        manifest = convert_checkpoint(checkpoint, destination, architecture="lstm", seq_length=5,
+                                      recurrent_block=2, runtime_target="stm32f407-no-dsp")
+        runtime = manifest["bundled_runtime"]
+        self.assertEqual(runtime["target"], "stm32f407-no-dsp")
+        self.assertEqual(runtime["arm_gcc_target_flags"], list(F407_FLAGS))
+        header = (destination / "runtime/nn_platform.h").read_text(encoding="utf-8")
+        self.assertIn("#define NN_FORCE_PORTABLE 1", header)
+        self.assertNotIn("#define NN_RECURRENT_DSP_FOLD 1", header)
+        readme = (destination / "README.txt").read_text(encoding="utf-8")
+        self.assertIn(" ".join(F407_FLAGS), readme)
+        self.assertLess(readme.index("arm-none-eabi-gcc"), readme.index("Hosted example"))
+        self.assertNotIn("libai_baseon_c.a", readme)
+        self.assertNotIn("/path/to/", readme)
+        self.assertTrue(all("runtime/" + name in readme for name in runtime["sources"]))
+        unbundled = self.directory / "unbundled"
+        convert_checkpoint(checkpoint, unbundled)
+        self.assertIn("libai_baseon_c.a", (unbundled / "README.txt").read_text(encoding="utf-8"))
+        self.assertFalse((unbundled / "runtime").exists())
+        with self.assertRaisesRegex(ConversionError, "packed"):
+            convert_checkpoint(checkpoint, self.directory / "invalid", cache_policy="packed", runtime_target="portable")
+
     def test_bundled_runtime_compiles(self):
         state, _, _ = make_recurrent("lstm")
         checkpoint = self.directory / "bundle.pth"
@@ -528,7 +692,7 @@ class ConverterTests(unittest.TestCase):
             train_models.ROOT, train_models.MODEL_DIR = previous_root, previous_model_dir
 
     def test_real_cnn_all_dataset_frames(self):
-        checkpoint = REPOSITORY / "model" / "best_voice_classifier.pth"
+        checkpoint = REPOSITORY / "speech/weights/best_voice_classifier.pth"
         manifest_path = REPOSITORY / "datasets" / "test_int8" / "manifest.csv"
         if not checkpoint.exists() or not manifest_path.exists():
             self.skipTest("Repository CNN/dataset unavailable")
@@ -575,7 +739,7 @@ class ConverterTests(unittest.TestCase):
             json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     def test_real_repository_cnn_checkpoint(self):
-        checkpoint = REPOSITORY / "model" / "best_voice_classifier.pth"
+        checkpoint = REPOSITORY / "speech/weights/best_voice_classifier.pth"
         if not checkpoint.exists():
             self.skipTest("Repository CNN checkpoint unavailable")
         with self.assertRaises(ConversionError):

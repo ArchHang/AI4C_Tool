@@ -10,10 +10,10 @@ C 运行时不依赖 MMU、Python、操作系统或动态堆分配；激活与�
 
 | 组件 | 提供的能力 |
 |---|---|
-| C 推理库 | CNN/RNN/LSTM、固定工作区、参数校验、FP32/INT8 数值路径 |
-| 平台后端 | 编译目标自动选择 portable、Arm DSP、NEON 或 AVX2 |
-| 转换器 | 已支持 schema 的 `.pth` → `model.c/.h`、manifest、调用示例与自包含 runtime |
-| 桌面 GUI | 结构/参数/MAC 分析，量化设置，L1/FPGM/Taylor 重建与线性头 SVD，候选保存和导出 |
+| C 推理库 | CNN 池化输出双缓冲、RNN/LSTM 滚动隐藏态、可查询大小的固定工作区、FP32/INT8 数值路径 |
+| 平台后端 | 按编译目标选择标量 C、Arm DSP、NEON 或 AVX2。需要纯标量部署时可显式选择 portable 或 STM32F407 严格无 DSP 配置 |
+| 转换器 | 已支持 schema 的 `.pth` → `model.c/.h` 和自包含运行库。CNN 支持全局平均池化、训练期并联卷积折叠，以及用代表性训练数据校准静态 INT8 激活 |
+| 桌面 GUI | 逐层查看张量尺寸、参数和 MAC，生成并验证压缩候选。支持结构化剪枝、训练数据重建、剪枝后蒸馏及线性头 SVD |
 | 验证 | 合成模型的 PyTorch/C 对拍、整数参考、边界测试、GUI 控制器测试与可移植构建检查 |
 
 **转换器不是任意 PyTorch 计算图编译器。** 未支持的二维、堆叠、双向或自定义图需要扩展
@@ -49,8 +49,13 @@ python ai_baseon_c/tools/model_studio_gui.py build/example_models/cnn.pth
 ```
 
 PowerShell 请把多行命令写为一行，或将续行符改为反引号。Windows 也可双击
-`ai_baseon_c/start_model_studio.cmd`；解释器选择规则见手册。合成模型只演示转换与正确性，
+`ai_baseon_c/start_model_studio.cmd`。在命令行追加 `--choose-python` 可选择解释器，
+追加 `--check-environment` 可验证当前环境的 CPU 推理能力。合成模型只演示转换与正确性，
 没有说话人识别准确率承诺。
+
+在工作台按 **Ctrl+O** 导入模型，点击某层可看输入、输出和参数。进入“压缩与验证”比较候选，再到“量化与导出”核对目标、精度和生成文件。部署到 F407 且要求禁用 DSP 时，可在界面选择“STM32F407 · 严格无 DSP”，或在 CLI 传入 `--runtime-target stm32f407-no-dsp`。导出目录内的 `README.txt` 给出整套工程应使用的指令集和软浮点 ABI 参数。
+
+![Model Studio 显示一份合成 CNN 的逐层结构、乘加数与参数](docs/assets/model-studio.png)
 
 ## 开发检查
 
@@ -68,7 +73,9 @@ python ai_baseon_c/tools/check_repository.py --build-system cmake
 
 [F446 实测报告](docs/benchmark_report.md)区分参数个数、权重字节、模型常量、完整固件
 Flash 和 RAM。每种架构的 FP32/INT8 使用同一 checkpoint；旧模型计时不混入主表。
-报告同时保留宏召回、少数类退步和测试集限制。
+第 9 节用相同 checkpoint 复核新版内核，列出主机耗时、工作区大小及静态校准造成的逐类识别变化。
+第 10 节在同一块 F446 上重测全部 1769 帧，分别列出权重复制、静态激活量化和两步投影对耗时、RAM 和预测的影响。
+第 11 节逐层定位六个预测改变的样本，并实测训练集校准后的召回与误报。最终静态 CNN 在 F446 的中位数为 8.756655 ms，工作区为 3232 B。第 12 节比较新 CNN 结构、剪枝后蒸馏和跨平台指令验证。其中，全局平均池化分类头在 F446 上将动态 INT8 固件缩小 6728 B，单帧中位耗时降低 1.11%。
 
 ![同一最终模型的参数和存储](docs/assets/model-resources.png)
 

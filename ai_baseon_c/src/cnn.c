@@ -64,6 +64,7 @@
 
 #include "../include/ai_baseon_c/cnn.h"
 
+#include <float.h>
 #include <limits.h>
 #include <stddef.h>
 
@@ -73,6 +74,27 @@
 #define BN_EPS (1e-5f)
 
 static int32_t nn_shape_product(uint32_t a, uint32_t b, uint32_t *result);
+
+typedef struct nn_memory_span {
+    const void *data;
+    size_t size;
+} nn_memory_span_t;
+
+static int32_t nn_memory_span_valid(nn_memory_span_t memory)
+{
+    return memory.data != NULL && memory.size != 0
+        && memory.size - 1 <= UINTPTR_MAX - (uintptr_t)memory.data;
+}
+
+static int32_t nn_memory_span_overlap(nn_memory_span_t first,
+                                      nn_memory_span_t second)
+{
+    const uintptr_t first_address = (uintptr_t)first.data;
+    const uintptr_t second_address = (uintptr_t)second.data;
+    return first_address <= second_address
+        ? second_address - first_address < first.size
+        : first_address - second_address < second.size;
+}
 
 typedef struct nn_fir_param {
     uint32_t input_size;
@@ -87,8 +109,8 @@ typedef struct nn_fir_param {
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
-static void nn_fir_accumulate(const float *restrict input, const float *restrict weights,
-                              float *restrict output, const nn_fir_param_t *param)
+static void nn_fir_sums(const float *restrict input, const float *restrict weights,
+                        float *restrict output, const nn_fir_param_t *param)
 {
     const uint32_t output_size = param->output_size;
     for (uint32_t index = 0; index < output_size; index++) {
@@ -105,9 +127,124 @@ static void nn_fir_accumulate(const float *restrict input, const float *restrict
             }
         }
     }
-    for (uint32_t index = 0; index < output_size; index++) {
+}
+
+static void nn_fir_accumulate(const float *restrict input, const float *restrict weights,
+                              float *restrict output, const nn_fir_param_t *param)
+{
+    nn_fir_sums(input, weights, output, param);
+    for (uint32_t index = 0; index < param->output_size; index++) {
         output[index] = output[index] * param->scale + param->shift;
     }
+}
+
+/* Bound the working row even for very long input spectra. Reuse the contiguous FIR
+ * kernel for both full and short tiles to preserve its native backend vectorization. */
+enum { NN_FP32_POOL_TILE = 64 };
+
+static float nn_pool_relu_pair(float first, float second)
+{
+    /* Match leaky_relu(0) and maxpool, including negative zero and ties. */
+    first = first < 0.0f ? first * 0.0f : first;
+    second = second < 0.0f ? second * 0.0f : second;
+    return second > first ? second : first;
+}
+
+static void nn_folded_pool_channel(const float *restrict input, const float *restrict weights,
+                                   float *restrict output, const nn_fir_param_t *param)
+{
+    if (param->channels == 1 && param->kernel == 5) {
+        for (uint32_t position = 0; position < param->output_size; position += 2) {
+            float first = 0.0f;
+            float second = 0.0f;
+            for (uint32_t tap = 0; tap < 5; tap++) {
+                first += weights[tap] * input[position + tap];
+                second += weights[tap] * input[position + tap + 1];
+            }
+            output[position / 2] = nn_pool_relu_pair(first + param->shift, second + param->shift);
+        }
+        return;
+    }
+    float sums[NN_FP32_POOL_TILE];
+    nn_fir_param_t tile = *param;
+    for (uint32_t start = 0; start < param->output_size; start += tile.output_size) {
+        const uint32_t remaining = param->output_size - start;
+        tile.output_size = remaining < NN_FP32_POOL_TILE ? remaining : NN_FP32_POOL_TILE;
+        nn_fir_sums(input + start, weights, sums, &tile);
+        for (uint32_t lane = 0; lane < tile.output_size; lane += 2) {
+            output[(start + lane) / 2] =
+                nn_pool_relu_pair(sums[lane] + tile.shift, sums[lane + 1] + tile.shift);
+        }
+    }
+}
+
+int32_t conv1d_fp32_relu_maxpool2(const conv2d_data_t *input,
+                                 const conv1d_folded_filter_t *filter,
+                                 conv2d_data_t *output, size_t output_capacity)
+{
+    if (input == NULL || filter == NULL || output == NULL) {
+        return CNN_POINTER_NULL;
+    }
+    if ((uintptr_t)input % _Alignof(conv2d_data_t) != 0
+        || (uintptr_t)filter % _Alignof(conv1d_folded_filter_t) != 0
+        || (uintptr_t)output % _Alignof(conv2d_data_t) != 0
+        || !nn_memory_span_valid((nn_memory_span_t){input, sizeof(*input)})
+        || !nn_memory_span_valid((nn_memory_span_t){filter, sizeof(*filter)})
+        || !nn_memory_span_valid((nn_memory_span_t){output, sizeof(*output)})) {
+        return CNN_DATA_EXCEPTION;
+    }
+    if (input->data == NULL || filter->weights == NULL || filter->bias == NULL
+        || output->data == NULL) {
+        return CNN_POINTER_NULL;
+    }
+    if (input->row != 1 || input->channel != filter->input_channels
+        || filter->kernel == 0 || filter->kernel >= input->col
+        || (uintptr_t)input->data % _Alignof(float) != 0
+        || (uintptr_t)filter->weights % _Alignof(float) != 0
+        || (uintptr_t)filter->bias % _Alignof(float) != 0
+        || (uintptr_t)output->data % _Alignof(float) != 0) {
+        return CNN_DATA_EXCEPTION;
+    }
+    const uint32_t pooled = (input->col - filter->kernel + 1u) / 2u;
+    uint32_t input_size, kernel_size, weight_size, output_size;
+    if (!nn_shape_product(input->col, input->channel, &input_size)
+        || !nn_shape_product(filter->kernel, input->channel, &kernel_size)
+        || !nn_shape_product(kernel_size, filter->output_channels, &weight_size)
+        || !nn_shape_product(pooled, filter->output_channels, &output_size)
+        || input_size > (uint32_t)INT32_MAX / sizeof(float)
+        || weight_size > (uint32_t)INT32_MAX / sizeof(float)
+        || output_size > (uint32_t)INT32_MAX / sizeof(float) || output_size > output_capacity) {
+        return CNN_DATA_EXCEPTION;
+    }
+    /* Both writable regions must be disjoint from each other and every read-only region. */
+    const nn_memory_span_t regions[] = {
+        {output->data, output_size * sizeof(float)}, {output, sizeof(*output)},
+        {input->data, input_size * sizeof(float)}, {filter->weights, weight_size * sizeof(float)},
+        {filter->bias, filter->output_channels * sizeof(float)}, {input, sizeof(*input)},
+        {filter, sizeof(*filter)}
+    };
+    for (size_t index = 0; index < sizeof(regions) / sizeof(regions[0]); index++) {
+        if (!nn_memory_span_valid(regions[index])
+            || (index > 0 && nn_memory_span_overlap(regions[0], regions[index]))
+            || (index > 1 && nn_memory_span_overlap(regions[1], regions[index]))) {
+            return CNN_DATA_EXCEPTION;
+        }
+    }
+    for (uint32_t channel = 0; channel < filter->output_channels; channel++) {
+        if (!isfinite(filter->bias[channel])) {
+            return CNN_DATA_EXCEPTION;
+        }
+    }
+    for (uint32_t channel = 0; channel < filter->output_channels; channel++) {
+        const nn_fir_param_t fir = {input->col, pooled * 2u, input->channel, filter->kernel,
+                                    1.0f, filter->bias[channel]};
+        nn_folded_pool_channel(input->data, filter->weights + (size_t)channel * kernel_size,
+                               output->data + (size_t)channel * pooled, &fir);
+    }
+    output->row = 1;
+    output->col = pooled;
+    output->channel = filter->output_channels;
+    return CNN_NORMAL;
 }
 
 /**
@@ -540,8 +677,9 @@ static int32_t nn_quant_valid(const quant_param_t *quant)
     return nn_quant_metadata_is_valid(quant->scale, quant->zp);
 }
 
-static int32_t nn_conv_validate(const conv2d_data_i8_t *input,
-                                const conv2d_config_i8_t *config, nn_conv_shape_t *shape)
+static int32_t nn_conv_validate_params(const conv2d_data_i8_t *input,
+                                       const conv2d_config_i8_t *config,
+                                       nn_conv_shape_t *shape, int32_t float_params)
 {
     uint32_t total, weight_size;
     const conv2d_filter_i8_t *filter;
@@ -550,7 +688,7 @@ static int32_t nn_conv_validate(const conv2d_data_i8_t *input,
         return CNN_POINTER_NULL;
     }
     filter = config->filter;
-    if (filter->data == NULL || filter->scale == NULL || filter->bias == NULL) {
+    if (filter->data == NULL || (float_params && (filter->scale == NULL || filter->bias == NULL))) {
         return CNN_POINTER_NULL;
     }
     if (!nn_quant_valid(&config->in_act)
@@ -582,7 +720,7 @@ static int32_t nn_conv_validate(const conv2d_data_i8_t *input,
         || shape->output_size > (uint32_t)INT32_MAX / sizeof(int32_t)) {
         return CNN_DATA_EXCEPTION;
     }
-    for (uint32_t channel = 0; channel < filter->filter_num; channel++) {
+    for (uint32_t channel = 0; float_params && channel < filter->filter_num; channel++) {
         const float multiplier = filter->scale[channel] * config->in_act.scale;
         if (!isfinite(filter->scale[channel]) || filter->scale[channel] <= 0.0f
             || !isfinite(multiplier) || multiplier <= 0.0f
@@ -591,6 +729,12 @@ static int32_t nn_conv_validate(const conv2d_data_i8_t *input,
         }
     }
     return CNN_NORMAL;
+}
+
+static int32_t nn_conv_validate(const conv2d_data_i8_t *input,
+                                const conv2d_config_i8_t *config, nn_conv_shape_t *shape)
+{
+    return nn_conv_validate_params(input, config, shape, 1);
 }
 
 static int32_t nn_weight_sum(const int8_t *weights, uint32_t size)
@@ -762,23 +906,27 @@ static nn_requant_t nn_prepare_requant(float multiplier, float bias, float scale
     return quant;
 }
 
+static uint8_t nn_q28_to_u8(int64_t value)
+{
+    const uint64_t unit = UINT64_C(1) << NN_QUANT_BITS;
+    if (value <= 0) {
+        return 0;
+    }
+    if ((uint64_t)value >= 255u * unit) {
+        return 255;
+    }
+    const uint64_t remainder = (uint64_t)value & (unit - 1u);
+    uint32_t result = (uint32_t)((uint64_t)value >> NN_QUANT_BITS);
+    if (remainder > unit / 2u || (remainder == unit / 2u && (result & 1u))) {
+        result++;
+    }
+    return (uint8_t)result;
+}
+
 static uint8_t nn_requantize(int32_t sum, const nn_requant_t *quant)
 {
     if (quant->has_fixed) {
-        const int64_t value = (int64_t)sum * quant->multiplier + quant->bias;
-        const uint64_t unit = UINT64_C(1) << NN_QUANT_BITS;
-        if (value <= 0) {
-            return 0;
-        }
-        if ((uint64_t)value >= 255u * unit) {
-            return 255;
-        }
-        const uint64_t remainder = (uint64_t)value & (unit - 1u);
-        uint32_t result = (uint32_t)((uint64_t)value >> NN_QUANT_BITS);
-        if (remainder > unit / 2u || (remainder == unit / 2u && (result & 1u))) {
-            result++;
-        }
-        return (uint8_t)result;
+        return nn_q28_to_u8((int64_t)sum * quant->multiplier + quant->bias);
     }
     const float value = (float)sum * quant->real_multiplier + quant->real_bias;
     return nn_quantize_u8_scalar(value > 0.0f ? value : 0.0f, quant->scale, 0);
@@ -798,11 +946,11 @@ typedef struct nn_conv_patch_context {
     const nn_conv_shape_t *shape;
 } nn_conv_patch_context_t;
 
-static int32_t nn_conv_use_patches(const conv2d_data_i8_t *input,
+static int32_t nn_conv_patch_eligible(const conv2d_data_i8_t *input,
                                   const conv2d_config_i8_t *config,
-                                  const nn_conv_shape_t *shape, const int32_t *scratch)
+                                  const nn_conv_shape_t *shape)
 {
-    return scratch != NULL && input->row == 1 && config->filter->row == 1
+    return input->row == 1 && config->filter->row == 1
         && config->stride == 1 && config->pad == 0 && shape->kernel_size >= 4
         && shape->kernel_size <= NN_M4_PATCH_MAX && config->filter->filter_num >= 4
         && config->filter->filter_num <= 32;
@@ -813,8 +961,16 @@ static int32_t nn_conv_use_patches(const conv2d_data_i8_t *input,
  * Patch arrays use 4*NN_M4_PATCH_MAX bytes plus a 128-byte channel maximum array.
  * This is stack storage, independent of feature-map length; packed weights keep
  * their separate 64-element API limit. The cap must cover whole shuffled groups. */
-static int32_t nn_conv_patch_collect(const nn_conv_patch_context_t *context,
-                                     int32_t *scratch, int32_t pooled, float *maximum)
+/* The two constant output policies let DSP compilers remove the unused
+ * pass, quantization branch and temporary array in each specialization. */
+#if defined(__GNUC__) || defined(__clang__)
+#define NN_PATCH_INLINE inline __attribute__((always_inline))
+#else
+#define NN_PATCH_INLINE inline
+#endif
+static NN_PATCH_INLINE int32_t nn_conv_patch_compute(const nn_conv_patch_context_t *context,
+                                     int32_t *scratch, int32_t pooled, float *maximum,
+                                     const cnn_requant_q28_t *coefficients, uint8_t *quantized)
 {
     const conv2d_data_i8_t *input = context->input;
     const conv2d_config_i8_t *config = context->config;
@@ -825,10 +981,14 @@ static int32_t nn_conv_patch_collect(const nn_conv_patch_context_t *context,
     const uint32_t output_col = shape->output_col;
     const uint32_t stored_col = pooled ? output_col / 2 : output_col;
     const uint32_t packed_size = shape->kernel_size & ~3u;
-    for (uint32_t channel = 0; channel < filter->filter_num; channel++) {
-        channel_maximum[channel] = INT32_MIN;
+    /* Dynamic scaling includes the odd unpooled tail. Static pooling discards it. */
+    const uint32_t end = coefficients == NULL ? output_col : stored_col * 2u;
+    if (coefficients == NULL) {
+        for (uint32_t channel = 0; channel < filter->filter_num; channel++) {
+            channel_maximum[channel] = INT32_MIN;
+        }
     }
-    for (uint32_t col = 0; col < output_col; col += 2) {
+    for (uint32_t col = 0; col < end; col += 2) {
         const uint32_t second_col = col + 1 < output_col ? col + 1 : col;
         for (uint32_t channel = 0; channel < input->channel; channel++) {
             const uint8_t *source = input->data + (size_t)channel * input->col;
@@ -881,6 +1041,14 @@ static int32_t nn_conv_patch_collect(const nn_conv_patch_context_t *context,
             }
             const int32_t first_maximum = sum00 > sum01 ? sum00 : sum01;
             const int32_t second_maximum = sum10 > sum11 ? sum10 : sum11;
+            if (coefficients != NULL) {
+                const size_t position = (size_t)channel * stored_col + col / 2u;
+                const cnn_requant_q28_t a = coefficients[channel];
+                const cnn_requant_q28_t b = coefficients[channel + 1u];
+                quantized[position] = nn_q28_to_u8(first_maximum * a.multiplier + a.bias);
+                quantized[position + stored_col] = nn_q28_to_u8(second_maximum * b.multiplier + b.bias);
+                continue;
+            }
             if (first_maximum > channel_maximum[channel]) {
                 channel_maximum[channel] = first_maximum;
             }
@@ -926,6 +1094,12 @@ static int32_t nn_conv_patch_collect(const nn_conv_patch_context_t *context,
                 sum1 += (int32_t)patches[1][shuffled] * (int32_t)weights[index];
             }
             const int32_t pair_maximum = sum0 > sum1 ? sum0 : sum1;
+            if (coefficients != NULL) {
+                const cnn_requant_q28_t quant = coefficients[channel];
+                quantized[(size_t)channel * stored_col + col / 2u] =
+                    nn_q28_to_u8(pair_maximum * quant.multiplier + quant.bias);
+                continue;
+            }
             if (pair_maximum > channel_maximum[channel]) {
                 channel_maximum[channel] = pair_maximum;
             }
@@ -942,6 +1116,9 @@ static int32_t nn_conv_patch_collect(const nn_conv_patch_context_t *context,
             }
         }
     }
+    if (coefficients != NULL) {
+        return CNN_NORMAL;
+    }
     *maximum = 0.0f;
     for (uint32_t channel = 0; channel < filter->filter_num; channel++) {
         const float value = (float)channel_maximum[channel]
@@ -954,6 +1131,20 @@ static int32_t nn_conv_patch_collect(const nn_conv_patch_context_t *context,
         }
     }
     return CNN_NORMAL;
+}
+
+#undef NN_PATCH_INLINE
+
+static int32_t nn_conv_patch_collect(const nn_conv_patch_context_t *context,
+                                     int32_t *scratch, int32_t pooled, float *maximum)
+{
+    return nn_conv_patch_compute(context, scratch, pooled, maximum, NULL, NULL);
+}
+
+static void nn_conv_patch_q28(const nn_conv_patch_context_t *context,
+                              const cnn_requant_q28_t *coefficients, uint8_t *output)
+{
+    (void)nn_conv_patch_compute(context, NULL, 1, NULL, coefficients, output);
 }
 
 static void nn_requantize_buffer(const int32_t *sums, uint32_t size,
@@ -995,7 +1186,7 @@ static int32_t nn_conv_collect(const conv2d_data_i8_t *input,
                                int32_t *scratch, float *maximum)
 {
 #if NN_HAS_ARM_DSP
-    if (nn_conv_use_patches(input, config, shape, scratch)) {
+    if (scratch != NULL && nn_conv_patch_eligible(input, config, shape)) {
         const nn_conv_patch_context_t context = {input, config, shape};
         return nn_conv_patch_collect(&context, scratch, 0, maximum);
     }
@@ -1158,7 +1349,7 @@ static int32_t nn_conv_pool2_collect(const conv2d_data_i8_t *input,
                                     float *maximum)
 {
 #if NN_HAS_ARM_DSP
-    if (nn_conv_use_patches(input, config, shape, scratch)) {
+    if (scratch != NULL && nn_conv_patch_eligible(input, config, shape)) {
         const nn_conv_patch_context_t context = {input, config, shape};
         return nn_conv_patch_collect(&context, scratch, 1, maximum);
     }
@@ -1249,6 +1440,166 @@ static void nn_conv_pool2_output(const conv2d_data_i8_t *input,
     }
 }
 
+/* Half of the signed accumulator is reserved for each term. Test unsigned-safe
+ * bounds before processing any row, including externally supplied coefficients. */
+static int32_t nn_q28_rows_valid(const cnn_requant_q28_t *coefficients,
+                                 uint32_t rows, uint32_t columns)
+{
+    const int64_t half = INT64_MAX / 2;
+    const int64_t limit = half / ((int64_t)columns * 32640);
+    for (uint32_t row = 0; row < rows; row++) {
+        if (coefficients[row].multiplier < 0 || coefficients[row].multiplier > limit
+            || coefficients[row].bias < -half || coefficients[row].bias > half) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void nn_q28_packed_output(const conv2d_data_i8_t *input,
+                                 const conv2d_config_i8_t *config, const nn_conv_shape_t *shape,
+                                 const cnn_static_conv_params_t *params, uint8_t *output);
+
+int32_t conv2d_int8_maxpool2_run_static(const conv2d_data_i8_t *input,
+                                       const conv2d_config_i8_t *config,
+                                       conv2d_data_i8_t *output, size_t output_capacity,
+                                       const cnn_static_conv_params_t *params)
+{
+    nn_conv_shape_t shape;
+    if (output == NULL || input == NULL || params == NULL || config == NULL) {
+        return CNN_POINTER_NULL;
+    }
+    if ((uintptr_t)input % _Alignof(conv2d_data_i8_t) != 0
+        || (uintptr_t)output % _Alignof(conv2d_data_i8_t) != 0
+        || (uintptr_t)params % _Alignof(cnn_static_conv_params_t) != 0
+        || (uintptr_t)config % _Alignof(conv2d_config_i8_t) != 0
+        || (uintptr_t)config->filter % _Alignof(conv2d_filter_i8_t) != 0
+        || (uintptr_t)config->out_act % _Alignof(quant_param_t) != 0
+        || (uintptr_t)params->coefficients % _Alignof(cnn_requant_q28_t) != 0) {
+        return CNN_DATA_EXCEPTION;
+    }
+    if (output->data == NULL || params->coefficients == NULL) {
+        return CNN_POINTER_NULL;
+    }
+    const int32_t status = nn_conv_validate_params(input, config, &shape, 0);
+    if (status != CNN_NORMAL) {
+        return status;
+    }
+    const conv2d_filter_i8_t *filter = config->filter;
+    if (config->dynamic != 0 || config->out_act->zp != 0 || input->row != 1
+        || filter->row != 1 || config->stride != 1 || config->pad != 0
+        || shape.output_col < 2 || params->rows != filter->filter_num
+        || params->rows > SIZE_MAX / sizeof(*params->coefficients)) {
+        return CNN_DATA_EXCEPTION;
+    }
+    const uint32_t pooled = shape.output_col / 2;
+    const size_t output_size = (size_t)pooled * filter->filter_num;
+    const nn_memory_span_t sources[] = {
+        {input, sizeof(*input)}, {input->data, (size_t)shape.input_plane * input->channel},
+        {config, sizeof(*config)}, {config->out_act, sizeof(*config->out_act)},
+        {filter, sizeof(*filter)}, {filter->data, (size_t)shape.kernel_size * filter->filter_num},
+        {params, sizeof(*params)}, {params->coefficients, params->rows * sizeof(*params->coefficients)}
+    };
+    const nn_memory_span_t destination = {output->data, output_size};
+    const nn_memory_span_t descriptor = {output, sizeof(*output)};
+    if (output_capacity < output_size || !nn_memory_span_valid(destination)
+        || nn_memory_span_overlap(destination, descriptor)) {
+        return CNN_DATA_EXCEPTION;
+    }
+    for (size_t item = 0; item < sizeof(sources) / sizeof(sources[0]); item++) {
+        if (!nn_memory_span_valid(sources[item]) || nn_memory_span_overlap(destination, sources[item])
+            || nn_memory_span_overlap(descriptor, sources[item])) {
+            return CNN_DATA_EXCEPTION;
+        }
+    }
+    if (!nn_q28_rows_valid(params->coefficients, filter->filter_num, shape.kernel_size)) {
+        return CNN_DATA_EXCEPTION;
+    }
+    if (params->packed_weights != NULL) {
+        const size_t size = conv2d_int8_packed_weights_size(filter);
+        const nn_memory_span_t packed = {params->packed_weights, size};
+        if (!nn_memory_span_valid(packed) || params->packed_bytes < size
+            || (uintptr_t)packed.data % _Alignof(int32_t) != 0
+            || nn_memory_span_overlap(destination, packed) || nn_memory_span_overlap(descriptor, packed)) {
+            return CNN_DATA_EXCEPTION;
+        }
+        for (size_t index = 0; index < size / sizeof(int16_t); index++) {
+            if (params->packed_weights[index] < INT8_MIN || params->packed_weights[index] > INT8_MAX) {
+                return CNN_DATA_EXCEPTION;
+            }
+        }
+        nn_q28_packed_output(input, config, &shape, params, output->data);
+    } else if (params->packed_bytes != 0) {
+        return CNN_DATA_EXCEPTION;
+#if NN_HAS_ARM_DSP
+    } else if (nn_conv_patch_eligible(input, config, &shape)) {
+        const nn_conv_patch_context_t context = {input, config, &shape};
+        nn_conv_patch_q28(&context, params->coefficients, output->data);
+#endif
+    } else {
+        for (uint32_t channel = 0; channel < filter->filter_num; channel++) {
+            const int8_t *weights = filter->data + (size_t)channel * shape.kernel_size;
+            const int32_t correction = config->in_act.zp == 0 ? 0
+                : config->in_act.zp * nn_weight_sum(weights, shape.kernel_size);
+            const nn_conv_context_t context = {input, config, weights, &shape, correction};
+            const cnn_requant_q28_t quant = params->coefficients[channel];
+            uint8_t *destination = output->data + (size_t)channel * pooled;
+            int32_t first = 0;
+            for (uint32_t col = 0; col < pooled * 2;) {
+                int32_t sums[8];
+                const uint32_t count = nn_conv_sums(&context, 0, col, sums);
+                for (uint32_t lane = 0; lane < count; lane++) {
+                    const uint32_t position = col + lane;
+                    if ((position & 1u) == 0) {
+                        first = sums[lane];
+                    } else {
+                        const int32_t maximum = sums[lane] > first ? sums[lane] : first;
+                        destination[position / 2] = nn_q28_to_u8(maximum * quant.multiplier
+                                                                 + quant.bias);
+                    }
+                }
+                col += count;
+            }
+        }
+    }
+    output->row = 1;
+    output->col = pooled;
+    output->channel = filter->filter_num;
+    return CNN_NORMAL;
+}
+
+int32_t linear_int8_q28(const uint8_t *input, uint32_t columns, const int8_t *weights,
+                        const cnn_requant_q28_t *coefficients, uint32_t rows, uint8_t *output)
+{
+    uint32_t total;
+    if (input == NULL || weights == NULL || coefficients == NULL || output == NULL) {
+        return CNN_POINTER_NULL;
+    }
+    if ((uintptr_t)coefficients % _Alignof(cnn_requant_q28_t) != 0
+        || !nn_shape_product(columns, rows, &total) || columns > NN_MAX_MACS
+        || rows > (uint32_t)INT32_MAX / sizeof(*coefficients)
+        || !nn_q28_rows_valid(coefficients, rows, columns)) {
+        return CNN_DATA_EXCEPTION;
+    }
+    uint32_t row = 0;
+    for (; rows - row >= 4; row += 4) {
+        const int8_t *base = weights + (size_t)row * columns;
+        const int8_t *const group[4] = {base, base + columns, base + (size_t)2 * columns,
+            base + (size_t)3 * columns};
+        int32_t sums[4] = {0};
+        nn_dot4_u8_s8(input, group, columns, sums);
+        for (uint32_t lane = 0; lane < 4; lane++) {
+            const cnn_requant_q28_t quant = coefficients[row + lane];
+            output[row + lane] = nn_q28_to_u8(sums[lane] * quant.multiplier + quant.bias);
+        }
+    }
+    for (; row < rows; row++) {
+        const int32_t sum = nn_dot_u8_s8(input, weights + (size_t)row * columns, columns);
+        output[row] = nn_q28_to_u8(sum * coefficients[row].multiplier + coefficients[row].bias);
+    }
+    return CNN_NORMAL;
+}
+
 size_t conv2d_int8_maxpool2_get_scratch_size(const conv2d_data_i8_t *input,
                                            const conv2d_config_i8_t *config)
 {
@@ -1303,33 +1654,12 @@ int32_t conv2d_int8_maxpool2_run_with_scratch(const conv2d_data_i8_t *input,
 }
 
 /* The optional packed path is separate so the original Flash/int8 hot loop is unchanged. */
-typedef struct nn_packed_memory {
-    const void *data;
-    size_t size;
-} nn_packed_memory_t;
-
 typedef struct nn_packed_conv {
     const conv2d_data_i8_t *input;
     const conv2d_config_i8_t *config;
     const nn_conv_shape_t *shape;
     const conv2d_packed_context_t *context;
 } nn_packed_conv_t;
-
-static int32_t nn_packed_memory_valid(nn_packed_memory_t memory)
-{
-    return memory.data != NULL && memory.size != 0
-        && memory.size - 1 <= UINTPTR_MAX - (uintptr_t)memory.data;
-}
-
-static int32_t nn_packed_memory_overlap(nn_packed_memory_t first,
-                                        nn_packed_memory_t second)
-{
-    const uintptr_t first_address = (uintptr_t)first.data;
-    const uintptr_t second_address = (uintptr_t)second.data;
-    return first_address <= second_address
-        ? second_address - first_address < first.size
-        : first_address - second_address < second.size;
-}
 
 size_t conv2d_int8_packed_weights_size(const conv2d_filter_i8_t *filter)
 {
@@ -1364,20 +1694,20 @@ int32_t conv2d_int8_pack_weights(const conv2d_filter_i8_t *filter,
     }
     const uint32_t kernel_size = filter->col * filter->channel;
     const uint32_t packed_size = (kernel_size + 3u) & ~3u;
-    const nn_packed_memory_t destination = {output, required};
-    const nn_packed_memory_t sources[] = {
+    const nn_memory_span_t destination = {output, required};
+    const nn_memory_span_t sources[] = {
         {filter, sizeof(*filter)},
         {filter->data, (size_t)kernel_size * filter->filter_num},
         {filter->scale, (size_t)filter->filter_num * sizeof(float)},
         {filter->bias, (size_t)filter->filter_num * sizeof(float)}
     };
-    if (!nn_packed_memory_valid(destination)) {
+    if (!nn_memory_span_valid(destination)) {
         return CNN_DATA_EXCEPTION;
     }
     for (size_t index = 0; index < sizeof(sources) / sizeof(sources[0]); index++) {
         if (sources[index].data != NULL
-            && (!nn_packed_memory_valid(sources[index])
-                || nn_packed_memory_overlap(destination, sources[index]))) {
+            && (!nn_memory_span_valid(sources[index])
+                || nn_memory_span_overlap(destination, sources[index]))) {
             return CNN_DATA_EXCEPTION;
         }
     }
@@ -1451,6 +1781,33 @@ static void nn_packed_patch_pair(const int16_t patches[2][64],
     sums[1] = sum01;
     sums[2] = sum10;
     sums[3] = sum11;
+}
+
+static void nn_q28_packed_output(const conv2d_data_i8_t *input,
+                                 const conv2d_config_i8_t *config, const nn_conv_shape_t *shape,
+                                 const cnn_static_conv_params_t *params, uint8_t *output)
+{
+    const nn_packed_conv_t conv = {input, config, shape, NULL};
+    const uint32_t width = shape->output_col / 2;
+    const uint32_t row_size = (shape->kernel_size + 3u) & ~3u;
+    const uint32_t rows = config->filter->filter_num;
+    _Alignas(int32_t) int16_t patches[2][64] = {{0}};
+    for (uint32_t col = 0; col < width; col++) {
+        nn_packed_patch_fill(&conv, col * 2, patches);
+        for (uint32_t row = 0; row < rows; row += 2) {
+            const int16_t *first = params->packed_weights + (size_t)row * row_size;
+            const int16_t *weights[2] = {first, row + 1 < rows ? first + row_size : first};
+            int32_t sums[4];
+            nn_packed_patch_pair((const int16_t (*)[64])patches, weights, row_size, sums);
+            for (uint32_t lane = 0; lane < 2 && row + lane < rows; lane++) {
+                const cnn_requant_q28_t quant = params->coefficients[row + lane];
+                const int32_t a = sums[lane * 2], b = sums[lane * 2 + 1];
+                const int32_t peak = a > b ? a : b;
+                output[(size_t)(row + lane) * width + col] =
+                    nn_q28_to_u8(peak * quant.multiplier + quant.bias);
+            }
+        }
+    }
 }
 
 static int32_t nn_packed_patch_collect(const nn_packed_conv_t *conv, float *maximum)
@@ -1546,13 +1903,13 @@ static int32_t nn_packed_buffers_valid(const nn_packed_conv_t *conv,
         || conv->context->scratch_size < output_size * sizeof(int32_t)) {
         return CNN_DATA_EXCEPTION;
     }
-    const nn_packed_memory_t buffers[] = {
+    const nn_memory_span_t buffers[] = {
         {conv->input->data, (size_t)conv->input->col * conv->input->channel},
         {output->data, output_size},
         {conv->context->weights, weights_size},
         {conv->context->scratch, output_size * sizeof(int32_t)}
     };
-    const nn_packed_memory_t metadata[] = {
+    const nn_memory_span_t metadata[] = {
         {conv->input, sizeof(*conv->input)},
         {conv->config, sizeof(*conv->config)},
         {output, sizeof(*output)},
@@ -1564,29 +1921,29 @@ static int32_t nn_packed_buffers_valid(const nn_packed_conv_t *conv,
         {conv->config->out_act, sizeof(*conv->config->out_act)}
     };
     for (size_t index = 0; index < sizeof(buffers) / sizeof(buffers[0]); index++) {
-        if (!nn_packed_memory_valid(buffers[index])) {
+        if (!nn_memory_span_valid(buffers[index])) {
             return CNN_DATA_EXCEPTION;
         }
         for (size_t other = 0; other < index; other++) {
-            if (nn_packed_memory_overlap(buffers[index], buffers[other])) {
+            if (nn_memory_span_overlap(buffers[index], buffers[other])) {
                 return CNN_DATA_EXCEPTION;
             }
         }
         for (size_t other = 0; other < sizeof(metadata) / sizeof(metadata[0]); other++) {
-            if (!nn_packed_memory_valid(metadata[other])
-                || nn_packed_memory_overlap(buffers[index], metadata[other])) {
+            if (!nn_memory_span_valid(metadata[other])
+                || nn_memory_span_overlap(buffers[index], metadata[other])) {
                 return CNN_DATA_EXCEPTION;
             }
         }
     }
-    const nn_packed_memory_t quant = metadata[8];
-    if (nn_packed_memory_overlap(quant, metadata[0])
-        || (nn_packed_memory_overlap(quant, metadata[1])
+    const nn_memory_span_t quant = metadata[8];
+    if (nn_memory_span_overlap(quant, metadata[0])
+        || (nn_memory_span_overlap(quant, metadata[1])
             && conv->config->out_act != &conv->config->in_act)) {
         return CNN_DATA_EXCEPTION;
     }
     for (size_t index = 2; index < 8; index++) {
-        if (nn_packed_memory_overlap(quant, metadata[index])) {
+        if (nn_memory_span_overlap(quant, metadata[index])) {
             return CNN_DATA_EXCEPTION;
         }
     }
@@ -2165,4 +2522,88 @@ void sigmoid(float* x, uint32_t size) {
     for (uint32_t i = 0; i < size; i++) {
         *(x + i) = (1 / (1 + expf(-*(x + i))));
     }
+}
+
+int32_t cnn_global_avgpool1d_f32(float *values, uint32_t channels, uint32_t width,
+                                 size_t capacity)
+{
+    uint32_t count;
+    if (!nn_shape_product(channels, width, &count) || count > capacity
+        || count > (uint32_t)INT32_MAX / sizeof(float)
+        || (uintptr_t)values % _Alignof(float) != 0
+        || !nn_memory_span_valid((nn_memory_span_t){values, count * sizeof(float)})) {
+        return CNN_DATA_EXCEPTION;
+    }
+    /* Reject a late NaN before writing earlier channel means over the input. */
+    for (uint32_t index = 0; index < count; index++) {
+        if (!isfinite(values[index])) {
+            return CNN_DATA_EXCEPTION;
+        }
+    }
+    if (width == 1u) {
+        return CNN_NORMAL;
+    }
+    for (uint32_t channel = 0; channel < channels; channel++) {
+        const float *row = values + (size_t)channel * width;
+        double sum = 0.0;
+#if DBL_MAX_EXP - FLT_MAX_EXP >= 31
+        /* At most INT32_MAX finite FP32 terms fit in this exponent range. */
+        for (uint32_t index = 0; index < width; index++) {
+            sum += (double)row[index];
+        }
+        values[channel] = (float)(sum / width);
+#else
+        /* Some C targets implement double with the same range as float. */
+        float magnitude = 0.0f;
+        for (uint32_t index = 0; index < width; index++) {
+            magnitude = fmaxf(magnitude, fabsf(row[index]));
+        }
+        if (magnitude != 0.0f) {
+            for (uint32_t index = 0; index < width; index++) {
+                sum += (double)row[index] / magnitude;
+            }
+        }
+        values[channel] = (float)(fmax(-1.0, fmin(1.0, sum / width)) * magnitude);
+#endif
+    }
+    return CNN_NORMAL;
+}
+
+int32_t cnn_global_avgpool1d_u8(uint8_t *values, uint32_t channels, uint32_t width,
+                                size_t capacity)
+{
+    uint32_t count;
+    if (!nn_shape_product(channels, width, &count) || count > capacity
+        || !nn_memory_span_valid((nn_memory_span_t){values, count})) {
+        return CNN_DATA_EXCEPTION;
+    }
+    if (width == 1u) {
+        return CNN_NORMAL;
+    }
+    for (uint32_t channel = 0; channel < channels; channel++) {
+        const uint8_t *row = values + (size_t)channel * width;
+        uint32_t whole;
+        uint32_t remainder;
+        if (width <= UINT32_MAX / UINT8_MAX) {
+            uint32_t sum = 0;
+            for (uint32_t index = 0; index < width; index++) {
+                sum += row[index];
+            }
+            whole = sum / width;
+            remainder = sum - whole * width;
+        } else {
+            uint64_t sum = 0;
+            for (uint32_t index = 0; index < width; index++) {
+                sum += row[index];
+            }
+            whole = (uint32_t)(sum / width);
+            remainder = (uint32_t)(sum - (uint64_t)whole * width);
+        }
+        if (remainder > width - remainder
+            || (remainder == width - remainder && (whole & 1u) != 0u)) {
+            whole++;
+        }
+        values[channel] = (uint8_t)whole;
+    }
+    return CNN_NORMAL;
 }

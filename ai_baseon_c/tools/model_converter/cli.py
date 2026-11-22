@@ -7,33 +7,30 @@ import sys
 from .emitter import emit_model
 from .loaders import load_checkpoint
 from .schema import ConversionError, parse_spec
+from library_sources import RUNTIME_TARGETS
 
 
 def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="int8",
                        prefix="ai_model", input_length=None, seq_length=None,
                        input_scale=1 / 255, input_zero_point=0, trusted_module=False,
                        bundle_runtime=False, weight_scaling="maxabs", mse_min_ratio=0.5,
-                       mse_steps=101, cache_policy="none"):
+                       mse_steps=101, cache_policy="none", cache_budget_bytes=None,
+                       activation_policy="dynamic", calibration_data=None, calibration_samples=256,
+                       recurrent_block=1, calibration_method="minmax", runtime_target="auto",
+                       calibration_protected_classes=None):
+    if runtime_target not in RUNTIME_TARGETS:
+        raise ConversionError("Unknown runtime target: " + str(runtime_target))
+    if runtime_target != "auto" and cache_policy == "packed":
+        raise ConversionError("DSP-packed weights require the automatic target. Select none or copy for portable C.")
     state, metadata, digest = load_checkpoint(checkpoint, trusted_module)
     spec = parse_spec(state, metadata, architecture, input_length, seq_length)
-    manifest = emit_model(spec, output_dir, prefix, precision, input_scale, input_zero_point, digest,
-                          weight_scaling, mse_min_ratio, mse_steps, cache_policy=cache_policy)
-    if bundle_runtime:
-        import json
-        from library_sources import export_runtime
-        components = ("cnn",) if spec.architecture == "cnn" else ("cnn", spec.architecture)
-        runtime = export_runtime(Path(output_dir) / "runtime", components=components)
-        source = Path(output_dir) / "model.c"
-        source.write_text(source.read_text(encoding="utf-8").replace('"ai_baseon_c/', '"runtime/'),
-                          encoding="utf-8")
-        manifest["bundled_runtime"] = runtime
-        (Path(output_dir) / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
-                                                        encoding="utf-8")
-        with (Path(output_dir) / "README.txt").open("a", encoding="utf-8") as stream:
-            sources = " ".join("runtime/" + name for name in runtime["sources"])
-            stream.write("\nSelf-contained bundled runtime build (no library installation required):\n"
-                         f"  cc -std=c99 -O3 -ffp-contract=off -fno-fast-math -Iruntime model.c example.c {sources} -lm -o model_example\n")
-    return manifest
+    return emit_model(spec, output_dir, prefix, precision, input_scale, input_zero_point, digest,
+                      weight_scaling, mse_min_ratio, mse_steps, cache_policy=cache_policy,
+                      cache_budget_bytes=cache_budget_bytes, activation_policy=activation_policy,
+                      calibration_data=calibration_data, calibration_samples=calibration_samples,
+                      recurrent_block=recurrent_block, calibration_method=calibration_method,
+                      calibration_protected_classes=calibration_protected_classes,
+                      bundled_target=runtime_target if bundle_runtime or runtime_target != "auto" else None)
 
 
 def main(argv=None):
@@ -46,21 +43,38 @@ def main(argv=None):
     parser.add_argument("--prefix", default="ai_model")
     parser.add_argument("--input-length", type=int, help="CNN input width; cnn_voice_v1 defaults to 2048")
     parser.add_argument("--seq-length", type=int, help="Fixed recurrent sequence length; required without metadata")
+    parser.add_argument("--recurrent-block", type=int, choices=(1, 2), default=1,
+                        help="INT8 RNN/LSTM input-projection time steps per block (2 trades RAM for weight reuse)")
     parser.add_argument("--input-scale", type=float, default=1 / 255)
     parser.add_argument("--input-zero-point", type=int, default=0)
+    parser.add_argument("--activation-policy", choices=("dynamic", "static"), default="dynamic",
+                        help="Static INT8 CNN PTQ requires representative training inputs")
+    parser.add_argument("--calibration-data", type=Path,
+                        help="Preprocessed training features in .npy, .npz or feat_bin manifest.csv")
+    parser.add_argument("--calibration-samples", type=int, default=256,
+                        help="Maximum calibration frames (default 256); minmax reads a prefix, balanced samples across classes")
+    parser.add_argument("--calibration-method", choices=("minmax", "balanced"), default="minmax",
+                        help="Static CNN: min/max coverage, or labeled class-balanced range and classifier calibration")
+    parser.add_argument("--calibration-protected-classes", type=int, nargs="+", metavar="CLASS",
+                        help="Optional balanced PTQ margin protection for selected zero-based class IDs. Can increase false positives.")
     parser.add_argument("--weight-scaling", choices=("maxabs", "mse"), default="maxabs",
                         help="Per-row scale selection; mse may clip weights to reduce reconstruction MSE")
     parser.add_argument("--mse-min-ratio", type=float, default=0.5,
                         help="Smallest maxabs scale multiplier searched by mse (default 0.5)")
     parser.add_argument("--mse-steps", type=int, default=101,
                         help="Number of candidate ratios including the exact maxabs baseline (default 101)")
-    parser.add_argument("--cache-policy", choices=("none", "packed"), default="none",
-                        help="Optional small Conv weight prepacking in workspace RAM; accelerates ARM DSP, "
-                             "requires model_init and additional RAM; other backends retain their native path")
+    parser.add_argument("--cache-policy", choices=("none", "copy", "packed"), default="none",
+                        help="Copy INT8 Conv weights to workspace RAM on any backend (copy), "
+                             "or pre-expand supported layers for ARM DSP (packed)")
+    parser.add_argument("--cache-budget-bytes", type=int, default=None,
+                        help="Max total bytes of cached weights; default 4096 for copy, "
+                             "unlimited for eligible packed layers. Excludes state and alignment.")
     parser.add_argument("--trusted-module", action="store_true",
                         help="Allow only the known legacy CNNVoiceClassifier and audited torch module types")
     parser.add_argument("--bundle-runtime", action="store_true",
                         help="Copy the required C runtime into the export for a self-contained build")
+    parser.add_argument("--runtime-target", choices=RUNTIME_TARGETS, default="auto",
+                        help="Embedded backend policy. Selecting a portable target includes the runtime and compiler instructions.")
     args = parser.parse_args(argv)
     try:
         manifest = convert_checkpoint(**vars(args))

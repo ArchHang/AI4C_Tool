@@ -88,8 +88,8 @@ class AnalysisTests(unittest.TestCase):
 
     def test_cnn_payloads_match_actual_constant_array_accounting(self):
         known = session(cnn_state(), input_length=64)
-        # 195 matrix weights, 17 deployed biases, 17 row scales. FP32 also emits 18 helper floats.
-        expected = {"int8": (331, 428, 0), "fp32": (920, 812, 72), "both": (1183, 1240, 72)}
+        # 195 matrix weights and 17 biases. FP32 stores only the pooled Conv outputs (60 + 39 floats).
+        expected = {"int8": (331, 428, 0), "fp32": (848, 416, 0), "both": (1111, 844, 0)}
         with mock.patch("model_converter.emitter.emit_model", side_effect=AssertionError("must not emit")):
             for precision, (payload, workspace, helper) in expected.items():
                 with self.subTest(precision=precision):
@@ -120,14 +120,15 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(result["summary"]["total_parameters"], 20)
         self.assertEqual(result["summary"]["macs"], 4 * 2 * (3 + 2) + 2 * 2)
         self.assertEqual(result["summary"]["deployed_parameter_bytes"], 78)
-        self.assertEqual(result["summary"]["workspace_bytes_lower_bound"], 60)
+        self.assertEqual(result["summary"]["workspace_bytes_lower_bound"], 22)
         self.assertEqual(result["layers"][0]["input_shape"], [1, 4, 3])
         self.assertEqual(result["layers"][0]["output_shape"], [1, 4, 2])
         self.assertEqual(result["layers"][1]["macs"], 4)
         longer = analyze_session(session(state, "rnn", seq_length=7))
         self.assertEqual(longer["summary"]["macs"], 7 * 10 + 4)
         self.assertEqual(longer["summary"]["deployed_parameter_bytes"], 78)
-        self.assertEqual(longer["summary"]["workspace_bytes_lower_bound"], 99)
+        # The runtime keeps one quantized state. Only input staging grows by (7-4)*3 bytes.
+        self.assertEqual(longer["summary"]["workspace_bytes_lower_bound"], 31)
         self.assertEqual(analyze_session(known, "fp32")["summary"]["deployed_parameter_bytes"], 80)
         self.assertEqual(analyze_session(known, "both")["summary"]["deployed_parameter_bytes"], 134)
 
@@ -140,7 +141,7 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(result["summary"]["macs"], 4 * 4 * 2 * (3 + 2) + 2 * 2)
         self.assertEqual(result["summary"]["mac_flops"], 328)
         self.assertEqual(result["summary"]["deployed_parameter_bytes"], 220)
-        self.assertEqual(result["summary"]["workspace_bytes_lower_bound"], 100)
+        self.assertEqual(result["summary"]["workspace_bytes_lower_bound"], 30)
         self.assertEqual(result["layers"][0]["attributes"]["gates"], 4)
         self.assertEqual(result["layers"][1]["tensors"], ["classifier.weight", "classifier.bias"])
         self.assertEqual(analyze_session(known, "fp32")["summary"]["deployed_parameter_bytes"], 216)
@@ -218,10 +219,11 @@ class AnalysisTests(unittest.TestCase):
         result = analyze_session(known)
         self.assertEqual(result["summary"]["macs"], 200_000_001)
         self.assertEqual(result["summary"]["max_activation_bytes"], 100_000_000)
-        # Individual arrays satisfy schema limits, but the combined emitter workspace does not.
-        too_big = session(state, "rnn", seq_length=220_000_000)
-        with self.assertRaisesRegex(ConversionError, "Combined workspace"):
-            analyze_session(too_big)
+        # Only the float-entry input staging grows with T for this last-state model.
+        long_sequence = session(state, "rnn", seq_length=220_000_000)
+        self.assertEqual(analyze_session(long_sequence)["summary"]["workspace_bytes_lower_bound"], 220_000_005)
+        with self.assertRaisesRegex(ConversionError, "portable 32-bit"):
+            session(state, "rnn", seq_length=1 << 29)
 
 
 class LoadSessionTests(unittest.TestCase):
