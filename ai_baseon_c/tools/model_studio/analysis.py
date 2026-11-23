@@ -14,8 +14,8 @@ import numpy as np
 import torch
 
 from model_converter.emitter import quantized_weight, workspace_members, weight_cache_metadata
-from model_converter.schema import ConversionError, ModelSpec, parse_spec, positive_dimension
-from model_converter.schema import validate_portable_storage
+from model_converter.schema import (CNN_FEATURE_SCHEMAS, CNN_REP_SCHEMAS, ConversionError, ModelSpec,
+                                    parse_spec, positive_dimension, validate_portable_storage)
 
 from .compatibility import load_studio_checkpoint
 
@@ -72,7 +72,7 @@ def load_session(path, architecture="auto", input_length=None, seq_length=None,
         path, trusted_module=trusted_module, auto_legacy=auto_legacy)
     _validate_state(state)
     warnings = list(notices)
-    if metadata.get("source_schema") == "cnn_voice_rep_v1":
+    if metadata.get("source_schema") in CNN_REP_SCHEMAS:
         warnings.append(f"训练图含 {metadata.get('source_training_parameters', '未知数量的')} 个参数，"
                         "5 点和 1 点卷积分支已合并。下面显示转换后的图及常量占用。")
     try:
@@ -82,7 +82,7 @@ def load_session(path, architecture="auto", input_length=None, seq_length=None,
             raise
         spec = None
         warnings.append(str(error))
-    if spec is not None and metadata.get("source_schema") == "cnn_voice_features_v1":
+    if spec is not None and metadata.get("source_schema") in CNN_FEATURE_SCHEMAS:
         if any(metadata["folded_residual_blocks"]):
             warnings.append("源图的恒等捷径已在导入时折入卷积核。")
         if metadata["eca_kernel_size"]:

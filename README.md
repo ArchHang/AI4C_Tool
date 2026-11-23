@@ -20,6 +20,8 @@ C 运行时不依赖 MMU、Python、操作系统或动态堆分配；激活与�
 schema、算子和参考测试。MAC 是理论工作量，不是芯片实测时间；压缩也不保证准确率无损。
 支持范围见[使用手册](docs/guide.md#supported-models)。
 
+三段时域 CNN 可同时使用训练并联分支、恒等残差、ECA 和全局平均分类头。此配置已在 NUCLEO-F446RE 上用同一检查点回放 1,769 个真实片段，并与 PC 逐分数对比。[实板验证报告](docs/benchmark_report.md#f446-all-features)
+
 ## 快速开始：只使用 C 库
 
 需要 C11 编译器和 CMake 3.21+。从仓库根目录执行：

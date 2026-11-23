@@ -9,7 +9,7 @@ from .schema import (ConversionError, fold_cnn_branch, positive_dimension, store
                      tensor_array)
 
 
-def _feature_values(blocks, kernel):
+def validate_feature_values(blocks, kernel):
     if (not isinstance(blocks, (list, tuple)) or len(blocks) != 3
             or any(type(flag) is not bool for flag in blocks)):
         raise ConversionError("residual_blocks must contain three booleans")
@@ -32,7 +32,7 @@ def feature_options(metadata, *, folded):
         if "folded_residual_blocks" in metadata or "source_schema" in metadata:
             raise ConversionError("Training CNN contains conflicting folded graph metadata")
         block_key = "residual_blocks"
-    return _feature_values(metadata.get(block_key), metadata.get("eca_kernel_size"))
+    return validate_feature_values(metadata.get(block_key), metadata.get("eca_kernel_size"))
 
 
 def apply_eca(features, weight):
@@ -48,7 +48,7 @@ class FeatureVoiceCNN(nn.Module):
     def __init__(self, input_channels, input_length, channels, hidden_size, num_classes, *,
                  residual_blocks=(False, False, False), eca_kernel_size=0, global_average=False):
         super().__init__()
-        self.residual_blocks, kernel = _feature_values(residual_blocks, eca_kernel_size)
+        self.residual_blocks, kernel = validate_feature_values(residual_blocks, eca_kernel_size)
         if type(global_average) is not bool:
             raise ValueError("global_average must be a boolean")
         self.global_average = global_average

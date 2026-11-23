@@ -8,6 +8,10 @@ import torch
 from .quantization import fold_batch_norm
 
 
+CNN_FEATURE_SCHEMAS = ("cnn_voice_features_v1", "cnn_voice_rep_features_v1")
+CNN_REP_SCHEMAS = ("cnn_voice_rep_v1", "cnn_voice_rep_features_v1")
+
+
 class ConversionError(ValueError):
     """An unsupported or inconsistent checkpoint, with an actionable diagnostic."""
 
@@ -125,12 +129,12 @@ def normalize_cnn_checkpoint(state, metadata):
     """Apply only training-time graph rewrites, shared by direct and file import."""
     schema = metadata.get("schema")
     source = metadata.get("source_schema")
-    if source == "cnn_voice_features_v1" and schema not in ("cnn_voice_v1", "cnn_voice_gap_v1"):
-        raise ConversionError("Folded cnn_voice_features_v1 requires a CNN deployment schema")
-    if schema != "cnn_voice_features_v1" and source != "cnn_voice_features_v1" and any(
+    if source in CNN_FEATURE_SCHEMAS and schema not in ("cnn_voice_v1", "cnn_voice_gap_v1"):
+        raise ConversionError(f"Folded {source} requires a CNN deployment schema")
+    if schema not in CNN_FEATURE_SCHEMAS and source not in CNN_FEATURE_SCHEMAS and any(
             key in metadata for key in ("residual_blocks", "folded_residual_blocks", "eca_kernel_size")):
-        raise ConversionError("CNN feature metadata requires schema=cnn_voice_features_v1")
-    if schema == "cnn_voice_rep_v1":
+        raise ConversionError("Residual and ECA metadata require a supported CNN feature schema")
+    if schema in CNN_REP_SCHEMAS:
         from .repconv import fold_rep_checkpoint
         return fold_rep_checkpoint(state, metadata)
     if schema == "cnn_voice_features_v1":
@@ -157,7 +161,7 @@ def cnn_spec(state, metadata, input_length=None):
         optional.append(f"model.{bn}.num_batches_tracked")
     required.extend(("fc1.weight", "fc1.bias", "fc2.weight", "fc2.bias"))
     eca_kernel = 0
-    if metadata.get("source_schema") == "cnn_voice_features_v1":
+    if metadata.get("source_schema") in CNN_FEATURE_SCHEMAS:
         from .cnn_features import feature_options
         _, eca_kernel = feature_options(metadata, folded=True)
         if input_length is None and "input_length" not in metadata:

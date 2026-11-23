@@ -11,7 +11,7 @@ from library_sources import RUNTIME_TARGETS, bundled_build_notes, export_runtime
 from .c_graph import (eca_workspace_member, emit_cnn, emit_common, emit_entry_points, emit_header, emit_int8_entry,
                       emit_recurrent, float_literal, format_float_literal)
 from .quantization import quantize_rows
-from .schema import ConversionError, validate_portable_storage
+from .schema import CNN_FEATURE_SCHEMAS, CNN_REP_SCHEMAS, ConversionError, validate_portable_storage
 
 
 def _write_c_array(stream, name, array):
@@ -308,11 +308,12 @@ int main(void)
                 "with ties-even zp and magnitude/128 constant fallback; "
                 "recurrent hidden affine per time step with runtime's truncating zp",
                 "bn_eps": spec.metadata.get("bn_eps", [1e-5] * 3) if spec.architecture == "cnn" else None}
-    if spec.metadata.get("source_schema") == "cnn_voice_rep_v1":
-        manifest["source_schema"] = "cnn_voice_rep_v1"
+    source_schema = spec.metadata.get("source_schema")
+    if source_schema in CNN_REP_SCHEMAS:
+        manifest["source_schema"] = source_schema
         manifest["branch_folding"] = "Three parallel temporal Conv5/BN and centered Conv1/BN pairs merged before PTQ."
-    if spec.metadata.get("source_schema") == "cnn_voice_features_v1":
-        manifest["source_schema"] = "cnn_voice_features_v1"
+    if source_schema in CNN_FEATURE_SCHEMAS:
+        manifest["source_schema"] = source_schema
         manifest["folded_residual_blocks"] = spec.metadata["folded_residual_blocks"]
     if spec.dimensions.get("eca_kernel_size"):
         manifest["channel_attention"] = {

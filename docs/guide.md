@@ -68,6 +68,7 @@ python -c "import sys, torch, numpy, tkinter; print(sys.executable); print(torch
 | `cnn_voice_gap_v1` | 同一卷积骨干，最后一次 MaxPool 后按通道求全序列均值，再接 FC1 和 FC2 | FC1 的输入宽度等于末层通道数，模型训练时须使用同样的池化 |
 | `cnn_voice_rep_v1` | 训练时每段并联 5 点卷积和中心 1 点卷积，两支各自经过 BN，再相加、ReLU 和 MaxPool | 导入时按冻结的 BN 统计量折叠三个并联块，支持 Flatten 或全局均值分类头 |
 | `cnn_voice_features_v1` | 三段时域卷积，逐段可选恒等残差，末段可选 ECA 通道注意力，然后接 Flatten 或全局均值分类头 | 捷径两端须通道相同、时间居中对齐。ECA 在最后一次 MaxPool 后执行，核宽可取 1、3、5、7、9 |
+| `cnn_voice_rep_features_v1` | 三段卷积各自并联 5 点与 1 点卷积，各支带独立 BN，同时可启用恒等残差、ECA 和全局均值分类头 | 两个卷积分支及启用的恒等捷径在转换时合并。ECA 保留在末段池化与分类头之间。 |
 | `rnn_tanh_v1` | 单层、单向tanh RNN，最终隐藏态接线性分类头 | 固定T/I/H，不能用relu RNN或堆叠/双向图替代 |
 | `lstm_ifgo_v1` | 单层、单向LSTM，最终隐藏态接线性分类头 | PyTorch门序i/f/g/o；固定T/I/H；cell保留浮点 |
 
@@ -135,6 +136,20 @@ python ai_baseon_c/tools/convert_model.py ai_baseon_c/tools/speaker_features.pth
 ```
 
 若只需要残差，将 `eca_kernel_size` 设为 0；若只需要 ECA，保留默认的无残差配置。导出的 `manifest.json` 用 `folded_residual_blocks` 记录源图的捷径，启用 ECA 时还会写出 `channel_attention`。实测识别率和资源数据见[四组特性对照](benchmark_report.md#cnn-feature-comparison)。
+
+同一模型也可以同时启用训练并联分支、恒等残差和 ECA。以下配置用于 F446 实板验证。输入为 32 个 Mel 频带，每个频带有 64 个时间点。各块保持 32 个通道，所以三条捷径都可用。每块将 5 点主支、居中的 1 点支和恒等捷径相加，再运行 ReLU 和最大池化。末段的 ECA 在全局平均池化前按输入调整通道，均值向量展平后进入分类头。Dropout 在训练时启用，验证与部署时关闭。
+
+```python
+from model_converter.repconv import RepVoiceCNN
+import torch
+
+model = RepVoiceCNN(32, 64, (32, 32, 32), 32, 4, global_average=True,
+                    residual_blocks=(True, True, True), eca_kernel_size=3)
+# 完成训练并载入选定权重后，保存可由 GUI 或 CLI 直接识别的检查点。
+torch.save(model.eval().checkpoint(), "all_features.pth")
+```
+
+在 `manifest.json` 中核对 `source_schema=cnn_voice_rep_features_v1`、`schema=cnn_voice_gap_v1`、`branch_folding`、三个 `folded_residual_blocks` 标记以及 `channel_attention`。同一检查点可以导出 FP32、动态 INT8 和静态 INT8。静态路径要提供与训练预处理一致的代表性训练帧。推理代码在导出阶段已完成权重折叠，板端直接调用生成的接口即可。[F446 同模型验证](benchmark_report.md#f446-all-features)
 
 未知图在GUI中可以进入张量清单分析，但不能因此宣称已支持C导出。分组、深度、膨胀专用卷积、
 任意二维网络、ONNX/TFLite、动态控制流和QAT模型自动导出尚不属于现有转换范围。
