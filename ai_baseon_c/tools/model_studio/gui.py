@@ -693,9 +693,14 @@ class ModelStudio:
 
     def _report_options(self):
         budget = self.cache_budget.get().strip()
-        return {"precision": self.precision.get(), "weight_scaling": self.scaling.get(),
-                "cache_policy": self.cache_policy.get(), "cache_budget_bytes": int(budget) if budget else None,
-                "recurrent_block": int(self.recurrent_block.get()), "activation_policy": self.activation_policy.get()}
+        options = {
+            "precision": self.precision.get(), "weight_scaling": self.scaling.get(),
+            "cache_policy": self.cache_policy.get(), "cache_budget_bytes": int(budget) if budget else None,
+            "recurrent_block": int(self.recurrent_block.get()), "activation_policy": self.activation_policy.get(),
+        }
+        if options["activation_policy"] == "static":
+            options["calibration_method"] = self.calibration_method.get()
+        return options
 
     def _sync_ptq_options(self, *args):
         if self.calibration_method.get() == "balanced":
@@ -833,6 +838,7 @@ class ModelStudio:
                 settings = dict(report_options)
                 if session.spec and (session.spec.architecture != "cnn" or settings["precision"] == "fp32"):
                     settings["activation_policy"] = "dynamic"
+                    settings.pop("calibration_method", None)
                     settings.update(cache_policy="none", cache_budget_bytes=None)
                 if session.spec and (session.spec.architecture == "cnn" or settings["precision"] == "fp32"):
                     settings["recurrent_block"] = 1
@@ -1020,8 +1026,7 @@ class ModelStudio:
                 if not path:
                     raise ConversionError("静态激活量化需要显式提供代表性校准数据。")
                 calibration = dict(calibration_data=path, calibration_samples=int(self.ptq_samples.get()))
-                if self.calibration_method.get() == "balanced":
-                    calibration["calibration_method"] = "balanced"
+                if options["calibration_method"] == "balanced":
                     protected = self.protected_classes.get().strip()
                     if protected:
                         values = [part.strip() for part in protected.replace("，", ",").split(",")]

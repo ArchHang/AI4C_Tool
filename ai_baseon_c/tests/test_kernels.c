@@ -314,6 +314,8 @@ static void test_conv_shape(const test_shape_t *shape, int zero_point)
     test_buffers.output[size + 1u] = 9876.0f;
     check_condition(conv2d_bn_no_bias(&input, &config, &output) == CNN_NORMAL, "conv fp32 return");
     check_float_array(output.data, test_buffers.reference, size, "conv fp32 reference");
+    check_condition(memcmp(output.data, test_buffers.reference, size * sizeof(float)) == 0,
+                    "conv fp32 MAC order");
     check_condition(output.row == output_rows(shape) && output.col == output_columns(shape)
                     && output.channel == shape->outputs, "conv fp32 shape");
     check_condition(test_buffers.output[0] == 9876.0f &&
@@ -612,6 +614,32 @@ static void test_maximum_dot(void)
     }
 }
 
+static void test_cnn_boundary_contracts(void)
+{
+    uint8_t bytes[2] = {7u, 7u};
+    uint8_t pooled[2] = {23u, 23u};
+    maxpool2d_u8(bytes, 65537u, 65536u, pooled, 1u, 1u, 65536u);
+    check_condition(pooled[0] == 23u && pooled[1] == 23u, "pool plane exceeds uint32 indices");
+    sigmoid(NULL, 1u);
+    float logit = 0.0f;
+    sigmoid(&logit, 1u);
+    check_condition(logit == 0.5f, "sigmoid zero");
+
+    float values[] = {3.0f, 5.0f, 1.0f, 0.0f};
+    float weight = 1.0f, mean = 0.0f, variance = 0.0f, gamma = 1.0f, bias = 0.0f;
+    conv2d_data_t input = {1u, 2u, 1u, values};
+    conv2d_data_t output = {0u, 0u, 0u, values + 1};
+    conv2d_filter_t filter = {1u, 1u, 1u, 1u, &weight};
+    batch_norm2d_t bn = {1u, &mean, &variance, &gamma, &bias};
+    conv2d_config_t config = {1u, 0u, &filter, &bn};
+    check_condition(conv2d_bn_no_bias(&input, &config, &output) == CNN_DATA_EXCEPTION
+                    && values[1] == 5.0f && output.row == 0u, "rejected overlapping FP32 output");
+    output.data = values + 2;
+    gamma = FLT_MAX;
+    check_condition(conv2d_bn_no_bias(&input, &config, &output) == CNN_DATA_EXCEPTION
+                    && values[2] == 1.0f && output.row == 0u, "rejected overflowing BN scale");
+}
+
 static int run_functional_tests(void)
 {
     const test_shape_t shapes[] = {
@@ -620,15 +648,17 @@ static int run_functional_tests(void)
         {7, 11, 3, 3, 3, 1, 1, 5}, {9, 13, 5, 2, 3, 2, 0, 7},
         {5, 7, 2, 3, 2, 3, 2, 3}, {1, 9, 3, 3, 3, 1, 1, 3},
         {3, 1, 3, 1, 1, 1, 0, 5}, {2, 3, 1, 5, 5, 2, 3, 1},
-        {1, 9, 3, 3, 3, 1, 2, 3}
+        {1, 9, 3, 3, 3, 1, 2, 3}, {2, 3, 2, 1, 1, 3, 7, 2}
     };
     const test_shape_t pools[] = {
         {1, 35, 3, 1, 3, 1, 0, 3}, {1, 35, 5, 1, 3, 3, 0, 5},
-        {9, 13, 3, 3, 2, 2, 0, 3}, {7, 11, 5, 2, 3, 3, 0, 5}
+        {9, 13, 3, 3, 2, 2, 0, 3}, {7, 11, 5, 2, 3, 3, 0, 5},
+        {7, 11, 3, 2, 2, 2, 0, 3}
     };
     const uint32_t linear_inputs[] = {1, 3, 7, 15, 16, 17, 31, 32, 33, 129, 4032};
     const int zero_points[] = {0, 128, 255};
     test_quantization();
+    test_cnn_boundary_contracts();
     test_dynamic_ties();
     test_quantization_alias();
     test_dynamic_coefficient_fallback();

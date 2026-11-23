@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 import torch
 from torch import nn
 
@@ -95,6 +96,21 @@ class ServicesTests(unittest.TestCase):
         self.assertFalse((self.directory / "incomplete").exists())
         self.assertFalse(list(self.directory.glob(".studio-export-*")))
         self.assertEqual(self.source.read_bytes(), self.original_bytes)
+
+    def test_balanced_static_analysis_counts_separate_classifier_bias_for_both(self):
+        data = self.directory / "calibration.npz"
+        inputs = np.random.default_rng(314).integers(256, size=(18, 1, 64), dtype=np.uint8)
+        np.savez(data, inputs=inputs, labels=np.arange(len(inputs)) % 3)
+        for precision in ("both", "int8"):
+            for method in ("minmax", "balanced"):
+                with self.subTest(precision=precision, method=method):
+                    result = export_session(self.session, self.directory / f"{precision}-{method}",
+                                            precision=precision, activation_policy="static",
+                                            calibration_data=data, calibration_method=method)
+                    self.assertEqual(result["analysis"]["summary"]["deployed_parameter_bytes"],
+                                     result["manifest"]["parameter_bytes"])
+                    self.assertEqual(sum(layer["weight_bytes"] for layer in result["analysis"]["layers"]),
+                                     result["manifest"]["parameter_bytes"])
 
     def test_inventory_cannot_export_and_report_formats(self):
         inventory_path = self.directory / "unknown.pth"

@@ -47,50 +47,19 @@
 
 #include "../include/ai_baseon_c/lstm.h"
 
-#include <limits.h>
 #include <math.h>
-#include <stdbool.h>
 #include <stddef.h>
 
-#include "../include/ai_baseon_c/cnn.h"
 #include "kernels/nn_recurrent_projection.h"
-#include "quantization.h"
 #include "nn_activations.h"
+#include "quantization.h"
+#define NN_INTERNAL_LSTM_SHAPE 1
+#include "recurrent_internal.h"
+#undef NN_INTERNAL_LSTM_SHAPE
 
 /* 覆盖 raw dot 与零点校正的最坏中间值，包括合法的 -128 权重。 */
 enum { LSTM_MAX_DOT_SIZE = NN_MAX_MACS,
        LSTM_SIMD_MIN_SIZE = NN_HAS_AVX2 ? 64 : (NN_HAS_NEON ? 32 : 16) };
-
-static bool lstm_shape_is_valid(uint32_t input_size, uint32_t hidden_size,
-                                uint32_t seq_len, uint32_t num_classes)
-{
-    const uint64_t limit = (uint64_t)PTRDIFF_MAX / sizeof(float);
-    const uint64_t rows = (uint64_t)hidden_size * 4;
-
-    if (input_size == 0 || hidden_size == 0 || seq_len == 0 ||
-        hidden_size > UINT32_MAX / 6) {
-        return false;
-    }
-    return (uint64_t)input_size <= limit / seq_len &&
-           (uint64_t)hidden_size <= limit / seq_len && rows <= limit / input_size &&
-           rows <= limit / hidden_size && (uint64_t)hidden_size <= limit / 6 &&
-           (num_classes == 0 || (uint64_t)hidden_size <= limit / num_classes);
-}
-
-/* 固定模型元数据只在入口检查一次，不在每个时间步重复扫描。 */
-static bool lstm_rows_are_valid(const float *scales, const float *bias,
-                                const int32_t *rowsums, uint32_t rows, uint32_t width)
-{
-    const int32_t rowsum_limit = (int32_t)(128u * width);
-
-    for (uint32_t row = 0; row < rows; row++) {
-        if (!isfinite(scales[row]) || scales[row] <= 0.0f || !isfinite(bias[row]) ||
-            (rowsums && (rowsums[row] < -rowsum_limit || rowsums[row] > rowsum_limit))) {
-            return false;
-        }
-    }
-    return true;
-}
 
 /**
  * @brief LSTM fp32 前向推理。
@@ -99,9 +68,9 @@ static bool lstm_rows_are_valid(const float *scales, const float *bias,
  * 打破乘加依赖链并复用 x/h 向量读取；每行内的累加顺序与朴素实现
  * 相同（bias -> x 维度 -> h 维度）。
  */
-static int lstm_run_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out, const float *restrict x,
-                      uint32_t seq_len, float *restrict c_state, float *restrict h_seq,
-                      float *restrict logits, uint32_t row_mask)
+static int lstm_run_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out,
+                         const float *restrict x, uint32_t seq_len, float *restrict c_state,
+                         float *restrict h_seq, float *restrict logits, uint32_t row_mask)
 {
     uint32_t i, j, t;
     const uint32_t in = p ? p->input_size : 0;
@@ -110,7 +79,8 @@ static int lstm_run_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out,
     if (!p || !p->w_ih || !p->w_hh || !p->bias || !x || !c_state || !h_seq) {
         return CNN_POINTER_NULL;
     }
-    if (!lstm_shape_is_valid(in, hid, seq_len, out ? out->num_classes : 0) ||
+    if (hid > UINT32_MAX / 6u ||
+        !nn_recurrent_shape_is_valid(in, hid, seq_len, out ? out->num_classes : 0u, true) ||
         (out && (!out->w || !out->b || out->hidden_size != hid || out->num_classes == 0)) ||
         (out && !logits)) {
         return CNN_DATA_EXCEPTION;
@@ -300,18 +270,9 @@ static int lstm_run_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out,
     }
 
     if (out) {
-        const float *h_last = h_seq + (size_t)((seq_len - 1u) & row_mask) * hid;
-        for (j = 0; j < out->num_classes; j++) {
-            const float *wj = out->w + (size_t)j * hid;
-            float acc = out->b[j];
-            for (i = 0; i < hid; i++) {
-                acc += wj[i] * h_last[i];
-            }
-            if (!isfinite(acc)) {
-                return CNN_DATA_EXCEPTION;
-            }
-            logits[j] = acc;
-        }
+        const float *last = h_seq + (size_t)((seq_len - 1u) & row_mask) * hid;
+        const nn_recurrent_head_t head = {out->w, out->b, out->num_classes};
+        return nn_recurrent_classify_fp32(last, hid, &head, logits);
     }
     return CNN_NORMAL;
 }
@@ -330,10 +291,11 @@ static int lstm_run_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out,
  * 零点折进权重行和：acc = sum(w*q) - zp*rowsum，整数运算等价于逐 MAC
  * 减零点，但省去每次乘加前的减法。
  */
-static int lstm_run_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out, const uint8_t *restrict x_q,
-                      uint32_t seq_len, float x_scale, int x_zp, float *restrict work,
-                      uint8_t *restrict h_q_seq, float *restrict h_scale_seq,
-                      int *restrict h_zp_seq, float *restrict logits, uint32_t row_mask, int32_t *restrict projection)
+static int lstm_run_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out,
+                         const uint8_t *restrict x_q, uint32_t seq_len, float x_scale, int x_zp,
+                         float *restrict work, uint8_t *restrict h_q_seq,
+                         float *restrict h_scale_seq, int *restrict h_zp_seq,
+                         float *restrict logits, uint32_t row_mask, int32_t *restrict projection)
 {
     uint32_t i, j, t;
     const uint32_t in = p ? p->input_size : 0;
@@ -343,7 +305,8 @@ static int lstm_run_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out,
         !p->w_hh_rowsum || !p->bias || !x_q || !work || !h_q_seq || !h_scale_seq || !h_zp_seq) {
         return CNN_POINTER_NULL;
     }
-    if (!lstm_shape_is_valid(in, hid, seq_len, out ? out->num_classes : 0) ||
+    if (hid > UINT32_MAX / 6u ||
+        !nn_recurrent_shape_is_valid(in, hid, seq_len, out ? out->num_classes : 0u, true) ||
         in > LSTM_MAX_DOT_SIZE || hid > LSTM_MAX_DOT_SIZE ||
         !isfinite(x_scale) || x_scale <= 0.0f || x_zp < 0 || x_zp > 255 ||
         (out && (!out->w || !out->w_scale || !out->b || out->hidden_size != hid ||
@@ -351,9 +314,9 @@ static int lstm_run_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out,
         (out && !logits)) {
         return CNN_DATA_EXCEPTION;
     }
-    if (!lstm_rows_are_valid(p->w_ih_scale, p->bias, p->w_ih_rowsum, 4 * hid, in) ||
-        !lstm_rows_are_valid(p->w_hh_scale, p->bias, p->w_hh_rowsum, 4 * hid, hid) ||
-        (out && !lstm_rows_are_valid(out->w_scale, out->b, NULL, out->num_classes, hid))) {
+    if (!nn_recurrent_rows_are_valid(p->w_ih_scale, p->bias, p->w_ih_rowsum, 4 * hid, in) ||
+        !nn_recurrent_rows_are_valid(p->w_hh_scale, NULL, p->w_hh_rowsum, 4 * hid, hid) ||
+        (out && !nn_recurrent_rows_are_valid(out->w_scale, out->b, NULL, out->num_classes, hid))) {
         return CNN_DATA_EXCEPTION;
     }
 
@@ -494,14 +457,8 @@ static int lstm_run_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out,
             const float cnew = gf * c_state[j] + gi * gg;
             c_state[j] = cnew;
             h_raw[j] = go * nn_tanh_f32(cnew);
-            // 融合 min/max；无序比较同时拒绝 NaN，避免额外的逐单元检查。
-            if (h_raw[j] < mn) {
-                mn = h_raw[j];
-            } else if (!(h_raw[j] >= mn)) {
+            if (!nn_recurrent_track_hidden(h_raw[j], &mn, &mx)) {
                 return CNN_DATA_EXCEPTION;
-            }
-            if (h_raw[j] > mx) {
-                mx = h_raw[j];
             }
         }
 
@@ -524,9 +481,9 @@ static int lstm_run_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out,
     return CNN_NORMAL;
 }
 
-int lstm_forward_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out, const float *restrict x,
-                      uint32_t seq_len, float *restrict c_state, float *restrict h_seq,
-                      float *restrict logits)
+int lstm_forward_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out,
+                      const float *restrict x, uint32_t seq_len, float *restrict c_state,
+                      float *restrict h_seq, float *restrict logits)
 {
     return lstm_run_fp32(p, out, x, seq_len, c_state, h_seq, logits, UINT32_MAX);
 }
@@ -545,9 +502,9 @@ int lstm_classify_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out,
     return lstm_run_fp32(p, out, x, seq_len, c_state, hidden, logits, 1u);
 }
 
-int lstm_forward_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out, const uint8_t *restrict x_q,
-                      uint32_t seq_len, float x_scale, int x_zp, float *restrict work,
-                      uint8_t *restrict h_q_seq, float *restrict h_scale_seq,
+int lstm_forward_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out,
+                      const uint8_t *restrict x_q, uint32_t seq_len, float x_scale, int x_zp,
+                      float *restrict work, uint8_t *restrict h_q_seq, float *restrict h_scale_seq,
                       int *restrict h_zp_seq, float *restrict logits)
 {
     return lstm_run_int8(p, out, x_q, seq_len, x_scale, x_zp,

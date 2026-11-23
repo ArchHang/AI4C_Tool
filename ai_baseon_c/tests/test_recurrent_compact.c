@@ -45,6 +45,40 @@ static void initialize(void)
     fprintf(stderr, "Failed line %d: %s\n", __LINE__, #condition); return 1; \
 } } while (0)
 
+static int test_signed_row_sum_limits(void)
+{
+    const float scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const float bias_zero[4] = {0};
+    const uint8_t input = 128u;
+    uint8_t hidden = 0u;
+    float work[6];
+    float hidden_scale;
+    int hidden_zero_point;
+    int8_t weights[4] = {INT8_MIN, INT8_MAX, 0, 0};
+    int32_t sums[4] = {INT8_MIN, INT8_MAX, 0, 0};
+    const rnn_int8_param_t rnn = {
+        1u, 1u, weights, scale, sums, bias_zero, weights, scale, sums, bias_zero
+    };
+    const lstm_int8_param_t lstm = {
+        1u, 1u, weights, scale, sums, weights, scale, sums, bias_zero
+    };
+
+    CHECK(rnn_forward_int8(&rnn, NULL, &input, 1u, 1.0f, 128, &hidden, &hidden_scale,
+                           &hidden_zero_point, work, NULL) == CNN_NORMAL);
+    CHECK(lstm_forward_int8(&lstm, NULL, &input, 1u, 1.0f, 128, work, &hidden,
+                            &hidden_scale, &hidden_zero_point, NULL) == CNN_NORMAL);
+    /* +128 is forbidden even though -128 is representable. Fail before writing state. */
+    sums[0] = INT8_MAX + 1;
+    hidden = 42u;
+    CHECK(rnn_forward_int8(&rnn, NULL, &input, 1u, 1.0f, 128, &hidden, &hidden_scale,
+                           &hidden_zero_point, work, NULL) == CNN_DATA_EXCEPTION);
+    CHECK(hidden == 42u);
+    CHECK(lstm_forward_int8(&lstm, NULL, &input, 1u, 1.0f, 128, work, &hidden,
+                            &hidden_scale, &hidden_zero_point, NULL) == CNN_DATA_EXCEPTION);
+    CHECK(hidden == 42u);
+    return 0;
+}
+
 int main(void)
 {
     const rnn_fp32_param_t rf = {INPUT, HIDDEN, fih, bias, fhh, bias};
@@ -63,6 +97,7 @@ int main(void)
     int step_zp[FRAMES];
     int32_t projection[2 * ROWS + 1];
     float reference[CLASSES], logits[CLASSES];
+    CHECK(test_signed_row_sum_limits() == 0);
     initialize();
     for (uint32_t t = 1; t <= FRAMES; t++) {
         const size_t capacity = t == 1 ? HIDDEN : 2 * HIDDEN;

@@ -25,9 +25,9 @@ schema、算子和参考测试。MAC 是理论工作量，不是芯片实测时�
 需要 C11 编译器和 CMake 3.21+。从仓库根目录执行：
 
 ```sh
-cmake -S ai_baseon_c -B build/portable -DNN_BACKEND=portable -DNN_BUILD_TESTS=ON
-cmake --build build/portable --parallel
-ctest --test-dir build/portable --output-on-failure
+cmake -S ai_baseon_c -B build/portable -DCMAKE_BUILD_TYPE=Release -DNN_BACKEND=portable -DNN_BUILD_TESTS=ON
+cmake --build build/portable --config Release --parallel
+ctest --test-dir build/portable -C Release --output-on-failure
 ```
 
 C 库本身不需要 PyTorch。上面的 CTest 不等于完整模型准确率验收；它的检查范围和额外
@@ -64,18 +64,11 @@ python -m pip install -r ai_baseon_c/requirements-dev.txt
 python ai_baseon_c/tools/check_repository.py --build-system cmake
 ```
 
-默认CMake检查使用Ninja，需要它位于PATH；也可选`--build-system make`，或按手册指定其他生成器。
-有显示环境时增加 `--require-gui`。
-该检查使用临时构建和合成输入，不打开串口、不烧录开发板。依赖缺失、执行失败与跳过
-应分别处理，不能把缺少私有数据的测试说成已通过。
+默认 CMake 检查需要 Ninja。可用 GNU Make 时可选 `--build-system make`，有桌面和 Tk 时增加 `--require-gui`。该命令在独立临时目录中构建、转换三种合成模型并运行数值测试。板级计时另见实测报告。
 
 ## 实测报告
 
-[F446 实测报告](docs/benchmark_report.md)区分参数个数、权重字节、模型常量、完整固件
-Flash 和 RAM。每种架构的 FP32/INT8 使用同一 checkpoint；旧模型计时不混入主表。
-第 9 节用相同 checkpoint 复核新版内核，列出主机耗时、工作区大小及静态校准造成的逐类识别变化。
-第 10 节在同一块 F446 上重测全部 1769 帧，分别列出权重复制、静态激活量化和两步投影对耗时、RAM 和预测的影响。
-第 11 节逐层定位六个预测改变的样本，并实测训练集校准后的召回与误报。最终静态 CNN 在 F446 的中位数为 8.756655 ms，工作区为 3232 B。第 12 节比较新 CNN 结构、剪枝后蒸馏和跨平台指令验证。其中，全局平均池化分类头在 F446 上将动态 INT8 固件缩小 6728 B，单帧中位耗时降低 1.11%。
+在 168 MHz STM32F446 上，第 11 节的静态 CNN 对 1769 帧答对 1599 帧，中位耗时为 8.756655 ms，工作区为 3232 B。第 12 节的动态 INT8 结构对照中，改用全局平均池化后，整机 Flash 节省 6728 B，中位耗时降低 1.11%。两组实验的模型和量化配置不同。逐类召回、误报、参数字节、整机资源以及本轮代码整理前后的对照见[基准报告](docs/benchmark_report.md)。
 
 ![同一最终模型的参数和存储](docs/assets/model-resources.png)
 
@@ -84,25 +77,12 @@ Flash 和 RAM。每种架构的 FP32/INT8 使用同一 checkpoint；旧模型计
 
 ## 仓库结构与文档
 
-```text
-ai_baseon_c/
-  include/ai_baseon_c/   公共 C 接口
-  src/                  C 实现、共享量化与平台内核
-  tools/                转换器、GUI、合成示例与开发检查
-  tests/                C 与 Python 测试
-  examples/models/      合成回归参数头文件
-  model/                小型合成回归参数
-
-docs/
-  guide.md              安装、量化、API、GUI、平台和验证
-  benchmark_report.md   实验方法、结果和局限
-  project_layout.md     目录归属、Git 边界和清理规则
-```
-
-- [使用手册](docs/guide.md)
-- [目录管理](docs/project_layout.md)
-- [贡献与验证要求](CONTRIBUTING.md)
-- 问题反馈：[GitHub Issues](https://github.com/ArchHang/AI4C_Tool/issues)
+| 要做的事 | 从这里开始 |
+|---|---|
+| 在已有 C 工程中接入算子或生成的模型 | [运行库入口](ai_baseon_c/README.md) · [C 调用与工作区](docs/guide.md#c-api) |
+| 转换自己的模型、选择校准数据或压缩方法 | [使用手册](docs/guide.md) |
+| 修改内核、导出器或工作台，定位应改的文件 | [目录与模块职责](docs/project_layout.md) · [贡献与验证要求](CONTRIBUTING.md) |
+| 反馈可复现问题 | [GitHub Issues](https://github.com/ArchHang/AI4C_Tool/issues) |
 
 ## 许可与归属
 

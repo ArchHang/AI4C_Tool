@@ -138,15 +138,12 @@ def check_repository(root=ROOT, *, build_system="cmake", compiler="gcc", cmake="
     build_root.mkdir(exist_ok=True)
     if build_root.resolve() != build_root or build_root.is_symlink():
         raise ValueError("The repository build directory must not redirect through a link")
-    legacy_report = build_root / "converter_recurrent_accuracy.json"
-    previous_legacy = legacy_report.read_bytes() if legacy_report.is_file() else None
-    converter_temporary = build_root / "converter-tests"
-    converter_temporary_existed = converter_temporary.exists()
     temporary_path = None
     try:
         with tempfile.TemporaryDirectory(prefix=".repository-check-", dir=build_root) as temporary:
             temporary = Path(temporary)
             temporary_path = temporary
+            environment["AI4C_TEST_BUILD_DIR"] = str(temporary)
             probe = ("import json,sys,torch,numpy,tkinter; import model_converter; import model_studio.gui; "
                      "assert sys.version_info >= (3,10); "
                      "assert callable(getattr(torch.serialization,'get_unsafe_globals_in_checkpoint',None)); "
@@ -196,15 +193,6 @@ def check_repository(root=ROOT, *, build_system="cmake", compiler="gcc", cmake="
     except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
         report["error"] = str(error)
         report["passed"] = False
-    finally:
-        # One legacy synthetic regression writes this fixed build-only report.
-        # Preserve a pre-existing result; otherwise remove only our new output.
-        if previous_legacy is not None:
-            legacy_report.write_bytes(previous_legacy)
-        else:
-            legacy_report.unlink(missing_ok=True)
-        if not converter_temporary_existed and converter_temporary.is_dir() and not any(converter_temporary.iterdir()):
-            converter_temporary.rmdir()
     report["temporary_files_cleaned"] = temporary_path is None or not temporary_path.exists()
     report["source_and_fixtures_unchanged"] = all(
         hashlib.sha256((library / name).read_bytes()).hexdigest() == expected for name, expected in input_hashes.items())

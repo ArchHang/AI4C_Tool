@@ -96,6 +96,20 @@ static int32_t nn_memory_span_overlap(nn_memory_span_t first,
         : first_address - second_address < second.size;
 }
 
+/* The first two spans are the output samples and descriptor. Both must be disjoint
+ * from each other and all later read-only spans; read-only spans may share storage. */
+static int32_t nn_output_spans_valid(const nn_memory_span_t *spans, size_t count)
+{
+    for (size_t index = 0; index < count; index++) {
+        if (!nn_memory_span_valid(spans[index])
+            || (index > 0 && nn_memory_span_overlap(spans[0], spans[index]))
+            || (index > 1 && nn_memory_span_overlap(spans[1], spans[index]))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 typedef struct nn_fir_param {
     uint32_t input_size;
     uint32_t output_size;
@@ -223,12 +237,8 @@ int32_t conv1d_fp32_relu_maxpool2(const conv2d_data_t *input,
         {filter->bias, filter->output_channels * sizeof(float)}, {input, sizeof(*input)},
         {filter, sizeof(*filter)}
     };
-    for (size_t index = 0; index < sizeof(regions) / sizeof(regions[0]); index++) {
-        if (!nn_memory_span_valid(regions[index])
-            || (index > 0 && nn_memory_span_overlap(regions[0], regions[index]))
-            || (index > 1 && nn_memory_span_overlap(regions[1], regions[index]))) {
-            return CNN_DATA_EXCEPTION;
-        }
+    if (!nn_output_spans_valid(regions, sizeof(regions) / sizeof(regions[0]))) {
+        return CNN_DATA_EXCEPTION;
     }
     for (uint32_t channel = 0; channel < filter->output_channels; channel++) {
         if (!isfinite(filter->bias[channel])) {
@@ -265,252 +275,180 @@ uint32_t cal_conv_out_len(uint32_t raw_len, uint32_t pad_len, uint32_t filter_le
 
 /* =============================== fp32 算子 =============================== */
 
-/**
- * @brief fp32 卷积 + BN（无卷积 bias），支持 1D/2D、zero-padding、任意 stride。
- *
- * 内部把 BN 折叠为每通道 scale/shift：
- *   scale = gamma / sqrt(var + BN_EPS)
- *   shift = beta - mean * scale
- * 推理公式：y = acc * scale + shift。
- *
- * 性能路径：
- *   - 1D（row=1、核 row=1）：
- *       * pad=0、stride=1 时使用 FIR 散射形式（内层对整行输出做连续累加，
- *         读写连续，编译器可向量化为 AVX2 FMA）；
- *       * pad=0、stride>1 时使用输出驻留循环；
- *       * pad>0 时使用虚拟 padding（窗口完全在界内走无分支快速路径，
- *         边界像素逐 tap 判断越界输入按 0 参与累加）。
- *   - 2D：指针游走 + 内层连续读取，累加顺序与朴素实现一致。
- *
- * 注意：输入输出 buffer 不允许重叠。
- *
- * @param input_feat  [in]  输入特征图；1D 时 row=1
- * @param param       [in]  卷积配置
- * @param output_feat [out] 输出特征图；data 由调用方提供，容量至少
- *                          filter_num * out_row * out_col
- * @return CNN_NORMAL / CNN_POINTER_NULL / CNN_DATA_EXCEPTION
- */
-int conv2d_bn_no_bias(conv2d_data_t* input_feat, conv2d_config_t* param, conv2d_data_t* output_feat) {
-    const batch_norm2d_t* bn = NULL;
-    const conv2d_filter_t* filter = NULL;
-    const float* restrict in = NULL;
-    const float* restrict w = NULL;
-    float* restrict out = NULL;
-    uint32_t in_row = 0, in_col = 0;
-    uint32_t f_row = 0, f_col = 0, f_chan = 0, f_num = 0;
-    uint32_t out_row = 0, out_col = 0, out_chan = 0;
-    uint32_t i = 0, j = 0, k = 0, ii = 0, jj = 0, kk = 0;
+typedef struct nn_conv_f32_context {
+    const conv2d_data_t *input;
+    const conv2d_config_t *config;
+    uint32_t rows;
+    uint32_t columns;
+    uint32_t input_plane;
+    uint32_t kernel_plane;
+    uint32_t weights_per_filter;
+} nn_conv_f32_context_t;
 
-    // 指针与关键字段非空检查。
-    if (!input_feat || !input_feat->data || !param || !param->bn || !param->bn->mean ||
-        !param->bn->var || !param->bn->gamma || !param->bn->beta || !param->filter ||
-        !param->filter->data || !output_feat || !output_feat->data) {
+static int32_t nn_conv_f32_validate(const conv2d_data_t *input, const conv2d_config_t *config,
+                                    const conv2d_data_t *output, nn_conv_f32_context_t *geometry)
+{
+    if (input == NULL || input->data == NULL || config == NULL || config->filter == NULL
+        || config->bn == NULL || output == NULL || output->data == NULL) {
         return CNN_POINTER_NULL;
     }
-
-    bn = param->bn;
-    filter = param->filter;
-
-    // 形状合法性检查：stride>=1、通道匹配、padding 不溢出、核不超界、BN 长度匹配。
-    // 注意溢出保护：pad > (UINT32_MAX - row)/2 时 2*pad+row 可能溢出，需先判断。
-    if (param->stride == 0 || input_feat->row == 0 || input_feat->col == 0
-        || input_feat->channel == 0 || filter->row == 0 || filter->col == 0
-        || filter->filter_num == 0 || input_feat->channel != filter->channel
-        || param->stride > (uint32_t)INT32_MAX
-        || input_feat->row > (uint32_t)INT32_MAX || input_feat->col > (uint32_t)INT32_MAX
-        || param->pad > ((uint32_t)INT32_MAX - input_feat->row) / 2
-        || param->pad > ((uint32_t)INT32_MAX - input_feat->col) / 2
-        || filter->filter_num != bn->size ||
-        filter->row > 2 * param->pad + input_feat->row ||
-        filter->col > 2 * param->pad + input_feat->col) {
+    const conv2d_filter_t *filter = config->filter;
+    const batch_norm2d_t *bn = config->bn;
+    geometry->input = input;
+    geometry->config = config;
+    if (filter->data == NULL || bn->mean == NULL || bn->var == NULL
+        || bn->gamma == NULL || bn->beta == NULL) {
+        return CNN_POINTER_NULL;
+    }
+    if (config->stride == 0 || config->stride > (uint32_t)INT32_MAX
+        || input->row > (uint32_t)INT32_MAX || input->col > (uint32_t)INT32_MAX
+        || config->pad > ((uint32_t)INT32_MAX - input->row) / 2u
+        || config->pad > ((uint32_t)INT32_MAX - input->col) / 2u
+        || filter->channel != input->channel || filter->filter_num != bn->size) {
         return CNN_DATA_EXCEPTION;
     }
 
-    in_row = input_feat->row;
-    in_col = input_feat->col;
-    f_row = filter->row;
-    f_col = filter->col;
-    f_chan = filter->channel;
-    f_num = filter->filter_num;
-
-    // 输出维度：1D 时行维恒为 1（与库内其它算子约定一致）。
-    out_row = (in_row == 1 && f_row == 1) ? 1
-        : cal_conv_out_len(in_row, param->pad, f_row, param->stride);
-    out_col = cal_conv_out_len(in_col, param->pad, f_col, param->stride);
-    out_chan = f_num;
-
-    uint32_t input_size, weight_size, output_size;
-    if (!nn_shape_product(in_row, in_col, &input_size)
-        || !nn_shape_product(input_size, f_chan, &input_size)
-        || !nn_shape_product(f_row, f_col, &weight_size)
-        || !nn_shape_product(weight_size, f_chan, &weight_size)
-        || !nn_shape_product(weight_size, f_num, &weight_size)
-        || !nn_shape_product(out_row, out_col, &output_size)
-        || !nn_shape_product(output_size, out_chan, &output_size)
-        || input_size > (uint32_t)INT32_MAX / sizeof(float)
-        || weight_size > (uint32_t)INT32_MAX / sizeof(float)
-        || output_size > (uint32_t)INT32_MAX / sizeof(float)) {
+    geometry->rows = input->row == 1u && filter->row == 1u ? 1u
+        : cal_conv_out_len(input->row, config->pad, filter->row, config->stride);
+    geometry->columns = cal_conv_out_len(input->col, config->pad, filter->col, config->stride);
+    uint32_t input_count, weight_count, output_count;
+    if (!nn_shape_product(input->row, input->col, &geometry->input_plane)
+        || !nn_shape_product(geometry->input_plane, input->channel, &input_count)
+        || !nn_shape_product(filter->row, filter->col, &geometry->kernel_plane)
+        || !nn_shape_product(geometry->kernel_plane, filter->channel, &geometry->weights_per_filter)
+        || !nn_shape_product(geometry->weights_per_filter, filter->filter_num, &weight_count)
+        || !nn_shape_product(geometry->rows, geometry->columns, &output_count)
+        || !nn_shape_product(output_count, filter->filter_num, &output_count)
+        || input_count > (uint32_t)INT32_MAX / sizeof(float)
+        || weight_count > (uint32_t)INT32_MAX / sizeof(float)
+        || output_count > (uint32_t)INT32_MAX / sizeof(float)) {
         return CNN_DATA_EXCEPTION;
     }
-    for (i = 0; i < out_chan; i++) {
-        if (!isfinite(bn->mean[i]) || !isfinite(bn->var[i]) || bn->var[i] + BN_EPS <= 0.0f
-            || !isfinite(bn->gamma[i]) || !isfinite(bn->beta[i])) {
+
+    const size_t bn_bytes = bn->size * sizeof(float);
+    const nn_memory_span_t spans[] = {
+        {output->data, output_count * sizeof(float)}, {output, sizeof(*output)},
+        {input->data, input_count * sizeof(float)}, {filter->data, weight_count * sizeof(float)},
+        {bn->mean, bn_bytes}, {bn->var, bn_bytes}, {bn->gamma, bn_bytes}, {bn->beta, bn_bytes},
+        {input, sizeof(*input)}, {config, sizeof(*config)}, {filter, sizeof(*filter)},
+        {bn, sizeof(*bn)}
+    };
+    if (!nn_output_spans_valid(spans, sizeof(spans) / sizeof(spans[0]))) {
+        return CNN_DATA_EXCEPTION;
+    }
+    for (uint32_t channel = 0; channel < bn->size; channel++) {
+        if (!isfinite(bn->mean[channel]) || !isfinite(bn->var[channel])
+            || bn->var[channel] + BN_EPS <= 0.0f || !isfinite(bn->gamma[channel])
+            || !isfinite(bn->beta[channel])) {
             return CNN_DATA_EXCEPTION;
         }
     }
+    return CNN_NORMAL;
+}
 
-    in = input_feat->data;
-    w = filter->data;
-    out = output_feat->data;
+typedef struct nn_conv_f32_scan {
+    uint32_t input_width;
+    uint32_t output_width;
+    uint32_t stride;
+    uint32_t padding;
+} nn_conv_f32_scan_t;
 
-    output_feat->row = out_row;
-    output_feat->col = out_col;
-    output_feat->channel = out_chan;
+/* For one kernel tap, intersect its shifted input row with the output lattice.
+ * Keep padding checks outside the contiguous multiply-add loop. */
+static inline void nn_conv_f32_add_tap(const float *restrict input, float weight,
+                                       uint32_t tap, const nn_conv_f32_scan_t *scan,
+                                       float *restrict output)
+{
+    const int32_t origin = (int32_t)tap - (int32_t)scan->padding;
+    if (origin >= (int32_t)scan->input_width) {
+        return;
+    }
+    const uint32_t skipped = origin < 0 ? (uint32_t)-origin : 0u;
+    const uint32_t past_last = (uint32_t)((int32_t)scan->input_width - origin);
+    if (scan->stride == 1u) {
+        const uint32_t end = past_last < scan->output_width ? past_last : scan->output_width;
+        /* No pointer is formed outside the input, even for an entirely padded row. */
+        for (uint32_t col = skipped; col < end; col++) {
+            output[col] += weight * input[(uint32_t)((int32_t)col + origin)];
+        }
+    } else {
+        const uint32_t first = (skipped + scan->stride - 1u) / scan->stride;
+        const uint32_t limit = (past_last - 1u) / scan->stride + 1u;
+        const uint32_t end = limit < scan->output_width ? limit : scan->output_width;
+        for (uint32_t col = first; col < end; col++) {
+            output[col] += weight * input[(uint32_t)((int32_t)(col * scan->stride) + origin)];
+        }
+    }
+}
 
-    // ------------------------- Fast path 1: 1D 卷积 -------------------------
-    // 单行输入 + 单行核，任意 stride。
-    // stride=1 时使用 FIR 散射：外层遍历 通道 x 卷积核抽头，内层对整行输出做
-    // 连续累加。内层循环读写都连续、权重是标量，编译器可自动向量化（AVX2 FMA）。
-    // 每个输出位置的累加顺序仍然是 channel(0..C-1) -> tap(0..K-1)，
-    // 与参考实现完全一致（保证逐位一致）。
-    if (in_row == 1 && f_row == 1) {
-        for (i = 0; i < out_chan; i++) {
-            const float* w_i = w + i * (f_chan * f_col);
-            float* out_i = out + i * out_col;
-            const float scale = bn->gamma[i] / sqrtf(bn->var[i] + BN_EPS);
-            const float shift = bn->beta[i] - bn->mean[i] * scale;
-
-            if (param->pad == 0) {
-                // 无 padding：保持原有最优路径（FIR 散射 / 输出驻留），性能零损失。
-                if (param->stride == 1) {
-                    const nn_fir_param_t fir = {in_col, out_col, f_chan, f_col, scale, shift};
-                    nn_fir_accumulate(in, w_i, out_i, &fir);
-                } else {
-                    // stride>1：输出驻留循环，每个输出点独立累加（无重叠写）。
-                    for (j = 0; j < out_col; j++) {
-                        float acc = 0.0f;
-                        for (ii = 0; ii < f_chan; ii++) {
-                            const float* in_ii = in + ii * in_col;
-                            const float* w_ii = w_i + ii * f_col;
-                            for (kk = 0; kk < f_col; kk++) {
-                                acc += w_ii[kk] * in_ii[j * param->stride + kk];
-                            }
-                        }
-                        out_i[j] = acc * scale + shift;
-                    }
-                }
-            } else {
-                // 虚拟 padding：输出驻留；窗口完全在界内走无分支快速路径，
-                // 边界像素逐 tap 判断（越界输入按 0 参与累加）。
-                for (j = 0; j < out_col; j++) {
-                    const int s = (int)(j * param->stride) - (int)param->pad;
-                    const int inside = (s >= 0 && (uint32_t)(s + f_col) <= in_col);
-                    float acc = 0.0f;
-                    for (ii = 0; ii < f_chan; ii++) {
-                        const float* w_ii = w_i + ii * f_col;
-                        if (inside) {
-                            const float* in_ii = in + ii * in_col + (uint32_t)s;
-                            for (kk = 0; kk < f_col; kk++) {
-                                acc += w_ii[kk] * in_ii[kk];
-                            }
-                        } else {
-                            const float* in_ii = in + ii * in_col;
-                            for (kk = 0; kk < f_col; kk++) {
-                                const int p = s + (int)kk;
-                                if (p >= 0 && p < (int)in_col) {
-                                    acc += w_ii[kk] * in_ii[p];
-                                }
-                            }
-                        }
-                    }
-                    out_i[j] = acc * scale + shift;
-                }
+static void nn_conv_f32_row(const nn_conv_f32_context_t *geometry, const float *weights,
+                            int32_t origin_row, float *output)
+{
+    const conv2d_data_t *input = geometry->input;
+    const conv2d_config_t *config = geometry->config;
+    const conv2d_filter_t *filter = config->filter;
+    const nn_conv_f32_scan_t scan = {input->col, geometry->columns, config->stride, config->pad};
+    for (uint32_t col = 0; col < geometry->columns; col++) {
+        output[col] = 0.0f;
+    }
+    if (origin_row >= (int32_t)input->row) {
+        return;
+    }
+    const uint32_t first = origin_row < 0 ? (uint32_t)-origin_row : 0u;
+    const uint32_t available = (uint32_t)((int32_t)input->row - origin_row);
+    const uint32_t end = available < filter->row ? available : filter->row;
+    for (uint32_t channel = 0; channel < input->channel; channel++) {
+        const float *plane = input->data + channel * geometry->input_plane;
+        const float *kernel = weights + channel * geometry->kernel_plane;
+        for (uint32_t row = first; row < end; row++) {
+            const uint32_t in_row = (uint32_t)(origin_row + (int32_t)row);
+            const float *values = plane + in_row * input->col;
+            const float *taps = kernel + row * filter->col;
+            for (uint32_t tap = 0; tap < filter->col; tap++) {
+                nn_conv_f32_add_tap(values, taps[tap], tap, &scan, output);
             }
         }
-
-        return CNN_NORMAL;
     }
+}
 
-    // ------------------------- Fast path 2: 通用 2D 卷积 -------------------------
-    // 循环顺序与累加顺序（channel -> kernel_row -> kernel_col）与参考实现一致，
-    // 但全部改为指针游走：输出平面顺序写入，内层 kernel-col 循环读写连续 float，
-    // 编译器可生成紧凑的 load-FMA 序列。
-    for (i = 0; i < out_chan; i++) {
-        const float* w_i = w + i * (f_chan * f_row * f_col);
-        float* out_i = out + i * (out_row * out_col);
-        const float scale = bn->gamma[i] / sqrtf(bn->var[i] + BN_EPS);
-        const float shift = bn->beta[i] - bn->mean[i] * scale;
-
-        if (param->pad == 0) {
-            // 无 padding：指针游走，输出连续写入。
-            for (j = 0; j < out_row; j++) {
-                const float* row_base = in + j * param->stride * in_col;
-                for (k = 0; k < out_col; k++) {
-                    const float* col_base = row_base + k * param->stride;
-                    float acc = 0.0f;
-                    for (ii = 0; ii < f_chan; ii++) {
-                        const float* in_c = col_base + ii * (in_row * in_col);
-                        const float* w_c = w_i + ii * (f_row * f_col);
-                        for (jj = 0; jj < f_row; jj++) {
-                            const float* in_r = in_c + jj * in_col;
-                            const float* w_r = w_c + jj * f_col;
-                            for (kk = 0; kk < f_col; kk++) {
-                                acc += w_r[kk] * in_r[kk];
-                            }
-                        }
-                    }
-                    *out_i++ = acc * scale + shift;
-                }
-            }
+int conv2d_bn_no_bias(conv2d_data_t *input, conv2d_config_t *config, conv2d_data_t *output)
+{
+    nn_conv_f32_context_t geometry;
+    const int32_t status = nn_conv_f32_validate(input, config, output, &geometry);
+    if (status != CNN_NORMAL) {
+        return status;
+    }
+    const batch_norm2d_t *bn = config->bn;
+    const conv2d_filter_t *filter = config->filter;
+    const int32_t is_1d = input->row == 1u && filter->row == 1u;
+    /* A single-row signal is padded along its time axis only. */
+    const int32_t pad_rows = is_1d ? 0 : (int32_t)config->pad;
+    for (uint32_t channel = 0; channel < filter->filter_num; channel++) {
+        const float scale = bn->gamma[channel] / sqrtf(bn->var[channel] + BN_EPS);
+        const float shift = bn->beta[channel] - bn->mean[channel] * scale;
+        if (!isfinite(scale) || !isfinite(shift)) {
+            return CNN_DATA_EXCEPTION;
+        }
+        const float *weights = filter->data + channel * geometry.weights_per_filter;
+        float *plane = output->data + (size_t)channel * geometry.rows * geometry.columns;
+        if (is_1d && config->pad == 0 && config->stride == 1u) {
+            const nn_fir_param_t fir = {input->col, geometry.columns, input->channel,
+                                        filter->col, scale, shift};
+            nn_fir_accumulate(input->data, weights, plane, &fir);
         } else {
-            // 虚拟 padding：行/列窗口都完全在界内时走无分支快速路径，
-            // 否则逐 tap 判断（越界输入按 0）。
-            for (j = 0; j < out_row; j++) {
-                const int r0 = (int)(j * param->stride) - (int)param->pad;
-                const int r_in = (r0 >= 0 && (uint32_t)(r0 + f_row) <= in_row);
-                for (k = 0; k < out_col; k++) {
-                    const int c0 = (int)(k * param->stride) - (int)param->pad;
-                    const int c_in = (c0 >= 0 && (uint32_t)(c0 + f_col) <= in_col);
-                    float acc = 0.0f;
-                    if (r_in && c_in) {
-                        const float* col_base = in + (uint32_t)r0 * in_col + (uint32_t)c0;
-                        for (ii = 0; ii < f_chan; ii++) {
-                            const float* in_c = col_base + ii * (in_row * in_col);
-                            const float* w_c = w_i + ii * (f_row * f_col);
-                            for (jj = 0; jj < f_row; jj++) {
-                                const float* in_r = in_c + jj * in_col;
-                                const float* w_r = w_c + jj * f_col;
-                                for (kk = 0; kk < f_col; kk++) {
-                                    acc += w_r[kk] * in_r[kk];
-                                }
-                            }
-                        }
-                    } else {
-                        // 边界窗口：逐元素检查越界（行越界整行跳过，列越界按 0 处理）。
-                        for (ii = 0; ii < f_chan; ii++) {
-                            const float* w_c = w_i + ii * (f_row * f_col);
-                            for (jj = 0; jj < f_row; jj++) {
-                                const int rr = r0 + (int)jj;
-                                if (rr < 0 || rr >= (int)in_row) {
-                                    continue;
-                                }
-                                const float* w_r = w_c + jj * f_col;
-                                for (kk = 0; kk < f_col; kk++) {
-                                    const int cc = c0 + (int)kk;
-                                    if (cc >= 0 && cc < (int)in_col) {
-                                        acc += w_r[kk] * in[ii * (in_row * in_col) +
-                                                            (uint32_t)rr * in_col + (uint32_t)cc];
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    *out_i++ = acc * scale + shift;
+            for (uint32_t row = 0; row < geometry.rows; row++) {
+                float *result = plane + row * geometry.columns;
+                const int32_t origin = (int32_t)(row * config->stride) - pad_rows;
+                nn_conv_f32_row(&geometry, weights, origin, result);
+                for (uint32_t col = 0; col < geometry.columns; col++) {
+                    result[col] = result[col] * scale + shift;
                 }
             }
         }
     }
-
+    output->row = geometry.rows;
+    output->col = geometry.columns;
+    output->channel = filter->filter_num;
     return CNN_NORMAL;
 }
 
@@ -1046,7 +984,8 @@ static NN_PATCH_INLINE int32_t nn_conv_patch_compute(const nn_conv_patch_context
                 const cnn_requant_q28_t a = coefficients[channel];
                 const cnn_requant_q28_t b = coefficients[channel + 1u];
                 quantized[position] = nn_q28_to_u8(first_maximum * a.multiplier + a.bias);
-                quantized[position + stored_col] = nn_q28_to_u8(second_maximum * b.multiplier + b.bias);
+                quantized[position + stored_col] =
+                    nn_q28_to_u8(second_maximum * b.multiplier + b.bias);
                 continue;
             }
             if (first_maximum > channel_maximum[channel]) {
@@ -1498,7 +1437,8 @@ int32_t conv2d_int8_maxpool2_run_static(const conv2d_data_i8_t *input,
         {input, sizeof(*input)}, {input->data, (size_t)shape.input_plane * input->channel},
         {config, sizeof(*config)}, {config->out_act, sizeof(*config->out_act)},
         {filter, sizeof(*filter)}, {filter->data, (size_t)shape.kernel_size * filter->filter_num},
-        {params, sizeof(*params)}, {params->coefficients, params->rows * sizeof(*params->coefficients)}
+        {params, sizeof(*params)},
+        {params->coefficients, params->rows * sizeof(*params->coefficients)}
     };
     const nn_memory_span_t destination = {output->data, output_size};
     const nn_memory_span_t descriptor = {output, sizeof(*output)};
@@ -1507,7 +1447,8 @@ int32_t conv2d_int8_maxpool2_run_static(const conv2d_data_i8_t *input,
         return CNN_DATA_EXCEPTION;
     }
     for (size_t item = 0; item < sizeof(sources) / sizeof(sources[0]); item++) {
-        if (!nn_memory_span_valid(sources[item]) || nn_memory_span_overlap(destination, sources[item])
+        if (!nn_memory_span_valid(sources[item])
+            || nn_memory_span_overlap(destination, sources[item])
             || nn_memory_span_overlap(descriptor, sources[item])) {
             return CNN_DATA_EXCEPTION;
         }
@@ -1520,11 +1461,13 @@ int32_t conv2d_int8_maxpool2_run_static(const conv2d_data_i8_t *input,
         const nn_memory_span_t packed = {params->packed_weights, size};
         if (!nn_memory_span_valid(packed) || params->packed_bytes < size
             || (uintptr_t)packed.data % _Alignof(int32_t) != 0
-            || nn_memory_span_overlap(destination, packed) || nn_memory_span_overlap(descriptor, packed)) {
+            || nn_memory_span_overlap(destination, packed)
+            || nn_memory_span_overlap(descriptor, packed)) {
             return CNN_DATA_EXCEPTION;
         }
         for (size_t index = 0; index < size / sizeof(int16_t); index++) {
-            if (params->packed_weights[index] < INT8_MIN || params->packed_weights[index] > INT8_MAX) {
+            if (params->packed_weights[index] < INT8_MIN
+                || params->packed_weights[index] > INT8_MAX) {
                 return CNN_DATA_EXCEPTION;
             }
         }
@@ -2023,10 +1966,11 @@ void quantize_u8(const float *input, uint32_t size, float scale, int zero_point,
 }
 
 
-int conv1d_int8(const uint8_t* input, uint32_t in_col, uint32_t in_chan, const int8_t* weights, uint32_t kernel,
-                uint32_t stride, uint32_t pad, uint32_t out_chan, const float* weights_scale,
-                const float* bias, float in_act_scale, int in_act_zp, float out_act_scale,
-                int out_act_zp, uint8_t* output) {
+int conv1d_int8(const uint8_t* input, uint32_t in_col, uint32_t in_chan, const int8_t* weights,
+                uint32_t kernel, uint32_t stride, uint32_t pad, uint32_t out_chan,
+                const float* weights_scale, const float* bias, float in_act_scale, int in_act_zp,
+                float out_act_scale, int out_act_zp, uint8_t* output)
+{
     conv2d_data_i8_t in_feat = {1, in_col, in_chan, (uint8_t*)input};
     conv2d_filter_i8_t filter = {1, kernel, in_chan, out_chan, weights, weights_scale, bias};
     quant_param_t out_quant = {out_act_scale, out_act_zp};
@@ -2036,9 +1980,11 @@ int conv1d_int8(const uint8_t* input, uint32_t in_col, uint32_t in_chan, const i
 }
 
 int conv2d_int8(const uint8_t* input, uint32_t in_row, uint32_t in_col, uint32_t in_chan,
-                const int8_t* weights, uint32_t k_row, uint32_t k_col, uint32_t stride, uint32_t pad,
-                uint32_t out_chan, const float* weights_scale, const float* bias, float in_act_scale,
-                int in_act_zp, float out_act_scale, int out_act_zp, uint8_t* output) {
+                const int8_t* weights, uint32_t k_row, uint32_t k_col, uint32_t stride,
+                uint32_t pad, uint32_t out_chan, const float* weights_scale, const float* bias,
+                float in_act_scale, int in_act_zp, float out_act_scale, int out_act_zp,
+                uint8_t* output)
+{
     conv2d_data_i8_t in_feat = {in_row, in_col, in_chan, (uint8_t*)input};
     conv2d_filter_i8_t filter = {k_row, k_col, in_chan, out_chan, weights, weights_scale, bias};
     quant_param_t out_quant = {out_act_scale, out_act_zp};
@@ -2047,10 +1993,11 @@ int conv2d_int8(const uint8_t* input, uint32_t in_row, uint32_t in_col, uint32_t
     return conv2d_int8_run(&in_feat, &config, &out_feat);
 }
 
-int conv1d_int8_dynamic(const uint8_t* input, uint32_t in_col, uint32_t in_chan, const int8_t* weights,
-                        uint32_t kernel, uint32_t stride, uint32_t pad, uint32_t out_chan,
-                        const float* weights_scale, const float* bias, float in_act_scale, int in_act_zp,
-                        float* out_act_scale, uint8_t* output) {
+int conv1d_int8_dynamic(const uint8_t* input, uint32_t in_col, uint32_t in_chan,
+                        const int8_t* weights, uint32_t kernel, uint32_t stride, uint32_t pad,
+                        uint32_t out_chan, const float* weights_scale, const float* bias,
+                        float in_act_scale, int in_act_zp, float* out_act_scale, uint8_t* output)
+{
     if (out_act_scale == NULL) {
         return CNN_POINTER_NULL;
     }
@@ -2069,8 +2016,10 @@ int conv1d_int8_dynamic(const uint8_t* input, uint32_t in_col, uint32_t in_chan,
 
 int conv2d_int8_dynamic(const uint8_t* input, uint32_t in_row, uint32_t in_col, uint32_t in_chan,
                         const int8_t* weights, uint32_t k_row, uint32_t k_col, uint32_t stride,
-                        uint32_t pad, uint32_t out_chan, const float* weights_scale, const float* bias,
-                        float in_act_scale, int in_act_zp, float* out_act_scale, uint8_t* output) {
+                        uint32_t pad, uint32_t out_chan, const float* weights_scale,
+                        const float* bias, float in_act_scale, int in_act_zp, float* out_act_scale,
+                        uint8_t* output)
+{
     if (out_act_scale == NULL) {
         return CNN_POINTER_NULL;
     }
@@ -2099,7 +2048,9 @@ int conv2d_int8_dynamic(const uint8_t* input, uint32_t in_row, uint32_t in_col, 
  * @param k      [in]  核宽
  * @param stride [in]  步长
  */
-void maxpool1d_u8(const uint8_t* input, uint32_t size, uint8_t* output, uint32_t kernel, uint32_t stride) {
+void maxpool1d_u8(const uint8_t* input, uint32_t size, uint8_t* output, uint32_t kernel,
+                  uint32_t stride)
+{
     uint32_t out_n;
     uint32_t in_feat, j;
     if (!input || !output || kernel == 0 || stride == 0 || kernel > size) {
@@ -2128,31 +2079,42 @@ void maxpool1d_u8(const uint8_t* input, uint32_t size, uint8_t* output, uint32_t
  * @param k_col  [in]  核宽
  * @param stride [in]  步长
  */
-void maxpool2d_u8(const uint8_t* input, uint32_t in_row, uint32_t in_col, uint8_t* output, uint32_t k_row,
-                  uint32_t k_col, uint32_t stride) {
-    uint32_t out_row, out_col;
-    uint32_t j, kernel, jj, kk;
-
-    // 参数校验：核大于输入时 (input - kernel) 会 uint32 下溢导致越界写，必须先检查。
-    if (!input || !output || k_row == 0 || k_col == 0 || stride == 0 || k_row > in_row ||
-        k_col > in_col) {
+void maxpool2d_u8(const uint8_t *input, uint32_t in_row, uint32_t in_col, uint8_t *output,
+                  uint32_t k_row, uint32_t k_col, uint32_t stride)
+{
+    if (input == NULL || output == NULL || k_row == 0u || k_col == 0u || stride == 0u
+        || k_row > in_row || k_col > in_col || in_row > UINT32_MAX / in_col) {
         return;
     }
-    out_row = (in_row - k_row) / stride + 1;
-    out_col = (in_col - k_col) / stride + 1;
-
-    for (j = 0; j < out_row; j++) {
-        for (kernel = 0; kernel < out_col; kernel++) {
-            uint8_t max_num = input[(j * stride) * in_col + kernel * stride];
-            for (jj = 0; jj < k_row; jj++) {
-                for (kk = 0; kk < k_col; kk++) {
-                    uint8_t v = input[(j * stride + jj) * in_col + kernel * stride + kk];
-                    if (v > max_num) {
-                        max_num = v;
+    const uint32_t out_rows = (in_row - k_row) / stride + 1u;
+    const uint32_t out_cols = (in_col - k_col) / stride + 1u;
+    for (uint32_t row = 0; row < out_rows; row++) {
+        const uint8_t *row_start = input + row * stride * in_col;
+        if (k_row == 2u && k_col == 2u && stride == 2u) {
+            /* The full 2x2 window is consumed before its compacted in-place store. */
+            const uint8_t *next_row = row_start + in_col;
+            for (uint32_t col = 0; col < out_cols; col++) {
+                const uint32_t left = col * 2u;
+                const uint8_t top = row_start[left] > row_start[left + 1u]
+                    ? row_start[left] : row_start[left + 1u];
+                const uint8_t bottom = next_row[left] > next_row[left + 1u]
+                    ? next_row[left] : next_row[left + 1u];
+                output[row * out_cols + col] = top > bottom ? top : bottom;
+            }
+            continue;
+        }
+        for (uint32_t col = 0; col < out_cols; col++) {
+            const uint8_t *window = row_start + col * stride;
+            uint8_t maximum = 0;
+            for (uint32_t y = 0; y < k_row; y++) {
+                const uint8_t *line = window + y * in_col;
+                for (uint32_t x = 0; x < k_col; x++) {
+                    if (line[x] > maximum) {
+                        maximum = line[x];
                     }
                 }
             }
-            output[j * out_col + kernel] = max_num;
+            output[row * out_cols + col] = maximum;
         }
     }
 }
@@ -2168,8 +2130,9 @@ void maxpool2d_u8(const uint8_t* input, uint32_t in_row, uint32_t in_col, uint8_
  * @param k_col  [in]  核宽
  * @param stride [in]  步长
  */
-void maxpool_u8(const uint8_t* input, uint32_t in_row, uint32_t in_col, uint8_t* output, uint32_t k_row,
-                uint32_t k_col, uint32_t stride) {
+void maxpool_u8(const uint8_t* input, uint32_t in_row, uint32_t in_col, uint8_t* output,
+                uint32_t k_row, uint32_t k_col, uint32_t stride)
+{
     // 统一入口：纯 1D（单行输入 + 单行核）走 1D 优化算法，否则 2D。
     if (in_row == 1 && k_row == 1) {
         maxpool1d_u8(input, in_col, output, k_col, stride);
@@ -2185,7 +2148,9 @@ void maxpool_u8(const uint8_t* input, uint32_t in_row, uint32_t in_col, uint8_t*
  * uint8 直接取 max 与浮点池化等价；支持 in-place（输出升序写入安全）。
  * 输出几何形状写回 out 的 row/col/channel 字段。
  */
-int maxpool_u8_run(const conv2d_data_i8_t* input, const max_pool_config_t* param, conv2d_data_i8_t* output) {
+int maxpool_u8_run(const conv2d_data_i8_t* input, const max_pool_config_t* param,
+                   conv2d_data_i8_t* output)
+{
     uint32_t in_r, in_c, n_ch, out_row, out_col, in_plane, out_plane;
     uint32_t config;
 
@@ -2325,9 +2290,10 @@ int linear_int8_run(const uint8_t *input, const linear_param_i8_t *config,
  * 构造结构体后转调 linear_int8_run，行为与结果与直接调用统一入口
  * 逐位一致。
  */
-int linear_int8(const uint8_t* input, uint32_t in_size, const int8_t* weights, const float* weights_scale,
-                const float* bias, uint32_t out_size, float in_act_scale, int in_act_zp,
-                float* output) {
+int linear_int8(const uint8_t* input, uint32_t in_size, const int8_t* weights,
+                const float* weights_scale, const float* bias, uint32_t out_size,
+                float in_act_scale, int in_act_zp, float* output)
+{
     const linear_param_i8_t config = {in_size, out_size, weights, weights_scale, bias};
     const quant_param_t ia = {in_act_scale, in_act_zp};
     return linear_int8_run(input, &config, &ia, output);
@@ -2515,12 +2481,16 @@ int linear_layer_dsp(float* inp, linear_param_t* linear_config, float* out) {
  *
  * y = 1 / (1 + exp(-x))
  *
- * @param x    [in,out] 输入/输出数据
+ * @param[in,out] values 原地更新的浮点元素数组；NULL 时直接返回。
  * @param size [in]     长度
  */
-void sigmoid(float* x, uint32_t size) {
-    for (uint32_t i = 0; i < size; i++) {
-        *(x + i) = (1 / (1 + expf(-*(x + i))));
+void sigmoid(float *values, uint32_t size)
+{
+    if (values == NULL) {
+        return;
+    }
+    for (uint32_t index = 0; index < size; index++) {
+        values[index] = 1.0f / (1.0f + expf(-values[index]));
     }
 }
 

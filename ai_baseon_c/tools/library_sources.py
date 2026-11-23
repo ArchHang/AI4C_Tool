@@ -16,7 +16,7 @@ F407_FLAGS = ("-mthumb", "-march=armv7-m", "-mtune=cortex-m4", "-mfloat-abi=soft
 
 def bundled_build_notes(runtime):
     sources = " ".join("runtime/" + name for name in runtime["sources"])
-    common = "-std=c99 -O3 -ffp-contract=off -fno-fast-math -Iruntime"
+    common = "-std=c11 -O3 -ffp-contract=off -fno-fast-math -Iruntime"
     target = runtime["target"]
     notes = f"Build from this export directory using its runtime sources. Target: {target}.\n"
     if target == "stm32f407-no-dsp":
@@ -46,26 +46,8 @@ def source_hashes(library=LIBRARY, include_tests=False):
             for path in source_files(library, include_tests)}
 
 
-def export_runtime(destination, components=COMPONENTS, library=LIBRARY, *, recurrent_block=None,
-                   target="auto"):
-    """Copy a freestanding runtime; compile listed .c files, link libm as needed.
-
-    destination must be a new or caller-controlled directory. This function never
-    deletes files. Returns canonical and exported hashes for reproducibility.
-    A compact INT8 exporter passes its frame block size (1 or 2). The default
-    keeps the same kernel choices as direct full-sequence library calls.
-    """
-    if target not in RUNTIME_TARGETS:
-        raise ValueError("Unknown runtime target: " + str(target))
-    destination = Path(destination).absolute()
-    components = tuple(dict.fromkeys(components))
-    if any(name not in COMPONENTS for name in components):
-        raise ValueError("components must be cnn, rnn, or lstm")
-    if "cnn" not in components:
-        components = ("cnn",) + components  # recurrent heads and quantizer use CNN APIs
-    destination.mkdir(parents=True, exist_ok=True)
-    # Model-specific bundles select measured ARM DSP kernels. Generic exports
-    # and direct API callers retain the ordinary paths on every backend.
+def _target_preamble(target, components, recurrent_block):
+    """Return the compile-time policy for the bundled platform header."""
     recurrent_targets = tuple(n for n in components if n != "cnn")
     dsp_flags = ()
     if len(recurrent_targets) == 1 and recurrent_block is not None:
@@ -77,6 +59,22 @@ def export_runtime(destination, components=COMPONENTS, library=LIBRARY, *, recur
             ("rnn", 1): ('ROTATE',),
             ("rnn", 2): ('ROTATE', 'PAIR', 'FOLD'),
         }[(recurrent_targets[0], recurrent_block)]
+    if target == "auto":
+        return "".join(f"#ifndef NN_RECURRENT_DSP_{name}\n#define NN_RECURRENT_DSP_{name} 1\n#endif\n"
+                       for name in dsp_flags)
+    policy = ('#if defined(NN_FORCE_PORTABLE) && NN_FORCE_PORTABLE != 1\n'
+              '#error "This model bundle requires the portable backend"\n#endif\n'
+              '#ifndef NN_FORCE_PORTABLE\n#define NN_FORCE_PORTABLE 1\n#endif\n')
+    if target == "stm32f407-no-dsp":
+        policy += ('#if defined(__arm__) && (!defined(__ARM_ARCH_7M__) || defined(__ARM_FEATURE_DSP) || '
+                   'defined(__ARM_PCS_VFP) || (defined(__ARM_FP) && __ARM_FP != 0))\n'
+                   '#error "Use the Armv7-M soft-float compiler flags in README.txt for this bundle"\n'
+                   '#endif\n')
+    return policy
+
+
+def _bundle_files(library, components):
+    """Map the canonical files required by these operators to their bundle layout."""
     paths = [(library / "src" / (name + ".c"), Path(name + ".c")) for name in components]
     paths += [(library / "include/ai_baseon_c" / (name + ".h"), Path(name + ".h"))
               for name in components]
@@ -84,50 +82,52 @@ def export_runtime(destination, components=COMPONENTS, library=LIBRARY, *, recur
               (library / "include/ai_baseon_c/nn_platform.h", Path("nn_platform.h")),
               (library / "src/quantization.h", Path("quantization.h")),
               (library / "src/kernels/nn_dot.h", Path("kernels/nn_dot.h"))]
-    recurrent = any(name in components for name in ("rnn", "lstm"))
-    if recurrent:
-        paths.append((library / "src/nn_activations.h", Path("nn_activations.h")))
-        projection = Path("kernels/nn_recurrent_projection.h")
-        paths.append((library / "src" / projection, projection))
+    if "rnn" in components or "lstm" in components:
+        for name in ("nn_activations.h", "recurrent_internal.h", "kernels/nn_recurrent_projection.h"):
+            paths.append((library / "src" / name, Path(name)))
     paths += [(path, Path("kernels/backends") / path.name)
               for path in sorted((library / "src/kernels/backends").glob("*.h"))]
+    return paths
+
+
+def export_runtime(destination, components=COMPONENTS, library=LIBRARY, *, recurrent_block=None,
+                   target="auto"):
+    """Write sources to a caller-owned directory and return their identities and build flags."""
+    if target not in RUNTIME_TARGETS:
+        raise ValueError("Unknown runtime target: " + str(target))
+    destination = Path(destination).absolute()
+    components = tuple(dict.fromkeys(components))
+    if any(name not in COMPONENTS for name in components):
+        raise ValueError("components must be cnn, rnn, or lstm")
+    if "cnn" not in components:
+        components = ("cnn",) + components  # recurrent heads use CNN APIs
+    preamble = _target_preamble(target, components, recurrent_block)
     hashes = {}
-    for source, relative in paths:
+    for source, relative in _bundle_files(library, components):
         output_path = destination / relative
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        text = source.read_text(encoding="utf-8-sig")
+        original = source.read_bytes()
+        text = original.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
         for name in components:
             text = text.replace('"../include/ai_baseon_c/' + name + '.h"',
                                 '"' + name + '.h"')
         text = text.replace('"../../include/ai_baseon_c/nn_platform.h"', '"../nn_platform.h"')
         text = text.replace('"../include/ai_baseon_c/nn_platform.h"', '"nn_platform.h"')
         text = text.replace('"ai_baseon_c/nn_platform.h"', '"nn_platform.h"')
-        if relative.as_posix() == "nn_platform.h" and target != "auto":
-            policy = ('#if defined(NN_FORCE_PORTABLE) && NN_FORCE_PORTABLE != 1\n'
-                      '#error "This model bundle requires the portable backend"\n#endif\n'
-                      '#ifndef NN_FORCE_PORTABLE\n#define NN_FORCE_PORTABLE 1\n#endif\n')
-            if target == "stm32f407-no-dsp":
-                policy += ('#if defined(__arm__) && (!defined(__ARM_ARCH_7M__) || defined(__ARM_FEATURE_DSP) || '
-                           'defined(__ARM_PCS_VFP) || (defined(__ARM_FP) && __ARM_FP != 0))\n'
-                           '#error "Use the Armv7-M soft-float compiler flags in README.txt for this bundle"\n'
-                           '#endif\n')
-            text = policy + text
-        if relative.as_posix() == "nn_platform.h" and dsp_flags and target == "auto":
-            settings = "".join(f"#ifndef NN_RECURRENT_DSP_{name}\n#define NN_RECURRENT_DSP_{name} 1\n#endif\n"
-                               for name in dsp_flags)
-            text = settings + text
-        with output_path.open("w", encoding="utf-8", newline="\n") as stream:
-            stream.write(text)
+        if relative.name == "nn_platform.h":
+            text = preamble + text
+        exported = text.encode("utf-8")
+        output_path.write_bytes(exported)
         hashes[relative.as_posix()] = {
             "canonical": source.relative_to(library).as_posix(),
-            "canonical_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
-            "exported_sha256": hashlib.sha256(output_path.read_bytes()).hexdigest(),
+            "canonical_sha256": hashlib.sha256(original).hexdigest(),
+            "exported_sha256": hashlib.sha256(exported).hexdigest(),
         }
     result = {"sources": [name + ".c" for name in components] + ["platform.c"], "hashes": hashes}
     result["target"] = target
     if target == "stm32f407-no-dsp":
         result["arm_gcc_target_flags"] = list(F407_FLAGS)
-    if recurrent:
+    if "rnn" in components or "lstm" in components:
         result["activation_math_contract"] = "deterministic_float32_v1"
         result["required_compile_flags"] = ["-ffp-contract=off", "-fno-fast-math"]
         result["required_fp_environment"] = "binary32_nearest_even_gradual_underflow"

@@ -30,6 +30,19 @@ Changes to supported model graphs must update the schema parser, emitter,
 analysis, compression dependencies, and conversion tests together. An unknown
 state dictionary must not be presented as a supported inference graph.
 
+Use the library's `.clang-format` for touched C code. Use four spaces, a
+100-column limit, braces around control flow, and pointer stars next to the
+declared name. Document buffer lengths, aliasing, ownership and status values
+on public interfaces. Preserve existing ABI and member order when improving
+older APIs. Keep ISA-specific arithmetic in the backend headers. When extracting
+a hot helper, compare the target binary and latency with the same inputs.
+Changes in compiler inlining can affect MCU timings even with identical logits.
+
+For generated packages, `model_converter/c_graph.py` describes the C call
+sequence, `emitter.py` writes parameters and metadata, and `library_sources.py`
+selects the runtime files. Include any required private headers in the exported
+package and compile the package as a separate consumer.
+
 ## Evidence and documentation
 
 Keep the README short. Put usage and numerical definitions in the user guide;

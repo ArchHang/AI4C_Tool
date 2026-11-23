@@ -45,48 +45,16 @@
 
 #include "../include/ai_baseon_c/rnn.h"
 
-#include <limits.h>
 #include <math.h>
-#include <stdbool.h>
 #include <stddef.h>
 
-#include "../include/ai_baseon_c/cnn.h"
 #include "kernels/nn_recurrent_projection.h"
-#include "quantization.h"
 #include "nn_activations.h"
+#include "quantization.h"
+#include "recurrent_internal.h"
 
 /* 覆盖 raw dot 与零点校正的最坏中间值，包括合法的 -128 权重。 */
 enum { RNN_MAX_DOT_SIZE = NN_MAX_MACS };
-
-static bool rnn_shape_is_valid(uint32_t input_size, uint32_t hidden_size,
-                               uint32_t seq_len, uint32_t num_classes)
-{
-    const uint64_t limit = (uint64_t)PTRDIFF_MAX / sizeof(float);
-
-    if (input_size == 0 || hidden_size == 0 || seq_len == 0) {
-        return false;
-    }
-    return (uint64_t)input_size <= limit / seq_len &&
-           (uint64_t)hidden_size <= limit / seq_len &&
-           (uint64_t)hidden_size <= limit / input_size &&
-           (uint64_t)hidden_size <= limit / hidden_size &&
-           (num_classes == 0 || (uint64_t)hidden_size <= limit / num_classes);
-}
-
-/* 固定模型元数据只在入口检查一次，不在每个时间步重复扫描。 */
-static bool rnn_rows_are_valid(const float *scales, const float *bias,
-                               const int32_t *rowsums, uint32_t rows, uint32_t width)
-{
-    const int32_t rowsum_limit = (int32_t)(128u * width);
-
-    for (uint32_t row = 0; row < rows; row++) {
-        if (!isfinite(scales[row]) || scales[row] <= 0.0f || !isfinite(bias[row]) ||
-            (rowsums && (rowsums[row] < -rowsum_limit || rowsums[row] > rowsum_limit))) {
-            return false;
-        }
-    }
-    return true;
-}
 
 /**
  * @brief RNN fp32 前向推理。
@@ -95,8 +63,9 @@ static bool rnn_rows_are_valid(const float *scales, const float *bias,
  * 与 cnn 库 linear_layer 的优化手法一致）；每行内的累加顺序与朴素实现
  * 相同（b_ih+b_hh -> x 维度 -> h 维度），结果与 Python 严格复现一致。
  */
-static int rnn_run_fp32(const rnn_fp32_param_t *p, const rnn_out_fp32_t *out, const float *restrict x,
-                     uint32_t seq_len, float *restrict h_seq, float *restrict logits, uint32_t row_mask)
+static int rnn_run_fp32(const rnn_fp32_param_t *p, const rnn_out_fp32_t *out,
+                        const float *restrict x, uint32_t seq_len, float *restrict h_seq,
+                        float *restrict logits, uint32_t row_mask)
 {
     uint32_t i, j, t;
     const uint32_t in = p ? p->input_size : 0;
@@ -105,7 +74,7 @@ static int rnn_run_fp32(const rnn_fp32_param_t *p, const rnn_out_fp32_t *out, co
     if (!p || !p->w_ih || !p->b_ih || !p->w_hh || !p->b_hh || !x || !h_seq) {
         return CNN_POINTER_NULL;
     }
-    if (!rnn_shape_is_valid(in, hid, seq_len, out ? out->num_classes : 0) ||
+    if (!nn_recurrent_shape_is_valid(in, hid, seq_len, out ? out->num_classes : 0u, false) ||
         (out && (!out->w || !out->b || out->hidden_size != hid || out->num_classes == 0)) ||
         (out && !logits)) {
         return CNN_DATA_EXCEPTION;
@@ -178,18 +147,9 @@ static int rnn_run_fp32(const rnn_fp32_param_t *p, const rnn_out_fp32_t *out, co
     }
 
     if (out) {
-        const float *h_last = h_seq + (size_t)((seq_len - 1u) & row_mask) * hid;
-        for (j = 0; j < out->num_classes; j++) {
-            const float *wj = out->w + (size_t)j * hid;
-            float acc = out->b[j];
-            for (i = 0; i < hid; i++) {
-                acc += wj[i] * h_last[i];
-            }
-            if (!isfinite(acc)) {
-                return CNN_DATA_EXCEPTION;
-            }
-            logits[j] = acc;
-        }
+        const float *last = h_seq + (size_t)((seq_len - 1u) & row_mask) * hid;
+        const nn_recurrent_head_t head = {out->w, out->b, out->num_classes};
+        return nn_recurrent_classify_fp32(last, hid, &head, logits);
     }
     return CNN_NORMAL;
 }
@@ -206,10 +166,11 @@ static int rnn_run_fp32(const rnn_fp32_param_t *p, const rnn_out_fp32_t *out, co
  *   3) h = tanh(y)（float32），同时跟踪 min/max；
  *   4) 对 h 做 uint8 非对称动态量化（min/max -> scale/zp）供下一时间步使用。
  */
-static int rnn_run_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out, const uint8_t *restrict x_q,
-                     uint32_t seq_len, float x_scale, int x_zp, uint8_t *restrict h_q_seq,
-                     float *restrict h_scale_seq, int *restrict h_zp_seq, float *restrict h_work,
-                     float *restrict logits, uint32_t row_mask, int32_t *restrict projection)
+static int rnn_run_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out,
+                        const uint8_t *restrict x_q, uint32_t seq_len, float x_scale, int x_zp,
+                        uint8_t *restrict h_q_seq, float *restrict h_scale_seq,
+                        int *restrict h_zp_seq, float *restrict h_work, float *restrict logits,
+                        uint32_t row_mask, int32_t *restrict projection)
 {
     uint32_t j, t;
     const uint32_t in = p ? p->input_size : 0;
@@ -220,7 +181,7 @@ static int rnn_run_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out, co
         !h_zp_seq || !h_work) {
         return CNN_POINTER_NULL;
     }
-    if (!rnn_shape_is_valid(in, hid, seq_len, out ? out->num_classes : 0) ||
+    if (!nn_recurrent_shape_is_valid(in, hid, seq_len, out ? out->num_classes : 0u, false) ||
         in > RNN_MAX_DOT_SIZE || hid > RNN_MAX_DOT_SIZE ||
         !isfinite(x_scale) || x_scale <= 0.0f || x_zp < 0 || x_zp > 255 ||
         (out && (!out->w || !out->w_scale || !out->b || out->hidden_size != hid ||
@@ -228,9 +189,9 @@ static int rnn_run_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out, co
         (out && !logits)) {
         return CNN_DATA_EXCEPTION;
     }
-    if (!rnn_rows_are_valid(p->w_ih_scale, p->b_ih, p->w_ih_rowsum, hid, in) ||
-        !rnn_rows_are_valid(p->w_hh_scale, p->b_hh, p->w_hh_rowsum, hid, hid) ||
-        (out && !rnn_rows_are_valid(out->w_scale, out->b, NULL, out->num_classes, hid))) {
+    if (!nn_recurrent_rows_are_valid(p->w_ih_scale, p->b_ih, p->w_ih_rowsum, hid, in) ||
+        !nn_recurrent_rows_are_valid(p->w_hh_scale, p->b_hh, p->w_hh_rowsum, hid, hid) ||
+        (out && !nn_recurrent_rows_are_valid(out->w_scale, out->b, NULL, out->num_classes, hid))) {
         return CNN_DATA_EXCEPTION;
     }
 
@@ -306,38 +267,11 @@ static int rnn_run_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out, co
                 h_work[j + 1] = nn_tanh_f32(y1);
                 h_work[j + 2] = nn_tanh_f32(y2);
                 h_work[j + 3] = nn_tanh_f32(y3);
-                // 融合 min/max；无序比较同时拒绝 NaN，避免额外的逐单元检查。
-                if (h_work[j + 0] < mn) {
-                    mn = h_work[j + 0];
-                } else if (!(h_work[j + 0] >= mn)) {
+                if (!nn_recurrent_track_hidden(h_work[j], &mn, &mx)
+                    || !nn_recurrent_track_hidden(h_work[j + 1], &mn, &mx)
+                    || !nn_recurrent_track_hidden(h_work[j + 2], &mn, &mx)
+                    || !nn_recurrent_track_hidden(h_work[j + 3], &mn, &mx)) {
                     return CNN_DATA_EXCEPTION;
-                }
-                if (h_work[j + 0] > mx) {
-                    mx = h_work[j + 0];
-                }
-                if (h_work[j + 1] < mn) {
-                    mn = h_work[j + 1];
-                } else if (!(h_work[j + 1] >= mn)) {
-                    return CNN_DATA_EXCEPTION;
-                }
-                if (h_work[j + 1] > mx) {
-                    mx = h_work[j + 1];
-                }
-                if (h_work[j + 2] < mn) {
-                    mn = h_work[j + 2];
-                } else if (!(h_work[j + 2] >= mn)) {
-                    return CNN_DATA_EXCEPTION;
-                }
-                if (h_work[j + 2] > mx) {
-                    mx = h_work[j + 2];
-                }
-                if (h_work[j + 3] < mn) {
-                    mn = h_work[j + 3];
-                } else if (!(h_work[j + 3] >= mn)) {
-                    return CNN_DATA_EXCEPTION;
-                }
-                if (h_work[j + 3] > mx) {
-                    mx = h_work[j + 3];
                 }
             }
         }
@@ -358,13 +292,8 @@ static int rnn_run_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out, co
                 const float y = (float)acc_ih * (p->w_ih_scale[j] * x_scale) + p->b_ih[j] +
                                 (float)acc_hh * (p->w_hh_scale[j] * hprev_scale) + p->b_hh[j];
                 h_work[j] = nn_tanh_f32(y);
-                if (h_work[j] < mn) {
-                    mn = h_work[j];
-                } else if (!(h_work[j] >= mn)) {
+                if (!nn_recurrent_track_hidden(h_work[j], &mn, &mx)) {
                     return CNN_DATA_EXCEPTION;
-                }
-                if (h_work[j] > mx) {
-                    mx = h_work[j];
                 }
             }
         }
@@ -405,10 +334,10 @@ int rnn_classify_fp32(const rnn_fp32_param_t *p, const rnn_out_fp32_t *out,
     return rnn_run_fp32(p, out, x, seq_len, hidden, logits, 1u);
 }
 
-int rnn_forward_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out, const uint8_t *restrict x_q,
-                     uint32_t seq_len, float x_scale, int x_zp, uint8_t *restrict h_q_seq,
-                     float *restrict h_scale_seq, int *restrict h_zp_seq, float *restrict h_work,
-                     float *restrict logits)
+int rnn_forward_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out,
+                     const uint8_t *restrict x_q, uint32_t seq_len, float x_scale, int x_zp,
+                     uint8_t *restrict h_q_seq, float *restrict h_scale_seq, int *restrict h_zp_seq,
+                     float *restrict h_work, float *restrict logits)
 {
     return rnn_run_int8(p, out, x_q, seq_len, x_scale, x_zp,
                         h_q_seq, h_scale_seq, h_zp_seq, h_work, logits, UINT32_MAX, NULL);

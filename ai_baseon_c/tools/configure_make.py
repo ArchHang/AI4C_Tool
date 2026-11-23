@@ -4,42 +4,38 @@ import argparse
 import json
 import os
 from pathlib import Path
-import shutil
 import sys
 
 
 LIBRARY = Path(os.path.abspath(__file__)).parents[1]
-LEGACY_PRODUCTS = (
-    "cnn.o", "rnn.o", "lstm.o", "platform.o", "libai_baseon_c.a",
-    "test_kernels.exe", "test_fused.exe", "test_rnn.exe", "test_lstm.exe",
-    "test_backend.exe", "test_weight_cache.exe",
-)
+RUNTIME_UNITS = ("cnn", "rnn", "lstm", "platform")
+TEST_UNITS = tuple("test_" + name for name in (
+    "kernels", "fused", "rnn", "lstm", "backend", "weight_cache", "folded_pool", "recurrent_compact"))
+LEGACY_PRODUCTS = ("libai_baseon_c.a", *(name + ".o" for name in RUNTIME_UNITS),
+                   *(name + ".exe" for name in TEST_UNITS))
+BUILD_PRODUCTS = (*LEGACY_PRODUCTS, "build_config.json", *(name + ".o" for name in TEST_UNITS),
+                  *(name + ".d" for name in (*RUNTIME_UNITS, *TEST_UNITS)))
 
 
-def validated_directory(path, for_cleanup=False):
+def validated_directory(path):
     directory = Path(os.path.abspath(path))
     build_root = LIBRARY / "build"
     if directory == build_root or build_root not in directory.parents:
         raise ValueError("Build directory must be strictly below ai_baseon_c/build")
-    # Physical path resolution is essential for deletion; ordinary compilation
-    # only creates products under a lexically validated project build directory.
-    if for_cleanup:
-        physical_build_root = build_root.resolve()
-        if physical_build_root != build_root:
-            raise ValueError("The project build root must not be a junction or symbolic link")
-        build_root = physical_build_root
-        resolved = directory.resolve()
-    else:
-        resolved = directory
-    if resolved == build_root or build_root not in resolved.parents:
-        raise ValueError("Build directory must be strictly below ai_baseon_c/build")
-    # Resolve and validate the absolute target before any recursive deletion.
-    current = directory
-    while current != LIBRARY and current.parent != current:
-        if current.is_symlink():
-            raise ValueError("Symbolic links are not allowed in the build directory path")
-        current = current.parent
-    return resolved
+    if directory.resolve() != directory:
+        raise ValueError("Build directory must not redirect through a symbolic link or junction")
+    return directory
+
+
+def clean_build(directory):
+    """Remove Make outputs while preserving other files beside them."""
+    for parent, names in ((directory, BUILD_PRODUCTS), (LIBRARY, LEGACY_PRODUCTS)):
+        for name in names:
+            path = parent / name
+            if path.is_file() or path.is_symlink():
+                path.unlink()
+    if directory.is_dir() and not any(directory.iterdir()):
+        directory.rmdir()
 
 
 def main():
@@ -52,16 +48,11 @@ def main():
     parser.add_argument("--clean", action="store_true")
     args = parser.parse_args()
     try:
-        directory = validated_directory(args.directory, for_cleanup=args.clean)
+        directory = validated_directory(args.directory)
     except ValueError as error:
         parser.error(str(error))
     if args.clean:
-        if directory.exists():
-            shutil.rmtree(directory)
-        for name in LEGACY_PRODUCTS:
-            path = LIBRARY / name
-            if path.is_file() or path.is_symlink():
-                path.unlink()
+        clean_build(directory)
         return 0
     directory.mkdir(parents=True, exist_ok=True)
     configuration = {"cc": args.cc, "cflags": args.cflags,

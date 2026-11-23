@@ -151,7 +151,9 @@ CNN输入按连续CHW（带batch时NCHW）排列；循环输入按连续`[time][
 | `README.txt` | 与本次精度、组件相匹配的编译命令 |
 | `runtime/` | `--bundle-runtime`导出的必要算子和头文件 |
 
-在对应导出目录执行README.txt中的命令。例如CNN包可用：
+工作台将部署包写入新目录。CLI 也可刷新已有导出目录。例如从 LSTM 切换到 CNN 后，工具会根据旧清单核对文件哈希，移除上一模型独有的运行库文件。手工修改过的运行库或额外加入的运行库文件会触发冲突提示，可选择新的输出目录。多个程序需要同时使用一套部署包时，先导出到新目录，验证后再让下游切换目录。这样读取方始终使用同一次导出的参数和算子。
+
+在对应导出目录执行 README.txt 中的命令。例如 CNN 包可用：
 
 ```sh
 cc -std=c11 -O3 -ffp-contract=off -fno-fast-math -Iruntime model.c example.c runtime/cnn.c runtime/platform.c -lm -o model_example
@@ -452,8 +454,7 @@ python ai_baseon_c/tools/check_repository.py --build-system make --require-gui
 可通过`--compiler`、`--cmake`、`--make`指定工具。CMake检查默认使用Ninja，需要Ninja位于PATH；
 也可用`--generator "Unix Makefiles"`（Linux）或`--generator "MinGW Makefiles"`（对应Windows工具链）
 指定实际可用的生成器，或直接选择`--build-system make`。
-检查在临时树构建C测试、生成三种合成checkpoint、导出并编译运行独立C示例，再执行明确的
-可移植Python测试名单。它不使用私有语音集、外部RTOS工程或串口。
+检查为每次运行分配独立临时目录，构建 C 测试、生成三种合成 checkpoint，导出并编译运行独立 C 示例，再执行可移植 Python 测试。每次检查自己的合成准确率报告都写入该目录，退出时随目录清理。需要保留完整验收记录时，可传入 `--output <新的JSON路径>`。真实录音和板测使用报告中列出的独立流程。
 
 开发检查需要可导入Tk模块，默认不要求显示器；`--require-gui`要求实际显示环境并执行GUI控制器检查。Linux CI可在Xvfb中
 运行。检查报告分别记录测试数、错误和跳过；两项依赖私有语音的原始测试不在此发行门槛，

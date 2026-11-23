@@ -5,11 +5,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import tempfile
 
 import torch
 
 from model_converter.emitter import emit_model
+from model_converter.publication import staged_export
 from model_converter.schema import ConversionError
 
 from .analysis import analyze_session
@@ -41,17 +41,12 @@ def export_session(session, output_dir, prefix="ai_model", precision="int8",
     if runtime_target != "auto" and cache_policy == "packed":
         raise ConversionError("当前目标使用可移植 C，请选择常量直读或复制到 RAM。")
     bundle_runtime = bundle_runtime or runtime_target != "auto"
-    destination = Path(output_dir).expanduser().resolve()
-    if destination.exists() or destination.is_symlink():
-        raise ConversionError("导出目录已存在，请选择一个新的子目录；不会覆盖已有内容。")
+    destination = Path(output_dir).expanduser().absolute()
     deployment = dict(precision=precision, weight_scaling=weight_scaling, cache_policy=cache_policy,
                       cache_budget_bytes=cache_budget_bytes, recurrent_block=recurrent_block,
                       activation_policy=activation_policy)
-    analysis = analyze_session(session, **deployment)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    # The owned temporary directory is a sibling, so commit does not cross volumes.
-    with tempfile.TemporaryDirectory(prefix=".studio-export-", dir=destination.parent) as temporary:
-        staging = Path(temporary)
+    with staged_export(destination) as staging:
+        analysis = analyze_session(session, calibration_method=calibration_method, **deployment)
         manifest = emit_model(session.spec, staging, prefix=prefix,
                               input_scale=input_scale, input_zero_point=input_zero_point,
                               checkpoint_sha256=session.sha256 if not session.changes else None,
@@ -81,9 +76,6 @@ def export_session(session, output_dir, prefix="ai_model", precision="int8",
                  "Pruning comparison, when present, compares PyTorch FP32 candidates only;\n"
                  "it does not validate generated INT8 C or target performance.\n")
         readme.write_text(text, encoding="utf-8")
-        if destination.exists() or destination.is_symlink():
-            raise ConversionError("导出期间目标目录被创建，已停止，未覆盖该目录。")
-        staging.rename(destination)
     return {"directory": str(destination), "manifest": manifest, "analysis": analysis}
 
 

@@ -6,6 +6,7 @@ import sys
 
 from .emitter import emit_model
 from .loaders import load_checkpoint
+from .publication import staged_export
 from .schema import ConversionError, parse_spec
 from library_sources import RUNTIME_TARGETS
 
@@ -24,13 +25,15 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
         raise ConversionError("DSP-packed weights require the automatic target. Select none or copy for portable C.")
     state, metadata, digest = load_checkpoint(checkpoint, trusted_module)
     spec = parse_spec(state, metadata, architecture, input_length, seq_length)
-    return emit_model(spec, output_dir, prefix, precision, input_scale, input_zero_point, digest,
-                      weight_scaling, mse_min_ratio, mse_steps, cache_policy=cache_policy,
-                      cache_budget_bytes=cache_budget_bytes, activation_policy=activation_policy,
-                      calibration_data=calibration_data, calibration_samples=calibration_samples,
-                      recurrent_block=recurrent_block, calibration_method=calibration_method,
-                      calibration_protected_classes=calibration_protected_classes,
-                      bundled_target=runtime_target if bundle_runtime or runtime_target != "auto" else None)
+    bundled_target = runtime_target if bundle_runtime or runtime_target != "auto" else None
+    with staged_export(output_dir, allow_existing=True) as staging:
+        return emit_model(spec, staging, prefix, precision, input_scale, input_zero_point, digest,
+                          weight_scaling, mse_min_ratio, mse_steps, cache_policy=cache_policy,
+                          cache_budget_bytes=cache_budget_bytes, activation_policy=activation_policy,
+                          calibration_data=calibration_data, calibration_samples=calibration_samples,
+                          recurrent_block=recurrent_block, calibration_method=calibration_method,
+                          calibration_protected_classes=calibration_protected_classes,
+                          bundled_target=bundled_target)
 
 
 def main(argv=None):

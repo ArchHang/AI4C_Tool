@@ -15,6 +15,7 @@ TOOLS = Path(__file__).resolve().parents[2] / "tools"
 sys.path.insert(0, str(TOOLS))
 from check_repository import CORE_TEST_MODULES, EXTERNAL_TESTS, REQUIRED_FIXTURES, core_suite, _flatten
 from check_repository import _print_failed_process, _python_tests
+import configure_make
 from generate_example_models import generate_examples
 
 
@@ -23,6 +24,25 @@ class RepositoryToolsTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix=".repository-tools-test-", dir=Path(__file__).parent)
         self.addCleanup(self.temporary.cleanup)
         self.directory = Path(self.temporary.name)
+
+    def test_make_clean_preserves_sibling_data_and_removes_both_new_test_programs(self):
+        build = self.directory / "build" / "portable"
+        build.mkdir(parents=True)
+        reference = build / "reference.json"
+        reference.write_bytes(b"experiment result")
+        for name in ("cnn.o", "test_folded_pool.exe", "test_recurrent_compact.d"):
+            (build / name).touch()
+        for name in ("test_folded_pool.exe", "test_recurrent_compact.exe"):
+            (self.directory / name).touch()
+        with patch.object(configure_make, "LIBRARY", self.directory):
+            configure_make.clean_build(configure_make.validated_directory(build))
+            self.assertEqual(list(build.iterdir()), [reference])
+            self.assertEqual(reference.read_bytes(), b"experiment result")
+            self.assertFalse((self.directory / "test_folded_pool.exe").exists())
+            self.assertFalse((self.directory / "test_recurrent_compact.exe").exists())
+            reference.unlink()
+            configure_make.clean_build(configure_make.validated_directory(build))
+            self.assertFalse(build.exists())
 
     def test_generated_cpu_checkpoints_are_all_supported_untrained_schemas(self):
         import torch

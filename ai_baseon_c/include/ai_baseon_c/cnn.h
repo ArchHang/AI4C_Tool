@@ -195,13 +195,14 @@ uint32_t cal_conv_out_len(uint32_t raw_len, uint32_t pad_len, uint32_t filter_le
  * 累加顺序（保证与朴素参考实现一致）：
  *   channel(0..C-1) -> kernel_row -> kernel_col
  *
- * @param input_feat  [input]  输入特征图；1D 时 row=1
- * @param param       [input]  卷积配置（stride/pad/filter/bn）
- * @param output_feat [output] 输出特征图；data 由调用方提供，
- *                           容量至少 filter_num * out_row * out_col
+ * @param[in] input 输入特征图；1D 时 row=1。
+ * @param[in] config 卷积配置（stride/pad/filter/bn）。
+ * @param[out] output 输出特征图；data 由调用方提供，
+ *                           容量至少 filter_num * out_row * out_col。输出描述符与数据
+ *                           各自独占存储。BN 折叠溢出时可能已写入之前的输出通道。
  * @return CNN_NORMAL / CNN_POINTER_NULL / CNN_DATA_EXCEPTION
  */
-int conv2d_bn_no_bias(conv2d_data_t* input_feat, conv2d_config_t* param, conv2d_data_t* output_feat);
+int conv2d_bn_no_bias(conv2d_data_t *input, conv2d_config_t *config, conv2d_data_t *output);
 
 /** @brief Folded valid Conv1d weights in [output][input][tap] order and per-output bias. */
 typedef struct conv1d_folded_filter {
@@ -446,7 +447,8 @@ typedef struct linear_param_i8 {
  *                  filter_num * out_row * out_col；维度字段由本函数写回
  * @return CNN_NORMAL / CNN_POINTER_NULL / CNN_DATA_EXCEPTION
  */
-int conv2d_int8_run(const conv2d_data_i8_t* input, const conv2d_config_i8_t* config, conv2d_data_i8_t* output);
+int conv2d_int8_run(const conv2d_data_i8_t* input, const conv2d_config_i8_t* config,
+                    conv2d_data_i8_t* output);
 
 /**
  * @brief 查询动态卷积的可选累加缓冲字节数。
@@ -526,8 +528,8 @@ int32_t conv2d_int8_maxpool2_run_with_scratch(const conv2d_data_i8_t *input,
  * @param output     [output] 输出 fp32，长度 config->fea_size
  * @return CNN_NORMAL / CNN_POINTER_NULL / CNN_DATA_EXCEPTION
  */
-int linear_int8_run(const uint8_t* input, const linear_param_i8_t* config, const quant_param_t* in_act,
-                    float* output);
+int linear_int8_run(const uint8_t* input, const linear_param_i8_t* config,
+                    const quant_param_t* in_act, float* output);
 
 /**
  * @brief uint8 最大池化统一入口（1D/2D 自动分派，带校验与维度写回）
@@ -540,7 +542,8 @@ int linear_int8_run(const uint8_t* input, const linear_param_i8_t* config, const
  * @param output   [output] 输出量化特征图；维度字段由本函数写回
  * @return CNN_NORMAL / CNN_POINTER_NULL / CNN_DATA_EXCEPTION
  */
-int maxpool_u8_run(const conv2d_data_i8_t* input, const max_pool_config_t* param, conv2d_data_i8_t* output);
+int maxpool_u8_run(const conv2d_data_i8_t* input, const max_pool_config_t* param,
+                   conv2d_data_i8_t* output);
 
 /**
  * @brief float -> uint8 量化统一入口
@@ -553,7 +556,8 @@ int maxpool_u8_run(const conv2d_data_i8_t* input, const max_pool_config_t* param
  * @param quant   [input]  量化参数（scale 必须大于 0）
  * @param output [output] 输出 uint8 数组，长度 size
  */
-void quantize_u8_run(const float* input, uint32_t size, const quant_param_t* quant, uint8_t* output);
+void quantize_u8_run(const float* input, uint32_t size, const quant_param_t* quant,
+                     uint8_t* output);
 
 /**
  * @brief float -> uint8 非对称量化（兼容封装，等价于 quantize_u8_run）
@@ -605,10 +609,10 @@ void quantize_u8(const float* input, uint32_t size, float scale, int zp, uint8_t
  *                             ((in_col + 2*pad - kernel) / stride + 1)
  * @return CNN_NORMAL / CNN_POINTER_NULL / CNN_DATA_EXCEPTION
  */
-int conv1d_int8(const uint8_t* input, uint32_t in_col, uint32_t in_chan, const int8_t* weights, uint32_t kernel,
-                uint32_t stride, uint32_t pad, uint32_t out_chan, const float* weights_scale,
-                const float* bias, float in_act_scale, int in_act_zp, float out_act_scale,
-                int out_act_zp, uint8_t* output);
+int conv1d_int8(const uint8_t* input, uint32_t in_col, uint32_t in_chan, const int8_t* weights,
+                uint32_t kernel, uint32_t stride, uint32_t pad, uint32_t out_chan,
+                const float* weights_scale, const float* bias, float in_act_scale, int in_act_zp,
+                float out_act_scale, int out_act_zp, uint8_t* output);
 
 /**
  * @brief int8 卷积统一入口 + ReLU + 输出量化（兼容封装，1D/2D 自动分派）
@@ -641,9 +645,10 @@ int conv1d_int8(const uint8_t* input, uint32_t in_col, uint32_t in_chan, const i
  * @return CNN_NORMAL / CNN_POINTER_NULL / CNN_DATA_EXCEPTION
  */
 int conv2d_int8(const uint8_t* input, uint32_t in_row, uint32_t in_col, uint32_t in_chan,
-                const int8_t* weights, uint32_t k_row, uint32_t k_col, uint32_t stride, uint32_t pad,
-                uint32_t out_chan, const float* weights_scale, const float* bias, float in_act_scale,
-                int in_act_zp, float out_act_scale, int out_act_zp, uint8_t* output);
+                const int8_t* weights, uint32_t k_row, uint32_t k_col, uint32_t stride,
+                uint32_t pad, uint32_t out_chan, const float* weights_scale, const float* bias,
+                float in_act_scale, int in_act_zp, float out_act_scale, int out_act_zp,
+                uint8_t* output);
 
 /**
  * @brief int8 1D 卷积 + 动态量化（兼容封装，无需校准数据）
@@ -668,10 +673,10 @@ int conv2d_int8(const uint8_t* input, uint32_t in_row, uint32_t in_col, uint32_t
  * @param output            [output] 输出 uint8，容量 out_chan * out_col
  * @return CNN_NORMAL / CNN_POINTER_NULL / CNN_DATA_EXCEPTION
  */
-int conv1d_int8_dynamic(const uint8_t* input, uint32_t in_col, uint32_t in_chan, const int8_t* weights,
-                        uint32_t kernel, uint32_t stride, uint32_t pad, uint32_t out_chan,
-                        const float* weights_scale, const float* bias, float in_act_scale, int in_act_zp,
-                        float* out_act_scale, uint8_t* output);
+int conv1d_int8_dynamic(const uint8_t* input, uint32_t in_col, uint32_t in_chan,
+                        const int8_t* weights, uint32_t kernel, uint32_t stride, uint32_t pad,
+                        uint32_t out_chan, const float* weights_scale, const float* bias,
+                        float in_act_scale, int in_act_zp, float* out_act_scale, uint8_t* output);
 
 /**
  * @brief int8 卷积统一入口 + 动态量化（兼容封装，1D/2D 自动分派）
@@ -699,8 +704,9 @@ int conv1d_int8_dynamic(const uint8_t* input, uint32_t in_col, uint32_t in_chan,
  */
 int conv2d_int8_dynamic(const uint8_t* input, uint32_t in_row, uint32_t in_col, uint32_t in_chan,
                         const int8_t* weights, uint32_t k_row, uint32_t k_col, uint32_t stride,
-                        uint32_t pad, uint32_t out_chan, const float* weights_scale, const float* bias,
-                        float in_act_scale, int in_act_zp, float* out_act_scale, uint8_t* output);
+                        uint32_t pad, uint32_t out_chan, const float* weights_scale,
+                        const float* bias, float in_act_scale, int in_act_zp, float* out_act_scale,
+                        uint8_t* output);
 
 /**
  * @brief uint8 1D 最大池化（量化域直接取 max，与浮点池化等价）
@@ -713,14 +719,16 @@ int conv2d_int8_dynamic(const uint8_t* input, uint32_t in_row, uint32_t in_col, 
  * @param kernel      [input]  核宽
  * @param stride [input]  步长
  */
-void maxpool1d_u8(const uint8_t* input, uint32_t size, uint8_t* output, uint32_t kernel, uint32_t stride);
+void maxpool1d_u8(const uint8_t* input, uint32_t size, uint8_t* output, uint32_t kernel,
+                  uint32_t stride);
 
 /**
  * @brief uint8 2D 最大池化（量化域直接取 max）
  *
  * 输入布局 [in_row][in_col]（单通道），输出
  * [((in_row-k_row)/stride+1)] x [((in_col-k_col)/stride+1)]。
- * 多通道由调用方按通道平面循环调用。
+ * 多通道由调用方按通道平面循环调用。单平面的元素数不能超过 UINT32_MAX；
+ * 非法尺寸、步长或空指针会直接返回，保留输出缓冲原值。
  *
  * @param input     [input]  输入 uint8，长度 in_row * in_col
  * @param in_row [input]  输入行数
@@ -730,8 +738,8 @@ void maxpool1d_u8(const uint8_t* input, uint32_t size, uint8_t* output, uint32_t
  * @param k_col  [input]  核宽
  * @param stride [input]  步长
  */
-void maxpool2d_u8(const uint8_t* input, uint32_t in_row, uint32_t in_col, uint8_t* output, uint32_t k_row,
-                  uint32_t k_col, uint32_t stride);
+void maxpool2d_u8(const uint8_t* input, uint32_t in_row, uint32_t in_col, uint8_t* output,
+                  uint32_t k_row, uint32_t k_col, uint32_t stride);
 
 /**
  * @brief uint8 最大池化统一入口（1D/2D 自动分派）
@@ -748,8 +756,8 @@ void maxpool2d_u8(const uint8_t* input, uint32_t in_row, uint32_t in_col, uint8_
  * @param k_col  [input]  核宽
  * @param stride [input]  步长
  */
-void maxpool_u8(const uint8_t* input, uint32_t in_row, uint32_t in_col, uint8_t* output, uint32_t k_row,
-                uint32_t k_col, uint32_t stride);
+void maxpool_u8(const uint8_t* input, uint32_t in_row, uint32_t in_col, uint8_t* output,
+                uint32_t k_row, uint32_t k_col, uint32_t stride);
 
 /**
  * @brief int8 全连接层：uint8 输入 -> fp32 输出（不做输出量化）
@@ -769,9 +777,9 @@ void maxpool_u8(const uint8_t* input, uint32_t in_row, uint32_t in_col, uint8_t*
  * @param output          [output] 输出 fp32 logits，长度 out_size
  * @return CNN_NORMAL / CNN_POINTER_NULL / CNN_DATA_EXCEPTION
  */
-int linear_int8(const uint8_t* input, uint32_t in_size, const int8_t* weights, const float* weights_scale,
-                const float* bias, uint32_t out_size, float in_act_scale, int in_act_zp,
-                float* output);
+int linear_int8(const uint8_t* input, uint32_t in_size, const int8_t* weights,
+                const float* weights_scale, const float* bias, uint32_t out_size,
+                float in_act_scale, int in_act_zp, float* output);
 
 /**
  * @brief fp32 全连接层（线性层）
@@ -820,10 +828,10 @@ int linear_layer_dsp(float* inp, linear_param_t* linear_config, float* output);
  *
  * y = 1 / (1 + exp(-x))
  *
- * @param x    [input,output] 输入/输出数据
+ * @param values [in,out] 原地更新的浮点元素数组；NULL 时直接返回。
  * @param size [input]     长度
  */
-void sigmoid(float* x, uint32_t size);
+void sigmoid(float *values, uint32_t size);
 
 /** Collapse a contiguous [channel][time] FP32 tensor into its first channels elements.
  * Capacity counts elements. Invalid shape, span or nonfinite input leaves values unchanged. */

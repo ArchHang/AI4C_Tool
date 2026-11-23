@@ -48,21 +48,31 @@
 | 公开聚合结果与报告图 | `docs/assets/`中的明确文件 | 是；检查匿名化与元数据 |
 | 新源码/测试 | 对应维护目录 | 是；先检查许可与测试 |
 
-生成器和导出器使用新的输出目录，不静默覆盖已验收checkpoint或固件。GUI与CLI共享模型
-服务，不复制成另一套只在某个实验目录维护的实现。
+### 修改模型或算子时的入口
+
+| 改动 | 实现位置 | 对应检查 |
+|---|---|---|
+| CNN 几何检查、卷积、池化和定点重标定 | `src/cnn.c`、`src/quantization.h` | `tests/test_kernels.c`、`tests/test_folded_pool.c`，再检查生成模型 |
+| RNN/LSTM 状态更新与输入投影 | `src/rnn.c`、`src/lstm.c`。共用的尺寸校验和分类头在 `src/recurrent_internal.h` | `tests/test_recurrent_compact.c` 和独立模型数值参考 |
+| 平台内核或自包含导出包缺少私有头 | `src/kernels/`、`tools/library_sources.py` | 重新导出并编译完整模型包，分别运行标量和目标后端 |
+| 模型解析、量化或 C 代码生成 | `tools/model_converter/` 中的 `schema.py`、`calibration.py`、`quantization.py`、`c_graph.py` 与 `emitter.py` | 同一 checkpoint 经 CLI 与工作台导出，比较参考分数、参数字节和工作区 |
+| 工作台操作或导出目录更新 | `tools/model_studio/` 管理候选模型与界面，`tools/model_converter/publication.py` 管理文件发布 | GUI 流程、导出失败恢复和在同一目录切换模型的测试 |
+
+以上路径相对 `ai_baseon_c/`。旧模型包随附的 README 仍使用历史手册链接，因此保留转换文档的跳转页。原始板测记录和恢复镜像按实验归档，当前操作方法统一维护在[使用手册](guide.md)。
 
 ## 4. 提交与推送
 
 ```sh
 git status --short
 git diff
-git add README.md docs ai_baseon_c .github .gitignore .gitattributes .editorconfig LICENSE NOTICE.md CONTRIBUTING.md AGENTS.md
+git add -p
 git diff --cached --stat
 git diff --cached --check
 git ls-files
 git commit -m "Describe the concrete change"
-git push origin main
 ```
+
+新增文件按实际路径使用 `git add -- <文件>`。需要向远程发布时，再核对分支、提交内容与分发范围。
 
 实际提交前逐项检查stage清单：不包含真实录音/PTH、原始串口二进制、机器快照、凭据、编译器、
 生成可执行文件和未知大文件。合成NPZ只按精确路径放行。不要使用force push覆盖他人的历史。
@@ -76,6 +86,8 @@ git push origin main
 4. Windows删除/移动使用原生PowerShell与`-LiteralPath`；递归前解析绝对路径并拒绝越界、
    reparse point和未知子项，不能按扩展名在整个工作区批量清扫。
 5. 删除后验证相关入口和归档仍存在；报告实际删除范围，没有可删项时直接说明。
+
+GNU Make 的 `clean` 按已知产物名删除对象、依赖文件、测试程序和配置记录。同目录的测量结果会保留，目录变空后才移除。仓库检查为每次运行分配独立目录，合成准确率报告也写在其中，适合重复执行。
 
 源码发行的核验应来自Git index或commit导出的干净树，不能把整个原工作区复制后称为
 “干净克隆”，因为本地数据和PYTHONPATH可能掩盖缺失依赖。

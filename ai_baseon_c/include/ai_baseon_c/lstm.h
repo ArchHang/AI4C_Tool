@@ -137,9 +137,9 @@ typedef struct lstm_out_int8 {
  * @param logits   [out] 可选；长度 num_classes
  * @return CNN_NORMAL / CNN_POINTER_NULL / CNN_DATA_EXCEPTION
  */
-int lstm_forward_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out, const float * x,
-                      uint32_t seq_len, float * c_state, float * h_seq,
-                      float * logits);
+int lstm_forward_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out, const float *x,
+                      uint32_t seq_len, float *c_state, float *h_seq,
+                      float *logits);
 
 /**
  * @brief LSTM int8 动态量化前向推理。
@@ -164,15 +164,25 @@ int lstm_forward_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out, co
  * @param logits      [out] 可选；长度 num_classes
  * @return CNN_NORMAL / CNN_POINTER_NULL / CNN_DATA_EXCEPTION
  */
-int lstm_forward_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out, const uint8_t * x_q,
-                      uint32_t seq_len, float x_scale, int x_zp, float * work,
-                      uint8_t * h_q_seq, float * h_scale_seq,
-                      int * h_zp_seq, float * logits);
+int lstm_forward_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out, const uint8_t *x_q,
+                      uint32_t seq_len, float x_scale, int x_zp, float *work,
+                      uint8_t *h_q_seq, float *h_scale_seq,
+                      int *h_zp_seq, float *logits);
 
 /**
- * @brief Classify with min(seq_len, 2) * hidden_size floats for the rolling state.
- * Supply disjoint buffers. Capacities count elements. Cell storage needs hidden_size floats.
- * Returns the same logits and error codes as the full-sequence API.
+ * @brief 使用滚动隐藏态计算末帧的 FP32 分类分数。
+ *
+ * H 为 hidden_size。各缓冲区独立，初始状态为零；失败时部分缓冲区可能已更新。
+ * @param[in] p 循环层权重及维度。
+ * @param[in] out 必填分类层，hidden_size 必须与 p 一致。
+ * @param[in] x 按时间顺序排列的输入 [seq_len][input_size]。
+ * @param[in] seq_len 输入步数，必须大于零。
+ * @param[out] c_state 细胞状态工作区，由函数初始化为零。
+ * @param[in] cell_capacity c_state 中的 float 个数，至少 H。
+ * @param[out] hidden 滚动隐藏态工作区。
+ * @param[in] hidden_capacity hidden 中的 float 个数，至少 min(seq_len, 2) × H。
+ * @param[out] logits 分类分数，容量至少为 out->num_classes 个 float。
+ * @return CNN_NORMAL 表示成功；无效指针或尺寸/数据错误返回相应的 CNN 错误码。
  */
 int lstm_classify_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out,
                       const float *x, uint32_t seq_len, float *c_state, size_t cell_capacity,
@@ -180,10 +190,23 @@ int lstm_classify_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out,
                       size_t hidden_capacity, float *logits);
 
 /**
- * @brief Classify using H hidden bytes and 2H work floats, H = hidden_size.
- * Buffers must be disjoint, with capacities in elements. Pass NULL, 0 for
- * one frame at a time, or supply 8H int32_t for shared two-frame input projection.
- * Odd trailing frames use the ordinary row kernel. Returns CNN status codes.
+ * @brief 使用滚动状态执行 INT8 推理并计算末帧的分类分数。
+ *
+ * H 为 hidden_size。各缓冲区独立，初始状态为零；失败时部分缓冲区可能已更新。
+ * @param[in] p 量化权重、逐行尺度、偏置及预先计算的行和。
+ * @param[in] out 必填分类层，hidden_size 必须与 p 一致。
+ * @param[in] x_q 按时间顺序排列的量化输入 [seq_len][input_size]。
+ * @param[in] seq_len 输入步数，必须大于零。
+ * @param[in] x_scale 输入尺度，必须为有限正数。
+ * @param[in] x_zp 输入零点，范围 [0,255]。
+ * @param[out] hidden 量化隐藏态工作区。
+ * @param[in] hidden_capacity hidden 的字节数，至少 H。
+ * @param[out] work 浮点工作区。
+ * @param[in] work_capacity work 中的 float 个数，至少 2H。
+ * @param[out] projection 相邻两步的输入投影工作区；传 NULL 时使用单步点积。
+ * @param[in] projection_capacity projection 中的 int32_t 个数，至少 8H；传 NULL 时须为 0。
+ * @param[out] logits 分类分数，容量至少为 out->num_classes 个 float。
+ * @return CNN_NORMAL 表示成功；无效指针或尺寸/数据错误返回相应的 CNN 错误码。
  */
 int lstm_classify_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out,
                       const uint8_t *x_q, uint32_t seq_len, float x_scale, int x_zp,

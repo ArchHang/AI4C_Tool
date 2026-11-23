@@ -9,7 +9,7 @@ import unittest
 
 import numpy as np
 
-from test_model_converter import (ExportedModel, LIBRARY, cnn_reference, make_cnn,
+from test_model_converter import (ExportedModel, LIBRARY, TEST_BUILD_DIR, cnn_reference, make_cnn,
                                   make_recurrent)
 from model_converter.emitter import emit_model, weight_cache_metadata, workspace_members
 from model_converter.schema import ConversionError, parse_spec
@@ -18,9 +18,8 @@ from model_converter.schema import ConversionError, parse_spec
 @unittest.skipUnless(shutil.which("gcc"), "gcc is required")
 class WeightCacheTests(unittest.TestCase):
     def setUp(self):
-        directory = LIBRARY / "build" / "weight-cache-tests"
-        directory.mkdir(parents=True, exist_ok=True)
-        self.temporary = tempfile.TemporaryDirectory(dir=directory)
+        TEST_BUILD_DIR.mkdir(parents=True, exist_ok=True)
+        self.temporary = tempfile.TemporaryDirectory(prefix="weight_cache_", dir=TEST_BUILD_DIR)
         self.directory = Path(self.temporary.name)
         self.models = []
 

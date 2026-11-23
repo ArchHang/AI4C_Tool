@@ -15,18 +15,21 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
 from torch import nn
 
 LIBRARY = Path(__file__).resolve().parents[2]
+TEST_BUILD_DIR = Path(os.environ.get("AI4C_TEST_BUILD_DIR", LIBRARY / "build"))
 REPOSITORY = LIBRARY.parent
 sys.path.insert(0, str(LIBRARY / "tools"))
 
 from model_converter import ConversionError, convert_checkpoint
 from model_converter.emitter import quantize_parameters, workspace_members
 from model_converter.loaders import CNNVoiceClassifier, load_checkpoint
+from model_converter.publication import staged_export
 from model_converter.schema import ModelSpec, parse_spec, validate_portable_storage
 from model_converter.quantization import quantize_rows
 import verify_cnn_model as cnn_oracle
@@ -180,10 +183,142 @@ def cnn_reference(spec, q_input, weight_scaling="maxabs"):
 
 @unittest.skipUnless(shutil.which("gcc"), "gcc is required for compiled generated-model validation")
 class ConverterTests(unittest.TestCase):
+    def test_export_root_rejects_directory_links_before_and_after_staging(self):
+        regular = self.directory / "real"
+        (regular / "nested").mkdir(parents=True)
+        marker = regular / "notes.txt"
+        marker.write_bytes(b"preserve")
+        alias = self.directory / "alias"
+
+        def link():
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(regular), str(alias))
+            else:
+                alias.symlink_to(regular, target_is_directory=True)
+
+        with self.assertRaisesRegex(ConversionError, "redirects elsewhere"):
+            with staged_export(alias, allow_existing=True) as stage:
+                (stage / "model.c").write_bytes(b"must not publish")
+                link()  # The destination changes while generation is in progress.
+        with self.assertRaisesRegex(ConversionError, "redirects elsewhere"):
+            with staged_export(alias, allow_existing=True):
+                self.fail("Generation should not start with a redirected target")
+        if os.name == "nt":
+            alias.rmdir()
+        else:
+            alias.unlink()
+        self.assertEqual(list(regular.glob("model.c")), [])
+        # A normal relative path ending in '..' still resolves to this existing directory.
+        relative = Path(os.path.relpath(regular)) / "nested" / ".."
+        with staged_export(relative, allow_existing=True) as stage:
+            (stage / "model.c").write_bytes(b"complete")
+        self.assertEqual((regular / "model.c").read_bytes(), b"complete")
+        self.assertEqual(marker.read_bytes(), b"preserve")
+
+    def _cli_checkpoints(self):
+        paths = {}
+        for arch in ("cnn", "rnn", "lstm"):
+            path = self.directory / (arch + ".pth")
+            if arch == "cnn":
+                state, metadata = make_cnn().state_dict(), {"input_length": 64}
+            else:
+                state, _, _ = make_recurrent(arch)
+                metadata = {"schema": "rnn_tanh_v1" if arch == "rnn" else "lstm_ifgo_v1", "seq_length": 7}
+            torch.save({"state_dict": state, "metadata": metadata}, path)
+            paths[arch] = path
+        return paths
+
+    def test_cli_retires_only_unchanged_previous_runtime_on_architecture_and_bundle_change(self):
+        paths = self._cli_checkpoints()
+        output = self.directory / "package"
+        output.mkdir()
+        (output / "board_notes.txt").write_bytes(b"preserve")
+        for arch in ("lstm", "rnn", "cnn"):
+            manifest = convert_checkpoint(paths[arch], output, bundle_runtime=True)
+            expected = set(manifest["bundled_runtime"]["hashes"])
+            files = {p.relative_to(output / "runtime").as_posix()
+                     for p in (output / "runtime").rglob("*") if p.is_file()}
+            self.assertEqual(files, expected)
+        runtime = output / "runtime"
+        program = self.directory / ("model.exe" if os.name == "nt" else "model")
+        subprocess.run(["gcc", "-std=c11", "-I" + str(runtime), str(output / "example.c"),
+                        str(output / "model.c"), *map(str, runtime.glob("*.c")), "-lm", "-o", str(program)],
+                       check=True, capture_output=True)
+        subprocess.run([str(program)], check=True, capture_output=True)
+        manifest = convert_checkpoint(paths["cnn"], output, bundle_runtime=False)
+        self.assertNotIn("bundled_runtime", manifest)
+        self.assertFalse(runtime.exists())
+        self.assertEqual((output / "board_notes.txt").read_bytes(), b"preserve")
+
+    def test_cli_preserves_custom_runtime_and_rolls_back_runtime_removal(self):
+        paths = self._cli_checkpoints()
+        output = self.directory / "package"
+        convert_checkpoint(paths["lstm"], output, bundle_runtime=True)
+
+        def snapshot():
+            return {p.relative_to(output): p.read_bytes() for p in output.rglob("*") if p.is_file()}
+
+        original = snapshot()
+        runtime = output / "runtime"
+        for name in ("lstm.c", "cnn.h", "board_local.c"):
+            changed = runtime / name
+            changed.write_bytes(b"local customization")
+            edited = snapshot()
+            with self.assertRaisesRegex(ConversionError, "choose a new export directory"):
+                convert_checkpoint(paths["cnn"], output, bundle_runtime=True)
+            self.assertEqual(snapshot(), edited)
+            if changed.relative_to(output) in original:
+                changed.write_bytes(original[changed.relative_to(output)])
+            else:
+                changed.unlink()
+
+        replace = Path.replace
+
+        def interrupt_manifest(source, destination):
+            if (destination == output / "manifest.json" and source.parent.parent.name.startswith(".studio-export-")
+                    and source.parent.name == "package"):
+                self.assertFalse(runtime.exists())  # The old tree has actually been retired.
+                raise OSError("interrupted manifest publication")
+            return replace(source, destination)
+
+        with patch.object(Path, "replace", interrupt_manifest):
+            with self.assertRaisesRegex(OSError, "interrupted manifest"):
+                convert_checkpoint(paths["cnn"], output, bundle_runtime=False)
+        self.assertEqual(snapshot(), original)
+        self.assertFalse(list(self.directory.glob(".studio-export-*")))
+
+    def test_cli_stages_new_packages_and_rolls_back_existing_files_on_refresh(self):
+        checkpoint = self.directory / "model.pth"
+        torch.save({"state_dict": make_cnn().state_dict(), "metadata": {"input_length": 64}}, checkpoint)
+        output = self.directory / "package"
+        with patch("model_converter.emitter.export_runtime", side_effect=OSError("injected failure")):
+            with self.assertRaisesRegex(OSError, "injected failure"):
+                convert_checkpoint(checkpoint, output, bundle_runtime=True)
+        self.assertFalse(output.exists())
+        convert_checkpoint(checkpoint, output)
+        original = {p.name: p.read_bytes() for p in output.iterdir()}
+        (output / "user.txt").write_bytes(b"unchanged")
+        (output / "runtime").write_bytes(b"file in place of directory")
+        with self.assertRaisesRegex(ConversionError, "requires a directory"):
+            convert_checkpoint(checkpoint, output, precision="fp32", bundle_runtime=True)
+        for name, contents in original.items():
+            self.assertEqual((output / name).read_bytes(), contents)
+        self.assertEqual((output / "runtime").read_bytes(), b"file in place of directory")
+        (output / "runtime").unlink()
+        with (output / ".model-converter.lock").open("x"):
+            with self.assertRaisesRegex(ConversionError, "publishing"):
+                convert_checkpoint(checkpoint, output, precision="fp32", bundle_runtime=True)
+        (output / ".model-converter.lock").unlink()
+        convert_checkpoint(checkpoint, output, precision="fp32", bundle_runtime=True)
+        self.assertNotEqual((output / "model.c").read_bytes(), original["model.c"])
+        self.assertTrue((output / "runtime/cnn.c").is_file())
+        self.assertEqual((output / "user.txt").read_bytes(), b"unchanged")
+        self.assertFalse(list(self.directory.glob(".studio-export-*")))
+
     def setUp(self):
-        temporary_root = LIBRARY / "build" / "converter-tests"
-        temporary_root.mkdir(parents=True, exist_ok=True)
-        self.temp = tempfile.TemporaryDirectory(prefix="model_converter_", dir=temporary_root)
+        TEST_BUILD_DIR.mkdir(parents=True, exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(prefix="model_converter_", dir=TEST_BUILD_DIR)
         self.directory = Path(self.temp.name)
         self.native_models = []
 
@@ -662,7 +797,7 @@ class ConverterTests(unittest.TestCase):
                             "prediction_mismatches": int(np.sum(fp32.argmax(1) != int8.argmax(1))),
                             "fp32_torch_max_abs_error": float(np.max(np.abs(fp32 - expected))),
                             "quantized_vs_fp32_max_abs_error": float(np.max(np.abs(int8 - fp32)))}
-        (LIBRARY / "build" / "converter_recurrent_accuracy.json").write_text(
+        (TEST_BUILD_DIR / "converter_recurrent_accuracy.json").write_text(
             json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     def test_train_export_uses_unified_converter(self):
@@ -735,7 +870,7 @@ class ConverterTests(unittest.TestCase):
                   "mse_quantized_vs_fp32_max_abs_error": float(np.max(np.abs(int8_mse - fp32))),
                   "mse_quantized_vs_fp32_rmse": float(np.sqrt(np.mean((int8_mse.astype(np.float64) - fp32) ** 2))),
                   "mse_weight_metrics": mse_manifest["weight_quantization_error"]}
-        (LIBRARY / "build" / "converter_cnn_accuracy.json").write_text(
+        (TEST_BUILD_DIR / "converter_cnn_accuracy.json").write_text(
             json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     def test_real_repository_cnn_checkpoint(self):
