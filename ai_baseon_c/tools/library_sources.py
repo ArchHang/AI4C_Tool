@@ -24,7 +24,12 @@ def bundled_build_notes(runtime):
         notes += (f"\nSTM32F407 / scalar Thumb-2, software float ABI:\n"
                   f"  arm-none-eabi-gcc {flags} {common} -c model.c {sources}\n"
                   "Apply the same CPU and ABI flags to the firmware build and link. "
-                  "Use the board startup, linker script and libm from your F407 project.\n")
+                  "Use the board startup and linker script from your F407 project.\n"
+                  "Use a Cortex-M toolchain whose libgcc, libc and libm support Thumb "
+                  "and the soft-float ABI. CPU flags alone cannot change prebuilt libraries.\n"
+                  f"  arm-none-eabi-gcc {flags} -print-libgcc-file-name\n"
+                  "Check the linked firmware with arm-none-eabi-readelf -A and -sW: "
+                  "Cortex-M executes Thumb, so A32 code ($a mapping symbols) is incompatible.\n")
     return notes + f"\nHosted example:\n  cc {common} model.c example.c {sources} -lm -o model_example"
 
 

@@ -471,5 +471,18 @@ python ai_baseon_c/tools/check_repository.py --build-system make --require-gui
 出现误差时先定位第一层/第一时间步的分歧，区分浮点归约/非线性、量化参数与状态传播。
 不为让测试通过而单独放宽容差或静默替换参考。没有标签时，只能报告数值差异和预测一致性。
 
+<a id="qemu-validation"></a>
+### 用 Vitis QEMU 验证导出的 C 部署包
+
+可在装有 Vitis 2022.2 的电脑上运行以下检查。主机需要本手册中的 Python、PyTorch、NumPy 和本机 GCC。Arm 应用处理器与 MicroBlaze 使用 Vitis 内的交叉编译器。Cortex-M 建议指定 STM32CubeIDE 附带、支持 Thumb 和所需浮点 ABI 的 `arm-none-eabi-gcc`。下面的尖括号内容替换为本机路径，输出 JSON 使用新的文件名。
+
+```sh
+python ai_baseon_c/tests/qemu/run_matrix.py --vitis "<Vitis-2022.2目录>" --m-compiler "<STM32工具链中的arm-none-eabi-gcc>" --output build/qemu/matrix.json
+```
+
+只验证 Zynq-7000 和 Zynq UltraScale+ 时，在命令末尾加 `--targets zynq-a9 zynqmp-a53`。只验证无 DSP 导出包时用 `--targets f407-no-dsp`。需要指定主机 GCC 时加 `--host-cc "<本机gcc的路径>"`。用 `--help` 查看其余机型。脚本调用转换 CLI 生成合成 checkpoint 的部署包，按清单编译每个模型，启动虚拟机，读取每帧的原始分数并核对。JSON 保存模型和固件哈希、编译设置、原始输出及差异，临时构建目录在运行结束后清理。
+
+若 Cortex-M 固件能链接却在第一次浮点运算处进入 HardFault，先检查链接进来的 `libgcc`、`libm` 和 `libc`。同一工具链可能给不同指令集提供多套预编译库。即使应用用 `-mthumb` 编译，这些库仍必须与目标处理器兼容。本次遇到的案例和机型覆盖范围见[基准报告第 14 节](benchmark_report.md#vitis-qemu)。
+
 提交问题时附模型schema、输入shape、工具版本、最小合成反例和错误信息；不要上传秘密、
 未经授权的真实录音或本机凭据。公开实验的可复算聚合结果见[基准报告](benchmark_report.md)。

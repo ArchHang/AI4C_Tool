@@ -4,6 +4,7 @@
 第 9 节给出后续内核在桌面主机上的结果。第 10 节用相同 checkpoint 和测试帧重新烧录原版和新版，给出 F446 的配对实测。
 第 11 节追踪静态量化改变的六帧及校准后的 F446 实测。第 12 节给出两种 CNN 结构、三类模型的剪枝后蒸馏，以及 F407 和其他 CPU 的指令验证范围。
 第 13 节在固定模型和输入的条件下核对代码整理的影响，分别给出主机通用算子与 F446 整网的测量结果。
+第 14 节用 Vitis QEMU 验证跨芯片部署，给出模拟执行范围、实际发现的运行库不兼容问题，以及真实语音回放结果。
 
 ## 1. 目标与比较规则
 
@@ -512,3 +513,49 @@ F407 通过 CLI 对动态 GAP、静态 GAP、静态 Rep、两步 RNN、两步 LS
 从 Git 暂存区导出的干净源码运行 `python ai_baseon_c/tools/check_repository.py --build-system cmake --require-gui`。Release 构建的 7 组 C 测试全部通过，包含内核、后端、工作区和健壮性检查。CNN、RNN、LSTM 合成模型均完成独立导出、编译和调用。196 项 Python 与 GUI 用例全部通过，无跳过。在带数据和目标工具链的完整工作区另外执行 4 项测试，覆盖旧 CNN checkpoint、全部 1,769 帧，以及 Cortex-M4 静态 INT8 打包指令和含奇数尾部的卷积分派，全部通过。
 
 本地完整记录按用途存放。 `results/code_review_20261123/shipping-release.json` 保存构建和 GUI 回归日志，同目录的 `final_pairs.json`、`public_source_images.json` 和 `restoration.json` 分别用于核对六组实板测量、源码与烧录镜像的对应关系、以及固件恢复。`results/recurrent_code_review_20261123/` 保存循环模型的逐位回放和跨编译核对脚本。在仅分发源码的仓库中，可以直接查看[公开测量摘要](assets/runtime-review.json)。
+
+<a id="vitis-qemu"></a>
+## 14. 用 Vitis 2022.2 的 QEMU 验证跨芯片部署
+
+2026-11-23 在 Windows x86-64 使用随 Vitis 安装的 QEMU 6.1.0。每个测试从转换 CLI 生成的 `model.c`、`model.h` 和配套运行库开始，按导出清单编译成裸机 ELF，由虚拟 CPU 从启动代码执行到模型返回。Arm 通过半主机控制台返回结果，MicroBlaze 通过模拟 UART 返回结果。每个分类分数按 IEEE 754 的 32 个原始位传回主机，主机同时检查分数、顺序、类别和实际启用的后端。
+
+### 14.1 哪些机器执行了哪些代码
+
+| QEMU 机器 | 客体配置 | 实际后端 |
+|---|---|---|
+| MPS2 AN385 | Cortex-M3，Thumb，软件浮点 | 标量 C |
+| MPS2 AN386、AN500 | Cortex-M4、M7，单精度硬浮点 | Arm DSP |
+| Netduino Plus 2 | STM32F405 系列板模型，运行按 F407 严格配置导出的 Armv7-M 软件浮点固件 | 标量 C，禁用 DSP/FPU |
+| Arm virt、Xilinx Zynq-7000 | Cortex-A7、A9，AArch32 | NEON |
+| Xilinx ZCU102、Versal virtual | Cortex-A53、A72，AArch64 | NEON |
+| PetaLogix Spartan-3A DSP 1800 | 32 位大端 MicroBlaze，软件浮点 | 标量 C |
+
+九个配置各运行六个合成导出包，覆盖 CNN 动态和静态激活量化、RNN 和 LSTM 各自的单步和两步投影。每包同时导出 FP32 和 INT8。每次测试使用 8 帧，包含全零、全 255、极值交替、斜坡、脉冲、随机输入及重复帧，并涵盖奇数尺寸。客体还检查短工作区、输入或输出长度错误、工作区边界标记，以及浮点输入转 INT8 和直接输入字节的结果。54 组配置共逐位核对 **2,592 个分类分数**，均与主机标量 C 一致。主机另与 PyTorch 和独立 Python 整数参考核对。六个包的 FP32 最大绝对误差为 $8.95\times10^{-8}$，INT8 分数与整数参考的最大绝对误差为 0。
+
+在 MicroBlaze 模拟机上，模型返回后 CPU 进入空闲循环。早期脚本向模拟器监视器发送退出命令，并行时偶尔出现分数已收齐、脚本却报超时的问题。现在脚本通过 UART 确认结果流完整、客体已返回成功，再回收单个模拟器进程。以 8 路并发重复 48 次，输出与归档逐字节一致；缺少结束记录、非零返回、显式失败和客体挂起这 4 类异常均被正确报告。原有 7 组 C 测试和 196 项 Python、GUI 回归也全部通过。
+
+Netduino Plus 2 对应 STM32F405RGT6，本次用它验证与 F407 兼容的指令和 ABI。六个严格固件共检查 35,460 条 Thumb 指令，未检出可选 DSP 或 FPU 指令。该版本的 CPU 清单没有 Cortex-A35，因此本节未给出 A35 的 QEMU 结论。[QEMU 的 STM32 板卡说明](https://www.qemu.org/docs/master/system/arm/stm32.html)
+
+芯片的实际时延和能耗需要在物理板上测量。AMD 将 QEMU 中的 Arm 处理子系统定义为功能模型，无法据此将仿真墙钟时间换算为芯片周期。[AMD Vitis 2022.2 仿真精度说明](https://docs.amd.com/r/2022.2-English/ug1393-vitis-application-acceleration/Speed-and-Accuracy-of-Hardware-Emulation)
+
+### 14.2 为什么同一份 C 可以链接，却在 M3 上进入 HardFault
+
+用本机 Vitis 的 Arm GCC 11.2 编译 M3 时，应用使用了正确的 `-mcpu=cortex-m3 -mthumb -mfloat-abi=soft`，链接器却从 `thumb/nofp/libgcc.a` 选入含 A32 指令的软件浮点比较函数。Cortex-M 只能执行 Thumb。错误固件遇到这段代码时按 Thumb 解码，跳转到错误地址，触发总线错误并进入 HardFault。ELF 中既能看到表示微控制器目标的属性，也能看到标记 A32 代码的 `$a` 符号。在 M4/M7 硬浮点配置上，该 Vitis 工具链还暴露了预编译库与应用之间的浮点传参 ABI 冲突。
+
+换成提供所需 Thumb 预编译库的 STM32 GCC 14.3.1 后，同一份模型在同一个 Vitis QEMU 上正常返回。新的验证入口会在启动 Cortex-M 前检查**最终链接的 ELF**，并报告不兼容的目标。转换器为严格 F407 部署包生成的 README 也加入了检查实际 `libgcc` 路径、ELF 属性及映射符号的方法。A 系列与 MicroBlaze 使用 Vitis 自带 GCC 11.2 完成验收。
+
+### 14.3 已训练的说话人模型也能复现分数吗
+
+从工程保存的三个 checkpoint 重新导出 FP32 和 INT8。CNN 采用动态激活量化，RNN 和 LSTM 采用两步投影，RNN 的权重步长使用 MSE 选择。三个模型读取同一份频域特征。CNN 保持通道在前的布局，循环网络将帧转为时间步在前的布局；FP32 输入使用 `q / 255.0f`。主机用强制标量 C 计算每帧四个参考分数。
+
+先从每个类别按原顺序等间隔选 32 帧，在 MPS2 M4、Zynq A9、ZCU102 A53 上各执行 128 帧。三台模拟机共 **9,216 个分数逐位一致**。再在 A9 与 A53 上各回放全部 1,769 帧，对照 **84,912 个分数**，同样逐位一致。下表每格给出同一模型的 FP32 和 INT8 正确帧数；各模拟机分别得到表中相同的数值。
+
+| 模型 | 128 帧正确数（FP32 / INT8） | 1,769 帧正确数（FP32 / INT8） |
+|---|---:|---:|
+| CNN | 97 / 96 | 1,607 / 1,599 |
+| RNN | 109 / 109 | 1,585 / 1,588 |
+| LSTM | 114 / 114 | 1,623 / 1,628 |
+
+例如 CNN 量化后在全量测试中少答对 8 帧，主机、A9、A53 复现了同一结果。它反映这份权重和量化方案的识别差异。128 帧子集每类数量相同，全量集四类分别有 788、800、139 和 42 帧，两组正确率应各自在同一批输入内比较。[按机型核验的分数、后端及识别计数](assets/vitis-qemu-summary.json)
+
+合成矩阵可使用仓库内的脚本和合成输入独立复现。真实语音回放用本地 `results/qemu_vitis_20261123/replay_speakers.py`，添加 `--full-apu` 即运行完整 A9/A53 对照。同目录保留原始客体输出、ELF 哈希、M3 故障记录和重新计算上述汇总的脚本。[合成矩阵运行命令](guide.md#qemu-validation)

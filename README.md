@@ -66,6 +66,8 @@ python ai_baseon_c/tools/check_repository.py --build-system cmake
 
 默认 CMake 检查需要 Ninja。可用 GNU Make 时可选 `--build-system make`，有桌面和 Tk 时增加 `--require-gui`。该命令在独立临时目录中构建、转换三种合成模型并运行数值测试。板级计时另见实测报告。
 
+安装了 Vitis 2022.2 时，还可以在 Cortex-M、Cortex-A 和大端 MicroBlaze 模拟机上运行导出的部署包，逐帧核对分类分数。[QEMU 使用方法](docs/guide.md#qemu-validation) · [机型、工具链与验证结果](docs/benchmark_report.md#vitis-qemu)
+
 ## 实测报告
 
 在 168 MHz STM32F446 上，第 11 节的静态 CNN 对 1769 帧答对 1599 帧，中位耗时为 8.756655 ms，工作区为 3232 B。第 12 节的动态 INT8 结构对照中，改用全局平均池化后，整机 Flash 节省 6728 B，中位耗时降低 1.11%。两组实验的模型和量化配置不同。逐类召回、误报、参数字节、整机资源以及本轮代码整理前后的对照见[基准报告](docs/benchmark_report.md)。

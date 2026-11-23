@@ -1,0 +1,294 @@
+{
+  "schema": 1,
+  "date": "2026-11-23",
+  "vitis": "2022.2",
+  "method": "QEMU system emulation",
+  "backend_ids": {
+    "1": "portable",
+    "2": "Arm DSP",
+    "3": "NEON"
+  },
+  "synthetic_cases": [
+    "cnn_dynamic",
+    "cnn_static",
+    "rnn_1",
+    "rnn_2",
+    "lstm_1",
+    "lstm_2"
+  ],
+  "synthetic_reference_max_abs_error": {
+    "cnn_dynamic": {
+      "fp32": 2.7939677238464355e-08,
+      "int8": 0.0
+    },
+    "cnn_static": {
+      "fp32": 2.7939677238464355e-08,
+      "int8": 0.0
+    },
+    "rnn_1": {
+      "fp32": 8.940696716308594e-08,
+      "int8": 0.0
+    },
+    "rnn_2": {
+      "fp32": 8.940696716308594e-08,
+      "int8": 0.0
+    },
+    "lstm_1": {
+      "fp32": 5.960464477539063e-08,
+      "int8": 0.0
+    },
+    "lstm_2": {
+      "fp32": 5.960464477539063e-08,
+      "int8": 0.0
+    }
+  },
+  "synthetic": {
+    "zynq-a9": {
+      "machine": "xilinx-zynq-a9",
+      "cpu": "cortex-a9",
+      "compiler_version": "arm-xilinx-eabi-gcc.exe (GCC) 11.2.0",
+      "qemu_version": "QEMU emulator version 6.1.0 (v2.6.0-46350-g63e8a6dade-dirty)",
+      "backend": 3,
+      "cases": 6,
+      "frames_per_case": 8,
+      "outputs_per_frame": 3,
+      "exact_scores": {
+        "fp32": 144,
+        "int8": 144
+      }
+    },
+    "zynqmp-a53": {
+      "machine": "xlnx-zcu102",
+      "cpu": "cortex-a53",
+      "compiler_version": "aarch64-xilinx-elf-gcc.exe (GCC) 11.2.0",
+      "qemu_version": "QEMU emulator version 6.1.0 (v2.6.0-46350-g63e8a6dade-dirty)",
+      "backend": 3,
+      "cases": 6,
+      "frames_per_case": 8,
+      "outputs_per_frame": 3,
+      "exact_scores": {
+        "fp32": 144,
+        "int8": 144
+      }
+    },
+    "versal-a72": {
+      "machine": "xlnx-versal-virt",
+      "cpu": "cortex-a72",
+      "compiler_version": "aarch64-xilinx-elf-gcc.exe (GCC) 11.2.0",
+      "qemu_version": "QEMU emulator version 6.1.0 (v2.6.0-46350-g63e8a6dade-dirty)",
+      "backend": 3,
+      "cases": 6,
+      "frames_per_case": 8,
+      "outputs_per_frame": 3,
+      "exact_scores": {
+        "fp32": 144,
+        "int8": 144
+      }
+    },
+    "virt-a7": {
+      "machine": "virt",
+      "cpu": "cortex-a7",
+      "compiler_version": "arm-xilinx-eabi-gcc.exe (GCC) 11.2.0",
+      "qemu_version": "QEMU emulator version 6.1.0 (v2.6.0-46350-g63e8a6dade-dirty)",
+      "backend": 3,
+      "cases": 6,
+      "frames_per_case": 8,
+      "outputs_per_frame": 3,
+      "exact_scores": {
+        "fp32": 144,
+        "int8": 144
+      }
+    },
+    "m3": {
+      "machine": "mps2-an385",
+      "cpu": "cortex-m3",
+      "compiler_version": "arm-none-eabi-gcc.exe (GNU Tools for STM32 14.3.rel1.20251027-0700) 14.3.1 20250623",
+      "qemu_version": "QEMU emulator version 6.1.0 (v2.6.0-46350-g63e8a6dade-dirty)",
+      "backend": 1,
+      "cases": 6,
+      "frames_per_case": 8,
+      "outputs_per_frame": 3,
+      "exact_scores": {
+        "fp32": 144,
+        "int8": 144
+      }
+    },
+    "m4": {
+      "machine": "mps2-an386",
+      "cpu": "cortex-m4",
+      "compiler_version": "arm-none-eabi-gcc.exe (GNU Tools for STM32 14.3.rel1.20251027-0700) 14.3.1 20250623",
+      "qemu_version": "QEMU emulator version 6.1.0 (v2.6.0-46350-g63e8a6dade-dirty)",
+      "backend": 2,
+      "cases": 6,
+      "frames_per_case": 8,
+      "outputs_per_frame": 3,
+      "exact_scores": {
+        "fp32": 144,
+        "int8": 144
+      }
+    },
+    "m7": {
+      "machine": "mps2-an500",
+      "cpu": "cortex-m7",
+      "compiler_version": "arm-none-eabi-gcc.exe (GNU Tools for STM32 14.3.rel1.20251027-0700) 14.3.1 20250623",
+      "qemu_version": "QEMU emulator version 6.1.0 (v2.6.0-46350-g63e8a6dade-dirty)",
+      "backend": 2,
+      "cases": 6,
+      "frames_per_case": 8,
+      "outputs_per_frame": 3,
+      "exact_scores": {
+        "fp32": 144,
+        "int8": 144
+      }
+    },
+    "f407-no-dsp": {
+      "machine": "netduinoplus2",
+      "cpu": "cortex-m4",
+      "compiler_version": "arm-none-eabi-gcc.exe (GNU Tools for STM32 14.3.rel1.20251027-0700) 14.3.1 20250623",
+      "qemu_version": "QEMU emulator version 6.1.0 (v2.6.0-46350-g63e8a6dade-dirty)",
+      "backend": 1,
+      "cases": 6,
+      "frames_per_case": 8,
+      "outputs_per_frame": 3,
+      "exact_scores": {
+        "fp32": 144,
+        "int8": 144
+      }
+    },
+    "spartan3a-microblaze": {
+      "machine": "petalogix-s3adsp1800",
+      "cpu": "microblaze",
+      "compiler_version": "microblaze-xilinx-elf-gcc.exe (GCC) 11.2.0",
+      "qemu_version": "QEMU emulator version 6.1.0 (v2.6.0-46350-g63e8a6dade-dirty)",
+      "backend": 1,
+      "cases": 6,
+      "frames_per_case": 8,
+      "outputs_per_frame": 3,
+      "exact_scores": {
+        "fp32": 144,
+        "int8": 144
+      }
+    }
+  },
+  "strict_thumb_instructions_checked": 35460,
+  "speech_balanced_128": {
+    "m4": {
+      "machine": "mps2-an386",
+      "cpu": "cortex-m4",
+      "compiler_version": "arm-none-eabi-gcc.exe (GNU Tools for STM32 14.3.rel1.20251027-0700) 14.3.1 20250623",
+      "qemu_version": "QEMU emulator version 6.1.0 (v2.6.0-46350-g63e8a6dade-dirty)",
+      "backend": 2,
+      "cases": 3,
+      "frames_per_case": 128,
+      "outputs_per_frame": 4,
+      "exact_scores": {
+        "fp32": 1536,
+        "int8": 1536
+      }
+    },
+    "zynq-a9": {
+      "machine": "xilinx-zynq-a9",
+      "cpu": "cortex-a9",
+      "compiler_version": "arm-xilinx-eabi-gcc.exe (GCC) 11.2.0",
+      "qemu_version": "QEMU emulator version 6.1.0 (v2.6.0-46350-g63e8a6dade-dirty)",
+      "backend": 3,
+      "cases": 3,
+      "frames_per_case": 128,
+      "outputs_per_frame": 4,
+      "exact_scores": {
+        "fp32": 1536,
+        "int8": 1536
+      }
+    },
+    "zynqmp-a53": {
+      "machine": "xlnx-zcu102",
+      "cpu": "cortex-a53",
+      "compiler_version": "aarch64-xilinx-elf-gcc.exe (GCC) 11.2.0",
+      "qemu_version": "QEMU emulator version 6.1.0 (v2.6.0-46350-g63e8a6dade-dirty)",
+      "backend": 3,
+      "cases": 3,
+      "frames_per_case": 128,
+      "outputs_per_frame": 4,
+      "exact_scores": {
+        "fp32": 1536,
+        "int8": 1536
+      }
+    }
+  },
+  "speech_all_1769": {
+    "zynq-a9": {
+      "machine": "xilinx-zynq-a9",
+      "cpu": "cortex-a9",
+      "compiler_version": "arm-xilinx-eabi-gcc.exe (GCC) 11.2.0",
+      "qemu_version": "QEMU emulator version 6.1.0 (v2.6.0-46350-g63e8a6dade-dirty)",
+      "backend": 3,
+      "cases": 3,
+      "frames_per_case": 1769,
+      "outputs_per_frame": 4,
+      "exact_scores": {
+        "fp32": 21228,
+        "int8": 21228
+      }
+    },
+    "zynqmp-a53": {
+      "machine": "xlnx-zcu102",
+      "cpu": "cortex-a53",
+      "compiler_version": "aarch64-xilinx-elf-gcc.exe (GCC) 11.2.0",
+      "qemu_version": "QEMU emulator version 6.1.0 (v2.6.0-46350-g63e8a6dade-dirty)",
+      "backend": 3,
+      "cases": 3,
+      "frames_per_case": 1769,
+      "outputs_per_frame": 4,
+      "exact_scores": {
+        "fp32": 21228,
+        "int8": 21228
+      }
+    }
+  },
+  "speech_classes": {
+    "balanced_128": [
+      32,
+      32,
+      32,
+      32
+    ],
+    "full_1769": [
+      788,
+      800,
+      139,
+      42
+    ]
+  },
+  "correct_against_speech_labels": {
+    "cnn": {
+      "balanced_128": {
+        "fp32": 97,
+        "int8": 96
+      },
+      "full_1769": {
+        "fp32": 1607,
+        "int8": 1599
+      }
+    },
+    "rnn": {
+      "balanced_128": {
+        "fp32": 109,
+        "int8": 109
+      },
+      "full_1769": {
+        "fp32": 1585,
+        "int8": 1588
+      }
+    },
+    "lstm": {
+      "balanced_128": {
+        "fp32": 114,
+        "int8": 114
+      },
+      "full_1769": {
+        "fp32": 1623,
+        "int8": 1628
+      }
+    }
+  }
+}
