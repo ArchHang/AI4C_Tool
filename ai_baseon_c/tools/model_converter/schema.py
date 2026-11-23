@@ -86,6 +86,59 @@ def require_keys(state, required, optional=()):
                               "require a separate supported schema")
 
 
+def fold_cnn_branch(state, conv, bn, weight, epsilon):
+    """Read and fold one valid Conv1d/BatchNorm1d branch in FP32."""
+    try:
+        with np.errstate(over="raise", invalid="raise"):
+            stored_epsilon = np.float32(float(epsilon))
+    except (TypeError, ValueError, OverflowError, FloatingPointError) as error:
+        raise ConversionError("BatchNorm epsilon must be a finite positive float32 value") from error
+    if isinstance(epsilon, (bool, np.bool_)) or not np.isfinite(stored_epsilon) or stored_epsilon <= 0:
+        raise ConversionError("BatchNorm epsilon must be a finite positive float32 value")
+    outputs = weight.shape[0]
+    bias = (tensor_array(state, conv + ".bias", (outputs,)) if conv + ".bias" in state
+            else np.zeros(outputs, np.float32))
+    gamma, beta, mean, variance = (tensor_array(state, bn + "." + key, (outputs,))
+                                   for key in ("weight", "bias", "running_mean", "running_var"))
+    if np.any(variance < 0):
+        raise ConversionError("BatchNorm running variance must be nonnegative")
+    try:
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            folded, offset = fold_batch_norm(weight, bias, gamma, beta, mean, variance, stored_epsilon)
+    except FloatingPointError as error:
+        raise ConversionError("BatchNorm folding overflowed or produced invalid float32 arithmetic") from error
+    if not (np.isfinite(folded).all() and np.isfinite(offset).all()):
+        raise ConversionError("BatchNorm folding overflowed float32")
+    return folded, offset
+
+
+def store_folded_branch(state, conv, bn, folded, bias):
+    """Represent a folded convolution in a regular checkpoint; use BN epsilon=1."""
+    state[conv + ".weight"] = torch.from_numpy(folded)
+    state[conv + ".bias"] = torch.from_numpy(bias)
+    # gamma=1, beta=mean=variance=0: the eval BN is exactly identity at epsilon=1.
+    for name in ("weight", "bias", "running_mean", "running_var"):
+        state[bn + "." + name] = torch.full((folded.shape[0],), float(name == "weight"), dtype=torch.float32)
+
+
+def normalize_cnn_checkpoint(state, metadata):
+    """Apply only training-time graph rewrites, shared by direct and file import."""
+    schema = metadata.get("schema")
+    source = metadata.get("source_schema")
+    if source == "cnn_voice_features_v1" and schema not in ("cnn_voice_v1", "cnn_voice_gap_v1"):
+        raise ConversionError("Folded cnn_voice_features_v1 requires a CNN deployment schema")
+    if schema != "cnn_voice_features_v1" and source != "cnn_voice_features_v1" and any(
+            key in metadata for key in ("residual_blocks", "folded_residual_blocks", "eca_kernel_size")):
+        raise ConversionError("CNN feature metadata requires schema=cnn_voice_features_v1")
+    if schema == "cnn_voice_rep_v1":
+        from .repconv import fold_rep_checkpoint
+        return fold_rep_checkpoint(state, metadata)
+    if schema == "cnn_voice_features_v1":
+        from .cnn_features import fold_feature_checkpoint
+        return fold_feature_checkpoint(state, metadata)
+    return state, metadata
+
+
 def cnn_spec(state, metadata, input_length=None):
     schema = metadata.get("schema", "cnn_voice_v1")
     if schema not in ("cnn_voice_v1", "cnn_voice_gap_v1"):
@@ -103,6 +156,14 @@ def cnn_spec(state, metadata, input_length=None):
                         ("weight", "bias", "running_mean", "running_var"))
         optional.append(f"model.{bn}.num_batches_tracked")
     required.extend(("fc1.weight", "fc1.bias", "fc2.weight", "fc2.bias"))
+    eca_kernel = 0
+    if metadata.get("source_schema") == "cnn_voice_features_v1":
+        from .cnn_features import feature_options
+        _, eca_kernel = feature_options(metadata, folded=True)
+        if input_length is None and "input_length" not in metadata:
+            raise ConversionError("Feature CNN needs input_length in its checkpoint or an explicit input length")
+        if eca_kernel:
+            required.append("eca.weight")
     require_keys(state, required, optional)
     length = positive_dimension(metadata.get("input_length", 2048) if input_length is None else input_length,
                                 "input_length", 0x7fffffff)
@@ -124,31 +185,8 @@ def cnn_spec(state, metadata, input_length=None):
         output_channels = positive_dimension(weight.shape[0], "conv output channels")
         if channels * 5 > 32896:
             raise ConversionError("Conv dot product exceeds int32 MAC safety limit 32896")
-        try:
-            epsilon = float(epsilons[layer])
-            with np.errstate(over="raise", invalid="raise"):
-                stored_epsilon = np.float32(epsilon)
-        except (TypeError, ValueError, OverflowError, FloatingPointError) as error:
-            raise ConversionError("BatchNorm epsilon must be a finite positive float32 value") from error
-        if (isinstance(epsilons[layer], bool) or not np.isfinite(stored_epsilon)
-                or stored_epsilon <= 0):
-            raise ConversionError("BatchNorm epsilon must be a finite positive float32 value")
-        bias = (tensor_array(state, f"model.{index}.bias", (output_channels,))
-                if f"model.{index}.bias" in state else np.zeros(output_channels, np.float32))
-        bn = index + 1
-        gamma, beta, mean, variance = [tensor_array(state, f"model.{bn}.{key}",
-                                                  (output_channels,)) for key in
-                                        ("weight", "bias", "running_mean", "running_var")]
-        if np.any(variance < 0):
-            raise ConversionError("BatchNorm running variance must be nonnegative")
-        try:
-            with np.errstate(over="raise", invalid="raise", divide="raise"):
-                arrays[f"conv{layer}_weight"], arrays[f"conv{layer}_bias"] = fold_batch_norm(
-                    weight, bias, gamma, beta, mean, variance, stored_epsilon)
-        except FloatingPointError as error:
-            raise ConversionError("BatchNorm folding overflowed or produced invalid float32 arithmetic") from error
-        if not all(np.all(np.isfinite(arrays[f"conv{layer}_{key}"])) for key in ("weight", "bias")):
-            raise ConversionError("BatchNorm folding overflowed float32")
+        arrays[f"conv{layer}_weight"], arrays[f"conv{layer}_bias"] = fold_cnn_branch(
+            state, f"model.{index}", f"model.{index + 1}", weight, epsilons[layer])
         width = widths[-1] - 4
         if width < 2:
             raise ConversionError("Input length is too short for three conv5 + pool2 blocks")
@@ -170,10 +208,13 @@ def cnn_spec(state, metadata, input_length=None):
         raise ConversionError("FC dot product exceeds int32 MAC safety limit 32896")
     arrays.update(fc1_weight=hidden_weight, fc1_bias=tensor_array(state, "fc1.bias", (hidden,)),
                   fc2_weight=classes_weight, fc2_bias=tensor_array(state, "fc2.bias", (classes,)))
-    return ModelSpec("cnn", schema, {"input_channels": input_channels,
-                     "input_length": length, "input_elements": input_channels * length,
-                     "num_classes": classes, "hidden_size": hidden, "flatten_size": flat_size,
-                     "conv_shapes": conv_shapes}, arrays, dict(metadata))
+    dimensions = {"input_channels": input_channels, "input_length": length,
+                  "input_elements": input_channels * length, "num_classes": classes,
+                  "hidden_size": hidden, "flatten_size": flat_size, "conv_shapes": conv_shapes}
+    if eca_kernel:
+        dimensions["eca_kernel_size"] = eca_kernel
+        arrays["eca_weight"] = tensor_array(state, "eca.weight", (1, 1, eca_kernel)).reshape(eca_kernel)
+    return ModelSpec("cnn", schema, dimensions, arrays, dict(metadata))
 
 
 def recurrent_spec(state, metadata, architecture, seq_length=None, explicit=False):
@@ -230,9 +271,7 @@ def recurrent_spec(state, metadata, architecture, seq_length=None, explicit=Fals
 def parse_spec(state, metadata, architecture="auto", input_length=None, seq_length=None):
     if architecture not in ("auto", "cnn", "rnn", "lstm"):
         raise ConversionError(f"Unsupported architecture {architecture}")
-    if metadata.get("schema") == "cnn_voice_rep_v1":
-        from .repconv import fold_rep_checkpoint
-        state, metadata = fold_rep_checkpoint(state, metadata)
+    state, metadata = normalize_cnn_checkpoint(state, metadata)
     if architecture == "auto":
         if "model.0.weight" in state:
             architecture = "cnn"

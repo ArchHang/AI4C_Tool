@@ -2494,6 +2494,30 @@ void sigmoid(float *values, uint32_t size)
     }
 }
 
+static float nn_finite_row_mean(const float *row, uint32_t width)
+{
+    double sum = 0.0;
+#if DBL_MAX_EXP - FLT_MAX_EXP >= 31
+    /* At most INT32_MAX finite FP32 terms fit in this exponent range. */
+    for (uint32_t index = 0; index < width; index++) {
+        sum += (double)row[index];
+    }
+    return (float)(sum / width);
+#else
+    /* Some C targets implement double with the same range as float. */
+    float magnitude = 0.0f;
+    for (uint32_t index = 0; index < width; index++) {
+        magnitude = fmaxf(magnitude, fabsf(row[index]));
+    }
+    if (magnitude != 0.0f) {
+        for (uint32_t index = 0; index < width; index++) {
+            sum += (double)row[index] / magnitude;
+        }
+    }
+    return (float)(fmax(-1.0, fmin(1.0, sum / width)) * magnitude);
+#endif
+}
+
 int32_t cnn_global_avgpool1d_f32(float *values, uint32_t channels, uint32_t width,
                                  size_t capacity)
 {
@@ -2515,26 +2539,7 @@ int32_t cnn_global_avgpool1d_f32(float *values, uint32_t channels, uint32_t widt
     }
     for (uint32_t channel = 0; channel < channels; channel++) {
         const float *row = values + (size_t)channel * width;
-        double sum = 0.0;
-#if DBL_MAX_EXP - FLT_MAX_EXP >= 31
-        /* At most INT32_MAX finite FP32 terms fit in this exponent range. */
-        for (uint32_t index = 0; index < width; index++) {
-            sum += (double)row[index];
-        }
-        values[channel] = (float)(sum / width);
-#else
-        /* Some C targets implement double with the same range as float. */
-        float magnitude = 0.0f;
-        for (uint32_t index = 0; index < width; index++) {
-            magnitude = fmaxf(magnitude, fabsf(row[index]));
-        }
-        if (magnitude != 0.0f) {
-            for (uint32_t index = 0; index < width; index++) {
-                sum += (double)row[index] / magnitude;
-            }
-        }
-        values[channel] = (float)(fmax(-1.0, fmin(1.0, sum / width)) * magnitude);
-#endif
+        values[channel] = nn_finite_row_mean(row, width);
     }
     return CNN_NORMAL;
 }
@@ -2574,6 +2579,170 @@ int32_t cnn_global_avgpool1d_u8(uint8_t *values, uint32_t channels, uint32_t wid
             whole++;
         }
         values[channel] = (uint8_t)whole;
+    }
+    return CNN_NORMAL;
+}
+
+/* Bound accumulated FP32 rounding error on ordinary short MCU feature maps. */
+enum { NN_ECA_MAX_TAPS = 9u, NN_ECA_PENDING_SIZE = 8u, NN_ECA_SHORT_ROW = 256u };
+
+static int32_t nn_eca_validate(const void *data, size_t capacity, size_t element_size,
+                               const cnn_eca1d_params_t *params, cnn_eca1d_workspace_t workspace)
+{
+    if (data == NULL || params == NULL || workspace.data == NULL) {
+        return CNN_POINTER_NULL;
+    }
+    const nn_memory_span_t descriptor = {params, sizeof(*params)};
+    if ((uintptr_t)params % _Alignof(cnn_eca1d_params_t) != 0
+        || !nn_memory_span_valid(descriptor)) {
+        return CNN_DATA_EXCEPTION;
+    }
+    if (params->kernel == NULL) {
+        return CNN_POINTER_NULL;
+    }
+    uint32_t count;
+    if (!nn_shape_product(params->channels, params->width, &count)
+        || count > (size_t)INT32_MAX / element_size || count > capacity
+        || params->channels > (uint32_t)INT32_MAX / sizeof(float)
+        || params->channels > workspace.capacity
+        || params->kernel_size > NN_ECA_MAX_TAPS || (params->kernel_size & 1u) == 0u
+        || (element_size == sizeof(float) && (uintptr_t)data % _Alignof(float) != 0)
+        || (uintptr_t)workspace.data % _Alignof(float) != 0
+        || (uintptr_t)params->kernel % _Alignof(float) != 0) {
+        return CNN_DATA_EXCEPTION;
+    }
+    const nn_memory_span_t spans[] = {
+        {data, count * element_size}, {workspace.data, params->channels * sizeof(float)},
+        {params->kernel, params->kernel_size * sizeof(float)}, descriptor
+    };
+    if (!nn_output_spans_valid(spans, sizeof(spans) / sizeof(spans[0]))) {
+        return CNN_DATA_EXCEPTION;
+    }
+    for (uint32_t tap = 0; tap < params->kernel_size; tap++) {
+        if (!isfinite(params->kernel[tap])) {
+            return CNN_DATA_EXCEPTION;
+        }
+    }
+    return CNN_NORMAL;
+}
+
+static int32_t nn_eca_prepare_gates(float *means, const cnn_eca1d_params_t *params)
+{
+    const uint32_t radius = params->kernel_size / 2u;
+    /* Delay writes until a mean's last tap has been read. No second C-float buffer. */
+    float pending[NN_ECA_PENDING_SIZE];
+    const uint32_t mask = NN_ECA_PENDING_SIZE - 1u;
+    for (uint32_t channel = 0; channel < params->channels; channel++) {
+        const uint32_t first = channel < radius ? radius - channel : 0u;
+        const uint32_t remaining = params->channels - channel;
+        const uint32_t end = remaining <= radius ? remaining + radius : params->kernel_size;
+        const uint32_t base = channel + first - radius;
+        float logit = 0.0f;
+        for (uint32_t tap = first; tap < end; tap++) {
+            logit += means[base + (tap - first)] * params->kernel[tap];
+        }
+        if (!isfinite(logit)) {
+            return CNN_DATA_EXCEPTION;
+        }
+        const float exponential = expf(-fabsf(logit));
+        pending[channel & mask] = (logit < 0.0f ? exponential : 1.0f) / (1.0f + exponential);
+        if (channel >= radius) {
+            means[channel - radius] = pending[(channel - radius) & mask];
+        }
+    }
+    const uint32_t first_pending = params->channels > radius ? params->channels - radius : 0u;
+    for (uint32_t channel = first_pending; channel < params->channels; channel++) {
+        means[channel] = pending[channel & mask];
+    }
+    return CNN_NORMAL;
+}
+
+int32_t cnn_eca1d_f32(float *data, size_t capacity, const cnn_eca1d_params_t *params,
+                      cnn_eca1d_workspace_t workspace)
+{
+    int32_t status = nn_eca_validate(data, capacity, sizeof(*data), params, workspace);
+    if (status != CNN_NORMAL) {
+        return status;
+    }
+    for (uint32_t channel = 0; channel < params->channels; channel++) {
+        const float *row = data + (size_t)channel * params->width;
+        if (params->width <= NN_ECA_SHORT_ROW) {
+            float sum = 0.0f;
+            for (uint32_t index = 0; index < params->width; index++) {
+                sum += row[index];
+            }
+            if (isfinite(sum)) {
+                workspace.data[channel] = sum / (float)params->width;
+                continue;
+            }
+        }
+        /* Long rows or an overflowing finite sum need the wider mean. */
+        for (uint32_t index = 0; index < params->width; index++) {
+            if (!isfinite(row[index])) {
+                return CNN_DATA_EXCEPTION;
+            }
+        }
+        workspace.data[channel] = nn_finite_row_mean(row, params->width);
+    }
+    status = nn_eca_prepare_gates(workspace.data, params);
+    if (status != CNN_NORMAL) {
+        return status;
+    }
+    for (uint32_t channel = 0; channel < params->channels; channel++) {
+        float *row = data + (size_t)channel * params->width;
+        const float gain = workspace.data[channel];
+        for (uint32_t index = 0; index < params->width; index++) {
+            row[index] *= gain;
+        }
+    }
+    return CNN_NORMAL;
+}
+
+static float nn_eca_centered_sum(const uint8_t *row, uint32_t width, int32_t zero_point)
+{
+    if (width <= (uint32_t)INT32_MAX / UINT8_MAX) {
+        int32_t sum = 0;
+        for (uint32_t index = 0; index < width; index++) {
+            sum += row[index];
+        }
+        return (float)(sum - zero_point * (int32_t)width);
+    }
+    int64_t sum = 0;
+    for (uint32_t index = 0; index < width; index++) {
+        sum += row[index];
+    }
+    return (float)(sum - (int64_t)zero_point * width);
+}
+
+int32_t cnn_eca1d_u8(uint8_t *data, size_t capacity, const cnn_eca1d_params_t *params,
+                     quant_param_t activation, cnn_eca1d_workspace_t workspace)
+{
+    int32_t status = nn_eca_validate(data, capacity, sizeof(*data), params, workspace);
+    if (status != CNN_NORMAL) {
+        return status;
+    }
+    if (!nn_quant_metadata_is_valid(activation.scale, activation.zp)) {
+        return CNN_DATA_EXCEPTION;
+    }
+    for (uint32_t channel = 0; channel < params->channels; channel++) {
+        const uint8_t *row = data + (size_t)channel * params->width;
+        const float centered = nn_eca_centered_sum(row, params->width, activation.zp);
+        workspace.data[channel] = (centered / (float)params->width) * activation.scale;
+        if (!isfinite(workspace.data[channel])) {
+            return CNN_DATA_EXCEPTION;
+        }
+    }
+    status = nn_eca_prepare_gates(workspace.data, params);
+    if (status != CNN_NORMAL) {
+        return status;
+    }
+    for (uint32_t channel = 0; channel < params->channels; channel++) {
+        uint8_t *row = data + (size_t)channel * params->width;
+        const float gain = workspace.data[channel];
+        for (uint32_t index = 0; index < params->width; index++) {
+            const float centered = (float)((int32_t)row[index] - activation.zp);
+            row[index] = (uint8_t)(activation.zp + nn_round_bounded_i32(centered * gain));
+        }
     }
     return CNN_NORMAL;
 }

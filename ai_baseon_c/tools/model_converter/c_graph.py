@@ -194,9 +194,35 @@ static int32_t {prefix}_finite(const float *values, size_t elements)
 '''
 
 
+def eca_workspace_member(precision, static):
+    """Select a float buffer that is dead between the final pool and the head."""
+    if precision in ("fp32", "both"):
+        return "f_b"
+    return "eca_means" if static else "fc_hidden"
+
+
+def _emit_eca_call(prefix, scratch, quantized):
+    buffer = "q_a" if quantized else "f_a"
+    suffix = "u8" if quantized else "f32"
+    activation = "activation, " if quantized else ""
+    return f'''    const cnn_eca1d_workspace_t eca_workspace = {{workspace->{scratch},
+        sizeof(workspace->{scratch}) / sizeof(float)}};
+    status = cnn_eca1d_{suffix}(feature.data, sizeof(workspace->{buffer}) / sizeof(workspace->{buffer}[0]),
+                            &{prefix}_eca, {activation}eca_workspace);
+    if (status != CNN_NORMAL) {{
+        return status;
+    }}'''
+
+
 def emit_cnn(spec, prefix, precision, scale, zero_point, cache=(), calibration=None):
     d, code = spec.dimensions, []
     p = prefix
+    kernel_size = d.get("eca_kernel_size", 0)
+    if kernel_size:
+        channels, _, _, _, width = d["conv_shapes"][-1]
+        scratch = eca_workspace_member(precision, calibration is not None)
+        code.append(f'''static const cnn_eca1d_params_t {p}_eca =
+    {{{p}_eca_weight, {channels}u, {width}u, {kernel_size}u}};''')
     if precision in ("int8", "both"):
         for i, shape in enumerate(d["conv_shapes"]):
             out_ch, in_ch = shape[:2]
@@ -263,6 +289,8 @@ static int32_t {p}_infer_int8(const uint8_t *input, size_t input_elements,
         return status;
     }}
     feature = output;''')
+        if kernel_size:
+            code.append(_emit_eca_call(p, scratch, quantized=True))
         if spec.schema == "cnn_voice_gap_v1":
             code.append('''    status = cnn_global_avgpool1d_u8(feature.data, feature.channel, feature.col,
                                      sizeof(workspace->q_a));
@@ -355,6 +383,8 @@ int32_t {p}_run_fp32(const float *input, size_t input_elements,
         return status;
     }}
     feature = output;''')
+        if kernel_size:
+            code.append(_emit_eca_call(p, scratch, quantized=False))
         if spec.schema == "cnn_voice_gap_v1":
             code.append('''    status = cnn_global_avgpool1d_f32(feature.data, feature.channel, feature.col,
                                       sizeof(workspace->f_a) / sizeof(float));

@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
-from .schema import ConversionError
+from .schema import ConversionError, normalize_cnn_checkpoint
 
 
 class CNNVoiceClassifier(nn.Module):
@@ -105,9 +105,7 @@ def load_checkpoint(path, trusted_module=False):
         if key in normalized:
             raise ConversionError(f"Duplicate normalized tensor key: {key}")
         normalized[key] = value
-    if metadata.get("schema") == "cnn_voice_rep_v1":
-        from .repconv import fold_rep_checkpoint
-        normalized, metadata = fold_rep_checkpoint(normalized, metadata)
+    normalized, metadata = normalize_cnn_checkpoint(normalized, metadata)
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):

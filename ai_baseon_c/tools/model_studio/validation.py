@@ -13,6 +13,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from model_converter.cnn_features import apply_eca
 from model_converter.loaders import CNNVoiceClassifier
 from model_converter.schema import ConversionError
 
@@ -34,6 +35,18 @@ MAX_CPU_SAMPLE_MACS = 100000000
 MAX_CPU_TOTAL_MACS = 2000000000
 
 
+class _CNNWithAttention(CNNVoiceClassifier):
+    def __init__(self, kernel_size, global_average):
+        super().__init__()
+        self.eca = nn.Conv1d(1, 1, kernel_size, padding=kernel_size // 2, bias=False)
+        self.global_average = global_average
+
+    def forward(self, values):
+        features = apply_eca(self.model(values), self.eca.weight)
+        head_input = features.mean(dim=-1) if self.global_average else features.flatten(1)
+        return self.fc2(self.dropout(self.fc1(head_input)))
+
+
 class _RecurrentClassifier(nn.Module):
     def __init__(self, recurrent, head):
         super().__init__()
@@ -51,16 +64,20 @@ def build_model(session):
     _evaluation_plan(spec)
     state = {key: value.detach().cpu() for key, value in session.state.items()}
     if spec.architecture == "cnn":
-        model = CNNVoiceClassifier()
+        kernel_size = spec.dimensions.get("eca_kernel_size", 0)
+        global_average = spec.schema == "cnn_voice_gap_v1"
+        model = _CNNWithAttention(kernel_size, global_average) if kernel_size else CNNVoiceClassifier()
         layers = []
         for ordinal, index in enumerate((0, 4, 8)):
             outputs, inputs, kernel = state[f"model.{index}.weight"].shape
             epsilon = session.metadata.get("bn_eps", [1e-5] * 3)[ordinal]
             layers.extend((nn.Conv1d(inputs, outputs, kernel, bias=f"model.{index}.bias" in state),
                            nn.BatchNorm1d(outputs, eps=float(epsilon)), nn.ReLU(), nn.MaxPool1d(2)))
-        if spec.schema == "cnn_voice_gap_v1":
-            layers.append(nn.AdaptiveAvgPool1d(1))
-        model.model = nn.Sequential(*layers, nn.Flatten())
+        if not kernel_size:
+            if global_average:
+                layers.append(nn.AdaptiveAvgPool1d(1))
+            layers.append(nn.Flatten())
+        model.model = nn.Sequential(*layers)
         model.fc1 = nn.Linear(spec.dimensions["flatten_size"], spec.dimensions["hidden_size"])
         model.fc2 = nn.Linear(spec.dimensions["hidden_size"], spec.dimensions["num_classes"])
         # Historical graph has dropout after fc1, with no fc1 ReLU. Eval disables it.
@@ -108,6 +125,13 @@ def _graph_cpu_cost(spec):
         parameters = sum(outputs * channels * kernel + 5 * outputs
                          for outputs, channels, kernel, _, _ in dimensions["conv_shapes"])
         parameters += hidden * dimensions["flatten_size"] + hidden + classes * hidden + classes
+        kernel_size = dimensions.get("eca_kernel_size", 0)
+        if kernel_size:
+            channels, _, _, _, width = dimensions["conv_shapes"][-1]
+            intermediates += channels * (width + kernel_size + 3)
+            # Attention also reduces C*T values and multiplies the gate at each position.
+            macs += channels * (kernel_size + 2 * width)
+            parameters += kernel_size
     else:
         sequence, width = dimensions["seq_length"], dimensions["input_size"]
         if sequence > MAX_CPU_SEQUENCE_LENGTH:

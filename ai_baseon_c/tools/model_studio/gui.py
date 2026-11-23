@@ -326,7 +326,8 @@ class ModelStudio:
         footer.pack(side="bottom", fill="x", pady=(9, 0), before=self.tabs)
         self.progress = ttk.Progressbar(footer, mode="indeterminate", length=110)
         ttk.Label(footer, textvariable=self.status).pack(side="left")
-        self._set_text(self.details, "支持时域 CNN、GAP 分类头、Rep 分支折叠，以及单层 tanh RNN 和 IFGO LSTM。")
+        self._set_text(self.details, "时域 CNN 支持 GAP 分类头、训练分支折叠、恒等残差折叠和 ECA 通道注意力。"
+                       "也可导入单层 tanh RNN 和 IFGO LSTM。")
         self._draw_empty("导入模型开始分析")
         # Tk does not bubble wheel events through parent frames. Give every
         # sidebar child a shared bindtag so entries/buttons also scroll it.

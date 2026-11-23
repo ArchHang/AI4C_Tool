@@ -1,13 +1,11 @@
 """Train parallel temporal 5-tap and 1-tap branches, then fold them for inference."""
 
-import math
-
 import numpy as np
 import torch
 from torch import nn
 
-from .quantization import fold_batch_norm
-from .schema import ConversionError, positive_dimension, require_keys, tensor_array
+from .schema import (ConversionError, fold_cnn_branch, positive_dimension, require_keys,
+                     store_folded_branch, tensor_array)
 
 
 class RepVoiceCNN(nn.Module):
@@ -55,20 +53,6 @@ class RepVoiceCNN(nn.Module):
             "pointwise_bn_eps": [branch[1].eps for branch in self.pointwise]}}
 
 
-def _fold_branch(state, conv, bn, weight, epsilon):
-    if (isinstance(epsilon, bool) or not isinstance(epsilon, (int, float))
-            or not math.isfinite(epsilon) or not 0 < np.float32(epsilon) <= np.finfo(np.float32).max):
-        raise ConversionError(f"Invalid BatchNorm epsilon in {bn}")
-    channels = weight.shape[0]
-    bias = (tensor_array(state, conv + ".bias", (channels,)) if conv + ".bias" in state
-            else np.zeros(channels, np.float32))
-    gamma, beta, mean, var = (tensor_array(state, bn + "." + key, (channels,))
-                              for key in ("weight", "bias", "running_mean", "running_var"))
-    if np.any(var < 0):
-        raise ConversionError(f"Negative BatchNorm variance in {bn}")
-    return fold_batch_norm(weight, bias, gamma, beta, mean, var, np.float32(epsilon))
-
-
 def fold_rep_checkpoint(state, metadata):
     """Produce a regular deployable state dict without modifying source tensors."""
     pool = metadata.get("head_pooling", "flatten")
@@ -78,6 +62,8 @@ def fold_rep_checkpoint(state, metadata):
     short_eps = metadata.get("pointwise_bn_eps", [1e-5] * 3)
     if any(not isinstance(group, (list, tuple)) or len(group) != 3 for group in (eps, short_eps)):
         raise ConversionError("Each branch must specify three BatchNorm epsilons")
+    if any(isinstance(e, bool) or not isinstance(e, (int, float)) for group in (eps, short_eps) for e in group):
+        raise ConversionError("Invalid BatchNorm epsilon in convolution branch")
     main = {k: v for k, v in state.items() if not k.startswith("pointwise.")}
     required, optional = [], []
     for layer, index in enumerate((0, 4, 8)):
@@ -90,18 +76,14 @@ def fold_rep_checkpoint(state, metadata):
             raise ConversionError("cnn_voice_rep_v1 requires a width-5 main branch")
         try:
             with np.errstate(over="raise", divide="raise", invalid="raise"):
-                folded, bias = _fold_branch(state, conv, bn, weight, eps[layer])
+                folded, bias = fold_cnn_branch(state, conv, bn, weight, eps[layer])
                 pointwise = tensor_array(state, short + ".weight", (*weight.shape[:2], 1))
-                taps, short_bias = _fold_branch(state, short, norm, pointwise, short_eps[layer])
+                taps, short_bias = fold_cnn_branch(state, short, norm, pointwise, short_eps[layer])
                 folded[:, :, 2] += taps[:, :, 0]
                 bias += short_bias
         except (FloatingPointError, OverflowError) as error:
             raise ConversionError(f"Nonrepresentable folded parameters in block {layer}") from error
-        main[conv + ".weight"] = torch.from_numpy(folded)
-        main[conv + ".bias"] = torch.from_numpy(bias)
-        # Exactly identity in eval: gamma=1 and sqrt(running_var + epsilon)=1.
-        for key in ("weight", "bias", "running_mean", "running_var"):
-            main[bn + "." + key] = torch.full((weight.shape[0],), float(key == "weight"), dtype=torch.float32)
+        store_folded_branch(main, conv, bn, folded, bias)
     require_keys({k: v for k, v in state.items() if k.startswith("pointwise.")}, required, optional)
     trainable_count = sum(tensor.numel() for key, tensor in state.items()
                           if key.endswith((".weight", ".bias")))

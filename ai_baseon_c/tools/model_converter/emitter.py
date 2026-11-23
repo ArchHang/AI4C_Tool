@@ -8,7 +8,7 @@ import re
 import numpy as np
 
 from library_sources import RUNTIME_TARGETS, bundled_build_notes, export_runtime
-from .c_graph import (emit_cnn, emit_common, emit_entry_points, emit_header, emit_int8_entry,
+from .c_graph import (eca_workspace_member, emit_cnn, emit_common, emit_entry_points, emit_header, emit_int8_entry,
                       emit_recurrent, float_literal, format_float_literal)
 from .quantization import quantize_rows
 from .schema import ConversionError, validate_portable_storage
@@ -41,10 +41,15 @@ def c_array(name, array):
     return stream.getvalue()
 
 
+def quantized_weight(name):
+    """ECA's short channel kernel stays FP32 in every graph."""
+    return name != "eca_weight" and (name.endswith("weight") or name in ("w_ih", "w_hh"))
+
+
 def quantize_parameters(spec, weight_scaling="maxabs", mse_min_ratio=0.5, mse_steps=101):
     quantized, metrics = {}, {}
     for name, array in spec.arrays.items():
-        if name.endswith("weight") or name in ("w_ih", "w_hh"):
+        if quantized_weight(name):
             q, scale, rowsum, error = quantize_rows(array, weight_scaling, mse_min_ratio, mse_steps)
             quantized[name + "_q"] = q
             quantized[name + "_scale"] = scale
@@ -139,6 +144,14 @@ def workspace_members(spec, precision, cache_policy="none", cache_budget_bytes=N
             members.append(("float", "hidden", min(d["seq_length"], 2) * d["hidden_size"]))
             if spec.architecture == "lstm":
                 members.append(("float", "cell", d["hidden_size"]))
+    if d.get("eca_kernel_size"):
+        scratch = eca_workspace_member(precision, activation_policy == "static")
+        channels = d["conv_shapes"][-1][0]
+        if scratch == "eca_means":
+            members.append(("float", scratch, channels))
+        else:
+            members = [(ctype, name, max(count, channels) if name == scratch else count)
+                       for ctype, name, count in members]
     cache = weight_cache_plan(spec, precision, cache_policy, cache_budget_bytes)
     if cache:
         members.append(("int32_t", "weight_cache_ready", 1))
@@ -219,7 +232,7 @@ def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scal
         raise ConversionError(str(error)) from error
     arrays = {}
     for name, value in spec.arrays.items():
-        if precision in ("fp32", "both") or not (name.endswith("weight") or name in ("w_ih", "w_hh")):
+        if precision in ("fp32", "both") or not quantized_weight(name):
             arrays[name] = value
     if precision in ("int8", "both"):
         arrays.update(quantized)
@@ -298,6 +311,18 @@ int main(void)
     if spec.metadata.get("source_schema") == "cnn_voice_rep_v1":
         manifest["source_schema"] = "cnn_voice_rep_v1"
         manifest["branch_folding"] = "Three parallel temporal Conv5/BN and centered Conv1/BN pairs merged before PTQ."
+    if spec.metadata.get("source_schema") == "cnn_voice_features_v1":
+        manifest["source_schema"] = "cnn_voice_features_v1"
+        manifest["folded_residual_blocks"] = spec.metadata["folded_residual_blocks"]
+    if spec.dimensions.get("eca_kernel_size"):
+        manifest["channel_attention"] = {
+            "type": "eca1d", "placement": "after final MaxPool and before classifier pooling/flatten",
+            "kernel_size": spec.dimensions["eca_kernel_size"], "channel_padding": "zero",
+            "weights_and_gate": "float32", "activation": "sigmoid"}
+        if precision in ("int8", "both"):
+            manifest["channel_attention"]["int8_path"] = (
+                "FP32 channel means and gate; round centered gated code ties to even, then add input "
+                "zero point. Output uses the input uint8 scale and zero point.")
     if calibration:
         manifest["activation_calibration"] = calibration
         manifest["activation_quantization"] = "Dataset min/max including zero; per-channel Q28 Conv and FC1."

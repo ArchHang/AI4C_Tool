@@ -64,6 +64,26 @@ def global_avgpool_u8(frames):
     return (whole + round_up).astype(np.uint8)
 
 
+def eca_u8(frame, kernel, scale, zero_point):
+    """Gate one [C,T] frame in its original affine code space, matching the C kernel."""
+    channels, width = frame.shape
+    centered_sum = frame.sum(axis=1, dtype=np.int64) - zero_point * width
+    with np.errstate(over="raise", invalid="raise", under="ignore"):
+        try:
+            means = (centered_sum.astype(np.float32) / np.float32(width)) * np.float32(scale)
+            padded = np.pad(means, len(kernel) // 2)
+            logits = np.zeros(channels, dtype=np.float32)
+            for tap, weight in enumerate(kernel):
+                logits += padded[tap:tap + channels] * weight
+            exp_neg_abs = np.exp(-np.abs(logits))
+            denominator = np.float32(1.0) + exp_neg_abs
+            gains = np.where(logits < 0, exp_neg_abs / denominator, np.float32(1.0) / denominator)
+            centered = frame.astype(np.float32) - zero_point
+            return (np.rint(centered * gains[:, None]) + zero_point).clip(0, 255).astype(np.uint8)
+        except FloatingPointError as error:
+            raise ConversionError("ECA calibration exceeds the float32 activation range") from error
+
+
 def _requant(sums, coefficients):
     fixed = sums.astype(np.int64) * coefficients[:, 0, None] + coefficients[:, 1, None]
     bounded = np.clip(fixed, 0, 255 * Q28)
@@ -156,6 +176,8 @@ def _dynamic_teacher(frame, spec, quantized, scale, zp):
         if not fixed.all():
             real = sums[~fixed].astype(np.float32) * coeff[~fixed, None] + bias[~fixed, None]
             frame[~fixed] = np.clip(np.rint(real / scale), 0, 255)
+    if spec.dimensions.get("eca_kernel_size"):
+        frame = eca_u8(frame, spec.arrays["eca_weight"], scale, zp)
     if spec.schema == "cnn_voice_gap_v1":
         frame = global_avgpool_u8(frame.astype(np.uint8))
     for layer in ("fc1", "fc2"):
@@ -251,8 +273,12 @@ def calibrate_cnn(spec, quantized, data_path, max_samples, scale, zero_point, me
     tables = {}
     for layer in ("conv0", "conv1", "conv2", "fc1"):
         conv = layer.startswith("conv")
-        if layer == "fc1" and spec.schema == "cnn_voice_gap_v1":
-            features = global_avgpool_u8(features)
+        if layer == "fc1":
+            if spec.dimensions.get("eca_kernel_size"):
+                for index, frame in enumerate(features):
+                    features[index] = eca_u8(frame, spec.arrays["eca_weight"], scale, zero_point)
+            if spec.schema == "cnn_voice_gap_v1":
+                features = global_avgpool_u8(features)
         weights = quantized[layer + "_weight_q"].astype(np.int32)
         multipliers = quantized[layer + "_weight_scale"] * scale
         if not np.all(np.isfinite(multipliers)) or np.any(multipliers <= 0):

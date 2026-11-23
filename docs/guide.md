@@ -67,6 +67,7 @@ python -c "import sys, torch, numpy, tkinter; print(sys.executable); print(torch
 | `cnn_voice_v1` | 三段Conv1d→BN→ReLU→MaxPool2，再Flatten→FC1→eval Dropout→FC2 | 已知5抽头结构；FC1后没有额外ReLU；维度必须满足池化和flatten |
 | `cnn_voice_gap_v1` | 同一卷积骨干，最后一次 MaxPool 后按通道求全序列均值，再接 FC1 和 FC2 | FC1 的输入宽度等于末层通道数，模型训练时须使用同样的池化 |
 | `cnn_voice_rep_v1` | 训练时每段并联 5 点卷积和中心 1 点卷积，两支各自经过 BN，再相加、ReLU 和 MaxPool | 导入时按冻结的 BN 统计量折叠三个并联块，支持 Flatten 或全局均值分类头 |
+| `cnn_voice_features_v1` | 三段时域卷积，逐段可选恒等残差，末段可选 ECA 通道注意力，然后接 Flatten 或全局均值分类头 | 捷径两端须通道相同、时间居中对齐。ECA 在最后一次 MaxPool 后执行，核宽可取 1、3、5、7、9 |
 | `rnn_tanh_v1` | 单层、单向tanh RNN，最终隐藏态接线性分类头 | 固定T/I/H，不能用relu RNN或堆叠/双向图替代 |
 | `lstm_ifgo_v1` | 单层、单向LSTM，最终隐藏态接线性分类头 | PyTorch门序i/f/g/o；固定T/I/H；cell保留浮点 |
 
@@ -94,6 +95,46 @@ torch.save(model.eval().checkpoint(), "speaker_rep_gap.pth")
 ```
 
 GUI 可直接导入该文件。CLI 与普通 CNN 使用相同的 `convert_model.py` 命令。导出清单的 `source_schema` 标识训练图，`schema` 标识合并后的部署图。全局平均池化的使用可参考 MobileNet 在分类器前汇聚空间位置的思路，此处沿语音特征的时间轴汇聚。[MobileNets](https://arxiv.org/abs/1704.04861)
+
+<a id="cnn-features"></a>
+### 如何选择 CNN 的附加特性
+
+PyTorch 提供 `BatchNorm1d`、`Dropout` 等现成模块，也允许在 `forward()` 里组合运算。残差是张量相加构成的连接方式。这里的 ECA 由时间均值、沿通道的一维卷积、sigmoid 和逐元素乘法组成。转换器通过模型保存的结构信息识别这两种连接，再决定哪些运算可以折叠，哪些要在每次推理时执行。
+
+| 特性 | 它解决什么问题 | 本库如何处理 |
+|---|---|---|
+| BatchNorm | 训练时规范化通道分布，评估时使用冻结均值、方差和可学习的缩放、偏置 | 卷积之后的评估态 BN 已在导入时折入权重和偏置，板端省去一次读写。[PyTorch BatchNorm1d](https://docs.pytorch.org/docs/2.12/generated/torch.nn.BatchNorm1d.html) |
+| Dropout | 训练时随机屏蔽一部分特征，减少对特定单元的依赖 | 原分类头已支持。标准 Dropout 在评估模式直接返回输入，板端不需要随机数。[PyTorch Dropout](https://docs.pytorch.org/docs/2.12/generated/torch.nn.Dropout.html) |
+| 恒等残差 | 让卷积学习在输入上应加的修正，并给梯度提供直接路径 | 新模板可针对每一段启用。符合下述条件时在 PC 折叠，每次推理少执行一次本应有的分支加法。[ResNet](https://arxiv.org/abs/1512.03385) |
+| 通道注意力 | 让同一通道对不同输入使用不同强度的响应 | 新增 ECA，使用少量共享系数和相邻通道的统计量。常见 SE 则使用两个可学习映射建模通道关系。两种模型的权重和前向公式不同，当前导出实现覆盖 ECA。[ECA-Net](https://arxiv.org/abs/1910.03151) · [Squeeze-and-Excitation](https://arxiv.org/abs/1709.01507) |
+| 多分支拼接 | 例如将不同卷积尺度的特征沿通道拼在一起，使下一层同时读取这些响应 | 现有并联卷积支持相加后折叠。通用拼接图还需描述每条支路的形状、保活缓冲和量化尺度，当前转换器未开放。 |
+| GroupNorm、LayerNorm | 在当前样本内进行归一化，适合某些小批量训练或与其他网络组合的场景 | 统计量依赖当前输入，要在 MCU 上做归约与归一化。现有 BN 折叠规则不能用于这两类模型。 |
+
+**残差何时能折叠。** 当前块使用宽度 5、步长 1 的有效卷积，输出比输入少 4 个时间位置。训练模板在 BN 后、ReLU 前计算 $y_{c,t}=\mathrm{BN}(\mathrm{Conv}(x))_{c,t}+x_{c,t+2}$。导入器先折叠 BN，再给每个通道的中央对角权重 $W_{c,c,2}$ 加 1。这样保留整条捷径的贡献，部署时只需原有卷积和缓冲。跨两个非线性层的捷径、步长变化和投影捷径都需要单独的图语义。
+
+**ECA 如何工作。** 末段池化输出为 $X\in\mathbb{R}^{C\times T}$。先求每个通道的均值 $m_c=T^{-1}\sum_t X_{c,t}$，再令 $g_c=\sigma(\sum_{j=0}^{K-1} w_jm_{c+j-\lfloor K/2\rfloor})$，通道范围外的均值取零。分类头读取 $g_cX_{c,t}$。因此核宽 3 只增加 3 个模型权重，门值仍随输入变化。C API 为 `cnn_eca1d_f32` 和 `cnn_eca1d_u8`。它们原地更新通道优先的特征，并接受可容纳 $C$ 个 float 的工作缓冲。导出器优先复用已经用完的缓冲，实际占用由生成模型的 `workspace_size()` 给出。
+
+对于动态和静态 INT8，注意力权重、通道均值和 sigmoid 都使用 FP32。对码值 $q$ 和零点 $z$，输出为 $z+\mathrm{roundEven}((q-z)g_c)$，沿用输入比例和零点。三抽头注意力核在两种精度下都占 12 B 常量。无 FPU 设备也能用软浮点执行，浮点门值的实际时间要在目标设备测量。
+
+**如何生成可导入的模型。** 将 `ai_baseon_c/tools` 加到 Python 模块搜索路径，或在该目录中启动 Python。下例使用 32 个频带、64 个时间位置，仅在后两段相同通道数的卷积上启用残差。保存训练后的参数时使用 `checkpoint()`，它一并写入捷径位置、核宽和分类头信息。裸权重字典缺少这些连接信息。
+
+```python
+import torch
+from model_converter.cnn_features import FeatureVoiceCNN
+
+model = FeatureVoiceCNN(32, 64, (24, 24, 24), 24, 4,
+                        residual_blocks=(False, True, True), eca_kernel_size=3)
+# 在训练、验证完成并载入选定权重后保存。
+torch.save(model.eval().checkpoint(), "speaker_features.pth")
+```
+
+在 GUI 导入这个文件即可查看 ECA 所在层、参数、MAC 和缓冲占用，也可压缩并导出当前候选。在仓库根目录执行等价的 CLI 命令时，将第一个参数替换成刚保存的文件路径。
+
+```sh
+python ai_baseon_c/tools/convert_model.py ai_baseon_c/tools/speaker_features.pth --output-dir build/speaker_features --precision both --runtime-target portable --bundle-runtime
+```
+
+若只需要残差，将 `eca_kernel_size` 设为 0；若只需要 ECA，保留默认的无残差配置。导出的 `manifest.json` 用 `folded_residual_blocks` 记录源图的捷径，启用 ECA 时还会写出 `channel_attention`。实测识别率和资源数据见[四组特性对照](benchmark_report.md#cnn-feature-comparison)。
 
 未知图在GUI中可以进入张量清单分析，但不能因此宣称已支持C导出。分组、深度、膨胀专用卷积、
 任意二维网络、ONNX/TFLite、动态控制流和QAT模型自动导出尚不属于现有转换范围。

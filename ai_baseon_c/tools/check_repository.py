@@ -20,6 +20,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 CORE_TEST_MODULES = (
+    "test_model_cnn_features", "test_model_cnn_features_schema",
     "test_model_converter", "test_weight_cache_converter", "test_model_studio_analysis",
     "test_model_static_activation", "test_model_cnn_portable_workspace",
     "test_model_studio_compatibility", "test_model_studio_compression", "test_model_studio_advanced",

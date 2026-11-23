@@ -842,6 +842,50 @@ int32_t cnn_global_avgpool1d_f32(float *values, uint32_t channels, uint32_t widt
 int32_t cnn_global_avgpool1d_u8(uint8_t *values, uint32_t channels, uint32_t width,
                                 size_t capacity);
 
+/** Defined by runtime headers that provide the in-place ECA operators. */
+#define CNN_HAS_ECA1D 1
+
+/** ECA on [channel][time]. The odd channel kernel has 1..9 finite FP32 taps,
+ * no bias and zero padding on both sides. The same taps serve every channel. */
+typedef struct cnn_eca1d_params {
+    const float *kernel;
+    uint32_t channels;
+    uint32_t width;
+    uint32_t kernel_size;
+} cnn_eca1d_params_t;
+
+/** Caller-owned FP32 scratch. Capacity is in floats; one per channel is required. */
+typedef struct cnn_eca1d_workspace {
+    float *data;
+    size_t capacity;
+} cnn_eca1d_workspace_t;
+
+/**
+ * @brief Apply efficient channel attention to finite FP32 features in place.
+ * @param[in,out] data Contiguous channel-major input and output, unchanged on failure.
+ * @param[in] capacity Available float elements in data.
+ * @param[in] params Dimensions and shared cross-correlation kernel.
+ * @param[in] workspace Scratch disjoint from data, params and kernel; contents unspecified.
+ * @return CNN_NORMAL, CNN_POINTER_NULL or CNN_DATA_EXCEPTION for invalid geometry,
+ * alignment, overlap or nonfinite data/arithmetic. Data must be disjoint from params/kernel.
+ */
+int32_t cnn_eca1d_f32(float *data, size_t capacity, const cnn_eca1d_params_t *params,
+                      cnn_eca1d_workspace_t workspace);
+
+/**
+ * @brief Apply ECA to affine uint8 features, preserving the scale and zero point.
+ * @param[in,out] data Contiguous channel-major codes, unchanged on failure.
+ * @param[in] capacity Available uint8 elements in data.
+ * @param[in] params Dimensions and FP32 channel kernel, disjoint from data.
+ * @param[in] activation Positive finite scale and zero point in [0,255].
+ * @param[in] workspace FP32 scratch as for cnn_eca1d_f32.
+ * @return CNN_NORMAL, CNN_POINTER_NULL or CNN_DATA_EXCEPTION as for cnn_eca1d_f32.
+ * The gate uses real-valued channel means. The output code is
+ * zp + round_even((input_code - zp) * gate), under the library's nearest-even rounding mode.
+ */
+int32_t cnn_eca1d_u8(uint8_t *data, size_t capacity, const cnn_eca1d_params_t *params,
+                     quant_param_t activation, cnn_eca1d_workspace_t workspace);
+
 #ifdef __cplusplus
 }
 #endif

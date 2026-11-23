@@ -640,6 +640,68 @@ static void test_cnn_boundary_contracts(void)
                     && values[2] == 1.0f && output.row == 0u, "rejected overflowing BN scale");
 }
 
+/* This harness also builds against archived runtime headers for paired benchmarks. */
+#ifdef CNN_HAS_ECA1D
+static void test_channel_attention(void)
+{
+    enum { CHANNELS = 11, WIDTH = 2, COUNT = CHANNELS * WIDTH };
+    const float kernel[] = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -0.5f};
+    const cnn_eca1d_params_t params = {kernel, CHANNELS, WIDTH, 9u};
+    float data[COUNT], expected[COUNT], scratch[CHANNELS];
+    const cnn_eca1d_workspace_t workspace = {scratch, CHANNELS};
+    for (uint32_t channel = 0; channel < CHANNELS; channel++) {
+        const float mean = (float)channel - 5.0f;
+        const float left = channel >= 4u ? mean - 4.0f : 0.0f;
+        const float right = channel + 4u < CHANNELS ? mean + 4.0f : 0.0f;
+        const float gate = 1.0f / (1.0f + expf(-(left - 0.5f * right)));
+        data[channel * WIDTH] = mean - 0.25f;
+        data[channel * WIDTH + 1u] = mean + 0.25f;
+        expected[channel * WIDTH] = (mean - 0.25f) * gate;
+        expected[channel * WIDTH + 1u] = (mean + 0.25f) * gate;
+    }
+    check_condition(cnn_eca1d_f32(data, COUNT, &params, workspace) == CNN_NORMAL,
+                    "ECA padded asymmetric channel convolution");
+    check_float_array(data, expected, COUNT, "ECA rolling-window dependencies");
+
+    /* A positive odd zero point distinguishes rounding the centered value from
+     * rounding after adding zp. A kernel wider than one channel must still align its center. */
+    const cnn_eca1d_params_t one_channel = {kernel, 1u, 8u, 9u};
+    uint8_t codes[] = {0, 1, 2, 3, 4, 5, 6, 255};
+    const uint8_t rounded[] = {1, 1, 1, 2, 3, 3, 3, 128};
+    const quant_param_t quant = {0.25f, 1};
+    check_condition(cnn_eca1d_u8(codes, 8u, &one_channel, quant, workspace) == CNN_NORMAL,
+                    "ECA short channel axis");
+    check_u8_array(codes, rounded, 8u, "ECA centered ties to even");
+}
+
+static void test_channel_attention_errors(void)
+{
+    float data[] = {1.0f, 2.0f, 3.0f, 4.0f};
+    float scratch[2];
+    float kernel = 1.0f;
+    cnn_eca1d_params_t params = {&kernel, 2u, 2u, 1u};
+    const cnn_eca1d_workspace_t workspace = {scratch, 2u};
+    const cnn_eca1d_workspace_t overlap = {data + 1, 2u};
+    check_condition(cnn_eca1d_f32(data, 3u, &params, workspace) == CNN_DATA_EXCEPTION,
+                    "ECA short input capacity");
+    check_condition(cnn_eca1d_f32(data, 4u, &params, overlap) == CNN_DATA_EXCEPTION,
+                    "ECA overlapping input and scratch");
+    params.kernel_size = 2u;
+    check_condition(cnn_eca1d_f32(data, 4u, &params, workspace) == CNN_DATA_EXCEPTION,
+                    "ECA even kernel rejected");
+    params.kernel_size = 1u;
+    data[3] = NAN;
+    check_condition(cnn_eca1d_f32(data, 4u, &params, workspace) == CNN_DATA_EXCEPTION
+                    && data[0] == 1.0f && data[1] == 2.0f && data[2] == 3.0f && isnan(data[3]),
+                    "ECA late nonfinite input preserves data");
+    data[3] = 4.0f;
+    kernel = FLT_MAX / 2.0f;
+    check_condition(cnn_eca1d_f32(data, 4u, &params, workspace) == CNN_DATA_EXCEPTION
+                    && data[0] == 1.0f && data[1] == 2.0f && data[3] == 4.0f,
+                    "ECA late logit overflow preserves earlier channels");
+}
+#endif
+
 static int run_functional_tests(void)
 {
     const test_shape_t shapes[] = {
@@ -658,6 +720,10 @@ static int run_functional_tests(void)
     const uint32_t linear_inputs[] = {1, 3, 7, 15, 16, 17, 31, 32, 33, 129, 4032};
     const int zero_points[] = {0, 128, 255};
     test_quantization();
+#ifdef CNN_HAS_ECA1D
+    test_channel_attention();
+    test_channel_attention_errors();
+#endif
     test_cnn_boundary_contracts();
     test_dynamic_ties();
     test_quantization_alias();

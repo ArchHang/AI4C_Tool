@@ -11,7 +11,7 @@ import unittest
 
 import numpy as np
 
-from test_model_converter import ExportedModel, LIBRARY, make_cnn, make_recurrent
+from test_model_converter import ExportedModel, LIBRARY, make_cnn, make_recurrent, reference_eca_codes
 from model_converter.emitter import emit_model, quantize_parameters
 from model_converter.schema import ConversionError, parse_spec
 
@@ -23,6 +23,8 @@ def reference(spec, frame, manifest):
     scale = np.float32(manifest["input_quantization"]["scale"])
     zp = manifest["input_quantization"]["zero_point"]
     for name, layer in manifest["activation_calibration"]["layers"].items():
+        if name == "fc1":
+            feature = reference_eca_codes(feature, spec, scale)
         if name == "fc1" and spec.schema == "cnn_voice_gap_v1":
             feature = np.rint(feature.mean(axis=1)).astype(np.int64)
         weights = qweights[name + "_weight_q"].astype(np.int64)

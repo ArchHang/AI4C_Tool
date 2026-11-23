@@ -5,3 +5,4 @@
 - [工程目录管理](project_layout.md)：源码与本地研究资料的边界、Git 和清理规范。
 - [共享深度实验](benchmark_report.md#loop-depth)比较 CNN、RNN、LSTM 的识别率、权重大小、乘加数和 PC 原生 C 延迟，并验证推理时临时增加轮数的影响。
 - [条件循环 CNN 实验](benchmark_report.md#conditional-loop)用 50 组训练比较共享卷积、按语音改变的门与固定轮次门，并用原生 C 测量单片段推理开销。
+- [CNN 残差与通道注意力对照](benchmark_report.md#cnn-feature-comparison)比较普通 CNN 和三种可导出变体的识别效果、参数、工作区和 PC 延迟。[训练与转换示例](guide.md#cnn-features)

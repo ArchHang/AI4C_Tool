@@ -153,6 +153,17 @@ def oracle_parameters(spec):
     return p
 
 
+def reference_eca_codes(feature, spec, scale):
+    """Independent FP64 description of attention on the post-ReLU (zero-point 0) codes."""
+    if not spec.dimensions.get("eca_kernel_size"):
+        return feature
+    kernel = spec.arrays["eca_weight"].astype(np.float64)
+    means = np.pad(feature.mean(1) * float(scale), len(kernel) // 2)
+    scores = np.correlate(means, kernel, "valid")
+    gates = 1.0 / (1.0 + np.exp(-scores))
+    return np.rint(feature * gates[:, None]).astype(feature.dtype)
+
+
 def cnn_reference(spec, q_input, weight_scaling="maxabs"):
     quantized, _ = quantize_parameters(spec, weight_scaling=weight_scaling)
     arrays = dict(spec.arrays, **quantized)
@@ -162,6 +173,7 @@ def cnn_reference(spec, q_input, weight_scaling="maxabs"):
         feature, scale = cnn_oracle.dyn_conv_quant(feature, arrays[f"conv{layer}_weight_q"],
                           arrays[f"conv{layer}_weight_scale"], arrays[f"conv{layer}_bias"], scale)
         feature = cnn_oracle.pool_u8(feature)
+    feature = reference_eca_codes(feature, spec, scale)
     if spec.schema == "cnn_voice_gap_v1":
         feature = np.rint(np.mean(feature, axis=1)).astype(np.uint8)
     hidden = ((feature.reshape(-1).astype(np.int64) @ arrays["fc1_weight_q"].astype(np.int64).T)

@@ -10,6 +10,7 @@ import math
 import torch
 from torch.nn import functional as F
 
+from model_converter.cnn_features import apply_eca
 from model_converter.schema import ConversionError
 
 from .advanced_pruning import (MAX_ADVANCED_WORKING_BYTES, MAX_CALIBRATION_SAMPLES,
@@ -33,6 +34,9 @@ def validate_reconstruction_budget(spec, amount):
     count = MAX_CALIBRATION_SAMPLES
     activation_elements = count * sum(outputs * (width + pooled)
         for outputs, _, _, width, pooled in dimensions["conv_shapes"])
+    if dimensions.get("eca_kernel_size"):
+        channels, _, _, _, time = dimensions["conv_shapes"][-1]
+        activation_elements += count * channels * (time + 2)
     for outputs, channels, kernel, width, _ in dimensions["conv_shapes"][1:]:
         rows = count * min(width, MAX_PATCH_POSITIONS)
         columns = channels * kernel
@@ -89,6 +93,14 @@ def _block(state, metadata, ordinal, values):
         state[prefix + "running_var"].float(), state[prefix + "weight"].float(),
         state[prefix + "bias"].float(), training=False, eps=epsilon)
     return _finite(linear, "convolution"), _finite(F.max_pool1d(F.relu(normalized), 2), "pooling")
+
+
+def _head_input(values, state, spec):
+    if spec.dimensions.get("eca_kernel_size"):
+        values = apply_eca(values, state["eca.weight"].float())
+    if spec.schema == "cnn_voice_gap_v1":
+        values = F.adaptive_avg_pool1d(values, 1)
+    return values
 
 
 def _patches(values, kernel):
@@ -292,9 +304,7 @@ def reconstruct_channels(session, state, amount, data_path, max_samples, input_s
     effective = session.state["fc2.weight"].double() @ session.state["fc1.weight"].double()
     intercept = (session.state["fc2.weight"].double() @ session.state["fc1.bias"].double()
                  + session.state["fc2.bias"].double())
-    teacher_features = teacher_blocks[-1]
-    if spec.schema == "cnn_voice_gap_v1":
-        teacher_features = F.adaptive_avg_pool1d(teacher_features, 1)
+    teacher_features = _head_input(teacher_blocks[-1], session.state, spec)
     teacher_logits = _finite(teacher_features.flatten(1).double() @ effective.t() + intercept, "teacher logits")
     values = inputs
     layers = []
@@ -315,16 +325,15 @@ def reconstruct_channels(session, state, amount, data_path, max_samples, input_s
             # Each column is one channel's contribution to ALL class logits.
             # This small surrogate allows channel-scale compensation during
             # selection; the subsequent fit frees all retained FC coefficients.
-            if spec.schema == "cnn_voice_gap_v1":
-                values = F.adaptive_avg_pool1d(values, 1)
-            contribution = torch.einsum("nct,oct->nco", values.double(),
-                effective.reshape(effective.shape[0], outputs, values.shape[-1]))
+            head_inputs = _head_input(values, state, spec)
+            contribution = torch.einsum("nct,oct->nco", head_inputs.double(),
+                effective.reshape(effective.shape[0], outputs, head_inputs.shape[-1]))
             centered = contribution - contribution.mean(0)
             features = centered.permute(0, 2, 1).reshape(-1, outputs)
             kept, deletion = _obs_groups(features, torch.ones(1, outputs, dtype=torch.float64), 1, keep)
             # Selection's class-contribution buffers need not coexist with the
             # full flattened-feature ridge contexts and SVD workspaces.
-            del contribution, centered, features
+            del contribution, centered, features, head_inputs
         _slice_outputs(state, ordinal, kept)
         layer_report = {"layer": f"conv{ordinal}", "kept_channels": kept.tolist(), "deletion_order": deletion}
         units[f"conv{ordinal}_channels"].update(kept=keep, removed=outputs - keep)
@@ -335,6 +344,8 @@ def reconstruct_channels(session, state, amount, data_path, max_samples, input_s
             values = values.index_select(1, kept).contiguous()
         else:
             values = values.index_select(1, kept).contiguous()
+            # Deletion changes the ECA neighbourhood of retained channels.
+            values = _head_input(values, state, spec)
             columns = (kept[:, None] * values.shape[-1] + torch.arange(values.shape[-1])).flatten()
             fitted, bias, head_report = _head_fit(values.flatten(1).double(), teacher_logits,
                                                    effective.index_select(1, columns), intercept)
