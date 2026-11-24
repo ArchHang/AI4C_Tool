@@ -62,6 +62,8 @@
 | `tools/verify_cnn_model.py` | `cnn-verification/run-*/` | 使用本地语音权重、测试特征和指定的 C 层输出程序核验旧 CNN 的结果 |
 | `tools/train_models.py` | `marker-training/run-*/` | 合成标记回忆任务的 RNN/LSTM 权重、C 头和导出包。仅显式使用 `--refresh-fixtures` 时才更新库内夹具 |
 
+`tests/verify_vision_compatibility.py`、`tests/verify_sequence_compatibility.py`、`tests/verify_operator_boundaries.py` 和 `tests/qemu/replay_graph.py` 是可复用的兼容性验收入口。复现命令见[使用手册](guide.md#validation)。本轮本地证据位于 `results/compatibility_matrix_20261124/`，其中 `weights/` 缓存官方视觉权重，`sequence_replay/` 存放循环模型、留出集输入与主机参考，JSON 保存每次实验的测量结果。公开仓库保留脚本与[聚合结果](benchmark_report.md#compatibility-matrix)。
+
 `tools/prepare_graph.py` 按 `--output` 保存通用图检查点。`tools/convert_model.py` 按 `--output-dir` 生成 C 包。开发试验可将两者放在 `build/`。需要持续部署的图文件应与原始权重、训练模型定义、输入布局和预处理版本一起纳入项目自己的模型管理流程。
 
 ### 修改模型或算子时的入口

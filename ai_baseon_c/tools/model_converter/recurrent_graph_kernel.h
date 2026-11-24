@@ -34,7 +34,7 @@ static float graph_project(const graph_projection_t *matrix, size_t row, graph_v
         for (size_t i = 0; i < vector.count; ++i) {
             sum += (int32_t)matrix->codes[start + i] * vector.codes[i];
         }
-        return (float)sum * matrix->scales[row] * vector.scale + bias;
+        return graph_rescale(sum, matrix->scales[row], vector.scale) + bias;
     }
 #endif
     float sum = 0.0f;
@@ -48,6 +48,39 @@ static float graph_gate_sigmoid(float value)
 {
     const float term = expf(-fabsf(value));
     return value >= 0.0f ? 1.0f / (1.0f + term) : term / (1.0f + term);
+}
+
+/* Define AI_MODEL_PORTABLE_RNN_TANH=1 when compiling the same tanh RNN for
+ * different C libraries. Use binary32, round-to-nearest and compile without
+ * FP contraction or fast-math. Keep the platform libm path by default. */
+static float graph_rnn_tanh(float value)
+{
+#if defined(AI_MODEL_PORTABLE_RNN_TANH) && AI_MODEL_PORTABLE_RNN_TANH
+    float x = fabsf(value);
+    if (x >= 9.125f) {
+        return copysignf(1.0f, value); /* tanh rounds to 1 at this magnitude. */
+    }
+    unsigned reductions = 0u;
+    while (x > 2.0f) {
+        x *= 0.5f;
+        ++reductions;
+    }
+    /* [7/6] Pade approximant to tanh on [0,2]; integer coefficients are
+     * exactly representable. Restore the range with the double-angle identity. */
+    const float square = x * x;
+    const float numerator = 135135.0f + square * (17325.0f + square * (378.0f + square));
+    const float denominator = 135135.0f
+                            + square * (62370.0f + square * (3150.0f + 28.0f * square));
+    float result = x * (numerator / denominator);
+    while (reductions != 0u) {
+        const float tail = 1.0f - result;
+        result = 1.0f - (tail * tail) / (1.0f + result * result);
+        --reductions;
+    }
+    return copysignf(result, value);
+#else
+    return tanhf(value);
+#endif
 }
 
 /* Compute all projections against the previous hidden state before changing
@@ -83,7 +116,7 @@ static int32_t graph_run_direction(const graph_direction_t *cfg, const float *in
         }
         for (size_t i = 0; i < h; ++i) {
             if (cell == NULL) {
-                hidden[i] = cfg->relu ? fmaxf(gates[i], 0.0f) : tanhf(gates[i]);
+                hidden[i] = cfg->relu ? fmaxf(gates[i], 0.0f) : graph_rnn_tanh(gates[i]);
             } else {
                 /* PyTorch stores the four gate rows in input, forget, cell, output order. */
                 cell[i] = graph_gate_sigmoid(gates[h + i]) * cell[i]

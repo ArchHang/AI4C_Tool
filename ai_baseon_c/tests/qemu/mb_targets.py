@@ -56,7 +56,7 @@ def _run_uart(qemu, machine, work, timeout):
                     proc.wait()
 
 
-def run_target(target, work, package, harness, *, vitis, timeout=120):
+def run_target(target, work, package, harness, *, vitis, timeout=120, extra_cflags=()):
     """Return UART scores and build identity for an unmodified converter export."""
     machine = TARGETS[target]
     work = Path(work).resolve()
@@ -68,7 +68,7 @@ def run_target(target, work, package, harness, *, vitis, timeout=120):
     runtime = json.loads((package / "manifest.json").read_text(encoding="utf-8"))["bundled_runtime"]
     sources = [package / "runtime" / file for file in runtime["sources"]]
     flags = ["-mbig-endian", "-msoft-float", "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror",
-             "-fno-fast-math", "-ffp-contract=off", "-ffunction-sections", "-fdata-sections"]
+             "-fno-fast-math", "-ffp-contract=off", "-ffunction-sections", "-fdata-sections", *extra_cflags]
     elf = work / "guest.elf"
     run_command([compiler, *flags, "-I", package, "-I", package / "runtime", HERE / "mb_start.S",
                  HERE / "mb_uart.c", Path(harness).resolve(), package / "model.c", *sources,

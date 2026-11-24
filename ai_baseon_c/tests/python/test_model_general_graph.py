@@ -1,6 +1,7 @@
 """End-to-end graph exports for ordinary image/sequence models and training weights."""
 
 from contextlib import contextmanager
+import ctypes as ct
 from pathlib import Path
 import sys
 import tempfile
@@ -100,6 +101,57 @@ def reference(model, x):
 
 
 class GeneralGraphTests(unittest.TestCase):
+    def test_extreme_weight_and_small_input_keep_a_finite_int8_dot_product(self):
+        layers = (nn.Linear(1, 1, bias=False), nn.Conv1d(1, 1, 1, bias=False),
+                  nn.Conv2d(1, 1, 1, bias=False))
+        shapes = ((1, 1), (1, 1, 1), (1, 1, 1, 1))
+        for net, shape in zip(layers, shapes):
+            with torch.no_grad(), self.subTest(layer=type(net).__name__), tempfile.TemporaryDirectory() as tmp:
+                net.weight.fill_(1e38)
+                sample = torch.full(shape, -2e-5)
+                with compiled(net, sample, Path(tmp)) as binary:
+                    actual = binary.run(sample.numpy(), "run_quantized")
+                    np.testing.assert_allclose(actual, net(sample).numpy().ravel(), atol=0, rtol=3e-7)
+                    overflow = np.full(shape, 10, np.float32)
+                    out = np.array([123], dtype=np.float32)
+                    status = binary.library.ai_model_run_quantized(
+                        overflow.ctypes.data, 1, out.ctypes.data, 1, ct.byref(binary.workspace))
+                    self.assertEqual(status, 3)
+                    self.assertEqual(out.item(), 123)
+
+    def test_large_recurrent_weights_do_not_overflow_finite_gate_projections(self):
+        class Sequence(nn.Module):
+            def __init__(self, kind):
+                super().__init__()
+                self.cell = kind(1, 1, bias=False, batch_first=True)
+
+            def forward(self, x):
+                return self.cell(x)[0]
+
+        for kind in (nn.RNN, nn.LSTM):
+            with self.subTest(kind=kind), torch.no_grad(), tempfile.TemporaryDirectory() as tmp:
+                model = Sequence(kind).eval()
+                model.cell.weight_ih_l0.fill_(1e38)
+                model.cell.weight_hh_l0.zero_()
+                sample = torch.full((1, 1, 1), 2e-5)
+                with compiled(model, sample, Path(tmp)) as binary:
+                    actual = binary.run(sample.numpy(), "run_quantized")
+                    np.testing.assert_allclose(actual, model(sample).numpy().ravel(), atol=2e-7)
+
+    def test_padded_empty_max_window_and_signed_average_divisors(self):
+        empty = nn.Sequential(nn.MaxPool1d(2, 1, padding=1, dilation=2), nn.ReLU()).eval()
+        sample = torch.ones(1, 1, 1)
+        self.assertEqual(empty(sample).item(), 0)
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ConversionError, "only padding"):
+            save_graph_checkpoint(empty, sample, Path(tmp) / "unsupported.pth")
+        for divisor in (-3, 2**62 + 2**38 + 1, -(2**63)):
+            with self.subTest(divisor=divisor), tempfile.TemporaryDirectory() as tmp:
+                model = nn.AvgPool2d(2, divisor_override=divisor)
+                sample = torch.ones(1, 1, 4, 4)
+                with compiled(model, sample, Path(tmp), "fp32") as binary:
+                    np.testing.assert_array_equal(binary.run(sample.numpy(), "run_fp32"),
+                                                  model(sample).numpy().ravel())
+
     def test_three_layers_return_all_time_steps(self):
         class FullSequence(nn.Module):
             def __init__(self):

@@ -13,11 +13,13 @@ from .recurrent_graph import capture_recurrent
 from .schema import ConversionError
 
 
-def _bind(node, names, defaults=None):
+def _bind(node, names, defaults=None, aliases=None):
     if len(node.args) > len(names):
         raise ConversionError("Too many positional arguments for this operator")
     supplied = dict(zip(names, node.args))
     for key, value in node.kwargs.items():
+        if aliases:
+            key = aliases.get(key, key)
         if key not in names or key in supplied:
             raise ConversionError(f"Unsupported or duplicated argument {key}")
         supplied[key] = value
@@ -268,6 +270,14 @@ def _function(ctx, node):
         if target in (operator.iadd, "add_"):
             _inplace(ctx, a["input"], node)
         ctx.add(node, "add", [ctx.tensor(a["input"]), ctx.tensor(a["other"])], {}, {})
+    elif target in (torch.cat, torch.concat, torch.concatenate):
+        a = _bind(node, ("tensors", "dim", "out"), dict(dim=0, out=None), {"axis": "dim"})
+        if a["out"] is not None:
+            raise ConversionError("Concatenation into a caller-supplied out tensor is unsupported")
+        if not isinstance(a["tensors"], (list, tuple)) or not a["tensors"]:
+            raise ConversionError("Concatenation needs a nonempty list of tensors")
+        refs = [ctx.tensor(tensor) for tensor in a["tensors"]]
+        ctx.add(node, "concat", refs, dict(dim=_axis(a["dim"], len(ctx.shape(refs[0])))), {})
     elif target in (torch.flatten, "flatten"):
         a = _bind(node, ("input", "start_dim", "end_dim"), dict(start_dim=0, end_dim=-1))
         _flatten(ctx, node, a["input"], a["start_dim"], a["end_dim"])

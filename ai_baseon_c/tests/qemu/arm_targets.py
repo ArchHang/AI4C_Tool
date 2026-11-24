@@ -19,7 +19,7 @@ TARGETS = {
 }
 
 
-def run_target(target, work, package, harness, *, vitis, timeout=120):
+def run_target(target, work, package, harness, *, vitis, timeout=120, extra_cflags=()):
     """Return the guest's full output and the build identity for one exported model."""
     machine, cpu, bits, base = TARGETS[target]
     package = Path(package).resolve()
@@ -37,7 +37,7 @@ def run_target(target, work, package, harness, *, vitis, timeout=120):
     runtime = manifest["bundled_runtime"]
     sources = [package / "runtime" / file for file in runtime["sources"]]
     flags = ["-mcpu=" + cpu, "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror",
-             "-fno-fast-math", "-ffp-contract=off", "-ffunction-sections", "-fdata-sections"]
+             "-fno-fast-math", "-ffp-contract=off", "-ffunction-sections", "-fdata-sections", *extra_cflags]
     if bits == 32:
         flags.extend(["-marm", "-mfpu=neon", "-mfloat-abi=hard"])
     elf = work / "guest.elf"

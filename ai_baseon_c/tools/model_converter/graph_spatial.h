@@ -27,6 +27,18 @@ typedef struct graph_dense {
 #endif
 
 #if GRAPH_QUANTIZE
+static inline float graph_rescale(int32_t sum, float weight_scale, float input_scale)
+{
+    const float weighted = (float)sum * weight_scale;
+#if GRAPH_WIDE_RESCALE
+    /* A very large weight and small input can still give a finite result. */
+    if (!isfinite(weighted)) {
+        return ((float)sum * input_scale) * weight_scale;
+    }
+#endif
+    return weighted * input_scale;
+}
+
 /* Precondition: input is finite. Bound by 127 before converting to integer. */
 static float graph_quantize(const float *input, size_t count, int8_t *codes)
 {
@@ -47,7 +59,8 @@ static float graph_quantize(const float *input, size_t count, int8_t *codes)
 typedef struct graph_pool {
     graph_spatial_t spatial;
     int32_t planes;
-    int32_t average, include_pad, divisor;
+    int32_t average, include_pad;
+    float divisor;
 } graph_pool_t;
 
 /* Padding contributes zeros to average pooling when requested. Ceil-mode
@@ -76,8 +89,8 @@ static void graph_pool(const graph_pool_t *cfg, const float *input, float *outpu
                         }
                     }
                 }
-                const int32_t divisor = cfg->divisor ? cfg->divisor : count;
-                *output++ = cfg->average ? value / (float)divisor : value;
+                const float divisor = cfg->divisor != 0.0f ? cfg->divisor : (float)count;
+                *output++ = cfg->average ? value / divisor : value;
             }
         }
     }

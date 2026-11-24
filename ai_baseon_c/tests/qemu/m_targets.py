@@ -76,7 +76,7 @@ def _audit_elf(elf, gcc, target, multilib, timeout):
     return audit
 
 
-def run_target(target, work, package, harness, *, vitis, timeout=120, compiler=None):
+def run_target(target, work, package, harness, *, vitis, timeout=120, compiler=None, extra_cflags=()):
     """Compile and run one bundle. Use an M-profile Arm GCC for its matching newlib."""
     machine, cpu, rom, backend = TARGETS[target]
     work, package, vitis = (Path(item).resolve() for item in (work, package, vitis))
@@ -97,7 +97,7 @@ def run_target(target, work, package, harness, *, vitis, timeout=120, compiler=N
             flags += ["-mfpu=" + fpu, "-mfloat-abi=hard"]
     multilib = run_command([gcc, *flags, "-print-multi-directory"], cwd=work, timeout=timeout).strip()
     flags += ["-O3", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fno-fast-math",
-              "-ffp-contract=off", "-ffunction-sections", "-fdata-sections"]
+              "-ffp-contract=off", "-ffunction-sections", "-fdata-sections", *extra_cflags]
     elf = work / "guest.elf"
     sources = [package / "runtime" / name for name in runtime["sources"]]
     link = ["-nostdlib", "-Wl,--gc-sections", "-Wl,--build-id=none",

@@ -186,9 +186,9 @@ def _spatial_config(spec, node):
     py, px = _as_hw(attrs["padding"], 0)
     dy, dx = _as_hw(attrs.get("dilation", [1] * len(kernel)), 1)
     spatial = [ih, iw, oh, ow, kh, kw, sy, sx, py, px, dy, dx]
-    if (max(*spatial, *other, ih + py, iw + px, kh * kw,
+    if (max(*spatial, ih + py, iw + px, kh * kw,
             (oh - 1) * sy + (kh - 1) * dy, (ow - 1) * sx + (kw - 1) * dx) > _LIMIT
-            or min(*spatial, *other) < 0):
+            or min(spatial) < 0):
         raise ConversionError(f"Spatial indexing at {node['name']} exceeds signed 32-bit bounds")
     return kind, spatial, other
 
@@ -200,6 +200,9 @@ def _config_decl(spec, index, node):
         return f"static const graph_dense_t graph_cfg_{index} = {{{dims}}};"
     kind, spatial, other = _spatial_config(spec, node)
     dimensions = ", ".join(map(str, spatial))
+    if kind == "pool":
+        # PyTorch casts the fixed int64 divisor to the accumulation dtype.
+        other = [*other[:-1], float_literal(np.int64(other[-1]).astype(np.float32))]
     fields = ", ".join(map(str, other))
     if kind == "adaptive":
         return f"static const graph_spatial_t graph_cfg_{index} = {{{dimensions}}};"
@@ -212,17 +215,17 @@ def _conv_source(quantized):
               "ACC": "int32_t" if quantized else "float",
               "SCALE_MEMBER": "const float *scales;" if quantized else "",
               "SCALE_ARG": "float input_scale, " if quantized else "",
-              "VALUE": "(float)sum * params->scales[oc] * input_scale" if quantized else "sum"}
+              "VALUE": "graph_rescale(sum, params->scales[oc], input_scale)" if quantized else "sum"}
     for field, value in values.items():
         source = source.replace("@" + field + "@", value)
     return source
 
 
-def _kernel_source(ops, precision):
+def _kernel_source(ops, precision, wide_rescale):
     has_conv = bool(ops & _SPATIAL_AFFINE)
     flags = {"CONV": bool(ops & {"conv1d", "conv2d"}), "LINEAR": "linear" in ops,
              "QUANTIZE": bool(has_conv or ops & {"rnn", "lstm"}) and precision != "fp32",
-             "POOL": bool(ops & _POOL), "ADAPTIVE": bool(ops & _ADAPTIVE)}
+             "WIDE_RESCALE": wide_rescale, "POOL": bool(ops & _POOL), "ADAPTIVE": bool(ops & _ADAPTIVE)}
     code = ["\n".join(f"#define GRAPH_{name} {int(value)}" for name, value in flags.items()),
             (_TEMPLATES / "graph_spatial.h").read_text(encoding="utf-8")]
     if has_conv:
@@ -268,6 +271,26 @@ def _permute(source, destination, shape, axes):
     return f"for (size_t i = 0; i < {runs}u; i++) {{\n    {copy}\n}}"
 
 
+def _concat(sources, destination, shapes, axis):
+    # Each source contributes a contiguous run for every shared outer index.
+    runs = math.prod(shapes[0][:axis])
+    widths = [math.prod(shape[axis:]) for shape in shapes]
+    stride = sum(widths)
+    offset = 0
+    copies = []
+    for source, width in zip(sources, widths):
+        write = f"{destination} + {offset}u"
+        if runs > 1:
+            write += f" + i * {stride}u"
+            source += f" + i * {width}u"
+        copies.append(f"memcpy({write}, {source}, {width}u * sizeof(float));")
+        offset += width
+    block = "\n".join(copies)
+    if runs == 1:
+        return block
+    return f"for (size_t i = 0; i < {runs}u; i++) {{\n{indent(block, '    ')}\n}}"
+
+
 def _statement(spec, index, node, offsets, names, quantized):
     op, inputs = node["op"], node["inputs"]
     sources = [_pointer(offsets[item]) for item in inputs]
@@ -298,6 +321,8 @@ def _statement(spec, index, node, offsets, names, quantized):
         return f"graph_adaptive(&graph_cfg_{index}, {planes}, {src}, {dst});"
     if op == "permute":
         return _permute(src, dst, _shape(spec, inputs[0]), node["attrs"]["dims"])
+    if op == "concat":
+        return _concat(sources, dst, [_shape(spec, item) for item in inputs], node["attrs"]["dim"])
     if op in _RECURRENT:
         from .recurrent_graph_c import recurrent_scratch, recurrent_statement
         required = recurrent_scratch(node, _shape(spec, inputs[0]), quantized=quantized)
@@ -438,7 +463,14 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
     names = {key: f"graph_param_{i}" for i, key in enumerate(spec.arrays)}
     configurations = [_config_decl(spec, i, node) for i, node in enumerate(nodes)
                       if node["op"] in _SPATIAL_AFFINE | _POOL | _ADAPTIVE]
-    source = [_kernel_source(ops, precision), *configurations, emit_common(prefix)]
+    # A MaxAbs (or clipped) row scale is at most max(|w|)/127 with a 1e-12
+    # floor. The extra factor of two keeps the float32 rounding boundary clear.
+    # Ordinary models compile out the exceptional rescale path altogether.
+    wide_rescale = any(
+        max(float(a.max()), -float(a.min())) * (254 * math.prod(a.shape[1:])) > float(np.finfo(np.float32).max)
+        for a in (spec.arrays[key] for key in quantized)
+    )
+    source = [_kernel_source(ops, precision, wide_rescale), *configurations, emit_common(prefix)]
     for is_int8 in (False, True):
         if (is_int8 and precision == "fp32") or (not is_int8 and precision == "int8"):
             continue
@@ -509,6 +541,12 @@ int32_t {prefix}_run(const float *input, size_t input_elements, float *logits,
     (output / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
                                           encoding="utf-8")
     (output / "example.c").write_text(_example(prefix), encoding="utf-8")
+    rnn_note = ""
+    if any(node["op"] == "rnn" and node["attrs"]["nonlinearity"] == "tanh" for node in nodes):
+        rnn_note = ("The tanh RNN uses the target libm by default. For cross-platform replay, compile model.c "
+                    "on host and device with -DAI_MODEL_PORTABLE_RNN_TANH=1, IEEE binary32 round-to-nearest, "
+                    "-fno-fast-math and -ffp-contract=off. This selects a fixed float approximation for the "
+                    "RNN hidden update. Validate its scores on your own inputs.\n")
     (output / "README.txt").write_text(
         f"Input tensor {spec.dimensions['input_shape']}; output tensor {spec.dimensions['output_shape']}.\n"
         f"Compile model.c and include model.h. The fixed graph needs no heap or external inference library.\n"
@@ -518,5 +556,5 @@ int32_t {prefix}_run(const float *input, size_t input_elements, float *logits,
         "Only _run_int8 interprets input as uint8 codes using manifest input_quantization.\n"
         "INT8 projections use per-row weight scales and dynamic symmetric input codes; other ops are FP32.\n"
         "Output is committed only after successful inference. States start from zero on every call.\n\n"
-        + bundled_build_notes(runtime) + "\n", encoding="utf-8")
+        + rnn_note + bundled_build_notes(runtime) + "\n", encoding="utf-8")
     return manifest

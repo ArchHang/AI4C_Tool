@@ -10,6 +10,8 @@ from torch import nn
 from torch.nn import functional as F
 
 from test_model_general_graph import _affine, _q, compiled
+from model_converter.graph_ir_ops import infer_shape, MAX_ELEMENTS
+from model_converter.schema import ConversionError
 
 
 class ImageSequence(nn.Module):
@@ -43,6 +45,29 @@ def _quantized_hybrid(net, image):
 
 
 class LayoutTests(unittest.TestCase):
+    def test_concat_axes_aliases_and_reused_views(self):
+        class Branches(nn.Module):
+            def forward(self, image):
+                # Nonsquare inputs expose channel-order errors after the transpose.
+                a = image.transpose(2, 3)
+                b = torch.concat((a, a + a), axis=-1)
+                c = torch.concatenate([b, a, b], dim=3)
+                d = torch.cat((c, c), dim=1)
+                return torch.cat((d, d))
+
+        model = Branches().eval()
+        image = torch.arange(24).reshape(1, 2, 3, 4).float() - 11
+        with tempfile.TemporaryDirectory() as tmp:
+            with compiled(model, image, Path(tmp), "fp32") as binary:
+                expected = model(image).numpy().ravel()
+                np.testing.assert_array_equal(binary.run(image.numpy(), "run_fp32"), expected)
+
+    def test_concat_rejects_invalid_checkpoint_shapes_and_axes(self):
+        for shapes, axis in (([], 0), ([[1, 2], [2, 1]], 0), ([[1], [1, 1]], 0),
+                             ([[1, 2]], True), ([[1]], 1), ([[1, MAX_ELEMENTS], [1, 1]], 1)):
+            with self.subTest(shapes=shapes, axis=axis), self.assertRaises(ConversionError):
+                infer_shape("concat", shapes, {"dim": axis}, {})
+
     def test_residual_image_layout_to_recurrent_sequence(self):
         torch.manual_seed(311)
         model = ImageSequence().eval()

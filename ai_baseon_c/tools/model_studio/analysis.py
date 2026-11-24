@@ -308,6 +308,8 @@ def _operator_layers(spec, payload):
         notes = ["共享参数的 Flash 负载已计入首次使用它的节点。"] if shared else []
         if op == "permute":
             notes.append("按新的轴顺序重排数据。MAC 为零，仍需读取、写入张量。")
+        elif op == "concat":
+            notes.append("沿指定轴依次复制各输入到输出。MAC 为零，输出占用工作区。")
         layer = _layer(node["name"], op, input_shapes[0] if len(sources) == 1 else input_shapes,
                        shape, sum(spec.arrays[key].size for key in arrays),
                        sum(payload[key] for key in new_arrays), macs,

@@ -73,11 +73,11 @@ python -c "import sys, torch, numpy, tkinter; print(sys.executable); print(torch
 | `nn.Conv1d`、`nn.Conv2d` | 自选层数、核宽、步长、数值填充、膨胀率与分组数，可做深度卷积和逐点卷积 | 一维使用 `[1,C,L]`，二维使用 `[1,C,H,W]`，卷积填充模式为零填充 |
 | 最大池化、平均池化、自适应平均池化 | 一维或二维，输出尺寸随算子配置推导。自适应输出为 1 时可作全局平均池化 | 池化返回一个张量，索引输出需在模型侧另行处理 |
 | `nn.Linear`、`nn.Flatten`、BN、常见激活 | 线性层作用于最后一个维度。BN 使用冻结统计量。支持 ReLU、ReLU6、sigmoid、tanh | 模型在 `eval()` 模式捕获。普通 Dropout 在推理中为恒等映射 |
-| 残差和分支 | 同一张量可供多个后继节点读取，相同形状的两路张量可逐元素相加 | 要求两路形状完全一致。工作区按最后一次读取的位置复用 |
+| 残差和分支 | 同一张量可供多个后继节点读取；同形张量可逐元素相加。`torch.cat`、`torch.concat`、`torch.concatenate` 可沿固定轴拼接一个或多个张量，例如将两路卷积输出沿通道轴 1 拼接 | 拼接要求输入秩相同、除拼接轴外的各维相等，支持负轴。生成的 C 将连续数据块复制到输出，工作区会同时保留尚待复制的分支。不支持空维度或写入指定的 `out` 张量 |
 | 固定形状与轴顺序 | `reshape/view`、`squeeze/unsqueeze` 改变维度，`permute/transpose` 调整轴顺序。例如把卷积特征 `[1,C,T]` 转为循环层需要的 `[1,T,C]` | 节点记录固定形状或轴排列。转置可能需要搬运张量，即使理论 MAC 为 0 也会消耗时间 |
 | `nn.RNN`、`nn.LSTM` | 可修改层数和隐藏宽度，支持双向、可选偏置、RNN 的 tanh 或 ReLU。可接分类头，也可返回一个序列张量 | 输入 `[1,T,F]` 或 `[T,1,F]`，每次从零状态开始。LSTM 采用标准未投影结构。多返回值需在 `forward` 中选定一个张量 |
 
-每份图固定一种输入形状，批量为 1，接收和返回各一个张量。张量维数为 1 至 4，权重和输入样例使用 FP32。更改图像尺寸或序列长度时应使用新形状重新捕获，并确认 Linear 等层仍匹配。分支依赖输入数值的 Python 控制流、ONNX/TFLite 导入、QAT 图、广播加法、通用拼接和未实现的算子会超出当前范围。捕获错误会指出相关节点或 FX 跟踪原因，可据此修改模型。模型类名、参数键名与训练任务名称由训练工程决定。
+每份图固定一种输入形状，批量为 1，接收和返回各一个张量。张量维数为 1 至 4，权重和输入样例使用 FP32。更改图像尺寸或序列长度时应使用新形状重新捕获，并确认 Linear 等层仍匹配。分支依赖输入数值的 Python 控制流、ONNX/TFLite 导入、QAT 图、广播加法和未实现的算子会超出当前范围。捕获错误会指出相关节点或 FX 跟踪原因，可据此修改模型。模型类名、参数键名与训练任务名称由训练工程决定。
 
 <a id="custom-checkpoint"></a>
 
@@ -173,7 +173,7 @@ PyTorch 提供 `BatchNorm1d`、`Dropout` 等现成模块，也允许在 `forward
 | Dropout | 训练时随机屏蔽一部分特征，减少对特定单元的依赖 | 原分类头已支持。标准 Dropout 在评估模式直接返回输入，板端不需要随机数。[PyTorch Dropout](https://docs.pytorch.org/docs/2.12/generated/torch.nn.Dropout.html) |
 | 恒等残差 | 让卷积学习在输入上应加的修正，并给梯度提供直接路径 | 新模板可针对每一段启用。符合下述条件时在 PC 折叠，每次推理少执行一次本应有的分支加法。[ResNet](https://arxiv.org/abs/1512.03385) |
 | 通道注意力 | 让同一通道对不同输入使用不同强度的响应 | 新增 ECA，使用少量共享系数和相邻通道的统计量。常见 SE 则使用两个可学习映射建模通道关系。两种模型的权重和前向公式不同，当前导出实现覆盖 ECA。[ECA-Net](https://arxiv.org/abs/1910.03151) · [Squeeze-and-Excitation](https://arxiv.org/abs/1709.01507) |
-| 多分支拼接 | 例如将不同卷积尺度的特征沿通道拼在一起，使下一层同时读取这些响应 | 现有并联卷积支持相加后折叠。通用拼接图还需描述每条支路的形状、保活缓冲和量化尺度，当前转换器未开放。 |
+| 多分支拼接 | 例如将不同卷积尺度的特征沿通道拼在一起，使下一层同时读取这些响应 | 通用图使用 `torch.cat` 保存各分支及拼接轴，支持 SqueezeNet 的 Fire 模块。旧模板的并联卷积使用相加折叠。 |
 | GroupNorm、LayerNorm | 在当前样本内进行归一化，适合某些小批量训练或与其他网络组合的场景 | 统计量依赖当前输入，要在 MCU 上做归约与归一化。现有 BN 折叠规则不能用于这两类模型。 |
 
 **残差何时能折叠。** 当前块使用宽度 5、步长 1 的有效卷积，输出比输入少 4 个时间位置。训练模板在 BN 后、ReLU 前计算 $y_{c,t}=\mathrm{BN}(\mathrm{Conv}(x))_{c,t}+x_{c,t+2}$。导入器先折叠 BN，再给每个通道的中央对角权重 $W_{c,c,2}$ 加 1。这样保留整条捷径的贡献，部署时只需原有卷积和缓冲。跨两个非线性层的捷径、步长变化和投影捷径都需要单独的图语义。
@@ -641,6 +641,16 @@ python ai_baseon_c/tools/check_repository.py --build-system make --require-gui
 
 开发检查需要可导入 Tk 模块。`--require-gui` 还会打开实际窗口并运行 GUI 控制器回归，Linux CI 使用 Xvfb 提供显示环境。公开检查使用合成输入，报告单列测试数、错误、跳过项，以及需要其他资源的用例。其中两项实测依赖私有语音或检查点，另两项须另备 Arm 工具链或指令模拟器。真实识别率和板上耗时以对应实板记录为准。
 
+需要独立验收自己的转换环境时，可在仓库根目录运行下列脚本。视觉用例还需要与 PyTorch 匹配的 torchvision、Pillow、Matplotlib 和 scikit-learn。数字数据与示例照片随相应 Python 包提供。视觉脚本使用固定哈希的 torchvision 官方预训练权重，优先复用 `--weight-dir` 或 Torch Hub 缓存。首次缺少权重时可显式加 `--download`。输出路径请选择新文件。
+
+```sh
+python ai_baseon_c/tests/verify_vision_compatibility.py --weight-dir build/weights --download --output build/vision.json
+python ai_baseon_c/tests/verify_sequence_compatibility.py --save-replay build/sequence_replay --output build/sequence.json
+python ai_baseon_c/tests/verify_operator_boundaries.py --output build/operator-boundaries.json
+```
+
+第一项比较真实预训练模型与生成的 C，第二项训练并测试 RNN、LSTM 和时序回归模型，第三项覆盖非正常输入、边界形状及不同编译优化级别。完整样本、误差和失败条件见[兼容性实验](benchmark_report.md#compatibility-matrix)。
+
 部署新模型时再分层检查：
 
 1. 验证图、维度、权重、布局及输入scale，确认与训练前端相同。
@@ -660,6 +670,14 @@ python ai_baseon_c/tools/check_repository.py --build-system make --require-gui
 ```sh
 python ai_baseon_c/tests/qemu/check_operator_graph.py --vitis "<Vitis-2022.2目录>" --m-compiler "<arm-none-eabi-gcc路径>"
 ```
+
+使用前述 `--save-replay` 得到的训练权重和 360 个数字样本后，可把同一份 C 交叉编译到多个 CPU，逐元素核对模拟设备与主机的输出。命令中的输入量化参数必须与训练预处理对应。将 `rnn.pth` 换为 `lstm.pth` 可测 LSTM，并为结果另取文件名。若只想先冒烟测试，可加 `--per-class 3`；省略时会逐一回放所有样本。
+
+```sh
+python ai_baseon_c/tests/qemu/replay_graph.py build/sequence_replay/rnn.pth build/sequence_replay/digits.npz --input-scale 0.125 --zero-point 8 --vitis "<Vitis-2022.2目录>" --m-compiler "<arm-none-eabi-gcc路径>" --output build/qemu/rnn.json
+```
+
+默认构建使用平台的 `tanhf`。同一输入在两套数学库上可能只差一个可表示浮点数，下一步动态量化却可能将它们舍入为不同整数。上述 360 张样本中有一张会使默认 RNN 的逐分数验收返回失败，并在 JSON 中列出所在行。需要跨平台复现该 RNN 时，用新的输出路径再加 `--portable-rnn-tanh`。实际部署时在编译主机和设备的 `model.c` 时均加 `-DAI_MODEL_PORTABLE_RNN_TANH=1 -fno-fast-math -ffp-contract=off`，使用 IEEE binary32 最近偶数舍入。这个开关控制普通 tanh RNN 的隐藏状态更新，在选择精度模式时仍应复核模型的分类或回归结果。实测见[报告 §20](benchmark_report.md#compatibility-matrix)。
 
 可在装有 Vitis 2022.2 的电脑上运行以下检查。主机需要本手册中的 Python、PyTorch、NumPy 和本机 GCC。Arm 应用处理器与 MicroBlaze 使用 Vitis 内的交叉编译器。Cortex-M 建议指定 STM32CubeIDE 附带、支持 Thumb 和所需浮点 ABI 的 `arm-none-eabi-gcc`。下面的尖括号内容替换为本机路径，输出 JSON 使用新的文件名。
 

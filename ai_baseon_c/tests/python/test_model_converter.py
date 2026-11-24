@@ -114,11 +114,16 @@ class ExportedModel:
             function = getattr(self.library, "ai_model_" + name)
             function.restype = ct.c_size_t
             function.argtypes = []
-        assert self.library.ai_model_workspace_size() == ct.sizeof(self.workspace)
-        assert self.library.ai_model_workspace_alignment() == ct.alignment(self.workspace_type)
+        if (self.library.ai_model_workspace_size() != ct.sizeof(self.workspace)
+                or self.library.ai_model_workspace_alignment() != ct.alignment(self.workspace_type)):
+            self.close()
+            raise AssertionError("C workspace size or alignment disagrees with the export manifest")
         self.library.ai_model_init.argtypes = [ct.c_void_p, ct.c_size_t]
         self.library.ai_model_init.restype = ct.c_int32
-        assert self.library.ai_model_init(ct.byref(self.workspace), ct.sizeof(self.workspace)) == 0
+        status = self.library.ai_model_init(ct.byref(self.workspace), ct.sizeof(self.workspace))
+        if status != 0:
+            self.close()
+            raise AssertionError(f"C workspace initialization returned status {status}")
         for name in ("run", "run_fp32", "run_int8", "run_quantized"):
             function = getattr(self.library, "ai_model_" + name, None)
             if function:
@@ -131,7 +136,8 @@ class ExportedModel:
         status = getattr(self.library, "ai_model_" + name)(values.ctypes.data, values.size,
                                                           logits.ctypes.data, logits.size,
                                                           ct.byref(self.workspace))
-        assert status == 0, status
+        if status != 0:
+            raise AssertionError(f"{name} returned status {status}")
         return logits
 
     def close(self):

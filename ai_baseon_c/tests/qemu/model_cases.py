@@ -85,7 +85,7 @@ def _read_transcript(package, text):
     return result
 
 
-def host_reference(package, host_cc="gcc"):
+def host_reference(package, host_cc="gcc", *, extra_cflags=()):
     """Compile the exported C files and this same entry point with a forced scalar backend."""
     package = Path(package).resolve()
     manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
@@ -98,7 +98,7 @@ def host_reference(package, host_cc="gcc"):
         runtime = package / "runtime"
         sources = [runtime / name for name in manifest["bundled_runtime"]["sources"]]
         command = [str(host_cc), "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror",
-                   "-fno-fast-math", "-ffp-contract=off", "-DNN_FORCE_PORTABLE=1",
+                   "-fno-fast-math", "-ffp-contract=off", "-DNN_FORCE_PORTABLE=1", *extra_cflags,
                    "-I", str(package), "-I", str(runtime), str(entry), str(HERE / "guest_model.c"),
                    str(package / "model.c"), *map(str, sources), "-lm", "-o", str(exe)]
         subprocess.run(command, check=True, timeout=120)

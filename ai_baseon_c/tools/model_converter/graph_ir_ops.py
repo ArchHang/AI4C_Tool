@@ -89,11 +89,19 @@ def _pool(op, x, attrs):
     if any(p > k // 2 for p, k in zip(padding, kernel)):
         raise ConversionError("Pool padding exceeds half the corresponding kernel size")
     dilation = _axes(attrs, "dilation", rank) if maximum else [1] * rank
+    if maximum and any((-p) % d >= n for n, p, d in zip(x[2:], padding, dilation)):
+        # Under PyTorch's padding bound, a window with start >= 0 contains its
+        # first sample. If n >= d, a left-padded window also hits the input.
+        # For n < d and k >= 2, n + 2*p <= (k-1)*d + 1, hence at most one
+        # window is emitted. Its first nonnegative sample is at (-p) % d.
+        raise ConversionError("MaxPool has a window containing only padding, which produces -Inf; "
+                              "the C graph requires finite intermediate tensors")
     if not maximum:
         _boolean(attrs["count_include_pad"], "count_include_pad")
         divisor = attrs["divisor_override"]
-        if divisor is not None and (type(divisor) is not int or not 1 <= divisor <= 2**31 - 1):
-            raise ConversionError("Average-pool divisor_override must be positive or None")
+        if divisor is not None and (type(divisor) is not int or divisor == 0
+                                    or not -(2**63) <= divisor < 2**63):
+            raise ConversionError("Average-pool divisor_override must be a nonzero int64 or None")
         if rank == 1 and divisor is not None:
             raise ConversionError("PyTorch AvgPool1d does not accept divisor_override")
     out = _window_shape(x[2:], kernel, stride, padding, dilation,
@@ -109,6 +117,16 @@ def infer_shape(op, inputs, attrs, params):
         from .recurrent_graph import infer_recurrent
         return checked_shape(infer_recurrent(op, inputs, attrs, params), op)
     x = inputs[0]
+    if op == "concat":
+        _fields(params, ())
+        _fields(attrs, ("dim",))
+        axis = attrs["dim"]
+        if type(axis) is not int or not 0 <= axis < len(x):
+            raise ConversionError("Concatenation requires a valid axis")
+        if any(len(shape) != len(x) or shape[:axis] != x[:axis] or shape[axis + 1:] != x[axis + 1:]
+               for shape in inputs[1:]):
+            raise ConversionError("Concatenated tensors must match on every other axis")
+        return checked_shape([*x[:axis], sum(shape[axis] for shape in inputs), *x[axis + 1:]], op)
     if len(inputs) != (2 if op == "add" else 1):
         raise ConversionError(f"{op} has the wrong number of input tensors")
     if op in ("conv1d", "conv2d"):
