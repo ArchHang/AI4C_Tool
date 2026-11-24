@@ -6,9 +6,11 @@ Historical deployment snapshots are independent of this evolving source tree.
 
 import hashlib
 from pathlib import Path
+import sys
 
 
-LIBRARY = Path(__file__).absolute().parents[1]
+LIBRARY = (Path(sys._MEIPASS) / "source" / "ai_baseon_c" if getattr(sys, "frozen", False)
+           else Path(__file__).absolute().parents[1])
 COMPONENTS = ("cnn", "rnn", "lstm")
 RUNTIME_TARGETS = ("auto", "portable", "stm32f407-no-dsp")
 F407_FLAGS = ("-mthumb", "-march=armv7-m", "-mtune=cortex-m4", "-mfloat-abi=soft")

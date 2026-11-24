@@ -148,6 +148,34 @@ class RepositoryToolsTests(unittest.TestCase):
             launch.assert_not_called()
             self.assertIn("missing PyTorch", error.call_args.args[1])
 
+    def test_frozen_environment_chooser_keeps_external_source_tree_alive(self):
+        from model_studio_gui import main
+        with patch.object(sys, "frozen", True, create=True), patch.object(sys, "_MEIPASS", str(self.directory), create=True), \
+             patch("model_studio_gui.external_environment", return_value=contextlib.nullcontext({})), \
+             patch("tkinter.Tk"), patch("tkinter.filedialog.askopenfilename", return_value=sys.executable), \
+             patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)), patch("subprocess.Popen") as launch:
+            launch.return_value.wait.return_value = 0
+            self.assertEqual(main(["--choose-python", "example.pth"]), 0)
+            script = self.directory / "source/ai_baseon_c/tools/model_studio_gui.py"
+            self.assertIn(str(script), launch.call_args.args[0])
+            launch.return_value.wait.assert_called_once_with()
+
+    def test_frozen_factory_errors_are_reported_and_staged_files_are_cleaned(self):
+        from model_converter.schema import ConversionError
+        from model_studio.preparation import Preparation, prepared_checkpoint
+        target = self.directory / "result.pth"
+        request = Preparation(self.directory / "weights.pth", "model:build", target, shape=(1, 4))
+
+        def worker(args, *, env, **kwargs):
+            self.assertEqual(args[:2], [sys.executable, "--prepare-graph"])
+            Path(env["_AI4C_FACTORY_LOG"]).write_text("训练输入形状错误", encoding="utf-8")
+            return subprocess.CompletedProcess(args, 2)
+
+        with patch.object(sys, "frozen", True, create=True), patch("subprocess.run", side_effect=worker):
+            with self.assertRaisesRegex(ConversionError, "训练输入形状错误"), prepared_checkpoint(request):
+                self.fail("A failed worker must not publish a checkpoint")
+        self.assertEqual(list(self.directory.iterdir()), [])
+
     def test_failed_child_stdout_and_stderr_are_visible_without_json(self):
         failure = subprocess.CompletedProcess(["synthetic-fixture"], 1,
             stdout="Traceback: synthetic child failure\n", stderr="AssertionError: preserved diagnostic\n")

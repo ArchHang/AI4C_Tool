@@ -12,6 +12,7 @@
 | `ai_baseon_c/src/` | 运行库实现，含私有量化和平台内核 |
 | `ai_baseon_c/tools/model_converter/` | PyTorch 通用算子图捕获、读取和校验，旧模板兼容，权重量化及 C 代码生成 |
 | `ai_baseon_c/tools/model_studio/` | GUI、分析、验证和压缩服务；历史板测编排不属于公共应用 |
+| `ai_baseon_c/packaging/windows/` | Windows x64 桌面版的打包配置。最终 EXE 放在本地 `ai_baseon_c/build/windows-x64/`，源码仓库保留复现入口。[使用与打包](guide.md#windows-exe) |
 | `ai_baseon_c/tests/` | C数值测试与可移植Python测试 |
 | `ai_baseon_c/examples/models/`、`ai_baseon_c/model/` | 明确列出的合成回归参数；不能用真实录音替换 |
 | `docs/` | 一份使用手册、一份实验报告、目录规范和小型聚合图/JSON |

@@ -34,8 +34,9 @@ def prepared_checkpoint(request):
     tool = Path(__file__).resolve().parents[1] / "prepare_graph.py"
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=".studio-graph-") as directory:
         staged = Path(directory) / "graph.pth"
-        args = [sys.executable, "-B", str(tool), str(request.source), "--factory", request.factory,
-                "--output", str(staged)]
+        frozen = getattr(sys, "frozen", False)
+        command = [sys.executable, "--prepare-graph"] if frozen else [sys.executable, "-B", str(tool)]
+        args = [*command, str(request.source), "--factory", request.factory, "--output", str(staged)]
         if request.project is not None:
             args.extend(("--project-dir", str(request.project)))
         if request.example is not None:
@@ -43,13 +44,22 @@ def prepared_checkpoint(request):
         else:
             args.extend(("--input-shape", *map(str, request.shape)))
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        worker_log = Path(directory) / "worker.log"
+        if frozen:
+            env["_AI4C_FACTORY_LOG"] = str(worker_log)
         # Training code may print progress. Keep only the end of diagnostics in memory.
         with tempfile.TemporaryFile(dir=directory) as log:
             result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                     env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             if result.returncode:
-                log.seek(max(0, log.tell() - 6000))
-                detail = log.read().decode("utf-8", errors="replace").strip()
+                if worker_log.exists():
+                    with worker_log.open("rb") as worker:
+                        worker.seek(max(0, worker_log.stat().st_size - 6000))
+                        detail = worker.read()
+                else:
+                    log.seek(max(0, log.tell() - 6000))
+                    detail = log.read()
+                detail = detail.decode("utf-8", errors="replace").strip()
                 raise ConversionError(f"计算图准备失败（退出码 {result.returncode}）\n{detail}")
         yield staged
         # Both operations fail if another writer published the chosen name meanwhile.

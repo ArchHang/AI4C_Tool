@@ -1,12 +1,48 @@
 """Start Model Studio. Interpreter selection needs only the standard library and Tk."""
 
 import argparse
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+import os
 from pathlib import Path
 import subprocess
 import sys
 
 
+@contextmanager
+def external_environment():
+    """Let a separately installed Python load its own native and Tcl/Tk libraries."""
+    if not getattr(sys, "frozen", False):
+        yield None
+        return
+    import ctypes
+    bundle = Path(sys._MEIPASS)
+    env = os.environ.copy()
+    def in_bundle(entry):
+        return entry and Path(entry).is_absolute() and Path(entry).is_relative_to(bundle)
+    env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep) if not in_bundle(p))
+    for key in ("TCL_LIBRARY", "TK_LIBRARY"):
+        if in_bundle(env.get(key)):
+            del env[key]
+    # The Windows bootloader sets this process-wide. This launcher is still single-threaded.
+    set_directory = ctypes.windll.kernel32.SetDllDirectoryW
+    set_directory.argtypes = [ctypes.c_wchar_p]
+    if not set_directory(None):
+        raise ctypes.WinError()
+    try:
+        yield env
+    finally:
+        if not set_directory(str(bundle)):
+            raise ctypes.WinError()
+
+
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--prepare-graph"]:
+        from prepare_graph import main as prepare
+        return prepare(argv[1:])
+    if argv[:1] == ["--convert"]:
+        from model_converter.cli import main as convert
+        return convert(argv[1:])
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--choose-python", action="store_true")
     parser.add_argument("--check-environment", action="store_true")
@@ -19,20 +55,25 @@ def main(argv=None):
             selected = filedialog.askopenfilename(parent=root, title="选择运行 Model Studio 的 Python 解释器")
             if not selected:
                 return 0
-            command = [selected, "-s", "-B", "-X", "utf8", str(Path(__file__).resolve())]
+            frozen = getattr(sys, "frozen", False)
+            launcher = (Path(sys._MEIPASS) / "source" / "ai_baseon_c" / "tools" / "model_studio_gui.py"
+                        if frozen else Path(__file__).resolve())
+            command = [selected, "-s", "-B", "-X", "utf8", str(launcher)]
             try:
-                check = subprocess.run([*command, "--check-environment"], capture_output=True,
-                                       encoding="utf-8", errors="replace", timeout=90)
-                if check.returncode:
-                    messagebox.showerror("环境检查未通过", check.stderr.strip() or
-                                         "所选解释器需要支持 Tk、NumPy 和 PyTorch CPU 推理。", parent=root)
-                    return check.returncode
-                if options.check_environment:
-                    if sys.stdout:
-                        print(check.stdout.strip())
-                    return 0
-                subprocess.Popen([*command, *studio_args])
-                return 0
+                with external_environment() as env:
+                    check = subprocess.run([*command, "--check-environment"], capture_output=True,
+                                           encoding="utf-8", errors="replace", env=env, timeout=90)
+                    if check.returncode:
+                        messagebox.showerror("环境检查未通过", check.stderr.strip() or
+                                             "所选解释器需要支持 Tk、NumPy 和 PyTorch CPU 推理。", parent=root)
+                        return check.returncode
+                    if options.check_environment:
+                        if sys.stdout:
+                            print(check.stdout.strip())
+                        return 0
+                    child = subprocess.Popen([*command, *studio_args], env=env)
+                # Keep the one-file extraction alive while the external GUI uses its source tree.
+                return child.wait() if frozen else 0
             except (OSError, subprocess.TimeoutExpired) as error:
                 messagebox.showerror("无法启动解释器", str(error), parent=root)
                 return 2
@@ -62,4 +103,14 @@ def main(argv=None):
     return launch(studio_args)
 
 if __name__ == "__main__":
+    if getattr(sys, "frozen", False):
+        import multiprocessing
+        multiprocessing.freeze_support()
+        # A windowed bootloader may have no Python streams, even when the caller
+        # captured native handles. The factory worker keeps its own UTF-8 diagnostics.
+        worker_log = os.environ.pop("_AI4C_FACTORY_LOG", None)
+        if worker_log and sys.argv[1:2] == ["--prepare-graph"]:
+            with open(worker_log, "a", encoding="utf-8") as stream:
+                with redirect_stdout(stream), redirect_stderr(stream):
+                    raise SystemExit(main())
     raise SystemExit(main())

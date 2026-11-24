@@ -32,9 +32,9 @@ C 库本身不需要 PyTorch。上面的 CTest 不等于完整模型准确率验
 
 ## 快速开始：转换器与 GUI
 
-需要 Python 3.10+、NumPy、PyTorch 2.6+；GUI 还需要可用的 Tk。CPU 版 PyTorch 即可，
-GPU 不是转换和示例的前提。建议新建虚拟环境，按[安装说明](docs/guide.md#installation)
-安装依赖。
+**Windows x64 桌面版**可直接双击 `AI4C-Model-Studio.exe`。按 **Ctrl+O** 打开模型，在“量化与导出”中选择精度并指定输出目录。本地生成的 EXE 位于 `ai_baseon_c/build/windows-x64/`。[桌面版使用与打包](docs/guide.md#windows-exe)
+
+**从源码运行**需要 Python 3.10+、NumPy、PyTorch 2.6+ 和 Tk。CPU 版 PyTorch 即可。建议新建虚拟环境，按[安装说明](docs/guide.md#installation)安装依赖。
 
 以下命令生成一个固定随机种子的 RGB 示例，用命令行导出 FP32 和 INT8 两套实现，也可在工作台中打开同一模型。输入是一张 `3 × 16 × 24` 的图片，输出为四个类别分数。示例使用未训练权重，供检查转换链路。在仓库根目录运行。
 

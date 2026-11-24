@@ -30,7 +30,34 @@ cmake --build build/portable --config Release --parallel
 ctest --test-dir build/portable -C Release --output-on-failure
 ```
 
-### Python转换器和GUI
+<a id="windows-exe"></a>
+### Windows x64 桌面版
+
+取得 `AI4C-Model-Studio.exe` 后，可以把它复制到有写入权限的工作目录并双击。工作台自带 Python、Tk、NumPy 和 CPU 版 PyTorch。首次打开时，请等待程序将运行组件解压到 Windows 临时目录。模型和导出目录由你在界面中指定，可以与 EXE 分开存放。[PyInstaller 单文件程序的启动过程](https://pyinstaller.org/en/stable/operating-mode.html#how-the-one-file-program-works)
+
+1. 按 **Ctrl+O** 打开受支持的 `.pth`。如果文件只含自定义模型的权重，先按[自定义模型接入流程](#custom-checkpoint)准备结构与输入尺寸。
+2. 在结构视图核对输入形状和输出节点，然后打开**量化与导出**，指定精度和输出目录。
+3. 在输出目录查阅 `README.txt`，按对应的目标编译 `model.c`。电脑上的工具负责编写 C 文件，目标工程使用自己的 C 编译器。
+
+**在 Windows 上重新打包。** 在 Windows 10/11 x64 的仓库根目录打开 PowerShell。构建机需要带 Tcl/Tk 的 64 位 Python 3.10 和 [Microsoft Visual C++ v14 x64 运行库](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)。打包配置从 Windows 系统目录取用所需的 MSVC DLL。以下命令在构建目录内创建独立环境，并从官方 CPU 软件源安装 PyTorch。
+
+```powershell
+py -3.10 -m venv ai_baseon_c/build/studio-venv
+$py = (Resolve-Path 'ai_baseon_c/build/studio-venv/Scripts/python.exe').Path
+& $py -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch==2.12.1+cpu'
+& $py -m pip install 'numpy==2.2.6' 'pyinstaller==6.22.3' 'pyinstaller-hooks-contrib==2026.10'
+& $py -m PyInstaller --noconfirm --distpath ai_baseon_c/build/windows-x64 --workpath ai_baseon_c/build/studio-work ai_baseon_c/packaging/windows/model_studio.spec
+```
+
+成品为 `ai_baseon_c/build/windows-x64/AI4C-Model-Studio.exe`。通常直接双击即可。如自定义模型的 Python 工厂依赖额外的训练包，可在 EXE 所在目录运行 `.\AI4C-Model-Studio.exe --choose-python`，选中训练环境里的 `python.exe`。也可以先在原训练环境生成通用图检查点，再交给桌面版。
+
+要复核成品，在有 GCC 的 Windows 测试机上运行以下命令。测试会把 EXE 复制到临时目录，使用隔离的用户目录和系统 PATH 启动它，验证窗口、模型准备、剪枝蒸馏和 C 导出。随后由测试机编译导出的 C，分别核对 FP32 和 INT8 的输出。
+
+```powershell
+& $py -B ai_baseon_c/tests/verify_windows_exe.py ai_baseon_c/build/windows-x64/AI4C-Model-Studio.exe
+```
+
+### 从源码运行 Python 转换器和 GUI
 
 需要Python 3.10+、NumPy和PyTorch 2.6+。Tkinter是Python的标准接口，但图形库由Python发行版
 或操作系统提供；不是执行`pip install tk`即可补齐。Linux通常需要系统的`python3-tk`；
