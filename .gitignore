@@ -89,6 +89,7 @@
 !/ai_baseon_c/tools/model_studio_gui.py
 !/ai_baseon_c/tools/train_models.py
 !/ai_baseon_c/tools/verify_models.py
+!/ai_baseon_c/tools/verification_output.py
 !/ai_baseon_c/tools/verify_cnn_model.py
 !/ai_baseon_c/tools/test_robustness.py
 !/ai_baseon_c/tools/test_platform_matrix.py
@@ -110,7 +111,6 @@
 
 # Publish only the curated documentation surface and its small aggregate assets.
 /docs/*
-!/docs/README.md
 !/docs/guide.md
 !/docs/benchmark_report.md
 !/docs/project_layout.md

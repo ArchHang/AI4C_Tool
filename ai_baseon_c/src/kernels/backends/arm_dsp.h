@@ -1,3 +1,6 @@
+/** @file arm_dsp.h
+ *  @brief Arm DSP halfword dot products on byte vectors, including unaligned input.
+ */
 #ifndef AI_BASEON_C_SRC_KERNELS_BACKENDS_ARM_DSP_H_
 #define AI_BASEON_C_SRC_KERNELS_BACKENDS_ARM_DSP_H_
 

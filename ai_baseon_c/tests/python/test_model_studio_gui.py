@@ -129,6 +129,27 @@ class GuiControllerTests(unittest.TestCase):
         self.assertEqual(self.app.analysis["summary"]["deployed_parameter_bytes"], 8)
         self.assertEqual(self.app.baseline["summary"]["deployed_parameter_bytes"], 8)
 
+    def test_static_balanced_selection_invalidates_dual_precision_resource_estimate(self):
+        self.load_fixture()
+        self.app.precision.set("both")
+        self.app.activation_policy.set("static")
+
+        def report(session, **options):
+            result = report_fixture(session, **options)
+            result["deployment"].update(options)
+            return result
+
+        with patch("model_studio.gui.analyze_session", side_effect=report):
+            self.app.reanalyze()
+            self.wait_idle()
+            self.assertNotIn("请更新估算", self.app.subtitle.cget("text"))
+            self.app.calibration_method.set("balanced")
+            self.assertIn("请更新估算", self.app.subtitle.cget("text"))
+            self.app.reanalyze()
+            self.wait_idle()
+            self.assertEqual(self.app.analysis["deployment"]["calibration_method"], "balanced")
+            self.assertNotIn("请更新估算", self.app.subtitle.cget("text"))
+
     def test_repeated_imports_do_not_accumulate_stale_rows_or_graph_items(self):
         self.load_fixture()
         graph_items = len(self.app.graph.find_all())

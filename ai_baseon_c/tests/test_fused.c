@@ -349,11 +349,67 @@ static void test_invalid_cases(void)
     }
 }
 
+static void test_overlapping_conv_buffers(void)
+{
+    typedef int32_t (*conv_runner_t)(const conv2d_data_i8_t *, const conv2d_config_i8_t *,
+                                    conv2d_data_i8_t *, int32_t *, size_t);
+    const conv_runner_t run[] = {conv2d_int8_run_with_scratch,
+                                 conv2d_int8_maxpool2_run_with_scratch};
+    const int8_t weight = 1;
+    const float scale = 1.0f;
+    const float bias = 0.0f;
+    conv2d_filter_i8_t filter = {1u, 1u, 1u, 1u, &weight, &scale, &bias};
+    for (size_t mode = 0; mode < sizeof(run) / sizeof(run[0]); mode++) {
+        int32_t words[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        uint8_t *arena = (uint8_t *)(void *)words;
+        int32_t snapshot[8];
+        memcpy(snapshot, words, sizeof(words));
+        conv2d_data_i8_t input = {1u, 4u, 1u, arena};
+        conv2d_data_i8_t output = {0u, 0u, 0u, arena + 3u};
+        quant_param_t out_quant = {7.0f, 13};
+        conv2d_config_i8_t config = {1u, 0u, &filter, {1.0f, 0}, 1, &out_quant};
+        check_condition(run[mode](&input, &config, &output, NULL, 0u) == CNN_DATA_EXCEPTION,
+                        "overlapping last input and first output byte");
+        output.data = arena + 4u;
+        check_condition(run[mode](&input, &config, &output, words, sizeof(words))
+                        == CNN_DATA_EXCEPTION, "scratch overlaps input");
+        check_condition(run[mode](&input, &config, &output, words + 1, 7u * sizeof(*words))
+                        == CNN_DATA_EXCEPTION, "scratch overlaps output");
+        check_condition(memcmp(words, snapshot, sizeof(words)) == 0 && output.row == 0u
+                        && out_quant.scale == 7.0f && out_quant.zp == 13,
+                        "buffer rejection precedes writes to data and quantization metadata");
+        check_condition(run[mode](&input, &config, &output, words + 2, 6u * sizeof(*words))
+                        == CNN_NORMAL, "adjacent input, output and scratch slices");
+    }
+}
+
+static void test_overlapping_dense_buffers(void)
+{
+    uint8_t input[3] = {1u, 2u, 0u};
+    int8_t weights[4] = {1, 0, 0, 1};
+    cnn_requant_q28_t coeffs[2] = {{TEST_FIXED_UNIT, 0}, {TEST_FIXED_UNIT, 0}};
+    uint8_t output[2] = {0u};
+    uint8_t *overlaps[] = {input + 1, (uint8_t *)(void *)(weights + 2),
+                           (uint8_t *)(void *)&coeffs[1]};
+    for (size_t index = 0; index < sizeof(overlaps) / sizeof(overlaps[0]); index++) {
+        uint8_t saved[2];
+        memcpy(saved, overlaps[index], sizeof(saved));
+        check_condition(linear_int8_q28(input, 2u, weights, coeffs, 2u, overlaps[index])
+                        == CNN_DATA_EXCEPTION, "Q28 dense rejects overlap with source");
+        check_condition(memcmp(saved, overlaps[index], sizeof(saved)) == 0,
+                        "Q28 dense leaves overlapping sources intact");
+    }
+    check_condition(linear_int8_q28(input, 2u, weights, coeffs, 2u, output) == CNN_NORMAL
+                    && output[0] == 1u && output[1] == 2u, "Q28 dense after rejected overlap");
+}
+
 int main(void)
 {
     test_random_cases();
     test_boundaries();
     test_invalid_cases();
+    test_overlapping_conv_buffers();
+    test_overlapping_dense_buffers();
     printf("fused checks=%" PRIu32 " failures=%" PRIu32 " seed=0x361547a1\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

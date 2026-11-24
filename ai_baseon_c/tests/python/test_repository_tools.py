@@ -17,6 +17,7 @@ from check_repository import CORE_TEST_MODULES, EXTERNAL_TESTS, REQUIRED_FIXTURE
 from check_repository import _print_failed_process, _python_tests
 import configure_make
 from generate_example_models import generate_examples
+from verification_output import fresh_run_directory
 
 
 class RepositoryToolsTests(unittest.TestCase):
@@ -62,6 +63,24 @@ class RepositoryToolsTests(unittest.TestCase):
             session = load_session(path, allow_inventory=False)
             self.assertEqual(session.spec.architecture, item["architecture"])
             self.assertEqual(session.spec.dimensions, item["dimensions"])
+
+    def test_matrix_runs_preserve_earlier_results(self):
+        parent = self.directory / "build/platform-matrix"
+        with fresh_run_directory(None, parent) as first, fresh_run_directory(None, parent) as second:
+            self.assertNotEqual(first, second)
+            self.assertEqual(first.parent, parent)
+        empty = self.directory / "manual"
+        empty.mkdir()
+        evidence = empty / "report.json"
+        with fresh_run_directory(empty, parent) as owned:
+            self.assertEqual(owned, empty)
+            with self.assertRaisesRegex(ValueError, "in use"), fresh_run_directory(empty, parent):
+                self.fail("concurrent writers must not share a directory")
+            evidence.write_bytes(b"previous result")
+        with self.assertRaisesRegex(ValueError, "not empty"), fresh_run_directory(empty, parent):
+            self.fail("an occupied directory must not be reused")
+        self.assertEqual(evidence.read_bytes(), b"previous result")
+        self.assertEqual(list(empty.iterdir()), [evidence])
 
     def test_equal_seed_preserves_tensor_values_and_existing_output(self):
         import torch

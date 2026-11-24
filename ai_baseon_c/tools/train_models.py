@@ -1,5 +1,5 @@
 """
-训练 RNN / LSTM（GPU）并导出 fp32 与 int8 动态量化参数。
+训练 RNN / LSTM（有 CUDA 时使用 GPU），在独立运行目录导出 FP32 与 INT8 参数。
 
 任务：标记回忆（marker recall）。
   输入序列长度 T=16，每步 4 维；序列中随机一个位置出现值为 1 的标记
@@ -17,10 +17,15 @@
 
 用法：
   python tools/train_models.py [--epochs 30] [--hidden 32] [--seq-len 16]
+  默认写入 build/marker-training/run-*。--refresh-fixtures 将成功导出的两套参数和头文件更新到库内。
 """
 
 import argparse
+import math
 import os
+from pathlib import Path
+import shutil
+import tempfile
 
 import numpy as np
 import torch
@@ -28,7 +33,9 @@ import torch.nn as nn
 
 from model_converter.cli import convert_checkpoint
 from model_converter.emitter import c_array
+from model_converter.publication import staged_export
 from model_converter.quantization import quantize_rows
+from verification_output import fresh_run_directory
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 MODEL_DIR = os.path.join(ROOT, "model")
@@ -36,12 +43,13 @@ MODEL_DIR = os.path.join(ROOT, "model")
 
 def make_dataset(n, seq_len, input_dim, num_classes, seed):
     """生成标记回忆任务数据。x: (n, seq_len, input_dim)，标签为标记所在维度。"""
+    if min(n, seq_len, input_dim, num_classes) < 1 or num_classes > input_dim:
+        raise ValueError("Marker recall requires positive dimensions and num_classes <= input_dim")
     rng = np.random.RandomState(seed)
     x = np.zeros((n, seq_len, input_dim), dtype=np.float32)
     y = rng.randint(0, num_classes, size=n)
     pos = rng.randint(0, seq_len, size=n)
-    for i in range(n):
-        x[i, pos[i], y[i]] = 1.0
+    x[np.arange(n), pos, y] = 1.0
     return x, y
 
 
@@ -54,15 +62,14 @@ def build_model(kind, input_dim, hidden, num_classes):
     return rnn, head
 
 
-def forward(kind, rnn, head, x):
-    if kind == "rnn":
-        h, _ = rnn(x)
-    else:
-        h, _ = rnn(x)
+def forward(rnn, head, x):
+    h, _ = rnn(x)
     return head(h[:, -1, :])
 
 
 def train(kind, args):
+    # Seed both model initialization and shuffling for this architecture's training run.
+    torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[{kind}] device={device}")
 
@@ -92,7 +99,7 @@ def train(kind, args):
             idx = perm[b * args.batch:(b + 1) * args.batch]
             xb, yb = x_tr_t[idx], y_tr_t[idx]
             opt.zero_grad()
-            out = forward(kind, rnn, head, xb)
+            out = forward(rnn, head, xb)
             loss = crit(out, yb)
             loss.backward()
             opt.step()
@@ -101,7 +108,7 @@ def train(kind, args):
         rnn.eval()
         head.eval()
         with torch.no_grad():
-            out = forward(kind, rnn, head, x_te_t)
+            out = forward(rnn, head, x_te_t)
             acc = float((out.argmax(1) == y_te_t).float().mean())
         if (ep + 1) % 5 == 0 or ep == args.epochs - 1:
             print(f"  epoch {ep + 1:>3}/{args.epochs}  loss={total_loss / n_batch:.4f}  "
@@ -115,23 +122,14 @@ def quantize_row_wise(w):
     return wq, scale
 
 
-def export_params(kind, rnn, head, args):
-    os.makedirs(MODEL_DIR, exist_ok=True)
-    sd = {}
-    if kind == "rnn":
-        w_ih = rnn.weight_ih_l0.detach().cpu().numpy()
-        b_ih = rnn.bias_ih_l0.detach().cpu().numpy()
-        w_hh = rnn.weight_hh_l0.detach().cpu().numpy()
-        b_hh = rnn.bias_hh_l0.detach().cpu().numpy()
-        bias = None
-    else:
-        w_ih = rnn.weight_ih_l0.detach().cpu().numpy()
-        b_ih = rnn.bias_ih_l0.detach().cpu().numpy()
-        w_hh = rnn.weight_hh_l0.detach().cpu().numpy()
-        b_hh = rnn.bias_hh_l0.detach().cpu().numpy()
-        bias = (b_ih + b_hh).astype(np.float32)  # LSTM 合并两个偏置
-        b_ih = None
-        b_hh = None
+def export_params(kind, rnn, head, args, *, output_root=None):
+    model_dir = Path(MODEL_DIR) if output_root is None else Path(output_root) / "model"
+    root = Path(ROOT) if output_root is None else Path(output_root)
+    model_dir.mkdir(parents=True, exist_ok=True)
+    w_ih = rnn.weight_ih_l0.detach().cpu().numpy()
+    b_ih = rnn.bias_ih_l0.detach().cpu().numpy()
+    w_hh = rnn.weight_hh_l0.detach().cpu().numpy()
+    b_hh = rnn.bias_hh_l0.detach().cpu().numpy()
     out_w = head.weight.detach().cpu().numpy()
     out_b = head.bias.detach().cpu().numpy()
 
@@ -162,26 +160,24 @@ def export_params(kind, rnn, head, args):
         d["b_ih"] = b_ih.astype(np.float32)
         d["b_hh"] = b_hh.astype(np.float32)
     else:
-        d["bias"] = bias.astype(np.float32)
+        d["bias"] = (b_ih + b_hh).astype(np.float32)
 
-    npz_path = os.path.join(MODEL_DIR, f"{kind}_params.npz")
+    npz_path = model_dir / f"{kind}_params.npz"
     np.savez(npz_path, **d)
-    legacy_model_dir = os.path.join(ROOT, "examples", "models")
-    os.makedirs(legacy_model_dir, exist_ok=True)
-    write_c_header(kind, d, os.path.join(legacy_model_dir, f"{kind}_model.h"))
+    legacy_model_dir = root / "examples" / "models"
+    legacy_model_dir.mkdir(parents=True, exist_ok=True)
+    write_c_header(kind, d, legacy_model_dir / f"{kind}_model.h")
 
     # Store graph semantics explicitly; tensor shapes alone do not encode RNN nonlinearity.
     state = {"rnn." + name: value.detach().cpu() for name, value in rnn.state_dict().items()}
     state.update({"head." + name: value.detach().cpu() for name, value in head.state_dict().items()})
-    checkpoint_path = os.path.join(MODEL_DIR, f"{kind}.pth")
+    checkpoint_path = model_dir / f"{kind}.pth"
     torch.save({"state_dict": state, "metadata": {
         "schema": "rnn_tanh_v1" if kind == "rnn" else "lstm_ifgo_v1",
         "seq_length": args.seq_len, "nonlinearity": "tanh"}}, checkpoint_path)
-    generated_dir = os.path.join(MODEL_DIR, "generated", kind)
+    generated_dir = model_dir / "generated" / kind
     convert_checkpoint(checkpoint_path, generated_dir, prefix=f"{kind}_model", precision="int8",
                        bundle_runtime=True)
-    print(f"exported: {npz_path}, {checkpoint_path}, {generated_dir}, "
-          f"examples/models/{kind}_model.h (legacy harness compatibility)")
 
 
 def fmt_float_array(name, arr):
@@ -236,7 +232,36 @@ def write_c_header(kind, d, path):
         f.write("\n".join(lines) + "\n")
 
 
-def main():
+def refresh_fixtures(output, root):
+    """Refresh only the four maintained fixtures; restore previous files if a replacement fails."""
+    paths = [Path(directory) / f"{kind}{suffix}" for kind in ("rnn", "lstm")
+             for directory, suffix in (("model", "_params.npz"), ("examples/models", "_model.h"))]
+    lock = root / ".marker-fixtures.lock"
+    lock.mkdir()
+    try:
+        with tempfile.TemporaryDirectory(dir=root, prefix=".marker-fixtures-") as tmp:
+            staging = Path(tmp)
+            installed = []
+            for relative in paths:
+                target = root / relative
+                if target.resolve() != target or not target.is_file():
+                    raise ValueError(f"Expected a maintained fixture file: {target}")
+                shutil.copyfile(target, staging / (target.name + ".old"))
+                shutil.copyfile(output / relative, staging / target.name)
+            try:
+                for relative in paths:
+                    target = root / relative
+                    (staging / target.name).replace(target)
+                    installed.append(target)
+            except BaseException:
+                for target in reversed(installed):
+                    (staging / (target.name + ".old")).replace(target)
+                raise
+    finally:
+        lock.rmdir()
+
+
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--hidden", type=int, default=32)
@@ -247,12 +272,28 @@ def main():
     ap.add_argument("--test-n", type=int, default=5000)
     ap.add_argument("--batch", type=int, default=256)
     ap.add_argument("--lr", type=float, default=1e-3)
-    ap.add_argument("--seed", type=int, default=20260807)
-    args = ap.parse_args()
+    ap.add_argument("--seed", type=int, default=20260807,
+                    help="Seed for marker data, network initialization and minibatch shuffling")
+    ap.add_argument("--output-dir", type=Path, help="New or empty directory for both trained models")
+    ap.add_argument("--refresh-fixtures", action="store_true",
+                    help="After both models export, replace the four maintained marker-recall fixtures")
+    args = ap.parse_args(argv)
+    if min(args.epochs, args.hidden, args.seq_len, args.input_dim, args.num_classes,
+           args.train_n, args.test_n, args.batch) < 1 or args.num_classes > args.input_dim:
+        ap.error("Training sizes must be positive and --num-classes must not exceed --input-dim")
+    if not math.isfinite(args.lr) or args.lr <= 0 or not 0 <= args.seed < 2**32 - 1:
+        ap.error("--lr must be positive and finite, and --seed must be in [0, 4294967294]")
 
-    for kind in ("rnn", "lstm"):
-        rnn, head = train(kind, args)
-        export_params(kind, rnn, head, args)
+    root = Path(ROOT).resolve()
+    with fresh_run_directory(args.output_dir, root / "build/marker-training") as output:
+        with staged_export(output, allow_existing=True) as staging:
+            for kind in ("rnn", "lstm"):
+                rnn, head = train(kind, args)
+                export_params(kind, rnn, head, args, output_root=staging)
+        print(f"Exported both trained models to {output}")
+        if args.refresh_fixtures:
+            refresh_fixtures(output, root)
+            print(f"Updated the four marker-recall fixtures in {root}")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,6 @@
-/* Deterministic binary32 activation math: deterministic_float32_v1.
+/**
+ * @file nn_activations.h
+ * @brief Deterministic binary32 activation math (deterministic_float32_v1).
  *
  * Mathematical construction: exp(x) = 2^n exp(r), |r| <= log(2)/2;
  * exp(r) uses a degree-7 Taylor polynomial. Small tanh uses its degree-13
@@ -10,8 +12,8 @@
  * NaNs become canonical quiet NaN, tanh preserves signed zero, sigmoid(+-0)=.5.
  * Infinities saturate naturally. This is not a correctly-rounded libm claim.
  */
-#ifndef NN_ACTIVATIONS_H
-#define NN_ACTIVATIONS_H
+#ifndef AI_BASEON_C_SRC_NN_ACTIVATIONS_H_
+#define AI_BASEON_C_SRC_NN_ACTIVATIONS_H_
 
 #include <float.h>
 #include <stdint.h>

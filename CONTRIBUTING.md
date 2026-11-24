@@ -30,13 +30,29 @@ Changes to supported model graphs must update the schema parser, emitter,
 analysis, compression dependencies, and conversion tests together. An unknown
 state dictionary must not be presented as a supported inference graph.
 
-Use the library's `.clang-format` for touched C code. Use four spaces, a
+Use the library's [formatting configuration](ai_baseon_c/.clang-format) for touched C code. Use four spaces, a
 100-column limit, braces around control flow, and pointer stars next to the
 declared name. Document buffer lengths, aliasing, ownership and status values
 on public interfaces. Preserve existing ABI and member order when improving
 older APIs. Keep ISA-specific arithmetic in the backend headers. When extracting
 a hot helper, compare the target binary and latency with the same inputs.
 Changes in compiler inlining can affect MCU timings even with identical logits.
+
+When reviewing the runtime, check the public headers as standalone C11 and C++
+includes. Match each declaration against its implementation and its documented
+parameters. Exercise boundary inputs at both `-O0` and `-O3`. For changes to
+quantized arithmetic, compare outputs against an independent reference.
+
+The November 2026 source review covered 13 implementation files under
+`ai_baseon_c/src/` and five public headers. Each had a file-level Doxygen
+tag, no tabs and a maximum line width of 100 characters. The named Doxygen
+parameters matched the declarations of all 47 public functions. Sixteen
+existing public functions still take more than five parameters. Their signatures
+are part of the ABI. Five internal functions exceed 80 lines when all compile-time
+branches are counted together, including the rolling LSTM steps and paired input
+projection. Some private backend headers define `static inline` kernels for
+compile-time selection and inlining. Keep these constraints visible in reviews;
+verify timing and stack use on the intended target before refactoring a hot loop.
 
 For generated packages, `model_converter/c_graph.py` describes the C call
 sequence, `emitter.py` writes parameters and metadata, and `library_sources.py`

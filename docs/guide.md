@@ -25,9 +25,9 @@
 ```sh
 git clone https://github.com/ArchHang/AI4C_Tool.git
 cd AI4C_Tool
-cmake -S ai_baseon_c -B build/portable -DNN_BACKEND=portable -DNN_BUILD_TESTS=ON
-cmake --build build/portable --parallel
-ctest --test-dir build/portable --output-on-failure
+cmake -S ai_baseon_c -B build/portable -DCMAKE_BUILD_TYPE=Release -DNN_BACKEND=portable -DNN_BUILD_TESTS=ON
+cmake --build build/portable --config Release --parallel
+ctest --test-dir build/portable -C Release --output-on-failure
 ```
 
 ### Python转换器和GUI
@@ -154,8 +154,7 @@ torch.save(model.eval().checkpoint(), "all_features.pth")
 未知图在GUI中可以进入张量清单分析，但不能因此宣称已支持C导出。分组、深度、膨胀专用卷积、
 任意二维网络、ONNX/TFLite、动态控制流和QAT模型自动导出尚不属于现有转换范围。
 
-加载优先使用受限的weights-only路径；已知旧CNN通过静态类型白名单兼容，不以关闭所有加载
-限制来接纳未知整模型。加载成功仍需要图校验和数值验证。
+转换器和工作台都用 PyTorch 的 `weights_only=True`。Model Studio 默认可自动识别本项目已知的旧 `CNNVoiceClassifier` 整模型，并在核对类名后按白名单重试。使用命令行转换同一类已知旧文件时，需显式传入 `--trusted-module`；普通 `state_dict` 无需此选项。两种入口随后都检查各个模块的类型、卷积参数和图结构。
 
 <a id="conversion"></a>
 ## 3. 生成示例并转换
@@ -192,10 +191,10 @@ python ai_baseon_c/tools/convert_model.py build/example_models/lstm.pth --output
 | `--activation-policy dynamic/static` | 默认动态。静态只用于含 INT8 的受支持 CNN，需要显式传入 `--calibration-data`，`--calibration-samples` 默认 256 |
 | `--calibration-method minmax/balanced` | 静态 CNN 默认按训练激活极值定标。均衡校准需要带整数标签的代表性训练特征，会重新估计量程与分类头偏置 |
 | `--calibration-protected-classes 2 3` | 可选。均衡校准时，按训练样本中动态和静态分类分数的差值，为指定类别保留判定余量。索引从 0 开始，按实际模型选取 |
+| `--static-head-profile` | 可选。在含 INT8 的均衡静态 CNN 导出中，装入与模型和校准条件配套的分类头 JSON。[使用方法](#static-head-profile) |
 | `--bundle-runtime` | 把需要的C运行库一起导出，便于独立编译 |
 
-CNN输入按连续CHW（带batch时NCHW）排列；循环输入按连续`[time][feature]`排列。元素总数相同
-不代表布局相同。生成器中的CNN是1×64输入，不是研究报告的32×64说话人模型。
+CNN 每次读取一个连续存储的 `[通道][时间]` 片段，同一通道内的相邻时间点连续。PyTorch 批输入为 `[N,C,L]`。例如，全特性语音 CNN 的一个片段有 32 个频带，每个频带连续存放 64 个码值；合成示例只有 1 个通道、64 个时间点。循环模型按 `[时间][输入特征]` 排列，批输入为 `[N,T,I]`。即使元素总数相同，互换通道和时间轴也会改变预测。
 
 ### 导出文件与独立编译
 
@@ -248,6 +247,7 @@ Windows启动器依次使用`MODEL_STUDIO_PYTHON`指定的解释器、仓库根`
 | L1结构化剪枝 | 按权重重要性物理移除通道/隐藏单元，切片依赖层 | 参数、MAC可减少；精度需要实际验证 |
 | FPGM | 依据滤波器几何冗余选择候选，并物理缩维 | 不是对所有任务都优于L1 |
 | 剪枝后蒸馏 | 先用 FPGM 缩小网络，再用原模型的类别评分训练小模型 | CNN、RNN、LSTM 均可使用；需要代表性训练输入与独立验证数据 |
+| 重建引导通道剪枝 | 用校准输入估算下一层各通道的相关性，按预计的重建损失选通道，删除后重新拟合权重 | 适用于受支持的 CNN，需要代表性输入；用独立样本检查补偿后的分类效果 |
 | Taylor＋重建 | 用校准数据估计敏感度并做局部重建 | 校准必须符合训练前端，不能用测试集反复选择 |
 | 线性头SVD | 合并无中间非线性的FC链后做低秩分解 | 只在相应schema的线性链条件成立时适用 |
 | 非结构化置零 | 将小权重置零 | 当前稠密内核不因零值自动获得稀疏加速 |
@@ -261,7 +261,7 @@ CNN形状为`[N,C,L]`，循环为`[N,T,I]`，输入预处理必须与checkpoint�
 1. **准备两份数据。** 从训练数据取 8～128 个代表性输入，覆盖常见类别、静音、噪声及容易混淆的情形。蒸馏只需要输入，可使用含 `inputs` 的 NPZ。另以独立录音生成含 `inputs` 和 `labels` 的验证 NPZ，供稍后比较准确率和各类召回。两份数据使用模型训练时的维度、通道顺序与前端归一化。若提供整型特征，还要填写配套的输入比例因子与零点。
 2. **先取得同尺寸的对照。** 导入原模型，在压缩页选择「FPGM 冗余通道」，将「请求压缩比例 (%)」设为例如 25，点击「生成优化候选」。用独立验证文件比较原始与候选，记下正确数、逐类结果和部署参数字节，然后点击「恢复原始模型」。这样两种方法都从同一份权重出发，避免第二次操作继续剪掉已压缩的模型。
 3. **在相同比例下蒸馏。** 选择「剪枝后蒸馏（需训练数据）」并选择上述校准文件，在「校准与输入预处理」里设置最多使用的帧数，点击「生成优化候选」。工作台在 CPU 上运行剪枝前的教师模型与小模型。每五个校准输入留出一个，其余输入用于拟合。最多训练 24 轮，实际轮数还受 CPU 计算预算限制。每轮根据留出输入上教师与小模型之间的差异选权重，初始剪枝权重也参与比较。
-4. **先看识别，再导出。** 用步骤 2 的同一验证文件比较，既看正确率也看关心类别的漏识别。两种候选的通道数、数组字节及稠密 MAC 应相同，识别结果可能变好或变差。要保留当前候选，可在导出页点击「另存候选 .pth…」和「导出 C + 独立运行库…」。用相同输入对拍实际部署精度，再在目标板上测时。训练时的教师模型无需放入 MCU。[三个模型的 25% 和 50% 实测](benchmark_report.md#122-剪枝后蒸馏能否弥补通道删除的损失)
+4. **先看识别，再导出。** 用步骤 2 的同一验证文件比较，既看正确率也看关心类别的漏识别。两种候选的通道数、数组字节及稠密 MAC 应相同，识别结果可能变好或变差。要保留当前候选，可在导出页点击「另存候选 .pth…」和「导出 C + 独立运行库…」。用相同输入对拍实际部署精度，再在目标板上测时。训练时的教师模型无需放入 MCU。[三个模型的 25% 和 50% 实测](benchmark_report.md#pruning-distillation)
 
 <a id="quantization"></a>
 ## 5. PTQ、定点实现与量化损失
@@ -282,12 +282,11 @@ RNE表示最近偶数舍入。对于非负输入或ReLU输出，常见特例为$
 权重逐输出行对称量化，8位有符号权重的常用范围为[-127,127]：
 
 $$
-s_{w,c}=\frac{\max_j|w_{c,j}|}{127},\qquad
+s_{w,c}=\max\left(\frac{\max_j|w_{c,j}|}{127},10^{-12}\right),\qquad
 q_{w,c,j}=\operatorname{clip}\bigl(\operatorname{RNE}(w_{c,j}/s_{w,c}),-127,127\bigr).
 $$
 
-分母不是255；255对应无符号激活的跨度。权重零点为0。不同输出行使用不同尺度，减少单个
-大幅值输出行对其他行的精度影响。
+127 是对称权重可用的正码值上限，255 是无符号激活的码值跨度。权重零点为 0。MaxAbs 的尺度下限保证全零或极小权重行也能定标，全零行会得到全零权重码。各行单独选择尺度，可以避免一个幅值特别大的输出行降低其他行的分辨率。
 
 ### 5.2 BN融合与整数累加
 
@@ -357,6 +356,8 @@ python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/cnn_balan
 
 以上修正写入 INT8 分类头已有的浮点偏置。仅导出 INT8 时，模型工作区和分类头的乘加数不变；同时导出 FP32 时，两条路径各用自己的偏置。训练范围、类别计数、逐类余量和偏置记录在 `manifest.json` 的 `activation_calibration` 中。提高目标召回可能增加其他类别被误认为目标的次数，部署前应同时检查混淆矩阵中的漏报和误报。
 
+<a id="static-head-profile"></a>
+
 **复用已经离线拟合的静态分类头。** 如果逐帧对照表明误差集中在最后一个全连接层 FC2，可以固定之前各层，让训练样本通过生成的静态 C，取出 FC1 的实际整数输出，用这些特征重新拟合 FC2。拟合后把标准化系数折回权重和偏置，再将每个输出类别的权重逐行量化。在验证集上应按最终的整数权重计算召回和误报。本工程全特性模型的拟合示例、公式和实板取舍见[基准报告 §18.4](benchmark_report.md#f446-static-target-a)。
 
 有配套的分类头 JSON 时，在 Model Studio 的静态 INT8 均衡校准面板展开“使用已拟合的分类头”，选择该文件，也可以从工程根目录执行下面的命令。示例沿用本实验原始的 512 帧校准文件、输入尺度、权重量化方式和输出前缀。
@@ -366,6 +367,8 @@ python ai_baseon_c/tools/convert_model.py results/f446_all_features_20261124/all
 ```
 
 该 JSON 保存拟合后的权重和**完整输出偏置**。导出器会核对检查点、折叠模型、量化系数和校准输入摘要，并检查形状、数值范围与输出安全界。文件不匹配时会报告原因。留空时使用普通均衡校准。选择同时导出 FP32 和 INT8 时，FP32 使用原模型分类头。设备照常调用同一个 C 接口，训练样本和 JSON 只在电脑上使用。该示例的私有检查点和特征保存在本地实验目录。
+
+MaxAbs 沿用 v1 分类头文件。为 MSE 缩放创建分类头时，用 `make_static_head_profile(..., weight_scaling="mse")` 并传入拟合时的 MSE 搜索参数。生成的 v2 文件还记录最终 FC2 权重码与逐行尺度的摘要。导出程序会重新量化并核对该摘要。若将旧版 v1 文件改用 MSE，而 MSE 会改变已拟合的分类头，导出器会提示重新生成匹配的文件。
 
 - 单个 `.npy` 存输入，`.npz` 使用 `inputs` 和可选的整数 `labels`。CNN 形状是
   `[样本, 输入通道, 宽度]`，或按同样顺序展开为 `[样本, 元素数]`。也支持项目的
@@ -405,7 +408,14 @@ RNN/LSTM矩阵权重使用INT8，隐藏态按时间步动态量化。tanh、sigm
 <a id="c-api"></a>
 ## 6. C调用与内存契约
 
-优先使用导出模型的高层接口。INT8-only导出包的一般用法如下，实际名称和常量以model.h为准：
+直接使用算子时，将仓库的 `ai_baseon_c/` 放入应用工程，在创建应用目标后链接 CMake 库。公共头文件按需包含 `<ai_baseon_c/cnn.h>`、`<ai_baseon_c/rnn.h>` 或 `<ai_baseon_c/lstm.h>`，也可以包含汇总头 `<ai_baseon_c/nn.h>`。
+
+```cmake
+add_subdirectory(ai_baseon_c)
+target_link_libraries(my_app PRIVATE ai_baseon_c::ai_baseon_c)
+```
+
+使用转换器导出的完整模型时，按包内 `README.txt` 编译模型与所需的运行库，再通过 `model.h` 的接口调用。下面是默认前缀的纯 INT8 模型示例。
 
 ```c
 #include "model.h"
@@ -454,7 +464,7 @@ LSTM 的 $8H$ 个 int32。它改变输入权重的读取次数与顺序，稠密
 多个任务的独立工作区会各持一份副本。在内部 Flash 等待较多的 MCU 上可尝试，在缓存命中率高的平台上，
 也可能仅增加 RAM。分别记录初始化耗时和稳定运行耗时，再决定是否开启。
 
-F446 的同模型实测中，CNN 复制首层权重比动态直读少用约 0.32 ms/帧，工作区多用 3844 B；改用静态直读可少用 3072 B 工作区，但有 6/1769 帧的预测类别改变。相同内核打开两步投影，RNN 多用 768 B 工作区、耗时减少 11.54%，LSTM 多用 2048 B、耗时减少 4.68%。导出器会为对应的紧凑 INT8 循环模型包启用已验证的 Arm DSP 内核，其他后端按目标特性选择实现。数值只适用于报告中的模型和 F446 配置。 [实验条件和配对数据](benchmark_report.md#10-同一块-f446-上逐项打开优化)
+F446 上分别测过权重复制、循环层两步投影和静态量化。比较同一模型的工作区和延迟时，可先参考[配对实测](benchmark_report.md#f446-paired)。导出器会为对应的紧凑 INT8 循环模型包启用已验证的 Arm DSP 内核，其他后端按目标特性选择实现。
 
 以下两条命令针对不同目标。第一条给 CNN 的卷积权重副本预留最多 1024 字节。导出后，
 在 `manifest.json` 的 `weight_cache.layers` 查看实际选中的层，在 `weight_cache.bytes` 查看实际权重字节。
@@ -507,6 +517,8 @@ M4小卷积输入窗口复用和可选权重展开都有shape条件及额外栈/
 本项目F446有实际整网测量；其他ARM目标的交叉编译/指令语义覆盖不等于对应设备的吞吐、功耗
 或长期可靠性验证。不要将架构理论向量宽度直接当成端到端加速倍数。
 
+可从仓库根运行 `python ai_baseon_c/tools/test_platform_matrix.py` 检查本机可用编译器及后端。每次运行的报告会区分实际执行、仅编译及因工具缺失跳过的目标。[开发工具的输出目录](project_layout.md#tool-outputs) · [QEMU 验证流程](#qemu-validation)
+
 <a id="validation"></a>
 ## 8. 验证与问题定位
 
@@ -522,9 +534,7 @@ python ai_baseon_c/tools/check_repository.py --build-system make --require-gui
 指定实际可用的生成器，或直接选择`--build-system make`。
 检查为每次运行分配独立临时目录，构建 C 测试、生成三种合成 checkpoint，导出并编译运行独立 C 示例，再执行可移植 Python 测试。每次检查自己的合成准确率报告都写入该目录，退出时随目录清理。需要保留完整验收记录时，可传入 `--output <新的JSON路径>`。真实录音和板测使用报告中列出的独立流程。
 
-开发检查需要可导入Tk模块，默认不要求显示器；`--require-gui`要求实际显示环境并执行GUI控制器检查。Linux CI可在Xvfb中
-运行。检查报告分别记录测试数、错误和跳过；两项依赖私有语音的原始测试不在此发行门槛，
-不能说它们已通过。小合成RNN/LSTM fixture只证明相应人工任务与数值回归。
+开发检查需要可导入 Tk 模块。`--require-gui` 还会打开实际窗口并运行 GUI 控制器回归，Linux CI 使用 Xvfb 提供显示环境。公开检查使用合成输入，报告单列测试数、错误、跳过项，以及需要其他资源的用例。其中两项实测依赖私有语音或检查点，另两项须另备 Arm 工具链或指令模拟器。真实识别率和板上耗时以对应实板记录为准。
 
 部署新模型时再分层检查：
 

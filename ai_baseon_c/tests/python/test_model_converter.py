@@ -838,6 +838,79 @@ class ConverterTests(unittest.TestCase):
         finally:
             train_models.ROOT, train_models.MODEL_DIR = previous_root, previous_model_dir
 
+    def test_marker_training_seed_controls_initialization_and_shuffling(self):
+        from types import SimpleNamespace
+        from train_models import make_dataset, train
+
+        with self.assertRaisesRegex(ValueError, "num_classes"):
+            make_dataset(8, 4, 2, 3, 7)
+        options = SimpleNamespace(train_n=16, test_n=8, seq_len=4, hidden=4, input_dim=2,
+                                  num_classes=2, seed=7, epochs=1, batch=4, lr=0.001)
+        with patch("torch.cuda.is_available", return_value=False), torch.random.fork_rng(devices=[]):
+            first = train("rnn", options)
+            torch.manual_seed(555)
+            second = train("rnn", options)
+            for original, rerun in zip(first, second):
+                for key, tensor in original.state_dict().items():
+                    torch.testing.assert_close(tensor, rerun.state_dict()[key], atol=0, rtol=0)
+
+    def test_marker_training_keeps_fixtures_until_both_exports_succeed(self):
+        import train_models
+
+        root = self.directory
+        for kind in ("rnn", "lstm"):
+            for name in (f"model/{kind}_params.npz", f"examples/models/{kind}_model.h"):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"previous")
+
+        def export(kind, _rnn, _head, _args, *, output_root):
+            for name in (f"model/{kind}_params.npz", f"examples/models/{kind}_model.h"):
+                path = output_root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(kind.encode())
+
+        with patch.object(train_models, "ROOT", str(root)), patch.object(train_models, "train",
+                  return_value=(None, None)), patch.object(train_models, "export_params", side_effect=export):
+            train_models.main([])
+            runs = list((root / "build/marker-training").iterdir())
+            self.assertEqual(len(runs), 1)
+            for kind in ("rnn", "lstm"):
+                for name in (f"model/{kind}_params.npz", f"examples/models/{kind}_model.h"):
+                    self.assertEqual((root / name).read_bytes(), b"previous")
+                    self.assertEqual((runs[0] / name).read_bytes(), kind.encode())
+            with patch.object(train_models, "train", side_effect=[(None, None), RuntimeError("interrupted")]):
+                failed = root / "failed"
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    train_models.main(["--refresh-fixtures", "--output-dir", str(failed)])
+                self.assertEqual(list(failed.iterdir()), [])
+                self.assertEqual((root / "model/rnn_params.npz").read_bytes(), b"previous")
+            train_models.main(["--refresh-fixtures", "--output-dir", str(root / "confirmed")])
+            self.assertEqual((root / "model/rnn_params.npz").read_bytes(), b"rnn")
+            self.assertEqual((root / "examples/models/lstm_model.h").read_bytes(), b"lstm")
+
+    def test_verification_refuses_existing_evidence_and_discards_failed_dumps(self):
+        output = self.directory / "evidence"
+        output.mkdir()
+        prior = output / "report.json"
+        prior.write_bytes(b"original")
+        args = ["--output-dir", str(output), "--model", str(prior),
+                "--manifest", str(prior), "--exe", str(prior)]
+        with self.assertRaises((ValueError, OSError)):
+            cnn_oracle.main(args)
+        self.assertEqual(prior.read_bytes(), b"original")
+        fresh = self.directory / "rerun"
+        args[1] = str(fresh)
+
+        def fail(_args, staging):
+            (staging / "selected_features.bin").write_bytes(b"partial")
+            raise ValueError("failed comparison")
+
+        with patch.object(cnn_oracle, "verify", side_effect=fail), self.assertRaisesRegex(ValueError, "failed comparison"):
+            cnn_oracle.main(args)
+        self.assertEqual(list(fresh.iterdir()), [])
+        self.assertEqual(prior.read_bytes(), b"original")
+
     def test_real_cnn_all_dataset_frames(self):
         checkpoint = REPOSITORY / "speech/weights/best_voice_classifier.pth"
         manifest_path = REPOSITORY / "datasets" / "test_int8" / "manifest.csv"

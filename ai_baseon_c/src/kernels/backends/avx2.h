@@ -1,3 +1,6 @@
+/** @file avx2.h
+ *  @brief Widen uint8 inputs and signed weights before exact AVX2 accumulation.
+ */
 #ifndef AI_BASEON_C_SRC_KERNELS_BACKENDS_AVX2_H_
 #define AI_BASEON_C_SRC_KERNELS_BACKENDS_AVX2_H_
 

@@ -100,7 +100,7 @@ class ModelStudio:
         for variable in (self.scale, self.zero_point, self.dataset, self.samples):
             variable.trace_add("write", self._invalidate_validation)
         for variable in (self.precision, self.scaling, self.cache_policy, self.cache_budget,
-                         self.recurrent_block, self.activation_policy):
+                         self.recurrent_block, self.activation_policy, self.calibration_method):
             variable.trace_add("write", self._mark_estimate_pending)
         self.pruning.trace_add("write", self._sync_method_options)
         self.amount.trace_add("write", self._sync_method_options)
@@ -1131,6 +1131,8 @@ class ModelStudio:
         changed |= budget != ("" if deployment.get("cache_budget_bytes") is None else str(deployment["cache_budget_bytes"]))
         changed |= str(deployment.get("recurrent_block", 1)) != self.recurrent_block.get()
         changed |= deployment.get("activation_policy", "dynamic") != self.activation_policy.get()
+        if self.activation_policy.get() == "static":
+            changed |= deployment.get("calibration_method") != self.calibration_method.get()
         pending = "（部署设置已改，请更新估算）" if changed else ""
         self.subtitle.configure(text=f"{title}  /  {report.get('schema') or '图未知 · 仅张量'}  /  "
                                      f"报告 {report_precision}{pending}  /  已应用 {len(self.current.changes)} 次优化")

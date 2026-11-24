@@ -159,9 +159,10 @@ def check_repository(root=ROOT, *, build_system="cmake", compiler="gcc", cmake="
                 checked("cmake_configure", [executable, "-S", library, "-B", binary_dir, "-G", generator,
                     "-DNN_BUILD_TESTS=ON", "-DNN_BACKEND=portable", "-DCMAKE_BUILD_TYPE=Release",
                     "-DCMAKE_C_COMPILER=" + str(compiler), "-DPython3_EXECUTABLE=" + sys.executable])
-                checked("cmake_build", [executable, "--build", binary_dir, "--parallel", "2"])
+                checked("cmake_build", [executable, "--build", binary_dir, "--config", "Release",
+                                        "--parallel", "2"])
                 checked("ctest", [executable.parent / ("ctest.exe" if os.name == "nt" else "ctest"),
-                    "--test-dir", binary_dir, "--output-on-failure"])
+                    "--test-dir", binary_dir, "-C", "Release", "--output-on-failure"])
             else:
                 checked("make_build", [executable, "-C", library, "all", "BACKEND=portable",
                     "BUILD_DIR=" + binary_dir.relative_to(library).as_posix(),
@@ -186,11 +187,12 @@ def check_repository(root=ROOT, *, build_system="cmake", compiler="gcc", cmake="
             arguments = python + [tools / "check_repository.py", "--internal-python-tests", test_report, "--root", root]
             if require_gui:
                 arguments.append("--require-gui")
-            checked("portable_python_test_whitelist", arguments, timeout=600, allow_failure=True)
+            child = checked("portable_python_test_whitelist", arguments, timeout=600, allow_failure=True)
             report["python_tests"] = json.loads(test_report.read_text(encoding="utf-8"))
-            report["passed"] = report["python_tests"]["passed"]
+            report["passed"] = child.returncode == 0 and report["python_tests"]["passed"]
             if not report["passed"]:
-                report["error"] = "Portable Python tests failed or skipped; see python_tests for exact cases"
+                report["error"] = (f"Portable Python tests failed or skipped (exit {child.returncode}); "
+                                   "see python_tests and the child process log")
     except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
         report["error"] = str(error)
         report["passed"] = False
@@ -223,8 +225,9 @@ def main(argv=None):
     output = args.output
     if output is not None and output.exists():
         parser.error("Output already exists; preserve earlier check evidence")
-    options = vars(args);options.pop("output");options.pop("internal_python_tests")
-    report = check_repository(**options)
+    report = check_repository(args.root, build_system=args.build_system, compiler=args.compiler,
+                              cmake=args.cmake, make=args.make, generator=args.generator,
+                              require_gui=args.require_gui)
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
         with output.open("x", encoding="utf-8") as stream:

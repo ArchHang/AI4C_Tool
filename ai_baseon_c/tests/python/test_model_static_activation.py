@@ -177,6 +177,41 @@ class StaticActivationTests(unittest.TestCase):
                 export_session(session, self.root / "rejected", static_head_profile=path, **config)
             self.assertFalse((self.root / "rejected").exists())
 
+    def test_fitted_quantization_is_bound_even_when_original_quantizers_are_equivalent(self):
+        from model_converter.calibration import calibrate_cnn
+        from model_converter.calibration_head import make_static_head_profile
+
+        spec = self.spec
+        for name, value in spec.arrays.items():
+            if name.endswith("_weight"):
+                value.fill(0.015625)
+        frames = np.tile(self.frames, (3, 1))
+        np.savez(self.path, inputs=frames, labels=np.arange(len(frames)) % 3)
+        q, _ = quantize_parameters(spec)
+        q_mse, _ = quantize_parameters(spec, "mse")
+        for key, array in q.items():
+            np.testing.assert_array_equal(array, q_mse[key])
+        scale = np.float32(1 / 255)
+        calibration, tables = calibrate_cnn(spec, q, self.path, 24, scale, 0, "balanced")
+        fitted = np.tile(np.array([127, 126.51, 65.51, -125.51, 16.51], np.float32), (3, 1))
+        bias = np.zeros(3, np.float32)
+        digest = "a" * 64
+        arguments = (spec, digest, calibration, tables, q, scale, 0, fitted, bias)
+        profile_path = self.root / "fitted.json"
+        options = dict(checkpoint_sha256=digest, activation_policy="static", calibration_method="balanced",
+                       calibration_data=self.path, calibration_samples=24, static_head_profile=profile_path)
+        for method, expected_format in (("maxabs", "ai4c_static_head_v1"), ("mse", "ai4c_static_head_v2")):
+            with self.subTest(method=method):
+                profile = make_static_head_profile(*arguments, weight_scaling=method)
+                self.assertEqual(profile["format"], expected_format)
+                profile_path.write_text(json.dumps(profile), encoding="utf-8")
+                manifest = emit_model(spec, self.root / method, weight_scaling=method, **options)
+                self.assertEqual(manifest["weight_quantization_error"]["fc2_weight"]["scale_selection"], method)
+                mismatched = "maxabs" if method == "mse" else "mse"
+                with self.assertRaisesRegex(ConversionError, "classifier"):
+                    emit_model(spec, self.root / "invalid", weight_scaling=mismatched, **options)
+                self.assertFalse((self.root / "invalid").exists())
+
     def test_balanced_calibration_preserves_fp32_and_bounds_the_intercept(self):
         rows = np.tile(self.frames, (3, 1))
         np.savez(self.path, inputs=rows, labels=np.arange(len(rows)) % 3)

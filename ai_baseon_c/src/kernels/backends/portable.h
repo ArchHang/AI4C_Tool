@@ -1,3 +1,6 @@
+/** @file portable.h
+ *  @brief Scalar uint8 by int8 dot products with no ISA or alignment requirements.
+ */
 #ifndef AI_BASEON_C_SRC_KERNELS_BACKENDS_PORTABLE_H_
 #define AI_BASEON_C_SRC_KERNELS_BACKENDS_PORTABLE_H_
 

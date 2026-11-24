@@ -13,8 +13,10 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import tempfile
 
 import numpy as np
+from verification_output import fresh_run_directory
 
 ROOT = Path(__file__).absolute().parents[2]
 
@@ -243,7 +245,7 @@ def compare_array(name, actual, reference, integer):
         raise AssertionError(f"{name}: floating error {np.abs(actual - reference).max():.9g}")
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--baseline-exe", type=Path)
@@ -255,21 +257,44 @@ def main():
     if not default_model.is_file() and legacy_model.is_file():
         default_model = legacy_model
     parser.add_argument("--model", type=Path, default=default_model)
-    parser.add_argument("--output-dir", type=Path,
-                        default=ROOT / "results/performance_20261013/cnn_model")
-    args = parser.parse_args()
+    parser.add_argument("--output-dir", type=Path, help="New or empty directory; defaults to "
+                        "ai_baseon_c/build/cnn-verification/run-*")
+    args = parser.parse_args(argv)
+    for path in (args.manifest, args.model, args.exe, args.baseline_exe):
+        if path is not None and not path.is_file():
+            parser.error(f"Required input is not a file: {path}")
+    with fresh_run_directory(args.output_dir, ROOT / "ai_baseon_c/build/cnn-verification") as output:
+        with tempfile.TemporaryDirectory(dir=output) as temporary:
+            staging = Path(temporary)
+            report = verify(args, staging)
+            installed = []
+            try:
+                for item in sorted(staging.iterdir(), key=lambda path: path.name == "report.json"):
+                    installed.append(item.replace(output / item.name))
+            except BaseException:
+                for item in installed:
+                    item.unlink()
+                raise
+        print(json.dumps({key: value for key, value in report.items() if key != "selected_frames"},
+                         indent=2))
+        print(f"PASS: trained CNN integer layers, scales, logits and predictions; report: {output / 'report.json'}")
+    return 0
+
+
+def verify(args, directory):
     frames, metadata = select_frames(args.manifest, args.frames)
-    params = np.load(args.model)
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    inputs = args.output_dir / "selected_features.bin"
-    dump = args.output_dir / "optimized_layers.bin"
+    with np.load(args.model, allow_pickle=False) as archive:
+        params = {key: archive[key] for layer in range(5)
+                  for key in (f"w{layer}_int8", f"w{layer}_scale", f"b{layer}")}
+    inputs = directory / "selected_features.bin"
+    dump = directory / "optimized_layers.bin"
     frames.tofile(inputs)
     subprocess.run([str(args.exe.absolute()), str(inputs.absolute()), str(dump.absolute()),
                     str(args.frames)], check=True, timeout=120)
     native = read_c_dump(dump, args.frames)
     baseline = None
     if args.baseline_exe:
-        old_dump = args.output_dir / "baseline_layers.bin"
+        old_dump = directory / "baseline_layers.bin"
         subprocess.run([str(args.baseline_exe.absolute()), str(inputs.absolute()),
                         str(old_dump.absolute()), str(args.frames)], check=True, timeout=120)
         baseline = read_c_dump(old_dump, args.frames)
@@ -322,11 +347,8 @@ def main():
                 if name not in ("f1", "logits"):
                     report["baseline_changed_codes"] += int(np.count_nonzero(
                         old_layers[name] != layers[name]))
-    (args.output_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(json.dumps({key: value for key, value in report.items() if key != "selected_frames"},
-                     indent=2))
-    print("PASS: trained CNN integer layers, scales, logits and predictions")
-    return 0
+    (directory / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return report
 
 
 if __name__ == "__main__":

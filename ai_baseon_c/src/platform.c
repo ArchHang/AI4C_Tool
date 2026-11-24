@@ -1,3 +1,7 @@
+/**
+ * @file platform.c
+ * @brief Describe the backend and architecture selected for this compilation unit.
+ */
 #include "ai_baseon_c/nn_platform.h"
 
 #if NN_HAS_ARM_DSP

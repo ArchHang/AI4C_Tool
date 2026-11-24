@@ -16,11 +16,7 @@ C 运行时不依赖 MMU、Python、操作系统或动态堆分配；激活与�
 | 桌面 GUI | 逐层查看张量尺寸、参数和 MAC，生成并验证压缩候选。支持结构化剪枝、训练数据重建、剪枝后蒸馏及线性头 SVD |
 | 验证 | 合成模型的 PyTorch/C 对拍、整数参考、边界测试、GUI 控制器测试与可移植构建检查 |
 
-**转换器不是任意 PyTorch 计算图编译器。** 未支持的二维、堆叠、双向或自定义图需要扩展
-schema、算子和参考测试。MAC 是理论工作量，不是芯片实测时间；压缩也不保证准确率无损。
-支持范围见[使用手册](docs/guide.md#supported-models)。
-
-三段时域 CNN 可同时使用训练并联分支、恒等残差、ECA 和全局平均分类头。此配置已在 NUCLEO-F446RE 上用同一检查点回放 1,769 个真实片段，并与 PC 逐分数对比。[实板验证报告](docs/benchmark_report.md#f446-all-features)
+转换器根据检查点声明的计算图、权重形状和输入尺寸生成 C。支持的 CNN 沿时间轴做 Conv1d，输入可有多个通道。带 Conv2d 的图、堆叠或双向循环层、自定义控制流需要另行适配。逐层 MAC 表示理论乘加数，实际时延由目标设备测量。[支持的结构与示例](docs/guide.md#supported-models)
 
 ## 快速开始：只使用 C 库
 
@@ -41,16 +37,15 @@ C 库本身不需要 PyTorch。上面的 CTest 不等于完整模型准确率验
 GPU 不是转换和示例的前提。建议新建虚拟环境，按[安装说明](docs/guide.md#installation)
 安装依赖。
 
-生成固定随机种子的**未训练合成模型**，不需要语音数据或下载权重：
+以下命令生成固定随机种子的**未训练合成模型**，导出 CNN 并打开工作台。在仓库根目录逐行运行。
 
 ```sh
 python ai_baseon_c/tools/generate_example_models.py --output-dir build/example_models
-python ai_baseon_c/tools/convert_model.py build/example_models/cnn.pth \
-  --output-dir build/cnn_export --precision int8 --weight-scaling mse --bundle-runtime
+python ai_baseon_c/tools/convert_model.py build/example_models/cnn.pth --output-dir build/cnn_export --precision int8 --weight-scaling mse --bundle-runtime
 python ai_baseon_c/tools/model_studio_gui.py build/example_models/cnn.pth
 ```
 
-PowerShell 请把多行命令写为一行，或将续行符改为反引号。Windows 也可双击
+Windows 也可双击
 `ai_baseon_c/start_model_studio.cmd`。在命令行追加 `--choose-python` 可选择解释器，
 追加 `--check-environment` 可验证当前环境的 CPU 推理能力。合成模型只演示转换与正确性，
 没有说话人识别准确率承诺。
@@ -72,9 +67,7 @@ python ai_baseon_c/tools/check_repository.py --build-system cmake
 
 ## 实测报告
 
-在 168 MHz STM32F446 上，第 11 节的静态 CNN 对 1769 帧答对 1599 帧，中位耗时为 8.756655 ms，工作区为 3232 B。第 12 节的动态 INT8 结构对照中，改用全局平均池化后，整机 Flash 节省 6728 B，中位耗时降低 1.11%。两组实验的模型和量化配置不同。逐类召回、误报、参数字节、整机资源以及本轮代码整理前后的对照见[基准报告](docs/benchmark_report.md)。
-
-![同一最终模型的参数和存储](docs/assets/model-resources.png)
+同一个全特性 CNN 在 168 MHz NUCLEO-F446RE 上回放 1,769 帧。留用的静态 INT8 配置答对 1,622 帧（91.69%），目标 A 召回 128/139，中位耗时 8.421 ms，模型工作区 3,584 B。重新拟合分类头的候选找回 1 帧 A，整体少判对 8 帧，复测后恢复原配置。两个目标说话人的测试片段各来自一段录音。[同模型实板验证](docs/benchmark_report.md#f446-all-features) · [静态校准前后对照](docs/benchmark_report.md#f446-static-target-a)
 
 公开仓库只包含脱敏的聚合结果和必要图片。真实语音、已训练说话人权重、原始串口记录、
 板卡 SDK/RTOS 工程、工具链和本机环境快照不随源码分发；公开聚合结果不能代替完整原始审计。
@@ -85,6 +78,7 @@ python ai_baseon_c/tools/check_repository.py --build-system cmake
 |---|---|
 | 在已有 C 工程中接入算子或生成的模型 | [运行库入口](ai_baseon_c/README.md) · [C 调用与工作区](docs/guide.md#c-api) |
 | 转换自己的模型、选择校准数据或压缩方法 | [使用手册](docs/guide.md) |
+| 查找其他模型或平台的测量、限制和复现资料 | [基准报告与实验索引](docs/benchmark_report.md) |
 | 修改内核、导出器或工作台，定位应改的文件 | [目录与模块职责](docs/project_layout.md) · [贡献与验证要求](CONTRIBUTING.md) |
 | 反馈可复现问题 | [GitHub Issues](https://github.com/ArchHang/AI4C_Tool/issues) |
 

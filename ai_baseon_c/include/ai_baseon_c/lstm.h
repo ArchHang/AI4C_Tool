@@ -128,13 +128,13 @@ typedef struct lstm_out_int8 {
  * 无法在目标平台上表示的数组尺寸返回 CNN_DATA_EXCEPTION。
  * 非有限细胞状态、隐藏状态或 logits 返回 CNN_DATA_EXCEPTION；失败时缓冲可能已部分更新。
  *
- * @param p        [in]  LSTM fp32 权重
- * @param out      [in]  输出层参数；传 NULL 表示不计算 logits
- * @param x        [in]  输入序列，布局 [seq_len][input_size]
- * @param seq_len  [in]  序列长度，>0
- * @param c_state  [in]  细胞状态临时缓冲，长度 hidden_size（函数内初始化为 0）
- * @param h_seq    [out] 每步隐藏状态，布局 [seq_len][hidden_size]
- * @param logits   [out] 可选；长度 num_classes
+ * @param[in] p LSTM fp32 权重
+ * @param[in] out 输出层参数；传 NULL 表示不计算 logits
+ * @param[in] x 输入序列，布局 [seq_len][input_size]
+ * @param[in] seq_len 序列长度，>0
+ * @param[out] c_state 细胞状态临时缓冲，长度 hidden_size（函数内初始化为 0）
+ * @param[out] h_seq 每步隐藏状态，布局 [seq_len][hidden_size]
+ * @param[out] logits 可选；长度 num_classes
  * @return CNN_NORMAL / CNN_POINTER_NULL / CNN_DATA_EXCEPTION
  */
 int lstm_forward_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out, const float *x,
@@ -151,17 +151,17 @@ int lstm_forward_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out, co
  * 输入、输出与临时缓冲不得重叠；调用方必须提供完整容量。
  * 常量隐藏态使用 |v|/128、zp=0（正数）或 255（负数）兜底；常规 zp 向零截断。
  *
- * @param p           [in]  LSTM int8 权重
- * @param out         [in]  输出层 int8 参数；传 NULL 表示不计算 logits
- * @param x_q         [in]  量化输入序列，布局 [seq_len][input_size]
- * @param seq_len     [in]  序列长度，>0
- * @param x_scale     [in]  输入量化步长，必须有限且 >0
- * @param x_zp        [in]  输入量化零点，范围 [0,255]
- * @param work        [in]  临时缓冲，长度 LSTM_INT8_WORK_SIZE(hidden_size)
- * @param h_q_seq     [out] 每步量化隐藏状态，布局 [seq_len][hidden_size]
- * @param h_scale_seq [out] 每步隐藏状态动态 scale，长度 seq_len
- * @param h_zp_seq    [out] 每步隐藏状态动态 zp，长度 seq_len
- * @param logits      [out] 可选；长度 num_classes
+ * @param[in] p LSTM int8 权重
+ * @param[in] out 输出层 int8 参数；传 NULL 表示不计算 logits
+ * @param[in] x_q 量化输入序列，布局 [seq_len][input_size]
+ * @param[in] seq_len 序列长度，>0
+ * @param[in] x_scale 输入量化步长，必须有限且 >0
+ * @param[in] x_zp 输入量化零点，范围 [0,255]
+ * @param[out] work 临时缓冲，长度 LSTM_INT8_WORK_SIZE(hidden_size)
+ * @param[out] h_q_seq 每步量化隐藏状态，布局 [seq_len][hidden_size]
+ * @param[out] h_scale_seq 每步隐藏状态动态 scale，长度 seq_len
+ * @param[out] h_zp_seq 每步隐藏状态动态 zp，长度 seq_len
+ * @param[out] logits 可选；长度 num_classes
  * @return CNN_NORMAL / CNN_POINTER_NULL / CNN_DATA_EXCEPTION
  */
 int lstm_forward_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out, const uint8_t *x_q,

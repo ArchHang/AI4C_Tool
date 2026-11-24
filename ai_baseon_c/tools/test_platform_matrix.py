@@ -16,6 +16,8 @@ import shutil
 import subprocess
 import sys
 
+from verification_output import fresh_run_directory
+
 
 LIBRARY = Path(os.path.abspath(__file__)).parents[1]
 SOURCES = ("src/cnn.c", "src/rnn.c", "src/lstm.c", "src/platform.c")
@@ -62,6 +64,7 @@ def logged(command, directory, name, environment, timeout=180, expect_failure=Fa
 
 
 def compiler_information(compiler, directory, environment):
+    directory.mkdir()
     information = {"path": compiler}
     for name, flags in (("version", ["--version"]), ("machine", ["-dumpmachine"])):
         result = logged([compiler] + flags, directory, "compiler_" + name, environment)
@@ -188,20 +191,26 @@ def main():
     parser.add_argument("--arm-gcc", default=shutil.which("arm-none-eabi-gcc"))
     parser.add_argument("--aarch64-gcc", default=shutil.which("aarch64-none-elf-gcc"))
     parser.add_argument("--output-dir", type=Path,
-                        default=LIBRARY.parent / "results/multiplatform_20261014/matrix")
+                        help="New or empty output directory; default: a new build/platform-matrix/run-*")
     parser.add_argument("--require-arm32", action="store_true")
     parser.add_argument("--require-aarch64", action="store_true")
     args = parser.parse_args()
-    output = Path(os.path.abspath(args.output_dir))
-    output.mkdir(parents=True, exist_ok=True)
+    try:
+        with fresh_run_directory(args.output_dir, LIBRARY / "build/platform-matrix") as output:
+            return run_matrix(args, output)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+
+
+def run_matrix(args, output):
     temporary = output / "temp"
-    temporary.mkdir(exist_ok=True)
+    temporary.mkdir()
     environment = {**os.environ, "TEMP": str(temporary), "TMP": str(temporary), "PYTHONUTF8": "1"}
     report = {"started_utc": datetime.now(timezone.utc).isoformat(), "host": platform.platform(),
               "source_hashes_before": source_hashes(), "compilers": {}, "rows": [], "skipped": [],
               "serial_access": False, "flash_access": False}
     if args.cc:
-        information = compiler_information(args.cc, output, environment)
+        information = compiler_information(args.cc, output / "desktop_cc", environment)
         report["compilers"]["desktop"] = information
         machine = information["machine"].lower()
         expected_host = "neon" if ("aarch64" in machine or "arm64" in machine) else "portable"
@@ -210,7 +219,7 @@ def main():
                 [optimization], "portable", "portable", output, environment, execute=True))
         report["rows"].append(compile_row("host_auto_O3", args.cc, ["-O3"], "auto",
             expected_host, output, environment, execute=True))
-        if "x86" in machine or "mingw" in machine:
+        if machine.split("-")[0] in ("x86_64", "amd64", "i386", "i486", "i586", "i686"):
             supported = can_execute_avx2(args.cc, output, environment)
             for backend in ("avx2", "auto"):
                 report["rows"].append(compile_row("host_" + backend + "_avx2_O3", args.cc,
@@ -219,12 +228,12 @@ def main():
                 report["skipped"].append({"name": "host_avx2_execution",
                                           "reason": "Host OS/CPU AVX2 probe failed"})
         if args.cxx:
-            report["compilers"]["cxx"] = compiler_information(args.cxx, output, environment)
+            report["compilers"]["cxx"] = compiler_information(args.cxx, output / "desktop_cxx", environment)
             report["rows"].append(cxx_smoke(args.cxx, output, environment))
     else:
         report["skipped"].append({"name": "desktop", "reason": "Desktop GCC/Clang not found"})
     if args.arm_gcc:
-        report["compilers"]["arm32"] = compiler_information(args.arm_gcc, output, environment)
+        report["compilers"]["arm32"] = compiler_information(args.arm_gcc, output / "arm32_cc", environment)
         for cpu, fpu, expected in ARM32_CPUS:
             flags = ["-O3", "-mcpu=" + cpu, "-mfpu=" + fpu, "-mfloat-abi=hard",
                      "-mthumb" if "cortex-m" in cpu else "-marm"]
@@ -237,7 +246,7 @@ def main():
     else:
         report["skipped"].append({"name": "arm32", "reason": "Arm32 compiler not provided/found"})
     if args.aarch64_gcc:
-        report["compilers"]["aarch64"] = compiler_information(args.aarch64_gcc, output, environment)
+        report["compilers"]["aarch64"] = compiler_information(args.aarch64_gcc, output / "aarch64_cc", environment)
         for cpu in ("cortex-a35", "cortex-a53"):
             for backend in ("auto", "portable"):
                 report["rows"].append(compile_row(cpu + "_aarch64_" + backend, args.aarch64_gcc,

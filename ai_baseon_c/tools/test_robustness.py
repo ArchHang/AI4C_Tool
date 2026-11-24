@@ -81,10 +81,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
     parser.add_argument("--timeout", type=float, default=3.0)
-    parser.add_argument("--json", type=Path)
+    parser.add_argument("--json", type=Path, help="Save the report to a new JSON file")
     parser.add_argument("--scratch", action="store_true",
                         help="Include optional API tests; compile with -DTEST_HAS_SCRATCH")
     args = parser.parse_args()
+    if args.json and args.json.exists():
+        parser.error(f"Report file already exists: {args.json}")
     executable = args.exe.absolute()
     reports = []
     for case in CASES + (SCRATCH_CASES if args.scratch else ()):
@@ -96,7 +98,8 @@ def main():
     print(f"RESULT {passed}/{len(reports)} passed")
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(reports, indent=2), encoding="utf-8")
+        with args.json.open("x", encoding="utf-8") as stream:
+            json.dump(reports, stream, indent=2)
     return 0 if passed == len(reports) else 1
 
 
