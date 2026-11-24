@@ -81,6 +81,7 @@ class ModelStudio:
         self.runtime_target = tk.StringVar(root, "auto")
         self.calibration_method = tk.StringVar(root, "minmax")
         self.protected_classes = tk.StringVar(root)
+        self.static_head_profile = tk.StringVar(root)
         self.export_location = tk.StringVar(root)
         self.ptq_data = tk.StringVar(root)
         self.ptq_samples = tk.StringVar(root, "256")
@@ -433,6 +434,10 @@ class ModelStudio:
                     help_text=HELP["calibration_method"])
         self.protection_panel = tk.Frame(self.ptq_panel, bg=SIDEBAR)
         self._field(self.protection_panel, "保护类别（可选，如 2,3）", self.protected_classes)
+        head_panel = self._foldout(self.protection_panel, "static_head", "使用已拟合的分类头")
+        self._field(head_panel, "分类头校准文件（可选）", self.static_head_profile,
+                    help_text=HELP["static_head_profile"])
+        self._button(head_panel, "选择分类头 JSON…", self.choose_static_head_profile)
         self._field(self.ptq_panel, "训练集或代表性校准子集", self.ptq_data)
         self._button(self.ptq_panel, "选择量化校准文件…", self.choose_ptq_data)
         self._field(self.ptq_panel, "最多使用样本数", self.ptq_samples)
@@ -821,6 +826,12 @@ class ModelStudio:
         if path:
             self.ptq_data.set(path)
 
+    def choose_static_head_profile(self):
+        path = filedialog.askopenfilename(parent=self.root, title="选择与当前模型及校准样本配套的分类头",
+                                         filetypes=[("分类头校准文件", "*.json")])
+        if path:
+            self.static_head_profile.set(path)
+
     def import_model(self):
         if self.busy:
             return
@@ -1028,6 +1039,9 @@ class ModelStudio:
                     raise ConversionError("静态激活量化需要显式提供代表性校准数据。")
                 calibration = dict(calibration_data=path, calibration_samples=int(self.ptq_samples.get()))
                 if options["calibration_method"] == "balanced":
+                    profile = self.static_head_profile.get().strip()
+                    if profile:
+                        calibration["static_head_profile"] = profile
                     protected = self.protected_classes.get().strip()
                     if protected:
                         values = [part.strip() for part in protected.replace("，", ",").split(",")]

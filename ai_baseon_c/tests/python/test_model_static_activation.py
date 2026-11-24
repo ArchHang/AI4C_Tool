@@ -1,15 +1,18 @@
 """Compile calibrated CNNs and check deployed integer arithmetic and dataset admission."""
 
 import ctypes as ct
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 import numpy as np
+import torch
 
 from test_model_converter import ExportedModel, LIBRARY, make_cnn, make_recurrent, reference_eca_codes
 from model_converter.emitter import emit_model, quantize_parameters
@@ -64,6 +67,115 @@ class StaticActivationTests(unittest.TestCase):
         self.frames = np.random.default_rng(247).integers(25, 185, (8, self.width), dtype=np.uint8)
         self.path = self.root / "training.npz"
         np.savez(self.path, inputs=self.frames, labels=np.arange(8) % 3)
+
+    def fitted_head_fixture(self):
+        from model_converter.calibration import calibrate_cnn
+        from model_converter.calibration_head import make_static_head_profile
+        from model_studio.analysis import load_session
+
+        checkpoint = self.root / "model.pth"
+        torch.save({"state_dict": make_cnn(self.width).state_dict(),
+                    "metadata": {"schema": "cnn_voice_v1", "input_length": self.width}}, checkpoint)
+        calibration_rows = np.tile(self.frames, (3, 1))
+        np.savez(self.path, inputs=calibration_rows, labels=np.arange(len(calibration_rows)) % 3)
+        session = load_session(checkpoint, allow_inventory=False)
+        q, _ = quantize_parameters(session.spec)
+        scale = np.float32(1 / 255)
+        calibration, tables = calibrate_cnn(session.spec, q, self.path, 24, scale, 0, "balanced")
+        # Exact multiples of power-of-two scales make the fitted-head reference independent
+        # of the exporter's weight quantization implementation. Each row reaches +127.
+        codes = np.array([[127, -91, 13, 4, -7], [24, 127, -99, 61, 18], [0, -5, 127, -63, 32]], np.int32)
+        row_scales = np.array([1 / 128, 1 / 256, 1 / 512], np.float32)
+        bias = np.array([1.25, -2.5, 3.75], np.float32)
+        profile = make_static_head_profile(session.spec, session.sha256, calibration, tables, q, scale, 0,
+                                           codes.astype(np.float32) * row_scales[:, None], bias)
+        path = self.root / "head.json"
+        path.write_text(json.dumps(profile), encoding="utf-8")
+        options = dict(activation_policy="static", calibration_method="balanced",
+                       calibration_data=self.path, calibration_samples=24)
+        return session, path, options, codes, row_scales, bias
+
+    @unittest.skipUnless(shutil.which("gcc"), "GCC is required for native profile checks")
+    def test_static_head_profile_cli_and_studio_preserve_fp32_and_use_only_fitted_static_head(self):
+        from model_converter.cli import convert_checkpoint
+        from model_studio.services import export_session
+
+        session, path, options, codes, row_scales, bias = self.fitted_head_fixture()
+        original = self.root / "base"
+        base = convert_checkpoint(session.source, original, precision="both", **options)
+        standalone = self.root / "int8"
+        command = [sys.executable, str(LIBRARY / "tools" / "convert_model.py"), str(session.source),
+                   "--output-dir", str(standalone), "--precision", "int8", "--activation-policy", "static",
+                   "--calibration-method", "balanced", "--calibration-samples", "24",
+                   "--calibration-data", str(self.path), "--static-head-profile", str(path)]
+        subprocess.run(command, check=True, capture_output=True, text=True)
+        dual = self.root / "both"
+        result = export_session(session, dual, precision="both", static_head_profile=path, **options)
+        self.assertEqual(base["parameter_bytes"], result["manifest"]["parameter_bytes"])
+        self.assertEqual(base["workspace_members"], result["manifest"]["workspace_members"])
+        grid = base["activation_calibration"]["layers"]["fc1"]
+        hidden_scale, zero = np.float32(grid["scale"]), grid["zero_point"]
+        libraries = []
+        try:
+            for folder, precision in ((original, "both"), (dual, "both"), (standalone, "int8")):
+                libraries.append(ExportedModel(folder, session.spec, precision))
+            baseline, both, int8 = libraries
+            for frame in (self.frames[0], self.frames[3], np.zeros(self.width, np.uint8),
+                          np.full(self.width, 255, np.uint8)):
+                hidden, old_scores = reference(session.spec, frame, base)
+                dots = codes @ (hidden.astype(np.int32) - zero)
+                expected = dots.astype(np.float32) * (row_scales * hidden_scale) + bias
+                self.assertFalse(np.array_equal(expected, old_scores))
+                np.testing.assert_array_equal(baseline.run(frame), old_scores)
+                for model in (both, int8):
+                    np.testing.assert_array_equal(model.run(frame), expected)
+                    np.testing.assert_array_equal(np.ctypeslib.as_array(model.workspace.fc_hidden_q), hidden)
+                x = frame.astype(np.float32) / 255
+                np.testing.assert_array_equal(baseline.run(x, "run_fp32"), both.run(x, "run_fp32"))
+        finally:
+            for library in libraries:
+                library.close()
+        # Re-export without a profile to the previously fitted CLI location.
+        # Both default exports must contain precisely the same deployable source.
+        subprocess.run(command[:-2], check=True, capture_output=True, text=True)
+        pristine = self.root / "default-int8"
+        convert_checkpoint(session.source, pristine, precision="int8", **options)
+        for name in ("model.c", "model.h"):
+            self.assertEqual((standalone / name).read_bytes(), (pristine / name).read_bytes())
+
+    def test_static_head_profile_rejects_invalid_and_mismatched_inputs_without_publication(self):
+        from model_converter.cli import convert_checkpoint
+        from model_studio.services import export_session
+
+        session, path, options, _, _, _ = self.fitted_head_fixture()
+        original = json.loads(path.read_text(encoding="utf-8"))
+        destination = self.root / "published"
+        convert_checkpoint(session.source, destination, **options)
+        saved = {p.name: p.read_bytes() for p in destination.iterdir() if p.is_file()}
+        for key, value in (("format", "unknown"), ("weight", [[1.0]]), ("bias", [1, 2]),
+                           ("bias", [0, True, 0.5]), ("graph_sha256", [original["graph_sha256"]]),
+                           ("bias", [float("inf"), 0, 0]), ("bias", [1.e300, 0, 0]),
+                           ("checkpoint_sha256", "0" * 64),
+                           ("activation_sha256", "0" * 64), ("graph_sha256", "0" * 64),
+                           ("input_u8_sha256", "0" * 64)):
+            with self.subTest(field=key, value=value):
+                path.write_text(json.dumps({**original, key: value}), encoding="utf-8")
+                with self.assertRaises(ConversionError):
+                    convert_checkpoint(session.source, destination, static_head_profile=path, **options)
+                for name, content in saved.items():
+                    self.assertEqual((destination / name).read_bytes(), content)
+        valid = json.dumps(original)
+        for malformed in ('{"format":"shadow",' + valid[1:], " " * 65536 + valid):
+            path.write_text(malformed, encoding="utf-8")
+            with self.assertRaises(ConversionError):
+                export_session(session, self.root / "rejected", static_head_profile=path, **options)
+            self.assertFalse((self.root / "rejected").exists())
+        path.write_text(json.dumps(original), encoding="utf-8")
+        for config in ({}, {"activation_policy": "static", "calibration_data": self.path},
+                       {**options, "calibration_samples": 12}):
+            with self.subTest(config=config), self.assertRaises(ConversionError):
+                export_session(session, self.root / "rejected", static_head_profile=path, **config)
+            self.assertFalse((self.root / "rejected").exists())
 
     def test_balanced_calibration_preserves_fp32_and_bounds_the_intercept(self):
         rows = np.tile(self.frames, (3, 1))

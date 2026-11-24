@@ -18,7 +18,7 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
                        mse_steps=101, cache_policy="none", cache_budget_bytes=None,
                        activation_policy="dynamic", calibration_data=None, calibration_samples=256,
                        recurrent_block=1, calibration_method="minmax", runtime_target="auto",
-                       calibration_protected_classes=None):
+                       calibration_protected_classes=None, static_head_profile=None):
     if runtime_target not in RUNTIME_TARGETS:
         raise ConversionError("Unknown runtime target: " + str(runtime_target))
     if runtime_target != "auto" and cache_policy == "packed":
@@ -33,7 +33,7 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
                           calibration_data=calibration_data, calibration_samples=calibration_samples,
                           recurrent_block=recurrent_block, calibration_method=calibration_method,
                           calibration_protected_classes=calibration_protected_classes,
-                          bundled_target=bundled_target)
+                          static_head_profile=static_head_profile, bundled_target=bundled_target)
 
 
 def main(argv=None):
@@ -60,6 +60,8 @@ def main(argv=None):
                         help="Static CNN: min/max coverage, or labeled class-balanced range and classifier calibration")
     parser.add_argument("--calibration-protected-classes", type=int, nargs="+", metavar="CLASS",
                         help="Optional balanced PTQ margin protection for selected zero-based class IDs. Can increase false positives.")
+    parser.add_argument("--static-head-profile", type=Path,
+                        help="Optional fitted classifier JSON for the matching checkpoint and balanced static calibration")
     parser.add_argument("--weight-scaling", choices=("maxabs", "mse"), default="maxabs",
                         help="Per-row scale selection; mse may clip weights to reduce reconstruction MSE")
     parser.add_argument("--mse-min-ratio", type=float, default=0.5,

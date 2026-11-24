@@ -357,6 +357,16 @@ python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/cnn_balan
 
 以上修正写入 INT8 分类头已有的浮点偏置。仅导出 INT8 时，模型工作区和分类头的乘加数不变；同时导出 FP32 时，两条路径各用自己的偏置。训练范围、类别计数、逐类余量和偏置记录在 `manifest.json` 的 `activation_calibration` 中。提高目标召回可能增加其他类别被误认为目标的次数，部署前应同时检查混淆矩阵中的漏报和误报。
 
+**复用已经离线拟合的静态分类头。** 如果逐帧对照表明误差集中在最后一个全连接层 FC2，可以固定之前各层，让训练样本通过生成的静态 C，取出 FC1 的实际整数输出，用这些特征重新拟合 FC2。拟合后把标准化系数折回权重和偏置，再将每个输出类别的权重逐行量化。在验证集上应按最终的整数权重计算召回和误报。本工程全特性模型的拟合示例、公式和实板取舍见[基准报告 §18.4](benchmark_report.md#f446-static-target-a)。
+
+有配套的分类头 JSON 时，在 Model Studio 的静态 INT8 均衡校准面板展开“使用已拟合的分类头”，选择该文件，也可以从工程根目录执行下面的命令。示例沿用本实验原始的 512 帧校准文件、输入尺度、权重量化方式和输出前缀。
+
+```sh
+python ai_baseon_c/tools/convert_model.py results/f446_all_features_20261124/all_features.pth --output-dir build/cnn_static_head --precision int8 --prefix ai_static --activation-policy static --calibration-method balanced --calibration-data results/f446_all_features_20261124/calibration.npz --calibration-samples 512 --weight-scaling maxabs --static-head-profile results/f446_all_features_ptq_20261124/static_head.json --bundle-runtime
+```
+
+该 JSON 保存拟合后的权重和**完整输出偏置**。导出器会核对检查点、折叠模型、量化系数和校准输入摘要，并检查形状、数值范围与输出安全界。文件不匹配时会报告原因。留空时使用普通均衡校准。选择同时导出 FP32 和 INT8 时，FP32 使用原模型分类头。设备照常调用同一个 C 接口，训练样本和 JSON 只在电脑上使用。该示例的私有检查点和特征保存在本地实验目录。
+
 - 单个 `.npy` 存输入，`.npz` 使用 `inputs` 和可选的整数 `labels`。CNN 形状是
   `[样本, 输入通道, 宽度]`，或按同样顺序展开为 `[样本, 元素数]`。也支持项目的
   `manifest.csv`，其中 `feat_bin` 指向清单目录下的 uint8 特征文件，`label_id` 是类别索引。

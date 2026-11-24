@@ -413,6 +413,26 @@ class GuiControllerTests(unittest.TestCase):
         self.app.activation_policy.set("dynamic")
         self.assertFalse(self.app.ptq_panel.winfo_manager())
 
+    def test_static_head_profile_forwarded_only_for_balanced_static_export(self):
+        self.load_fixture()
+        self.app.ptq_data.set("training-subset.npz")
+        with patch("model_studio.gui.filedialog.askopenfilename", return_value="head.json"):
+            self.app.choose_static_head_profile()
+        self.assertEqual(self.app.static_head_profile.get(), "head.json")
+        result = {"directory": "fixture", "analysis": report_fixture(), "manifest": {"quality_status": "pending"}}
+        for policy, method, expected in (("static", "balanced", True), ("static", "minmax", False),
+                                         ("dynamic", "balanced", False)):
+            self.app.activation_policy.set(policy)
+            self.app.calibration_method.set(method)
+            with self.subTest(policy=policy, method=method), \
+                 patch("model_studio.gui.filedialog.askdirectory", return_value="fixture"), \
+                 patch("model_studio.gui.export_session", return_value=result) as export, \
+                 patch("model_studio.gui.analyze_session", side_effect=report_fixture), \
+                 patch("model_studio.gui.messagebox.showinfo"):
+                self.app.export_c()
+                self.wait_idle()
+                self.assertEqual(export.call_args.kwargs.get("static_head_profile"), "head.json" if expected else None)
+
     def test_overview_is_brief_and_does_not_show_raw_warnings(self):
         self.load_fixture()
         self.app.current.warnings = ["raw-private-warning"]

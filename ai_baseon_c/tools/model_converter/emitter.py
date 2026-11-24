@@ -199,7 +199,10 @@ def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scal
                mse_min_ratio=0.5, mse_steps=101, cache_policy="none", cache_budget_bytes=None,
                activation_policy="dynamic", calibration_data=None, calibration_samples=256,
                recurrent_block=1, calibration_method="minmax", calibration_protected_classes=None,
-               bundled_target=None):
+               bundled_target=None, static_head_profile=None):
+    if static_head_profile is not None and (activation_policy != "static" or calibration_method != "balanced"
+                                            or spec.architecture != "cnn" or precision == "fp32"):
+        raise ConversionError("A static head profile requires a balanced static CNN export with INT8 weights")
     if bundled_target is not None and bundled_target not in RUNTIME_TARGETS:
         raise ConversionError("Unknown runtime target: " + str(bundled_target))
     if bundled_target not in (None, "auto") and cache_policy == "packed":
@@ -248,6 +251,12 @@ def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scal
                 raise ConversionError("Calibrated classifier bias exceeds float32 limits")
             if precision == "int8":
                 del arrays["fc2_bias"]
+        if static_head_profile is not None:
+            from .calibration_head import resolve_static_head
+            codes, scales, bias, error = resolve_static_head(static_head_profile, spec, checkpoint_sha256,
+                calibration, tables, quantized, scale, input_zero_point, weight_scaling, mse_min_ratio, mse_steps)
+            arrays["fc2_weight_q"], arrays["fc2_weight_scale"], arrays["fc2_bias_static"] = codes, scales, bias
+            metrics["fc2_weight"] = error
         for layer in tables:
             del arrays[layer + "_weight_scale"]
             if precision == "int8":
@@ -330,6 +339,8 @@ int main(void)
         if calibration_method == "balanced":
             manifest["activation_quantization"] = ("Class-balanced activation reconstruction MSE; per-channel Q28 "
                                                    "Conv and FC1; calibrated FP32 classifier bias on the INT8 path.")
+            if static_head_profile is not None:
+                manifest["activation_quantization"] += " Static FC2 uses the bound training-fitted head profile."
     if spec.architecture in ("rnn", "lstm") and precision in ("int8", "both"):
         manifest["recurrent_block"] = recurrent_block
     if bundled_target is not None:
