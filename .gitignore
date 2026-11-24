@@ -83,6 +83,7 @@
 /ai_baseon_c/tools/speaker_benchmark/*
 !/ai_baseon_c/tools/speaker_benchmark/__init__.py
 !/ai_baseon_c/tools/speaker_benchmark/activation_reference.py
+!/ai_baseon_c/tools/speaker_benchmark/fp32_reference.py
 !/ai_baseon_c/tools/configure_make.py
 !/ai_baseon_c/tools/convert_model.py
 !/ai_baseon_c/tools/prepare_graph.py

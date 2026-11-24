@@ -302,15 +302,17 @@ def _portable_rnn(work, replay):
     return result
 
 
-def _regression_cases(work):
+def trained_filter():
+    """Reproduce the causal filter weights without using any evaluation inputs."""
     torch.manual_seed(734)
     train_codes = torch.randint(0, 256, (1024, 2, 17))
     inputs = (train_codes.float() - 128) / 128
-    model = _train(CausalFilter(), inputs, _filter_target(inputs), 35, nn.functional.mse_loss, lambda x: x)
+    return _train(CausalFilter(), inputs, _filter_target(inputs), 35, nn.functional.mse_loss, lambda x: x)
+
+
+def filter_test_inputs():
     rng = np.random.default_rng(735)
-    results = {}
     for steps in (1, 2, 17, 65):
-        # One deployment shape per export; use the *same weights* for all lengths.
         raw = rng.integers(0, 256, (64, 2, steps), dtype=np.uint8)
         raw[0:3] = np.asarray([128, 0, 255], np.uint8)[:, None, None]
         raw[3:6] = 128
@@ -319,6 +321,14 @@ def _regression_cases(work):
             raw[3 + i, 1, t] = 0
         raw[6, :, ::2], raw[6, :, 1::2] = 255, 0
         x = (torch.from_numpy(raw).float() - 128) / 128
+        yield steps, raw, x
+
+
+def _regression_cases(work):
+    model = trained_filter()
+    results = {}
+    for steps, raw, x in filter_test_inputs():
+        # One deployment shape per export; use the *same weights* for all lengths.
         target = _filter_target(x).numpy()
         checkpoint = save_graph_checkpoint(model, x[:1], work / f"filter_{steps}.pth")
         with torch.no_grad():

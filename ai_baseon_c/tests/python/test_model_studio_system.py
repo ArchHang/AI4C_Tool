@@ -27,7 +27,6 @@ from torch import nn
 LIBRARY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(LIBRARY / "tools"))
 
-from model_converter.emitter import workspace_members
 from model_studio.analysis import analyze_session, load_session
 from model_studio.compression import prune_session, save_checkpoint
 from model_studio.services import export_session, state_digest
@@ -63,8 +62,9 @@ class BundledExportedModel(ExportedModel):
                     for source in manifest["bundled_runtime"]["sources"]]
         _checked(command + ["-lm", "-o", str(destination)], directory)
         self.library = ct.CDLL(str(destination))
-        types = {"uint8_t": ct.c_uint8, "int32_t": ct.c_int32, "int": ct.c_int, "float": ct.c_float}
-        members = workspace_members(spec, "both")
+        types = {"uint8_t": ct.c_uint8, "int8_t": ct.c_int8, "int16_t": ct.c_int16,
+                 "int32_t": ct.c_int32, "int": ct.c_int, "float": ct.c_float}
+        members = [(item["type"], item["name"], item["elements"]) for item in manifest["workspace_members"]]
         self.workspace_type = type("StudioSystemWorkspace", (ct.Structure,),
                                    {"_fields_": [(name, types[ctype] * size)
                                                  for ctype, name, size in members]})
@@ -83,9 +83,10 @@ class BundledExportedModel(ExportedModel):
         if status:
             raise AssertionError(f"Generated C initialization failed: {status}")
         for name in ("run", "run_fp32", "run_int8", "run_quantized"):
-            function = getattr(self.library, "ai_model_" + name)
-            function.argtypes = [ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t, ct.c_void_p]
-            function.restype = ct.c_int32
+            function = getattr(self.library, "ai_model_" + name, None)
+            if function is not None:
+                function.argtypes = [ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t, ct.c_void_p]
+                function.restype = ct.c_int32
 
 
 @unittest.skipUnless(COMPILER, "gcc is required; C system regressions were not executed")

@@ -150,8 +150,8 @@ class ExportedModel:
                 _ctypes.dlclose(handle)
 
 
-def oracle_parameters(spec):
-    q, _ = quantize_parameters(spec)
+def oracle_parameters(spec, weight_scaling="maxabs"):
+    q, _ = quantize_parameters(spec, weight_scaling=weight_scaling)
     p = dict(spec.arrays, **q, **spec.dimensions)
     for key in ("weight", "weight_q", "weight_scale", "bias"):
         p["out_" + ("w" if key == "weight" else "w_q" if key == "weight_q" else

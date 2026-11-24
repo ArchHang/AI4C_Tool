@@ -308,7 +308,7 @@ Windows启动器依次使用`MODEL_STUDIO_PYTHON`指定的解释器、仓库根`
 3. 选择FP32/INT8及MaxAbs/MSE，更新存储估计。参数个数、参数字节、workspace下界和芯片
    ELF实测是不同指标。
 4. 通用图直接进入“量化与导出”，选择目标和精度，再按部署预览导出 C。仅含池化、激活等无可量化矩阵的图会自动选择 FP32。
-5. 对旧模板可选“压缩与验证”，按下表生成候选，用独立数据比较准确率、逐类结果与预测变化，再导出 C 或另存候选。通用图的模型剪枝可在原 PyTorch 工程完成，再重新捕获部署图。
+5. 打开“压缩与验证”前，先看导入页的模型格式。下表七种候选方法用于旧模板。对于 `torch_graph_v1`，可以在“量化与导出”分别导出 FP32、MaxAbs INT8 和 MSE INT8，再用独立数据比较生成的 C。通用图若需物理减少通道或隐藏单元，可在原 PyTorch 工程剪枝后重新捕获。不同格式和模型的实测准确率见[压缩验收](benchmark_report.md#studio-compression-compatibility)。
 6. 修改checkpoint、前端、输入scale或压缩政策后，重新执行数值与目标设备验证。
 
 | 方法 | 实现思路 | 必须注意 |
@@ -324,6 +324,16 @@ Windows启动器依次使用`MODEL_STUDIO_PYTHON`指定的解释器、仓库根`
 GUI中的验证是PyTorch比较，不等于已通过INT8 C或MCU验收；也没有自动GPU微调和GUI内一键烧录。
 需要标签的识别准确率与无标签的预测一致性分别显示。有标签NPZ使用`inputs`和`labels`；
 CNN形状为`[N,C,L]`，循环为`[N,T,I]`，输入预处理必须与checkpoint一致。
+
+要重现带标签的 C 压缩评测，数字模型可使用本手册验证流程生成的循环模型回放目录，再通过以下前两条命令准备和测试 CNN。视觉命令使用 fastai 的 160px 官方归档与 torchvision 权重；第一次运行提取固定的 100 张验证图片，之后可复用 `--image-dir`。所有命令均在仓库根目录执行，结果使用新的文件名。[Imagenette 官方下载](https://github.com/fastai/imagenette)
+
+```sh
+python ai_baseon_c/tests/verify_image_digits.py --save-graph build/digits_graph.pth
+python ai_baseon_c/tests/verify_compression_digits.py --cnn build/digits_graph.pth --replay build/sequence_replay --output build/compression-digits.json
+python ai_baseon_c/tests/verify_compression_vision.py --archive build/imagenette2-160.tgz --image-dir build/imagenette-validation --weight-dir build/weights --download-weights --output build/compression-vision.json
+```
+
+复现语音模板剪枝时，使用 `tests/verify_compression_templates.py`（相对 `ai_baseon_c/`）。`--models` 指向含 `cnn.pth`、`rnn.pth`、`lstm.pth` 的模板目录，`--train`、`--test` 分别指向录音来源互不重叠的特征 NPZ，`--output` 指定新的 JSON。该脚本按每个模型自己的未剪枝基线比较 FP32 和 INT8，记录逐类混淆矩阵、由对转错和由错转对的样本数。
 
 ### 对同一个模型比较 FPGM 和剪枝后蒸馏
 
