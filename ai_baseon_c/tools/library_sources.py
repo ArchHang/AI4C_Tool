@@ -16,13 +16,16 @@ F407_FLAGS = ("-mthumb", "-march=armv7-m", "-mtune=cortex-m4", "-mfloat-abi=soft
 
 def bundled_build_notes(runtime):
     sources = " ".join("runtime/" + name for name in runtime["sources"])
-    common = "-std=c11 -O3 -ffp-contract=off -fno-fast-math -Iruntime"
+    common = "-std=c11 -O3 -ffp-contract=off -fno-fast-math"
+    if sources:
+        common += " -Iruntime"
+        sources = " " + sources
     target = runtime["target"]
-    notes = f"Build from this export directory using its runtime sources. Target: {target}.\n"
+    notes = f"Build from the export directory. Target: {target}.\n"
     if target == "stm32f407-no-dsp":
         flags = " ".join(runtime["arm_gcc_target_flags"])
         notes += (f"\nSTM32F407 / scalar Thumb-2, software float ABI:\n"
-                  f"  arm-none-eabi-gcc {flags} {common} -c model.c {sources}\n"
+                  f"  arm-none-eabi-gcc {flags} {common} -c model.c{sources}\n"
                   "Apply the same CPU and ABI flags to the firmware build and link. "
                   "Use the board startup and linker script from your F407 project.\n"
                   "Use a Cortex-M toolchain whose libgcc, libc and libm support Thumb "
@@ -30,7 +33,7 @@ def bundled_build_notes(runtime):
                   f"  arm-none-eabi-gcc {flags} -print-libgcc-file-name\n"
                   "Check the linked firmware with arm-none-eabi-readelf -A and -sW: "
                   "Cortex-M executes Thumb, so A32 code ($a mapping symbols) is incompatible.\n")
-    return notes + f"\nHosted example:\n  cc {common} model.c example.c {sources} -lm -o model_example"
+    return notes + f"\nHosted example:\n  cc {common} model.c example.c{sources} -lm -o model_example"
 
 
 def source_files(library=LIBRARY, include_tests=False):

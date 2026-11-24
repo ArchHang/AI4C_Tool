@@ -1,8 +1,10 @@
 """Tk controller tests with isolated backend substitutes, no end-to-end inference."""
 
 from copy import deepcopy
+import json
 from pathlib import Path
 import sys
+import tempfile
 import time
 import tkinter as tk
 from types import SimpleNamespace
@@ -53,8 +55,8 @@ class GuiControllerTests(unittest.TestCase):
         if hasattr(self, "error_patch"):
             self.error_patch.stop()
 
-    def wait_idle(self):
-        deadline = time.monotonic() + 10
+    def wait_idle(self, timeout=10):
+        deadline = time.monotonic() + timeout
         while self.app.busy and time.monotonic() < deadline:
             self.root.update()
             time.sleep(0.01)
@@ -78,6 +80,106 @@ class GuiControllerTests(unittest.TestCase):
         self.assertIn("-2.0", self.app.tensor_details.get("1.0", "end"))
         self.app.show_layer(0)
         self.assertIn("Linear", self.app.layer_details.get("1.0", "end"))
+
+    def test_real_image_graph_import_options_and_export(self):
+        from model_converter import save_graph_checkpoint
+        nn = torch.nn
+        model = nn.Sequential(nn.Conv2d(3, 4, 3), nn.ReLU(), nn.AdaptiveAvgPool2d(1),
+                              nn.Flatten(), nn.Linear(4, 2)).eval()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            source = Path(temp) / "image.pth"
+            sample = torch.zeros(1, 3, 5, 7)
+            save_graph_checkpoint(model, sample, source)
+            self.app.model_path.set(str(source))
+            self.app.input_length.set("64")
+            self.app.activation_policy.set("static")
+            self.app.recurrent_block.set("2")
+            self.app.import_model()
+            self.wait_idle()
+            self.assertFalse(self.errors)
+            self.assertEqual(self.app.analysis["dimensions"]["input_shape"], list(sample.shape))
+            self.assertEqual(self.app.analysis["summary"]["macs"], 4 * 3 * 5 * 27 + 8)
+            self.assertEqual(self.app.activation_policy.get(), "dynamic")
+            self.assertEqual(self.app.recurrent_block.get(), "1")
+            self.app._select_step("optimize")
+            self.assertTrue(self.app.side_primary.instate(["disabled"]))
+            self.assertTrue(self.app.evaluate_button.instate(["disabled"]))
+            self.app._select_step("export")
+            self.assertTrue(self.app.side_primary.instate(["!disabled"]))
+            self.assertTrue(self.app.side_secondary.instate(["disabled"]))
+            self.assertTrue(self.app.ptq_anchor.instate(["disabled"]))
+            with patch("model_studio.gui.filedialog.askdirectory", return_value=temp), \
+                 patch("model_studio.gui.messagebox.showinfo"):
+                self.app.export_c()
+                self.wait_idle()
+            self.assertFalse(self.errors)
+            package = Path(self.app.export_location.get())
+            manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["dimensions"]["output_shape"], [1, 2])
+            self.assertEqual(manifest["studio_analysis"]["macs"], self.app.analysis["summary"]["macs"])
+            self.assertTrue((package / "model.c").is_file())
+
+    def test_parameter_free_graph_import_selects_fp32(self):
+        from model_converter import save_graph_checkpoint
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            source = Path(temp) / "relu.pth"
+            save_graph_checkpoint(torch.nn.Sequential(torch.nn.ReLU()).eval(), torch.zeros(1, 3), source)
+            self.app.model_path.set(str(source))
+            self.app.import_model()
+            self.wait_idle()
+            self.assertFalse(self.errors)
+            self.assertEqual(self.app.precision.get(), "fp32")
+            self.assertEqual(len(self.app.precision_box.cget("values")), 1)
+            self.assertEqual(self.app.analysis["summary"]["total_parameters"], 0)
+
+    def test_prepare_inventory_with_explicit_factory_in_child_process(self):
+        import numpy as np
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temporary:
+            project = Path(temporary).absolute()
+            source, target = project / "weights.pth", project / "deployment.pth"
+            factory = project / "studio_fixture_model.py"
+            factory.write_text("from torch import nn\ndef build():\n    return nn.Linear(3, 4)\n", encoding="utf-8")
+            torch.save(torch.nn.Linear(3, 4).state_dict(), source)
+            example = project / "sample.npy"
+            np.save(example, np.asarray([[.3, -.2, 1.1]], dtype=np.float32))
+            self.app.model_path.set(str(source))
+            self.app.import_model()
+            self.wait_idle()
+            self.assertEqual(self.app.prepare_button.winfo_manager(), "pack")
+            inventory, identity = self.app.current, self.app.import_identity
+            for name in ("missing", "build"):
+                dialog = self.app.open_preparation()
+                self.assertEqual(dialog.source.get(), str(source))
+                if name == "build":
+                    self.assertEqual(dialog.factory.get(), "studio_fixture_model:missing")
+                    self.assertEqual(dialog.project.get(), str(project))
+                dialog.factory.set("studio_fixture_model:" + name)
+                dialog.project.set(str(project))
+                dialog.output.set(str(target))
+                dialog.shape.set("1, 3")
+                self.assertEqual(dialog.request().shape, (1, 3))
+                if name == "build":
+                    dialog.mode.set("example")
+                    dialog.example.set(str(example))
+                dialog.start_button.invoke()
+                self.wait_idle(timeout=45)
+                if name == "missing":
+                    self.assertTrue(self.errors)
+                    self.assertIn("missing", str(self.errors[-1]))
+                    self.assertIs(self.app.current, inventory)
+                    self.assertEqual(self.app.import_identity, identity)
+                    self.assertFalse(target.exists())
+                    self.errors.clear()
+            self.assertFalse(self.errors)
+            self.assertTrue(target.is_file())
+            self.assertEqual(self.app.current.spec.architecture, "graph")
+            self.assertEqual(self.app.current.source, target)
+            self.assertEqual(self.app.analysis["source"]["path"], str(target))
+            self.assertEqual(self.app.analysis["dimensions"]["output_shape"], [1, 4])
+            self.assertEqual(self.app.import_identity, self.app._identity())
+            self.assertFalse(self.app.prepare_button.winfo_manager())
+            self.assertFalse(list(project.glob(".studio-graph-*")))
+            self.assertNotIn("studio_fixture_model", sys.modules)
 
     def test_failed_import_clears_stale_graph_and_recovers(self):
         self.load_fixture()

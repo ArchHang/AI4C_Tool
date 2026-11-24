@@ -194,6 +194,18 @@ def _write_model_source(stream, spec, prefix, precision, scale, input_zero_point
     stream.write("\n" + emit_entry_points(prefix, precision, scale, input_zero_point))
 
 
+def validate_graph_options(cache_policy, cache_budget_bytes, recurrent_block, activation_policy,
+                           calibration_method):
+    """Keep legacy graph-specific transformations out of operator-graph exports."""
+    if cache_policy != "none" or cache_budget_bytes is not None:
+        raise ConversionError("Operator graphs read constant weights directly. Use cache_policy=none without a cache budget.")
+    if type(recurrent_block) is not int or recurrent_block != 1:
+        raise ConversionError("Two-step projection is specific to the legacy recurrent templates. Use recurrent_block=1.")
+    if activation_policy != "dynamic" or calibration_method != "minmax":
+        raise ConversionError("Operator graphs use dynamic activation quantization. Static calibration "
+                              "is available for legacy CNN templates only.")
+
+
 def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scale=1 / 255,
                input_zero_point=0, checkpoint_sha256=None, weight_scaling="maxabs",
                mse_min_ratio=0.5, mse_steps=101, cache_policy="none", cache_budget_bytes=None,
@@ -215,6 +227,15 @@ def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scal
         raise ConversionError("Calibration data requires activation_policy=static")
     if calibration_method not in ("minmax", "balanced") or ((calibration_method == "balanced" or calibration_protected_classes) and activation_policy != "static"):
         raise ConversionError("Balanced calibration requires activation_policy=static")
+    if spec.architecture == "graph":
+        from .graph_emit import emit_graph
+        validate_graph_options(cache_policy, cache_budget_bytes, recurrent_block, activation_policy, calibration_method)
+        if calibration_samples != 256 or calibration_protected_classes is not None:
+            raise ConversionError("Calibration settings require a legacy static CNN template.")
+        return emit_graph(spec, output_dir, prefix=prefix, precision=precision, input_scale=input_scale,
+                          input_zero_point=input_zero_point, checkpoint_sha256=checkpoint_sha256,
+                          weight_scaling=weight_scaling, mse_min_ratio=mse_min_ratio, mse_steps=mse_steps,
+                          runtime_target=bundled_target or "auto")
     validate_portable_storage(spec)
     scale = np.float32(input_scale)
     if (not np.isfinite(scale) or scale <= 0 or not isinstance(input_zero_point, int)
@@ -318,6 +339,8 @@ int main(void)
                 "recurrent hidden affine per time step with runtime's truncating zp",
                 "bn_eps": spec.metadata.get("bn_eps", [1e-5] * 3) if spec.architecture == "cnn" else None}
     source_schema = spec.metadata.get("source_schema")
+    if not spec.metadata.get("schema"):
+        manifest["graph_source"] = "legacy_template_from_state_dict"
     if source_schema in CNN_REP_SCHEMAS:
         manifest["source_schema"] = source_schema
         manifest["branch_folding"] = "Three parallel temporal Conv5/BN and centered Conv1/BN pairs merged before PTQ."

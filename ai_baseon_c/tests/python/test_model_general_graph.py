@@ -1,0 +1,194 @@
+"""End-to-end graph exports for ordinary image/sequence models and training weights."""
+
+from contextlib import contextmanager
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+import torch
+from torch import nn
+
+from test_model_converter import ExportedModel
+from model_converter import ConversionError, convert_checkpoint, save_graph_checkpoint
+from model_converter.loaders import load_checkpoint
+from model_converter.schema import parse_spec
+import prepare_graph
+
+
+class SequenceHead(nn.Module):
+    def __init__(self, kind, batch_first, bias=True):
+        super().__init__()
+        self.batch_first = batch_first
+        self.lstm = kind == "lstm"
+        rnn = nn.LSTM if self.lstm else nn.RNN
+        options = {"nonlinearity": "relu" if kind == "relu" else "tanh"} if not self.lstm else {}
+        self.encoder = rnn(3, 4, num_layers=2, bidirectional=True, batch_first=batch_first,
+                           bias=bias, **options)
+        self.readout = nn.Linear(4, 3)
+
+    def forward(self, x):
+        sequence, state = self.encoder(x)
+        if self.lstm:
+            hidden, cell = state
+            selected = hidden[-2] + cell[-1]
+        else:
+            selected = state[-2] + state[-1]
+        if self.batch_first:
+            selected = selected + sequence[:, -1, ::2]
+        else:
+            selected = selected + sequence[-1, :, ::2]
+        return self.readout(selected)
+
+
+@contextmanager
+def compiled(model, example, directory, precision="both"):
+    checkpoint = save_graph_checkpoint(model.eval(), example, directory / "deployment.pth")
+    package = directory / "package"
+    convert_checkpoint(checkpoint, package, precision=precision, input_zero_point=128, input_scale=1/64)
+    state, metadata, _ = load_checkpoint(checkpoint)
+    spec = parse_spec(state, metadata)
+    binary = ExportedModel(package, spec, precision)
+    try:
+        yield binary
+    finally:
+        binary.close()
+
+
+def _q(x, axis=None):
+    """Quantize independently of converter code, keeping broadcast scales for matrix rows."""
+    scale = np.maximum(np.max(np.abs(x), axis=axis, keepdims=True) / np.float32(127), np.float32(1e-12))
+    return np.clip(np.rint(x / scale), -127, 127).astype(np.int32), scale
+
+
+def _affine(x, weights, bias=None):
+    qx, sx = _q(x)
+    qw, sw = _q(weights, axis=1)
+    value = (qw @ qx).astype(np.float32) * sw[:, 0] * sx
+    return value if bias is None else value + bias
+
+
+def reference(model, x):
+    """Separate step-by-step NumPy oracle. Keep sequence rows in physical time order."""
+    params = {k: v.detach().numpy() for k, v in model.encoder.named_parameters()}
+    h = model.encoder.hidden_size
+    seq = x.reshape(-1, model.encoder.input_size)
+    states, cells = [], []
+    for layer in range(model.encoder.num_layers):
+        rows = [[], []]
+        for direction in (0, 1):
+            suffix = f"_l{layer}" + ("_reverse" if direction else "")
+            hidden, cell = np.zeros(h, np.float32), np.zeros(h, np.float32)
+            for vector in seq[::-1] if direction else seq:
+                gates = (_affine(vector, params["weight_ih" + suffix], params.get("bias_ih" + suffix))
+                         + _affine(hidden, params["weight_hh" + suffix], params.get("bias_hh" + suffix)))
+                if model.lstm:
+                    i, f, g, o = np.split(gates, 4)
+                    cell = cell / (1 + np.exp(-f)) + np.tanh(g) / (1 + np.exp(-i))
+                    hidden = np.tanh(cell) / (1 + np.exp(-o))
+                elif model.encoder.nonlinearity == "relu":
+                    hidden = np.maximum(gates, 0)
+                else:
+                    hidden = np.tanh(gates)
+                rows[direction].append(hidden)
+            states.append(hidden)
+            cells.append(cell)
+        seq = np.concatenate((rows[0], rows[1][::-1]), axis=1)
+    selected = states[-2] + (cells[-1] if model.lstm else states[-1]) + seq[-1, ::2]
+    return _affine(selected, model.readout.weight.detach().numpy(), model.readout.bias.detach().numpy())
+
+
+class GeneralGraphTests(unittest.TestCase):
+    def test_three_layers_return_all_time_steps(self):
+        class FullSequence(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.stack = nn.LSTM(2, 3, num_layers=3, bidirectional=True)
+
+            def forward(self, x):
+                return self.stack(x)[0]
+
+        torch.manual_seed(46)
+        model = FullSequence().eval()
+        sample = torch.randn(7, 1, 2)
+        with torch.no_grad(), tempfile.TemporaryDirectory() as tmp:
+            with compiled(model, sample, Path(tmp)) as binary:
+                expected = model(sample).numpy().reshape(-1)
+                np.testing.assert_allclose(binary.run(sample.numpy(), "run_fp32"), expected, atol=2e-6)
+                np.testing.assert_allclose(binary.run(sample.numpy(), "run_quantized"), expected, atol=.01)
+
+    def test_recurrent_native_fp32_and_independent_int8_gates(self):
+        torch.manual_seed(1237)
+        rng = np.random.default_rng(413)
+        for kind, layout, bias in (("relu", True, True), ("tanh", False, False),
+                                   ("lstm", True, False), ("lstm", False, True)):
+            model = SequenceHead(kind, layout, bias).eval()
+            shape = (1, 5, 3) if layout else (5, 1, 3)
+            example = torch.randn(*shape)
+            with self.subTest(kind=kind, batch_first=layout, bias=bias), tempfile.TemporaryDirectory() as tmp:
+                with compiled(model, example, Path(tmp)) as binary, torch.no_grad():
+                    samples = [rng.integers(0, 256, shape, dtype=np.uint8), np.full(shape, 128, np.uint8)]
+                    # Repeat the first frame after zeros to exercise reset and scratch reuse.
+                    for codes in [*samples, samples[0]]:
+                        x = (codes.astype(np.float32) - 128) / 64
+                        eager = model(torch.from_numpy(x)).numpy().ravel()
+                        actual = binary.run(x, "run_fp32")
+                        quantized = binary.run(x, "run_quantized")
+                        np.testing.assert_allclose(actual, eager, rtol=1e-5, atol=2e-6)
+                        np.testing.assert_allclose(quantized, reference(model, x), rtol=1e-5, atol=3e-6)
+                        np.testing.assert_array_equal(quantized, binary.run(codes, "run_int8"))
+                        np.testing.assert_allclose(quantized, eager, rtol=0, atol=.025)
+
+    def test_separate_fp32_and_int8_packages(self):
+        torch.manual_seed(103)
+        model = SequenceHead("lstm", True).eval()
+        x = torch.randn(1, 5, 3)
+        for precision in ("fp32", "int8"):
+            with self.subTest(precision=precision), tempfile.TemporaryDirectory() as tmp:
+                with compiled(model, x, Path(tmp), precision) as binary:
+                    expected = model(x).detach().numpy().ravel() if precision == "fp32" else reference(model, x.numpy())
+                    np.testing.assert_allclose(binary.run(x.numpy(), "run"), expected, atol=3e-6)
+
+    def test_factory_roundtrip_and_strict_state_matching(self):
+        torch.manual_seed(494)
+        model = nn.Sequential(nn.Conv2d(3, 4, 3), nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(4, 2))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, saved, example = root / "weights.pth", root / "graph.pth", root / "input.npy"
+            np.save(example, np.ones((1, 3, 6, 7), np.float32))
+            module = "ai4c_test_image_factory"
+            (root / (module + ".py")).write_text(
+                "from torch import nn\ndef build():\n    return nn.Sequential(nn.Conv2d(3,4,3), "
+                "nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(4,2))\n", encoding="utf-8")
+            torch.save({"model_state_dict": {"module." + k: v for k, v in model.state_dict().items()}}, source)
+            sys.path.insert(0, tmp)
+            try:
+                args = [str(source), "--factory", module + ":build", "--output", str(saved)]
+                self.assertEqual(prepare_graph.main([*args, "--example-input", str(example)]), 0)
+                state, metadata, _ = load_checkpoint(saved)
+                spec = parse_spec(state, metadata)
+                self.assertEqual(spec.dimensions["input_shape"], [1, 3, 6, 7])
+                package = root / "c"
+                convert_checkpoint(saved, package, precision="fp32")
+                binary = ExportedModel(package, spec, "fp32")
+                try:
+                    x = np.load(example)
+                    out = model(torch.from_numpy(x)).detach().numpy().ravel()
+                    np.testing.assert_allclose(binary.run(x, "run"), out, atol=2e-6)
+                finally:
+                    binary.close()
+                before = saved.read_bytes()
+                torch.save({"unrelated.weight": torch.zeros(1)}, source)
+                with self.assertRaisesRegex(ConversionError, "does not match"):
+                    prepare_graph.prepare(source, module + ":build", [1, 3, 6, 7], saved)
+                self.assertEqual(before, saved.read_bytes())
+                with self.assertRaisesRegex(ConversionError, "different output"):
+                    prepare_graph.prepare(source, module + ":build", [1, 3, 6, 7], source)
+            finally:
+                sys.path.remove(tmp)
+                sys.modules.pop(module, None)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -35,6 +35,8 @@ def export_session(session, output_dir, prefix="ai_model", precision="int8",
     """Publish a complete new directory; never reload the original checkpoint."""
     if session.spec is None:
         raise ConversionError("当前仅能查看张量；缺少受支持的计算图，不能生成 C。")
+    if session.spec.architecture == "graph" and validation is not None:
+        raise ConversionError("通用图导出无法接受旧模板的 FP32 候选验证记录。请用相同输入对比 C 与原模型。")
     from library_sources import RUNTIME_TARGETS
     if runtime_target not in RUNTIME_TARGETS:
         raise ConversionError("未知部署目标：" + str(runtime_target))
@@ -73,9 +75,12 @@ def export_session(session, output_dir, prefix="ai_model", precision="int8",
             json.dumps(analysis, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
         readme = staging / "README.txt"
         text = readme.read_text(encoding="utf-8")
-        text += ("\nModel Studio: exports the current candidate. MAC counts are theoretical.\n"
-                 "Pruning comparison, when present, compares PyTorch FP32 candidates only;\n"
-                 "it does not validate generated INT8 C or target performance.\n")
+        text += "\nModel Studio: analysis.json contains theoretical batch-one MAC counts.\n"
+        if session.spec.architecture == "graph":
+            text += "Use the same preprocessed tensors and compare C outputs with the original PyTorch model.\n"
+        else:
+            text += ("Pruning comparison, when present, compares PyTorch FP32 candidates only;\n"
+                     "it does not validate generated INT8 C or target performance.\n")
         readme.write_text(text, encoding="utf-8")
     return {"directory": str(destination), "manifest": manifest, "analysis": analysis}
 
@@ -100,6 +105,8 @@ def write_analysis_report(analysis, path, overwrite=False):
     else:
         columns = ["name", "op", "input_shape", "output_shape", "parameters", "weight_bytes",
                    "macs", "activation_bytes", "notes"]
+        if analysis.get("architecture") == "graph":
+            columns.extend(("input_nodes", "parameter_roles"))
         with path.open(mode, encoding="utf-8-sig", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=columns)
             writer.writeheader()

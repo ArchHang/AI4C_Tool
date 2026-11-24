@@ -1,4 +1,4 @@
-"""Command-line frontend for known-schema model conversion."""
+"""Export portable PyTorch operator graphs and legacy deployment checkpoints."""
 
 import argparse
 from pathlib import Path
@@ -19,6 +19,12 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
                        activation_policy="dynamic", calibration_data=None, calibration_samples=256,
                        recurrent_block=1, calibration_method="minmax", runtime_target="auto",
                        calibration_protected_classes=None, static_head_profile=None):
+    """Write a validated checkpoint's C package atomically and return its manifest.
+
+    Use save_graph_checkpoint in the training environment to capture a custom
+    model's operators, parameters and fixed input shape. Legacy template files
+    may still supply their missing dimensions using input_length or seq_length.
+    """
     if runtime_target not in RUNTIME_TARGETS:
         raise ConversionError("Unknown runtime target: " + str(runtime_target))
     if runtime_target != "auto" and cache_policy == "packed":
@@ -37,11 +43,13 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Export known CNN/RNN/LSTM .pth checkpoints to heap-free C")
+    parser = argparse.ArgumentParser(description="Export PyTorch operator graphs and legacy CNN/RNN/LSTM "
+                                                 "checkpoints to heap-free C")
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--architecture", choices=("auto", "cnn", "rnn", "lstm"), default="auto",
-                        help="Explicit architecture declares the supported graph semantics for a plain state_dict")
+    parser.add_argument("--architecture", choices=("auto", "graph", "cnn", "rnn", "lstm"), default="auto",
+                        help="auto reads the checkpoint schema. graph requires an operator graph saved "
+                             "with save_graph_checkpoint. cnn/rnn/lstm select a legacy template.")
     parser.add_argument("--precision", choices=("int8", "fp32", "both"), default="int8")
     parser.add_argument("--prefix", default="ai_model")
     parser.add_argument("--input-length", type=int, help="CNN input width; cnn_voice_v1 defaults to 2048")
@@ -87,6 +95,11 @@ def main(argv=None):
         print(f"conversion failed: {error}", file=sys.stderr)
         return 2
     print(f"exported {manifest['schema']} ({manifest['precision']}) to {args.output_dir.absolute()}")
-    print(f"input={manifest['dimensions']['input_elements']}, "
-          f"output={manifest['dimensions']['num_classes']}, parameters={manifest['parameter_bytes']} bytes")
+    if manifest.get("graph_source") == "legacy_template_from_state_dict":
+        print("Using a legacy template for weights without an operator graph. Verify the original "
+              "forward matches the template; use save_graph_checkpoint for a custom model.", file=sys.stderr)
+    dimensions = manifest["dimensions"]
+    output_elements = dimensions.get("output_elements", dimensions["num_classes"])
+    print(f"input={dimensions['input_elements']}, output={output_elements}, "
+          f"parameters={manifest['parameter_bytes']} bytes")
     return 0

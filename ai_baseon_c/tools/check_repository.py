@@ -20,6 +20,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 CORE_TEST_MODULES = (
+    "test_model_graph_ir", "test_model_general_graph", "test_model_graph_layout",
     "test_model_cnn_features", "test_model_cnn_features_schema",
     "test_model_converter", "test_weight_cache_converter", "test_model_studio_analysis",
     "test_model_static_activation", "test_model_cnn_portable_workspace",
@@ -150,7 +151,7 @@ def check_repository(root=ROOT, *, build_system="cmake", compiler="gcc", cmake="
                      "assert callable(getattr(torch.serialization,'get_unsafe_globals_in_checkpoint',None)); "
                      "print(json.dumps({'python':sys.version,'torch':str(torch.__version__),'numpy':numpy.__version__,'Tk':tkinter.TkVersion}))")
             checked("python_dependencies_and_cli_imports", python + ["-c", probe])
-            for script in ("convert_model.py", "model_studio_gui.py", "generate_example_models.py"):
+            for script in ("prepare_graph.py", "convert_model.py", "model_studio_gui.py", "generate_example_models.py"):
                 checked(script + "_help", python + [tools / script, "--help"])
             if require_gui:
                 checked("tk_display", python + ["-c", "import tkinter as tk; r=tk.Tk(); r.withdraw(); r.update(); r.destroy()"])
@@ -172,8 +173,9 @@ def check_repository(root=ROOT, *, build_system="cmake", compiler="gcc", cmake="
                 checked("native_robustness", python + [tools / "test_robustness.py", "--exe",
                     binary_dir / "test_kernels.exe", "--scratch"])
             examples = temporary / "examples"
-            checked("generate_untrained_cpu_examples", python + [tools / "generate_example_models.py", "--output-dir", examples])
-            for kind in ("cnn", "rnn", "lstm"):
+            checked("generate_untrained_cpu_examples", python + [tools / "generate_example_models.py",
+                    "--image-graph", "--output-dir", examples])
+            for kind in ("cnn", "rnn", "lstm", "image"):
                 exported = temporary / ("export_" + kind)
                 checked("convert_example_" + kind, python + [tools / "convert_model.py", examples / (kind + ".pth"),
                     "--output-dir", exported, "--precision", "both", "--bundle-runtime"])

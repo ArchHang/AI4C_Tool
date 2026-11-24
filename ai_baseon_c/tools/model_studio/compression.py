@@ -16,6 +16,10 @@ from model_converter.schema import ConversionError, parse_spec
 def _validated_spec(session):
     if session.spec is None:
         raise ConversionError("Pruning/evaluation requires a supported CNN/RNN/LSTM graph")
+    if session.spec.architecture == "graph":
+        raise ConversionError("Studio candidate pruning and FP32 candidate comparison require a legacy template. "
+                              "For an operator graph, prune in PyTorch and compare the exported C outputs "
+                              "against the original model on the same inputs.")
     dimensions = session.spec.dimensions
     return parse_spec(session.state, session.metadata, session.spec.architecture,
                       input_length=dimensions.get("input_length"),

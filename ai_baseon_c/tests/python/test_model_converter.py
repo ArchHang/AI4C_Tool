@@ -95,9 +95,10 @@ class ExportedModel:
         if os.name != "nt":
             cmd.append("-fPIC")
         cmd.extend(extra_flags)
-        cmd.extend([str(directory / "model.c"), str(LIBRARY / "src" / "cnn.c"),
-                    str(LIBRARY / "src" / "platform.c")])
-        if spec.architecture != "cnn":
+        cmd.append(str(directory / "model.c"))
+        if spec.architecture != "graph":
+            cmd.extend([str(LIBRARY / "src" / "cnn.c"), str(LIBRARY / "src" / "platform.c")])
+        if spec.architecture in ("rnn", "lstm"):
             cmd.append(str(LIBRARY / "src" / (spec.architecture + ".c")))
         subprocess.run(cmd + ["-lm", "-o", str(destination)], check=True, capture_output=True, text=True)
         self.library = ct.CDLL(str(destination))

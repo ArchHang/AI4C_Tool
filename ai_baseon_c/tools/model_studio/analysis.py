@@ -13,7 +13,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from model_converter.emitter import quantized_weight, workspace_members, weight_cache_metadata
+from model_converter.emitter import (quantized_weight, workspace_members, weight_cache_metadata,
+                                     validate_graph_options)
 from model_converter.schema import (CNN_FEATURE_SCHEMAS, CNN_REP_SCHEMAS, ConversionError, ModelSpec,
                                     parse_spec, positive_dimension, validate_portable_storage)
 
@@ -31,9 +32,9 @@ class ModelSession:
     changes: list = field(default_factory=list)
 
 
-def _validate_state(state):
+def _validate_state(state, *, allow_empty=False):
     """Validate inventories too: a failed graph parse must not hide unsafe values."""
-    if not isinstance(state, Mapping) or not state:
+    if not isinstance(state, Mapping) or (not state and not allow_empty):
         raise ConversionError("state_dict must be a nonempty mapping")
     integer_dtypes = (torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
     for name, value in state.items():
@@ -63,15 +64,18 @@ def load_session(path, architecture="auto", input_length=None, seq_length=None,
     graph's shape/schema rejection is retained verbatim in inventory warnings;
     callers requiring an exportable graph can set ``allow_inventory=False``.
     """
-    if architecture not in ("auto", "cnn", "rnn", "lstm"):
+    if architecture not in ("auto", "graph", "cnn", "rnn", "lstm"):
         raise ConversionError(f"Unsupported architecture {architecture}")
     for name, value in (("input_length", input_length), ("seq_length", seq_length)):
         if value is not None:
             positive_dimension(value, name, 0x7fffffff)
     state, metadata, digest, notices = load_studio_checkpoint(
         path, trusted_module=trusted_module, auto_legacy=auto_legacy)
-    _validate_state(state)
+    _validate_state(state, allow_empty=metadata.get("schema") == "torch_graph_v1")
     warnings = list(notices)
+    if metadata.get("schema") == "torch_graph_v1" and (input_length is not None or seq_length is not None):
+        warnings.append("已使用通用图记录的输入形状。高级导入设置中的宽度和序列长度仅应用于旧模板。")
+        input_length = seq_length = None
     if metadata.get("source_schema") in CNN_REP_SCHEMAS:
         warnings.append(f"训练图含 {metadata.get('source_training_parameters', '未知数量的')} 个参数，"
                         "5 点和 1 点卷积分支已合并。下面显示转换后的图及常量占用。")
@@ -279,6 +283,41 @@ def _recurrent_layers(session, precision, payload):
     return layers, weight_names
 
 
+def _operator_layers(spec, payload):
+    """Count dense matrix/conv MACs per invocation and expose the actual DAG edges."""
+    layers, weights, assigned_payload = [], set(), set()
+    nodes = spec.metadata["nodes"]
+    for node in nodes:
+        op, params, shape = node["op"], node["params"], node["shape"]
+        sources = node["inputs"]
+        input_shapes = [spec.dimensions["input_shape"] if index == -1 else nodes[index]["shape"] for index in sources]
+        predecessors = ["input" if index == -1 else nodes[index]["name"] for index in sources]
+        macs = 0
+        if op in ("linear", "conv1d", "conv2d"):
+            weight = params["weight"]
+            weights.add(weight)
+            macs = math.prod(shape) * math.prod(spec.arrays[weight].shape[1:])
+        elif op in ("rnn", "lstm"):
+            matrices = [array for role, array in params.items() if role.startswith("weight")]
+            weights.update(matrices)
+            macs = node["attrs"]["steps"] * sum(spec.arrays[key].size for key in matrices)
+        arrays = list(dict.fromkeys(params.values()))
+        new_arrays = [name for name in arrays if name not in assigned_payload]
+        shared = len(new_arrays) != len(arrays)
+        assigned_payload.update(new_arrays)
+        notes = ["共享参数的 Flash 负载已计入首次使用它的节点。"] if shared else []
+        if op == "permute":
+            notes.append("按新的轴顺序重排数据。MAC 为零，仍需读取、写入张量。")
+        layer = _layer(node["name"], op, input_shapes[0] if len(sources) == 1 else input_shapes,
+                       shape, sum(spec.arrays[key].size for key in arrays),
+                       sum(payload[key] for key in new_arrays), macs,
+                       attributes=node["attrs"], tensors=arrays, notes=notes)
+        layer["input_nodes"] = predecessors
+        layer["parameter_roles"] = params
+        layers.append(layer)
+    return layers, weights
+
+
 def _json_safe(value):
     if isinstance(value, Mapping):
         return {str(key): _json_safe(item) for key, item in value.items()}
@@ -316,7 +355,8 @@ def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_po
         raise ConversionError("calibration_method must be minmax or balanced")
     if calibration_method == "balanced" and activation_policy != "static":
         raise ConversionError("Balanced calibration requires activation_policy=static")
-    _validate_state(session.state)
+    graph = session.spec is not None and session.spec.architecture == "graph"
+    _validate_state(session.state, allow_empty=session.metadata.get("schema") == "torch_graph_v1")
     tensors = [_tensor_inventory(name, value) for name, value in session.state.items()]
     summary = {"total_parameters": None, "state_elements": sum(item["elements"] for item in tensors),
                "state_bytes": sum(item["bytes"] for item in tensors),
@@ -324,25 +364,36 @@ def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_po
                "macs": None, "mac_flops": None, "max_activation_bytes": None,
                "weight_sparsity": None}
     warnings = [str(warning) for warning in session.warnings]
+    if session.spec is not None and not session.metadata.get("schema"):
+        warnings.append(f"此权重文件未记录计算图。已按旧模板 {session.spec.schema} 解释，请确认原模型的 "
+                        "forward 与该模板一致。自定义模型请使用 save_graph_checkpoint 保存计算图。")
     layers, deployment = [], {"precision": precision, "weight_scaling": weight_scaling,
                               "cache_policy": cache_policy, "cache_budget_bytes": cache_budget_bytes,
                               "recurrent_block": recurrent_block, "activation_policy": activation_policy,
                               "calibration_method": calibration_method if activation_policy == "static" else None}
     if session.spec is not None:
-        payload, memory = _deployment_memory(session.spec, precision, cache_policy, cache_budget_bytes,
-                                             recurrent_block, activation_policy, calibration_method)
-        layers, weight_names = (_cnn_layers(session, precision, payload, activation_policy)
-                                if session.spec.architecture == "cnn" else
-                                _recurrent_layers(session, precision, payload))
+        if graph:
+            from model_converter.graph_emit import graph_resources
+            validate_graph_options(cache_policy, cache_budget_bytes, recurrent_block, activation_policy, calibration_method)
+            payload, memory = graph_resources(session.spec, precision)
+            layers, weight_names = _operator_layers(session.spec, payload)
+        else:
+            payload, memory = _deployment_memory(session.spec, precision, cache_policy, cache_budget_bytes,
+                                                 recurrent_block, activation_policy, calibration_method)
+            layers, weight_names = (_cnn_layers(session, precision, payload, activation_policy)
+                                    if session.spec.architecture == "cnn" else
+                                    _recurrent_layers(session, precision, payload))
         by_name = {item["name"]: item for item in tensors}
         weight_elements = sum(by_name[name]["elements"] for name in weight_names)
         weight_zeros = sum(by_name[name]["zero_elements"] for name in weight_names)
-        summary.update(total_parameters=sum(layer["parameters"] for layer in layers),
+        parameters = (sum(array.size for array in session.spec.arrays.values()) if graph else
+                      sum(layer["parameters"] for layer in layers))
+        summary.update(total_parameters=parameters,
                        deployed_parameter_bytes=sum(payload.values()),
                        workspace_bytes_lower_bound=memory["workspace_bytes_lower_bound"],
                        macs=sum(layer["macs"] for layer in layers),
-                       max_activation_bytes=max(layer["activation_bytes"] for layer in layers),
-                       weight_sparsity=weight_zeros / weight_elements)
+                       max_activation_bytes=max((layer["activation_bytes"] for layer in layers), default=0),
+                       weight_sparsity=weight_zeros / weight_elements if weight_elements else None)
         summary["mac_flops"] = 2 * summary["macs"]
         deployment.update(memory)
         deployment["array_payload_by_parameter"] = payload

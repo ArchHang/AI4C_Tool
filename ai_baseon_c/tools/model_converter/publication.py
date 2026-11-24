@@ -86,6 +86,9 @@ def _verify_runtime(destination, new_bundle):
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             old = manifest.get("bundled_runtime")
+            # Self-contained operator graphs own model.c and model.h, never runtime/.
+            if manifest.get("architecture") == "graph" and isinstance(old, dict) and old.get("sources") == []:
+                old = None
             if old is not None:
                 arch = manifest["architecture"]
                 sources = ["cnn.c"] + ([] if arch == "cnn" else [f"{arch}.c"]) + ["platform.c"]

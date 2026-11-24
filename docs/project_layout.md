@@ -10,7 +10,7 @@
 |---|---|
 | `ai_baseon_c/include/ai_baseon_c/` | 公共C接口；接口变更需说明兼容性 |
 | `ai_baseon_c/src/` | 运行库实现，含私有量化和平台内核 |
-| `ai_baseon_c/tools/model_converter/` | 已知图解析、量化与C生成 |
+| `ai_baseon_c/tools/model_converter/` | PyTorch 通用算子图捕获、读取和校验，旧模板兼容，权重量化及 C 代码生成 |
 | `ai_baseon_c/tools/model_studio/` | GUI、分析、验证和压缩服务；历史板测编排不属于公共应用 |
 | `ai_baseon_c/tests/` | C数值测试与可移植Python测试 |
 | `ai_baseon_c/examples/models/`、`ai_baseon_c/model/` | 明确列出的合成回归参数；不能用真实录音替换 |
@@ -62,6 +62,8 @@
 | `tools/verify_cnn_model.py` | `cnn-verification/run-*/` | 使用本地语音权重、测试特征和指定的 C 层输出程序核验旧 CNN 的结果 |
 | `tools/train_models.py` | `marker-training/run-*/` | 合成标记回忆任务的 RNN/LSTM 权重、C 头和导出包。仅显式使用 `--refresh-fixtures` 时才更新库内夹具 |
 
+`tools/prepare_graph.py` 按 `--output` 保存通用图检查点。`tools/convert_model.py` 按 `--output-dir` 生成 C 包。开发试验可将两者放在 `build/`。需要持续部署的图文件应与原始权重、训练模型定义、输入布局和预处理版本一起纳入项目自己的模型管理流程。
+
 ### 修改模型或算子时的入口
 
 | 改动 | 实现位置 | 对应检查 |
@@ -69,7 +71,9 @@
 | CNN 几何检查、卷积、池化和定点重标定 | `src/cnn.c`、`src/quantization.h` | `tests/test_kernels.c`、`tests/test_folded_pool.c`，再检查生成模型 |
 | RNN/LSTM 状态更新与输入投影 | `src/rnn.c`、`src/lstm.c`。共用的尺寸校验和分类头在 `src/recurrent_internal.h` | `tests/test_recurrent_compact.c` 和独立模型数值参考 |
 | 平台内核或自包含导出包缺少私有头 | `src/kernels/`、`tools/library_sources.py` | 重新导出并编译完整模型包，分别运行标量和目标后端 |
-| 模型解析、量化或 C 代码生成 | `tools/model_converter/` 中的 `schema.py`、`cnn_features.py`、`repconv.py` 解析训练图；`quantization.py`、`calibration.py`、`calibration_head.py` 处理量化和校准；`c_graph.py`、`emitter.py` 写出部署包 | 同一 checkpoint 经 CLI 与工作台导出，比较参考分数、参数字节和工作区 |
+| 通用 PyTorch 图 | `tools/model_converter/graph_ir.py` 保存或读取带算子的检查点，`graph_ir_capture.py` 识别 PyTorch 调用，`graph_ir_ops.py` 验证形状，`recurrent_graph.py` 处理循环层与切片 | 用直接来自训练模型的输出检查图像、时序、分支与形状错误 |
+| 通用 C 包 | `tools/model_converter/graph_emit.py` 计划工作区与生成代码。编译期模板和循环算子生成器与它同目录 | 独立编译生成的 `model.c`，核对 FP32 与动态混合 INT8 的输出和参数负载 |
+| 旧模板与量化 | `schema.py` 分派模型，`cnn_features.py`、`repconv.py` 支持语音模板，`quantization.py` 提供共用权重量化，`calibration.py` 等负责旧模板的静态校准 | 同一检查点经 CLI 与工作台导出，比较参考分数、参数字节和工作区 |
 | 工作台操作或导出目录更新 | `tools/model_studio/` 管理候选模型与界面，`tools/model_converter/publication.py` 管理文件发布 | GUI 流程、导出失败恢复和在同一目录切换模型的测试 |
 
 以上路径相对 `ai_baseon_c/`。历史模型包随附的 README 仍指向 `ai_baseon_c/docs/model_conversion.md`，该页保留跳转至[使用手册](guide.md#conversion)的入口。

@@ -54,10 +54,18 @@ projection. Some private backend headers define `static inline` kernels for
 compile-time selection and inlining. Keep these constraints visible in reviews;
 verify timing and stack use on the intended target before refactoring a hot loop.
 
-For generated packages, `model_converter/c_graph.py` describes the C call
-sequence, `emitter.py` writes parameters and metadata, and `library_sources.py`
-selects the runtime files. Include any required private headers in the exported
-package and compile the package as a separate consumer.
+For a new operator, start with `tools/model_converter/graph_ir_capture.py` for
+PyTorch forms and `graph_ir_ops.py` for the independent shape and parameter
+checks. `graph_emit.py` plans live buffers and emits a standalone C package
+using the private C templates beside it. Sequence operators share
+`recurrent_graph.py` and `recurrent_graph_c.py`. Exercise the public capture,
+checkpoint import, Studio analysis and native C entry points with a model whose
+module names and topology reflect a normal training project. Check a negative
+case with an incompatible shape or operator.
+
+The specialized deployment formats use `model_converter/c_graph.py` for their
+C call sequence, `emitter.py` for parameters and `library_sources.py` for the
+runtime files. Compile every generated package as a separate consumer.
 
 ## Evidence and documentation
 

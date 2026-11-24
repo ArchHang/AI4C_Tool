@@ -101,6 +101,16 @@ class RepositoryToolsTests(unittest.TestCase):
                 generate_examples(self.directory / "invalid", seed=seed)
         self.assertFalse((self.directory / "invalid").exists())
 
+    def test_rgb_example_adds_an_operator_graph_without_changing_cpu_rng(self):
+        import torch
+        before = torch.get_rng_state()
+        report = generate_examples(self.directory / "rgb", seed=127, image_graph=True)
+        image = next(model for model in report["models"] if model["checkpoint"] == "image.pth")
+        self.assertEqual(image["architecture"], "graph")
+        self.assertEqual(image["dimensions"]["input_shape"], [1, 3, 16, 24])
+        self.assertEqual(image["dimensions"]["output_shape"], [1, 4])
+        self.assertTrue(torch.equal(before, torch.get_rng_state()))
+
     def test_core_suite_has_no_private_experiment_or_missing_data_skip(self):
         root = TOOLS.parents[1]
         selected = list(_flatten(core_suite(root)))

@@ -18,15 +18,22 @@ sys.path.insert(0, str(LIBRARY / "tests" / "python"))
 from test_model_converter import (cnn_reference, make_cnn, make_recurrent, oracle_parameters,
                                   recurrent_oracle)
 from test_model_static_activation import reference as static_reference
+from model_converter.c_graph import float_literal
 from model_converter.schema import parse_spec
 
 
 def write_inputs(package, frames):
-    """Write one row of unsigned sensor input per frame, using the export's default x=q/255."""
+    """Write the byte frames and the exact decoder required by the exported C model."""
     package = Path(package)
     manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
     quant = manifest["input_quantization"]
-    if np.float32(quant["scale"]) != np.float32(1 / 255) or quant["zero_point"] != 0:
+    graph = manifest["schema"] == "torch_graph_v1"
+    if not quant:
+        raise ValueError("The dual-precision QEMU fixture needs an exported byte input entry")
+    scale, zero_point = np.float32(quant["scale"]), quant["zero_point"]
+    if not np.isfinite(scale) or scale <= 0 or type(zero_point) is not int or not 0 <= zero_point <= 255:
+        raise ValueError("Invalid input scale or zero point in manifest")
+    if not graph and (scale != np.float32(1 / 255) or zero_point != 0):
         raise ValueError("The QEMU fixture expects input scale 1/255 and zero point 0")
     frames = np.asarray(frames)
     if (frames.dtype != np.uint8 or frames.ndim != 2 or not frames.shape[0] or
@@ -34,6 +41,10 @@ def write_inputs(package, frames):
         raise ValueError("Expected uint8 frames of shape [frames, model input elements]")
     with (package / "case_inputs.h").open("w", encoding="ascii", newline="\n") as stream:
         stream.write(f"#define CASE_FRAME_COUNT {len(frames)}u\n")
+        if graph:
+            stream.write("#define CASE_STANDALONE_GRAPH 1\n")
+            stream.write(f"#define CASE_INPUT_SCALE {float_literal(scale)}\n")
+            stream.write(f"#define CASE_INPUT_ZERO_POINT {float_literal(zero_point)}\n")
         stream.write("static const uint8_t case_inputs[CASE_FRAME_COUNT][AI_MODEL_INPUT_ELEMENTS] = {\n")
         for frame in frames:
             stream.write("    {")
@@ -100,10 +111,11 @@ def host_reference(package, host_cc="gcc"):
     return reference
 
 
-def verify_output(package, stdout, expected_backend):
+def verify_output(package, stdout, expected_backend, expected=None):
     """Require exact guest/backend/frame identity and compare all scores with scalar C."""
     package = Path(package)
-    expected = json.loads((package / "expected.json").read_text(encoding="utf-8"))
+    if expected is None:
+        expected = json.loads((package / "expected.json").read_text(encoding="utf-8"))
     result = _read_transcript(package, stdout)
     if result["backend"] != expected_backend:
         raise ValueError(f"{package.name}: expected backend {expected_backend}, got {result['backend']}")

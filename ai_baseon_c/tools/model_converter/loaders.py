@@ -73,7 +73,8 @@ def load_checkpoint(path, trusted_module=False):
         else:
             checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     except Exception as error:
-        raise ConversionError("Safe checkpoint loading failed. Save a tensor state_dict/checkpoint; "
+        raise ConversionError("Safe checkpoint loading failed. For a custom model, use save_graph_checkpoint "
+                              "in its training environment; "
                               "for this repository's trusted legacy CNN full module, use "
                               "--trusted-module. Arbitrary pickle classes are never executed. "
                               f"Detail: {error}") from error
@@ -93,7 +94,7 @@ def load_checkpoint(path, trusted_module=False):
             metadata = dict(metadata)
         else:
             state = checkpoint
-        if not isinstance(state, Mapping) or not state:
+        if not isinstance(state, Mapping) or (not state and metadata.get("schema") != "torch_graph_v1"):
             raise ConversionError("state_dict must be a nonempty mapping")
     else:
         raise ConversionError("Expected tensor state_dict, checkpoint mapping, or known full module")
@@ -101,11 +102,13 @@ def load_checkpoint(path, trusted_module=False):
     for key, value in state.items():
         if not isinstance(key, str) or not isinstance(value, torch.Tensor):
             raise ConversionError("state_dict must map string keys to tensors only")
-        key = key.removeprefix("module.")
+        if metadata.get("schema") != "torch_graph_v1":
+            key = key.removeprefix("module.")
         if key in normalized:
             raise ConversionError(f"Duplicate normalized tensor key: {key}")
         normalized[key] = value
-    normalized, metadata = normalize_cnn_checkpoint(normalized, metadata)
+    if metadata.get("schema") != "torch_graph_v1":
+        normalized, metadata = normalize_cnn_checkpoint(normalized, metadata)
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):

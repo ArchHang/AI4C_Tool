@@ -10,6 +10,7 @@ from .quantization import fold_batch_norm
 
 CNN_FEATURE_SCHEMAS = ("cnn_voice_features_v1", "cnn_voice_rep_features_v1")
 CNN_REP_SCHEMAS = ("cnn_voice_rep_v1", "cnn_voice_rep_features_v1")
+GRAPH_QUANTIZABLE_OPS = frozenset(("conv1d", "conv2d", "linear", "rnn", "lstm"))
 
 
 class ConversionError(ValueError):
@@ -273,8 +274,20 @@ def recurrent_spec(state, metadata, architecture, seq_length=None, explicit=Fals
 
 
 def parse_spec(state, metadata, architecture="auto", input_length=None, seq_length=None):
-    if architecture not in ("auto", "cnn", "rnn", "lstm"):
+    if architecture not in ("auto", "graph", "cnn", "rnn", "lstm"):
         raise ConversionError(f"Unsupported architecture {architecture}")
+    if metadata.get("schema") == "torch_graph_v1":
+        if architecture not in ("auto", "graph"):
+            raise ConversionError("This checkpoint contains a torch_graph_v1 graph. Select auto or graph.")
+        if input_length is not None or seq_length is not None:
+            raise ConversionError("Graph input shape is fixed in the checkpoint. To change it, "
+                                  "call save_graph_checkpoint with a new example_input.")
+        from .graph_ir import parse_graph
+        return parse_graph(state, metadata)
+    graph_hint = ("A state_dict stores tensors only. To export a custom model, restore its weights "
+                  "in the training environment and call save_graph_checkpoint with the model and an example input.")
+    if architecture == "graph":
+        raise ConversionError("Expected a torch_graph_v1 checkpoint. " + graph_hint)
     state, metadata = normalize_cnn_checkpoint(state, metadata)
     if architecture == "auto":
         if "model.0.weight" in state:
@@ -282,7 +295,7 @@ def parse_spec(state, metadata, architecture="auto", input_length=None, seq_leng
         else:
             hh = next((value for key, value in state.items() if key.endswith("weight_hh_l0")), None)
             if hh is None or hh.ndim != 2 or hh.shape[1] == 0:
-                raise ConversionError("Cannot identify a supported CNN/RNN/LSTM state_dict")
+                raise ConversionError("Cannot identify a supported CNN/RNN/LSTM state_dict. " + graph_hint)
             ratio = hh.shape[0] // hh.shape[1]
             architecture = {1: "rnn", 4: "lstm"}.get(ratio)
             if architecture is None:
@@ -290,9 +303,14 @@ def parse_spec(state, metadata, architecture="auto", input_length=None, seq_leng
         explicit = False
     else:
         explicit = True
-    if architecture == "cnn":
-        spec = cnn_spec(state, metadata, input_length)
-    else:
-        spec = recurrent_spec(state, metadata, architecture, seq_length, explicit)
+    try:
+        if architecture == "cnn":
+            spec = cnn_spec(state, metadata, input_length)
+        else:
+            spec = recurrent_spec(state, metadata, architecture, seq_length, explicit)
+    except ConversionError as error:
+        if metadata.get("schema") is None:
+            raise ConversionError(f"{error}. {graph_hint}") from error
+        raise
     validate_portable_storage(spec)
     return spec

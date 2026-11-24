@@ -1,0 +1,68 @@
+/* Both specializations use NCHW input and PyTorch weight order. */
+typedef struct graph_filter_@KIND@ {
+    const @TYPE@ *weights;
+    const float *bias;
+    @SCALE_MEMBER@
+} graph_filter_@KIND@_t;
+
+#if GRAPH_CONV
+static void graph_conv_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
+                              const graph_filter_@KIND@_t *params, @SCALE_ARG@float *output)
+{
+    const graph_spatial_t *s = &cfg->spatial;
+    const int32_t group_inputs = cfg->inputs / cfg->groups;
+    const int32_t group_outputs = cfg->outputs / cfg->groups;
+    const int32_t plane = s->height * s->width;
+    const int32_t kernel = s->kernel_height * s->kernel_width;
+    for (int32_t batch = 0; batch < cfg->batches; batch++) {
+        for (int32_t oc = 0; oc < cfg->outputs; oc++) {
+            const int32_t first_input = (oc / group_outputs) * group_inputs;
+            const @TYPE@ *group = input + (batch * cfg->inputs + first_input) * plane;
+            const @TYPE@ *filter = params->weights + oc * group_inputs * kernel;
+            const float offset = params->bias == NULL ? 0.0f : params->bias[oc];
+            for (int32_t oy = 0; oy < s->output_height; oy++) {
+                for (int32_t ox = 0; ox < s->output_width; ox++) {
+                    @ACC@ sum = 0;
+                    for (int32_t ic = 0; ic < group_inputs; ic++) {
+                        for (int32_t y = 0; y < s->kernel_height; y++) {
+                            const int32_t iy = oy * s->stride_y - s->pad_y + y * s->dilation_y;
+                            if ((uint32_t)iy >= (uint32_t)s->height) {
+                                continue;
+                            }
+                            const @TYPE@ *row = group + ic * plane + iy * s->width;
+                            const @TYPE@ *weights = filter + ic * kernel + y * s->kernel_width;
+                            for (int32_t x = 0; x < s->kernel_width; x++) {
+                                const int32_t ix = ox * s->stride_x - s->pad_x + x * s->dilation_x;
+                                if ((uint32_t)ix < (uint32_t)s->width) {
+                                    sum += (@ACC@)row[ix] * (@ACC@)weights[x];
+                                }
+                            }
+                        }
+                    }
+                    *output++ = @VALUE@ + offset;
+                }
+            }
+        }
+    }
+}
+#endif
+
+#if GRAPH_LINEAR
+/* Linear operates on the last axis. Each row of the input and filter is
+ * contiguous, so the inner dot product has no padding or stride branches. */
+static void graph_linear_@KIND@(const graph_dense_t *cfg, const @TYPE@ *input,
+                                const graph_filter_@KIND@_t *params, @SCALE_ARG@float *output)
+{
+    for (int32_t row = 0; row < cfg->rows; row++) {
+        const @TYPE@ *source = input + row * cfg->inputs;
+        for (int32_t oc = 0; oc < cfg->outputs; oc++) {
+            const @TYPE@ *filter = params->weights + oc * cfg->inputs;
+            @ACC@ sum = 0;
+            for (int32_t i = 0; i < cfg->inputs; i++) {
+                sum += (@ACC@)source[i] * (@ACC@)filter[i];
+            }
+            *output++ = @VALUE@ + (params->bias == NULL ? 0.0f : params->bias[oc]);
+        }
+    }
+}
+#endif

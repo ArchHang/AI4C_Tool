@@ -35,7 +35,7 @@ def emit_header(spec, prefix, precision, members):
                              f"int32_t {prefix}_run_int8(const uint8_t *input, size_t input_elements,\n"
                              f"                          float *logits, size_t logits_capacity,\n"
                              f"                          {prefix}_workspace_t *workspace);",
-                             entry_doc("Quantize finite float input, then run the int8 graph.") +
+                             entry_doc("Run the quantized graph on a finite float tensor.") +
                              f"int32_t {prefix}_run_quantized(const float *input, size_t input_elements,\n"
                              f"                               float *logits, size_t logits_capacity,\n"
                              f"                               {prefix}_workspace_t *workspace);"))
@@ -74,10 +74,10 @@ size_t {prefix}_workspace_alignment(void);
  */
 int32_t {prefix}_init({prefix}_workspace_t *workspace, size_t workspace_bytes);
 /**
- * @brief Infer one batch-free input. Recurrent states start at zero for each call.
- * @param input [in] Contiguous channel-major CNN or [time][feature] recurrent input.
+ * @brief Infer one fixed-shape input. Recurrent states start at zero for each call.
+ * @param input [in] Contiguous tensor in the input order declared in the manifest.
  * @param input_elements [in] Must equal {upper}_INPUT_ELEMENTS exactly.
- * @param logits [out] Output logits; disjoint from input and workspace.
+ * @param logits [out] Contiguous output tensor, disjoint from input and workspace.
  * @param logits_capacity [in] At least {upper}_OUTPUT_ELEMENTS float elements.
  * @param workspace [in,out] Initialized, aligned caller-owned storage; no concurrent reuse.
  * @return CNN_NORMAL on success; CNN_POINTER_NULL/CNN_DATA_EXCEPTION on invalid input.

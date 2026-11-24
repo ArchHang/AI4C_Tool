@@ -85,6 +85,7 @@
 !/ai_baseon_c/tools/speaker_benchmark/activation_reference.py
 !/ai_baseon_c/tools/configure_make.py
 !/ai_baseon_c/tools/convert_model.py
+!/ai_baseon_c/tools/prepare_graph.py
 !/ai_baseon_c/tools/library_sources.py
 !/ai_baseon_c/tools/model_studio_gui.py
 !/ai_baseon_c/tools/train_models.py

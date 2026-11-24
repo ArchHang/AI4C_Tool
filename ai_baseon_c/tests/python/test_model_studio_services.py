@@ -16,6 +16,7 @@ from torch import nn
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
 sys.path.insert(0, str(TOOLS))
 from model_converter.schema import ConversionError
+from model_converter.cli import convert_checkpoint
 from model_studio.analysis import analyze_session, load_session
 from model_studio.compression import prune_session
 from model_studio.services import export_session, state_digest, write_analysis_report
@@ -128,6 +129,40 @@ class ServicesTests(unittest.TestCase):
             write_analysis_report(analysis, json_path)
         with self.assertRaises(ConversionError):
             write_analysis_report(analysis, self.directory / "bad.pth")
+
+    def test_custom_graph_export_rejects_template_overrides_atomically(self):
+        from model_converter import save_graph_checkpoint
+        model = nn.Sequential(nn.Conv2d(1, 2, 3), nn.ReLU()).eval()
+        source = self.directory / "image.pth"
+        save_graph_checkpoint(model, torch.zeros(1, 1, 4, 4), source)
+        destination = self.directory / "generic"
+        for options in ({"architecture": "cnn"}, {"input_length": 4}, {"seq_length": 4},
+                        {"cache_policy": "copy"}, {"cache_budget_bytes": 8}, {"recurrent_block": 2},
+                        {"activation_policy": "static"}, {"calibration_samples": 16}):
+            with self.subTest(options=options), self.assertRaises(ConversionError):
+                convert_checkpoint(source, destination, **options)
+            self.assertFalse(destination.exists())
+        session = load_session(source)
+        with self.assertRaisesRegex(ConversionError, "template"):
+            prune_session(session, 0.5)
+        for precision in ("fp32", "int8", "both"):
+            manifest = convert_checkpoint(source, destination, architecture="graph", precision=precision)
+            report = analyze_session(session, precision=precision)
+            self.assertEqual(report["summary"]["macs"], 2 * 2 * 2 * 9)
+            self.assertEqual(report["summary"]["total_parameters"], 2 * (9 + 1))
+            self.assertEqual(report["summary"]["deployed_parameter_bytes"], manifest["parameter_bytes"])
+            if precision == "fp32":
+                (destination / "runtime").mkdir()
+                (destination / "runtime" / "app.c").write_text("/* application owned */", encoding="utf-8")
+        self.assertEqual((destination / "runtime" / "app.c").read_text(encoding="utf-8"), "/* application owned */")
+        self.assertFalse(list(self.directory.glob(".studio-export-*")))
+
+    def test_unknown_image_state_dict_explains_how_to_supply_graph(self):
+        source = self.directory / "weights.pth"
+        torch.save(nn.Conv2d(3, 8, 3).state_dict(), source)
+        with self.assertRaisesRegex(ConversionError, "save_graph_checkpoint"):
+            convert_checkpoint(source, self.directory / "missing-graph")
+        self.assertIsNone(load_session(source).spec)
 
     def test_unmodified_source_digest_and_sample_comparison_scope(self):
         comparison = {"samples": 2, "prediction_agreement": 1.0}

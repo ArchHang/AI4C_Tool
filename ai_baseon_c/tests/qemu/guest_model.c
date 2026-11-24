@@ -6,8 +6,10 @@
 #include <string.h>
 
 #include "model.h"
-#include "nn_platform.h"
 #include "case_inputs.h"
+#ifndef CASE_STANDALONE_GRAPH
+#include "nn_platform.h"
+#endif
 
 /* Each target supplies a serial or semihosted console. */
 extern void qemu_write(const char *text);
@@ -55,7 +57,12 @@ static int32_t run_frame(uint32_t frame)
     const uint8_t *input = case_inputs[frame];
     ai_model_workspace_t *workspace = &guarded_workspace.workspace;
     for (size_t i = 0; i < AI_MODEL_INPUT_ELEMENTS; i++) {
+#ifdef CASE_STANDALONE_GRAPH
+        /* The graph byte entry decodes with a float32 multiply by the declared scale. */
+        input_values[i] = ((float)input[i] - CASE_INPUT_ZERO_POINT) * CASE_INPUT_SCALE;
+#else
         input_values[i] = (float)input[i] / 255.0f;
+#endif
     }
     if (ai_model_run_fp32(input_values, AI_MODEL_INPUT_ELEMENTS, logits,
                           AI_MODEL_OUTPUT_ELEMENTS, workspace) != 0) {
@@ -94,7 +101,12 @@ int run_models(void)
         return 1;
     }
     qemu_write("BEGIN");
+#ifdef CASE_STANDALONE_GRAPH
+    /* Standalone exports embed only scalar C; there is no runtime backend selector. */
+    write_hex(1u);
+#else
     write_hex((uint32_t)nn_get_backend());
+#endif
     write_hex((uint32_t)sizeof(*workspace));
     write_hex((uint32_t)alignment);
     qemu_write("\n");
