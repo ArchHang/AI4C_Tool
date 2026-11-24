@@ -22,7 +22,7 @@ import torch
 from torch import nn
 
 LIBRARY = Path(__file__).resolve().parents[2]
-TEST_BUILD_DIR = Path(os.environ.get("AI4C_TEST_BUILD_DIR", LIBRARY / "build"))
+TEST_BUILD_DIR = Path(os.environ.get("AI4C_TEST_BUILD_DIR") or tempfile.gettempdir())
 REPOSITORY = LIBRARY.parent
 sys.path.insert(0, str(LIBRARY / "tools"))
 
@@ -229,9 +229,13 @@ class ConverterTests(unittest.TestCase):
             alias.unlink()
         self.assertEqual(list(regular.glob("model.c")), [])
         # A normal relative path ending in '..' still resolves to this existing directory.
-        relative = Path(os.path.relpath(regular)) / "nested" / ".."
-        with staged_export(relative, allow_existing=True) as stage:
-            (stage / "model.c").write_bytes(b"complete")
+        original_cwd = Path.cwd()
+        try:
+            os.chdir(self.directory)
+            with staged_export(Path("real") / "nested" / "..", allow_existing=True) as stage:
+                (stage / "model.c").write_bytes(b"complete")
+        finally:
+            os.chdir(original_cwd)
         self.assertEqual((regular / "model.c").read_bytes(), b"complete")
         self.assertEqual(marker.read_bytes(), b"preserve")
 
@@ -339,6 +343,7 @@ class ConverterTests(unittest.TestCase):
         TEST_BUILD_DIR.mkdir(parents=True, exist_ok=True)
         self.temp = tempfile.TemporaryDirectory(prefix="model_converter_", dir=TEST_BUILD_DIR)
         self.directory = Path(self.temp.name)
+        self.report_directory = TEST_BUILD_DIR if os.environ.get("AI4C_TEST_BUILD_DIR") else self.directory
         self.native_models = []
 
     def tearDown(self):
@@ -816,7 +821,7 @@ class ConverterTests(unittest.TestCase):
                             "prediction_mismatches": int(np.sum(fp32.argmax(1) != int8.argmax(1))),
                             "fp32_torch_max_abs_error": float(np.max(np.abs(fp32 - expected))),
                             "quantized_vs_fp32_max_abs_error": float(np.max(np.abs(int8 - fp32)))}
-        (TEST_BUILD_DIR / "converter_recurrent_accuracy.json").write_text(
+        (self.report_directory / "converter_recurrent_accuracy.json").write_text(
             json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     def test_train_export_uses_unified_converter(self):
@@ -962,7 +967,7 @@ class ConverterTests(unittest.TestCase):
                   "mse_quantized_vs_fp32_max_abs_error": float(np.max(np.abs(int8_mse - fp32))),
                   "mse_quantized_vs_fp32_rmse": float(np.sqrt(np.mean((int8_mse.astype(np.float64) - fp32) ** 2))),
                   "mse_weight_metrics": mse_manifest["weight_quantization_error"]}
-        (TEST_BUILD_DIR / "converter_cnn_accuracy.json").write_text(
+        (self.report_directory / "converter_cnn_accuracy.json").write_text(
             json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     def test_real_repository_cnn_checkpoint(self):

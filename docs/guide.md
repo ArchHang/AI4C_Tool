@@ -1,9 +1,6 @@
 # AI4C Tool 使用手册
 
-本手册说明公开源码的安装、转换、量化、调用和验证。实验结果集中在
-[基准报告](benchmark_report.md)，目录与本地研究资料的边界集中在
-[工程管理](project_layout.md)。不需要原作者的磁盘路径、语音数据或STM32工程也可以运行
-下面的合成模型示例。
+本手册从打开 PyTorch 检查点开始，说明如何核对模型结构、选择量化方式、导出 C，并在目标设备上调用。示例使用可自行生成的合成模型。[实测结果](benchmark_report.md) · [工程目录](project_layout.md)
 
 - [安装](#installation)
 - [支持的模型](#supported-models)
@@ -89,6 +86,8 @@ python -c "import sys, torch, numpy, tkinter; print(sys.executable); print(torch
 <a id="supported-models"></a>
 ## 2. 支持的模型与文件格式
 
+打开 `.pth` 后，工作台自动读取文件中的计算图或结构说明，并列出输入形状、推理节点及可用的导出选项。对于缺少前向连接信息的自定义权重，使用“补充训练模型结构”提供构造函数和样例输入。仅凭卷积或循环层的参数名，无法确定激活、分支和池化顺序。
+
 ### 通用算子图
 
 训练结束或暂停后，先切换至 `model.eval()` 并选一份完成实际预处理的 FP32 输入。捕获器在模型副本上比较原始前向和跟踪前向的形状及数值。自定义模块需能被 `deepcopy`，评估时的前向应当确定，权重和运行统计量应保持固定。给定样本通过后，仍可用多份真实输入验证导出的 C。FX 对动态控制流的限制见 [PyTorch FX 文档](https://docs.pytorch.org/docs/2.12/fx.html)。
@@ -134,7 +133,7 @@ manifest = convert_checkpoint(graph_path, "build/trained_rgb_c", precision="both
 print(manifest["dimensions"]["input_shape"], manifest["dimensions"]["output_shape"])
 ```
 
-该例应显示 `[1, 3, 16, 24]` 与 `[1, 4]`。灰度模型使用其训练时的单通道卷积和 `[1,1,H,W]` 输入。温度预测等回归模型可返回 `[1,1]` 或其他受支持的张量形状。输出按 PyTorch 的连续顺序写入 C 缓冲区，元素数量取 `dimensions.output_elements`，按 `dimensions.output_shape` 还原。为兼容历史调用方，通用图保留同值别名 `dimensions.num_classes`。
+该例应显示 `[1, 3, 16, 24]` 与 `[1, 4]`。灰度模型使用其训练时的单通道卷积和 `[1,1,H,W]` 输入。温度预测等回归模型可返回 `[1,1]` 或其他受支持的张量形状。输出按 PyTorch 的连续顺序写入 C 缓冲区，元素数量取 `dimensions.output_elements`，按 `dimensions.output_shape` 还原。
 
 只有权重时无法知道 ReLU 放在哪里、两个分支是相加还是顺序执行。工作台导入这类权重后可点击 **补充训练模型结构**，也可从 **工具 → 从训练权重准备计算图** 打开。填写你信任的训练模块和无参构造函数，例如 `my_training.models:build_model`。模块尚未安装时，选择包含该模块的训练工程目录。选择输入形状或经过训练预处理的 float32 `.npy` 样例，再指定一个新的图文件名。点击运行后，工作台在独立 Python 进程中执行你填写的构造函数，以 `weights_only=True` 读取参数并核对前向输出。成功后会打开新图供分析和导出；失败时可查看具体错误并在原会话重试。已经准备好的图文件可直接交给另一台电脑。
 
@@ -147,12 +146,14 @@ python ai_baseon_c/tools/convert_model.py build/trained_rgb_graph.pth --output-d
 
 可将 `--input-shape 1 3 16 24` 换为 `--example-input image_chw.npy`。该文件应是一个已按训练流程预处理、带批次维度的 float32 张量。这样准备工具会以真实样例运行 CPU 前向检查。
 
-### 已部署项目的旧模板
+### 带结构声明的时序检查点
 
-以下模板保留原有模型格式、专用内核和已验证的压缩与校准流程。新模型可直接使用上面的通用算子图入口。
+如果训练程序把 `schema` 和权重一起保存，转换器会按声明校验参数并生成调用 C 算子库的模型。这些文件支持物理剪枝和蒸馏；三段时域 CNN 还支持使用代表性训练数据做静态激活校准。可在导入后查看文件的实际 `schema`。
+
+**只有权重时，界面能识别什么？** 工具可匹配三段时域 CNN 的参数布局，并核对卷积、池化后的宽度与分类头尺寸。该 CNN 未记录输入宽度时按 2048 试算，训练用其他宽度时应填写实际值。匹配单层 LSTM 的权重还需知道序列长度。普通 RNN 权重无法区分 tanh 和 ReLU，工作台需要结构声明或训练模型定义。仅匹配权重布局的模型，请核对界面提示和训练时的前向连接；其他自定义网络可从“工具 → 从训练权重准备计算图”捕获。无法识别结构的权重仍可查看张量。
 
 <details>
-<summary>查看旧模板的结构、训练示例和部署约束</summary>
+<summary>查看可识别的结构声明、训练示例和部署约束</summary>
 
 | schema | 计算图契约 | 主要限制 |
 |---|---|---|
@@ -164,12 +165,7 @@ python ai_baseon_c/tools/convert_model.py build/trained_rgb_graph.pth --output-d
 | `rnn_tanh_v1` | 单层、单向tanh RNN，最终隐藏态接线性分类头 | 固定T/I/H，不能用relu RNN或堆叠/双向图替代 |
 | `lstm_ifgo_v1` | 单层、单向LSTM，最终隐藏态接线性分类头 | PyTorch门序i/f/g/o；固定T/I/H；cell保留浮点 |
 
-`.pth`可能是裸`state_dict`、含`state_dict`与metadata的checkpoint，或已知旧CNN整模型。
-裸参数通常不包含完整前向语义，例如RNN的非线性类型、序列长度或额外激活函数；必须由
-正确的schema声明和输入尺寸补齐。工具不会从张量名称推断任意Python控制流。
-
-使用这些模板时可保存`state_dict + metadata`。CNN记录`schema`和`input_length`；循环模型记录
-`schema`和`seq_length`。维度从参数形状校验，BN epsilon等非权重语义也应准确保存。
+训练时保存 `state_dict + metadata`。CNN 记录 `schema` 和 `input_length`，循环模型记录 `schema` 和 `seq_length`。维度由参数形状校验，BN epsilon 和 RNN 激活类型等信息须与训练一致。
 可运行示例由下一节生成器提供，不要求手工拼接所有键名。
 
 **全局时域平均池化。** 末层某个通道有 $T$ 个特征，分类头接收其均值 $m_c=\sum_t x_{c,t}/T$。对于隐藏宽度 $H$ 和通道数 $C$，FC1 的矩阵从 $H\times CT$ 缩为 $H\times C$。代价是去掉了这 $T$ 个位置之间的区别。整数实现直接求每通道码值的平均，舍入到最近整数，恰好居中时取偶数，沿用输入比例因子与零点。C 的两个入口 `cnn_global_avgpool1d_f32` 和 `cnn_global_avgpool1d_u8` 就地把结果写回前 $C$ 个元素，`capacity` 传数组的**元素数**。训练已有三段骨干时，在 Flatten 前加 `nn.AdaptiveAvgPool1d(1)`，将 FC1 的输入改为 $C$，保存时声明 `cnn_voice_gap_v1`。
@@ -190,17 +186,17 @@ torch.save(model.eval().checkpoint(), "speaker_rep_gap.pth")
 GUI 可直接导入该文件。CLI 与普通 CNN 使用相同的 `convert_model.py` 命令。导出清单的 `source_schema` 标识训练图，`schema` 标识合并后的部署图。全局平均池化的使用可参考 MobileNet 在分类器前汇聚空间位置的思路，此处沿语音特征的时间轴汇聚。[MobileNets](https://arxiv.org/abs/1704.04861)
 
 <a id="cnn-features"></a>
-#### 时域模板的附加特性
+#### 时域 CNN 的结构与计算
 
 PyTorch 提供 `BatchNorm1d`、`Dropout` 等现成模块，也允许在 `forward()` 里组合运算。残差是张量相加构成的连接方式。这里的 ECA 由时间均值、沿通道的一维卷积、sigmoid 和逐元素乘法组成。转换器通过模型保存的结构信息识别这两种连接，再决定哪些运算可以折叠，哪些要在每次推理时执行。
 
 | 特性 | 它解决什么问题 | 本库如何处理 |
 |---|---|---|
 | BatchNorm | 训练时规范化通道分布，评估时使用冻结均值、方差和可学习的缩放、偏置 | 卷积之后的评估态 BN 已在导入时折入权重和偏置，板端省去一次读写。[PyTorch BatchNorm1d](https://docs.pytorch.org/docs/2.12/generated/torch.nn.BatchNorm1d.html) |
-| Dropout | 训练时随机屏蔽一部分特征，减少对特定单元的依赖 | 原分类头已支持。标准 Dropout 在评估模式直接返回输入，板端不需要随机数。[PyTorch Dropout](https://docs.pytorch.org/docs/2.12/generated/torch.nn.Dropout.html) |
-| 恒等残差 | 让卷积学习在输入上应加的修正，并给梯度提供直接路径 | 新模板可针对每一段启用。符合下述条件时在 PC 折叠，每次推理少执行一次本应有的分支加法。[ResNet](https://arxiv.org/abs/1512.03385) |
-| 通道注意力 | 让同一通道对不同输入使用不同强度的响应 | 新增 ECA，使用少量共享系数和相邻通道的统计量。常见 SE 则使用两个可学习映射建模通道关系。两种模型的权重和前向公式不同，当前导出实现覆盖 ECA。[ECA-Net](https://arxiv.org/abs/1910.03151) · [Squeeze-and-Excitation](https://arxiv.org/abs/1709.01507) |
-| 多分支拼接 | 例如将不同卷积尺度的特征沿通道拼在一起，使下一层同时读取这些响应 | 通用图使用 `torch.cat` 保存各分支及拼接轴，支持 SqueezeNet 的 Fire 模块。旧模板的并联卷积使用相加折叠。 |
+| Dropout | 训练时随机屏蔽一部分特征，减少对特定单元的依赖 | 标准 Dropout 在评估模式直接返回输入，板端不需要随机数。[PyTorch Dropout](https://docs.pytorch.org/docs/2.12/generated/torch.nn.Dropout.html) |
+| 恒等残差 | 让卷积学习在输入上应加的修正，并给梯度提供直接路径 | 时域卷积块可逐段启用残差。符合下述条件时在 PC 折叠，每次推理少执行一次本应有的分支加法。[ResNet](https://arxiv.org/abs/1512.03385) |
+| 通道注意力 | 让同一通道对不同输入使用不同强度的响应 | ECA 使用少量共享系数和相邻通道的统计量。常见 SE 则使用两个可学习映射建模通道关系。两种模型的权重和前向公式不同，当前导出实现覆盖 ECA。[ECA-Net](https://arxiv.org/abs/1910.03151) · [Squeeze-and-Excitation](https://arxiv.org/abs/1709.01507) |
+| 多分支拼接 | 例如将不同卷积尺度的特征沿通道拼在一起，使下一层同时读取这些响应 | 通用图使用 `torch.cat` 保存各分支及拼接轴，支持 SqueezeNet 的 Fire 模块。时域并联卷积的分支按相加规则折叠。 |
 | GroupNorm、LayerNorm | 在当前样本内进行归一化，适合某些小批量训练或与其他网络组合的场景 | 统计量依赖当前输入，要在 MCU 上做归约与归一化。现有 BN 折叠规则不能用于这两类模型。 |
 
 **残差何时能折叠。** 当前块使用宽度 5、步长 1 的有效卷积，输出比输入少 4 个时间位置。训练模板在 BN 后、ReLU 前计算 $y_{c,t}=\mathrm{BN}(\mathrm{Conv}(x))_{c,t}+x_{c,t+2}$。导入器先折叠 BN，再给每个通道的中央对角权重 $W_{c,c,2}$ 加 1。这样保留整条捷径的贡献，部署时只需原有卷积和缓冲。跨两个非线性层的捷径、步长变化和投影捷径都需要单独的图语义。
@@ -229,21 +225,9 @@ python ai_baseon_c/tools/convert_model.py ai_baseon_c/tools/speaker_features.pth
 
 若只需要残差，将 `eca_kernel_size` 设为 0；若只需要 ECA，保留默认的无残差配置。导出的 `manifest.json` 用 `folded_residual_blocks` 记录源图的捷径，启用 ECA 时还会写出 `channel_attention`。实测识别率和资源数据见[四组特性对照](benchmark_report.md#cnn-feature-comparison)。
 
-同一模型也可以同时启用训练并联分支、恒等残差和 ECA。以下配置用于 F446 实板验证。输入为 32 个 Mel 频带，每个频带有 64 个时间点。各块保持 32 个通道，所以三条捷径都可用。每块将 5 点主支、居中的 1 点支和恒等捷径相加，再运行 ReLU 和最大池化。末段的 ECA 在全局平均池化前按输入调整通道，均值向量展平后进入分类头。Dropout 在训练时启用，验证与部署时关闭。
+训练时也可同时启用并联卷积、残差和 ECA。导出后可在 `manifest.json` 核对 `source_schema`、`folded_residual_blocks` 和 `channel_attention`。[全特性 CNN 的 F446 实测](benchmark_report.md#f446-all-features)
 
-```python
-from model_converter.repconv import RepVoiceCNN
-import torch
-
-model = RepVoiceCNN(32, 64, (32, 32, 32), 32, 4, global_average=True,
-                    residual_blocks=(True, True, True), eca_kernel_size=3)
-# 完成训练并载入选定权重后，保存可由 GUI 或 CLI 直接识别的检查点。
-torch.save(model.eval().checkpoint(), "all_features.pth")
-```
-
-在 `manifest.json` 中核对 `source_schema=cnn_voice_rep_features_v1`、`schema=cnn_voice_gap_v1`、`branch_folding`、三个 `folded_residual_blocks` 标记以及 `channel_attention`。同一检查点可以导出 FP32、动态 INT8 和静态 INT8。静态路径要提供与训练预处理一致的代表性训练帧。推理代码在导出阶段已完成权重折叠，板端直接调用生成的接口即可。[F446 同模型验证](benchmark_report.md#f446-all-features)
-
-转换器和工作台都用 PyTorch 的 `weights_only=True`。Model Studio 默认可自动识别本项目已知的旧 `CNNVoiceClassifier` 整模型，并在核对类名后按白名单重试。使用命令行转换同一类已知旧文件时，需显式传入 `--trusted-module`；普通 `state_dict` 无需此选项。两种入口随后都检查各个模块的类型、卷积参数和图结构。
+对于以整模型保存的 `CNNVoiceClassifier`，工作台按允许的类和子模块清单加载，并核对层的顺序、类型、卷积和池化参数。如果训练时自定义了 `forward`，请用训练工程中的模型和样例输入捕获计算图。CLI 读取此种整模型文件时需指定 `--trusted-module`。普通权重文件使用 `weights_only=True` 读取。
 
 </details>
 
@@ -256,7 +240,7 @@ torch.save(model.eval().checkpoint(), "all_features.pth")
 python ai_baseon_c/tools/generate_example_models.py --image-graph --output-dir build/example_models
 ```
 
-该命令在 CPU 上创建 RGB 图像分类模型 `image.pth` 和原有的三种模板夹具，以及 `examples.json`。RGB 图采用普通卷积、池化、深度卷积、全局均值和线性分类头。所有权重均为固定种子初始化，供比较 C 和 PyTorch 的数值结果。生成器要求使用新目录。
+该命令在 CPU 上创建 RGB 图像分类模型 `image.pth` 、用于数值核对的 CNN、RNN、LSTM 示例，以及 `examples.json`。RGB 图采用普通卷积、池化、深度卷积、全局均值和线性分类头。所有权重均为固定种子初始化，供比较 C 和 PyTorch 的数值结果。生成器要求使用新目录。
 
 ### CLI导出
 
@@ -269,22 +253,22 @@ python ai_baseon_c/tools/convert_model.py build/example_models/lstm.pth --output
 
 | 参数 | 含义 |
 |---|---|
-| `--architecture auto/graph/cnn/rnn/lstm` | 默认自动读取图，`graph` 要求带结构的通用图文件。最后三项显式指定旧模板 |
-| `--input-length`、`--seq-length` | 补充旧模板的输入宽度或序列长度。通用图的尺寸在捕获时固定 |
-| `--runtime-target auto/portable/stm32f407-no-dsp` | 通用图各目标均使用自包含标量 C。旧模板在 auto 模式按编译目标选择内核。F407 严格模式还提供禁用 DSP 与硬浮点的参数 |
+| `--architecture auto/graph/cnn/rnn/lstm` | 默认自动识别。批处理可指定期望的类型以核对输入；仅在已确认训练模型的结构时显式指定 |
+| `--input-length`、`--seq-length` | 补充时序检查点缺少的输入宽度或序列长度。通用图的尺寸在捕获时固定 |
+| `--runtime-target auto/portable/stm32f407-no-dsp` | 通用图各目标均使用自包含标量 C。调用 C 算子库的模型在 auto 模式按编译目标选择内核。F407 严格模式还提供禁用 DSP 与硬浮点的参数 |
 | `--precision fp32/int8/both` | 选择部署路径；both用于对拍，会同时保留两套参数和缓冲区 |
 | `--input-scale`、`--input-zero-point` | 默认 1/255 和 0。通用图仅在 uint8 输入入口使用这个反量化契约 |
 | `--weight-scaling maxabs/mse` | 每输出行的权重尺度选择 |
-| `--cache-policy none/copy/packed` | 通用图从常量直接读取。旧 CNN 的 `copy` 将完整 INT8 卷积权重复制到工作区，`packed` 将其展开供 Arm DSP 内核使用 |
+| `--cache-policy none/copy/packed` | 通用图从常量直接读取。三段时域 CNN 的 `copy` 将完整 INT8 卷积权重复制到工作区，`packed` 将其展开供 Arm DSP 内核使用 |
 | `--cache-budget-bytes` | 用于缓存权重的总字节数。`copy` 默认 4096。按计算顺序选择放得下的完整层，跳过超预算的层。预算 0 表示没有权重副本 |
-| `--recurrent-block 1/2` | 旧 INT8 RNN/LSTM 可用两步投影复用权重，增加暂存区。通用图固定逐步投影 |
-| `--activation-policy dynamic/static` | 通用图采用动态激活定标。旧 INT8 CNN 还支持训练集静态校准，需要显式传入 `--calibration-data` |
+| `--recurrent-block 1/2` | 单层 INT8 RNN/LSTM 分类器可用两步投影复用权重，增加暂存区。通用图固定逐步投影 |
+| `--activation-policy dynamic/static` | 通用图采用动态激活定标。三段时域 INT8 CNN 还支持训练集静态校准，需要显式传入 `--calibration-data` |
 | `--calibration-method minmax/balanced` | 静态 CNN 默认按训练激活极值定标。均衡校准需要带整数标签的代表性训练特征，会重新估计量程与分类头偏置 |
 | `--calibration-protected-classes 2 3` | 可选。均衡校准时，按训练样本中动态和静态分类分数的差值，为指定类别保留判定余量。索引从 0 开始，按实际模型选取 |
 | `--static-head-profile` | 可选。在含 INT8 的均衡静态 CNN 导出中，装入与模型和校准条件配套的分类头 JSON。[使用方法](#static-head-profile) |
-| `--bundle-runtime` | 为旧模板附带运行库。通用图的两个源文件已包含所需算子 |
+| `--bundle-runtime` | 把模型调用的 C 算子源码一并导出。通用图的两个源文件已包含所需算子 |
 
-通用图按清单的 `input_shape` 传入连续内存。RGB 图像的 `[1,3,H,W]` 对应整张红色平面、整张绿色平面、整张蓝色平面，每个平面按行存储。摄像头若提供交错的 HWC 像素，需要重排；通道顺序、缩放、均值和标准差应与训练一致。旧时域 CNN 读 `[通道][时间]`。循环模型读每步连续的输入特征，序列轴和批次轴以训练设置为准。
+通用图按清单的 `input_shape` 传入连续内存。RGB 图像的 `[1,3,H,W]` 对应整张红色平面、整张绿色平面、整张蓝色平面，每个平面按行存储。摄像头若提供交错的 HWC 像素，需要重排；通道顺序、缩放、均值和标准差应与训练一致。时域 CNN 读 `[通道][时间]`。循环模型读每步连续的输入特征，序列轴和批次轴以训练设置为准。
 
 ### 导出文件与独立编译
 
@@ -294,9 +278,9 @@ python ai_baseon_c/tools/convert_model.py build/example_models/lstm.pth --output
 | `manifest.json` | 图维度、量化、参数字节、工作区成员、来源摘要 |
 | `example.c` | 最小调用例子；默认输入只验证调用链 |
 | `README.txt` | 与本次精度、组件相匹配的编译命令 |
-| `runtime/` | 旧模板使用 `--bundle-runtime` 时生成，清单列出相应源文件 |
+| `runtime/` | 由需要外部算子的模型在启用 `--bundle-runtime` 时生成，清单列出具体文件 |
 
-工作台将部署包写入新目录。CLI 也可刷新已有导出目录。例如从 LSTM 切换到 CNN 后，工具会根据旧清单核对文件哈希，移除上一模型独有的运行库文件。手工修改过的运行库或额外加入的运行库文件会触发冲突提示，可选择新的输出目录。多个程序需要同时使用一套部署包时，先导出到新目录，验证后再让下游切换目录。这样读取方始终使用同一次导出的参数和算子。
+工作台将部署包写入新目录。CLI 也可刷新已有导出目录。例如从 LSTM 切换到 CNN 后，工具会根据已有清单核对文件哈希，移除上一模型独有的运行库文件。手工修改过的运行库或额外加入的运行库文件会触发冲突提示，可选择新的输出目录。多个程序需要同时使用一套部署包时，先导出到新目录，验证后再让下游切换目录。这样读取方始终使用同一次导出的参数和算子。
 
 通用图只编译生成的模型源文件即可。在仓库根目录可先运行以下主机示例，输出四个浮点值。初始输入全为零，分类效果需用真实输入另行验证。
 
@@ -304,14 +288,14 @@ python ai_baseon_c/tools/convert_model.py build/example_models/lstm.pth --output
 cc -std=c11 -O2 -ffp-contract=off -fno-fast-math build/image_export/model.c build/image_export/example.c -lm -o build/image_example
 ```
 
-Linux/macOS 运行 `./build/image_example`，Windows 使用 `.\build\image_example.exe`。旧模板使用对应导出目录 README.txt 中的命令。例如旧 CNN 包可用：
+Linux/macOS 运行 `./build/image_example`，Windows 使用 `.\build\image_example.exe`。带 `runtime/` 的部署包按本次导出的 `README.txt` 编译。例如调用 CNN 算子库的包可用：
 
 ```sh
 cc -std=c11 -O3 -ffp-contract=off -fno-fast-math -Iruntime model.c example.c runtime/cnn.c runtime/platform.c -lm -o model_example
 ```
 
 循环模型还需要相应的`runtime/rnn.c`或`runtime/lstm.c`。Windows可将输出名改为
-`model_example.exe`。不要只换model.c而留下旧版本runtime；manifest与参数包共同构成部署对象。
+`model_example.exe`。更新固件时，将同一导出目录的模型、运行库和清单一起更新。
 
 <a id="gui"></a>
 ## 4. GUI操作与模型压缩
@@ -329,13 +313,13 @@ Windows启动器依次使用`MODEL_STUDIO_PYTHON`指定的解释器、仓库根`
 `python ai_baseon_c/tools/model_studio_gui.py --check-environment` 查看解释器路径、版本和 CPU 自检结果。
 验证页会显示实际解释器。PyTorch 原始模型与剪枝候选都在 CPU 上比较，机器可安装 CPU 版或 CUDA 版 PyTorch。
 
-1. 按 **Ctrl+O** 导入检查点，核对 schema 和输入形状。通用图点击任一节点可查看输入来自哪一层、权重角色及对应张量。
+1. 按 **Ctrl+O** 打开检查点。工作台自动识别文件，导入后核对显示的结构和输入形状。通用图点击任一节点可查看输入来自哪一层、权重角色及对应张量。
 2. 在结构与逐层分析中查看shape、参数、MAC及逻辑图。BN running statistics是buffer，
    不计入可训练参数；MAC不包含全部非线性和量化成本。
 3. 选择FP32/INT8及MaxAbs/MSE，更新存储估计。参数个数、参数字节、workspace下界和芯片
    ELF实测是不同指标。
 4. 通用图直接进入“量化与导出”，选择目标和精度，再按部署预览导出 C。仅含池化、激活等无可量化矩阵的图会自动选择 FP32。
-5. 打开“压缩与验证”前，先看导入页的模型格式。下表七种候选方法用于旧模板。对于 `torch_graph_v1`，可以在“量化与导出”分别导出 FP32、MaxAbs INT8 和 MSE INT8，再用独立数据比较生成的 C。通用图若需物理减少通道或隐藏单元，可在原 PyTorch 工程剪枝后重新捕获。不同格式和模型的实测准确率见[压缩验收](benchmark_report.md#studio-compression-compatibility)。
+5. 打开“压缩与验证”前，先看导入页的模型格式。下表七种方法适用于上文列出的固定结构时序检查点。对于 `torch_graph_v1`，可以在“量化与导出”分别导出 FP32、MaxAbs INT8 和 MSE INT8，再用独立数据比较生成的 C。通用图若需物理减少通道或隐藏单元，可在原 PyTorch 工程剪枝后重新捕获。不同格式和模型的实测准确率见[压缩验收](benchmark_report.md#studio-compression-compatibility)。
 6. 修改checkpoint、前端、输入scale或压缩政策后，重新执行数值与目标设备验证。
 
 | 方法 | 实现思路 | 必须注意 |
@@ -360,7 +344,7 @@ python ai_baseon_c/tests/verify_compression_digits.py --cnn build/digits_graph.p
 python ai_baseon_c/tests/verify_compression_vision.py --archive build/imagenette2-160.tgz --image-dir build/imagenette-validation --weight-dir build/weights --download-weights --output build/compression-vision.json
 ```
 
-复现语音模板剪枝时，使用 `tests/verify_compression_templates.py`（相对 `ai_baseon_c/`）。`--models` 指向含 `cnn.pth`、`rnn.pth`、`lstm.pth` 的模板目录，`--train`、`--test` 分别指向录音来源互不重叠的特征 NPZ，`--output` 指定新的 JSON。该脚本按每个模型自己的未剪枝基线比较 FP32 和 INT8，记录逐类混淆矩阵、由对转错和由错转对的样本数。
+复现时序分类器剪枝时，使用 `tests/verify_compression_templates.py`（相对 `ai_baseon_c/`）。`--models` 指向含 `cnn.pth`、`rnn.pth`、`lstm.pth` 的模型目录，`--train`、`--test` 分别指向录音来源互不重叠的特征 NPZ，`--output` 指定新的 JSON。该脚本按每个模型自己的未剪枝基线比较 FP32 和 INT8，记录逐类混淆矩阵、由对转错和由错转对的样本数。
 
 ### 对同一个模型比较 FPGM 和剪枝后蒸馏
 
@@ -384,7 +368,7 @@ $$
 
 乘积在 int32 中累加，按尺度恢复为 FP32 后再加偏置。输入每次变化都可重新定标，包括负值。循环层在各时间步量化投影的输入和隐藏态，门与状态保留 FP32。只有矩阵权重缩成一个字节，BN、偏置、尺度以及算子间浮点缓冲需要另计。MaxAbs 和 MSE 权重定标的取舍见下文。对于任意图，应在独立样本上比较各输出分量及任务指标。
 
-下面的非对称 uint8 激活、Q28 和训练集静态校准描述的是旧模板路径。用清单的 `schema` 确认应采用哪一种数值契约。
+以下小节介绍时域分类器使用的非对称 uint8 激活、Q28 重定标和 CNN 静态校准。用清单的 `schema` 确认应采用哪一种数值契约。
 
 ### 5.1 基本表示
 
@@ -488,7 +472,7 @@ python ai_baseon_c/tools/convert_model.py results/f446_all_features_20261124/all
 
 该 JSON 保存拟合后的权重和**完整输出偏置**。导出器会核对检查点、折叠模型、量化系数和校准输入摘要，并检查形状、数值范围与输出安全界。文件不匹配时会报告原因。留空时使用普通均衡校准。选择同时导出 FP32 和 INT8 时，FP32 使用原模型分类头。设备照常调用同一个 C 接口，训练样本和 JSON 只在电脑上使用。该示例的私有检查点和特征保存在本地实验目录。
 
-MaxAbs 沿用 v1 分类头文件。为 MSE 缩放创建分类头时，用 `make_static_head_profile(..., weight_scaling="mse")` 并传入拟合时的 MSE 搜索参数。生成的 v2 文件还记录最终 FC2 权重码与逐行尺度的摘要。导出程序会重新量化并核对该摘要。若将旧版 v1 文件改用 MSE，而 MSE 会改变已拟合的分类头，导出器会提示重新生成匹配的文件。
+MaxAbs 沿用 v1 分类头文件。为 MSE 缩放创建分类头时，用 `make_static_head_profile(..., weight_scaling="mse")` 并传入拟合时的 MSE 搜索参数。生成的 v2 文件还记录最终 FC2 权重码与逐行尺度的摘要。导出程序会重新量化并核对该摘要。如果 MSE 改变了分类头的量化权重，需要用匹配的设置重新拟合文件。
 
 - 单个 `.npy` 存输入，`.npz` 使用 `inputs` 和可选的整数 `labels`。CNN 形状是
   `[样本, 输入通道, 宽度]`，或按同样顺序展开为 `[样本, 元素数]`。也支持项目的
@@ -587,7 +571,7 @@ int infer_frame(void)
 
 **通用图的 RAM。** 导出器按执行顺序确定每个中间张量的最后一个消费者。在同一块静态浮点工作区中复用生命周期不重叠的区域。残差两路会保留到相加，Flatten 等视图复用源张量，动态 INT8 另需量化暂存。工作区大小可由生成接口查询，固件预算还需计入输入、输出、其他任务及栈。
 
-**旧模板的 RAM。** 旧 CNN 的第 1、3 个卷积块写 A，第 2 个写 B，各缓冲区取写入它的
+**时域分类器的 RAM。** 三段卷积 CNN 的第 1、3 个卷积块写 A，第 2 个写 B，各缓冲区取写入它的
 最大池化输出。FP32 先在转换时把 BN 折叠进权重与偏置，运行时计算相邻位置的卷积、ReLU
 与池化并直接输出池化值。动态 INT8 还需要整数累加暂存，以便确定当帧的输出范围。模型工作区
 也可能包含浮点输入转 uint8 的空间、分类头和权重缓存，因此整机预算要看实际 ABI 的 workspace 查询。
@@ -617,9 +601,7 @@ python ai_baseon_c/tools/convert_model.py cnn.pth --output-dir build/cnn_ram --c
 python ai_baseon_c/tools/convert_model.py lstm.pth --output-dir build/lstm_pair --recurrent-block 2 --bundle-runtime
 ```
 
-只编译`src/`的canonical源码，或使用导出runtime。库根的兼容转发文件不能与canonical源码
-同时编译，否则会产生重复定义。选择`both`会保留两精度参数与缓冲区；正式小体积部署选择
-需要的单一精度。
+集成算子库时，把 `include/` 加入头文件搜索路径，编译 `src/` 的实现。使用独立模型包时，按 `README.txt` 编译生成文件。选择 `both` 会同时保留两种精度的参数与缓冲区；正式部署可只选所需精度。
 
 <a id="platforms"></a>
 ## 7. 平台选择与编译
@@ -630,9 +612,9 @@ python ai_baseon_c/tools/convert_model.py lstm.pth --output-dir build/lstm_pair 
 python ai_baseon_c/tools/convert_model.py build/example_models/image.pth --output-dir build/f407_model --precision int8 --runtime-target stm32f407-no-dsp
 ```
 
-将上述通用图的 `model.c` 和 `model.h` 加入 F407 工程。若导出的是旧模板，还应加入 `manifest.json` 的 `bundled_runtime.sources` 所列运行库文件。在 CubeIDE 的编译和链接设置中统一使用 `-mthumb -march=armv7-m -mtune=cortex-m4 -mfloat-abi=soft`，并使用 F407 启动文件、链接脚本和软浮点 ABI 数学库。检查编译日志，确认指令集为 ARMv7-M、浮点 ABI 为 soft。固件调用方式见[第 6 节](#c-api)。
+将上述通用图的 `model.c` 和 `model.h` 加入 F407 工程。导出清单的 `bundled_runtime.sources` 若有条目，将列出的运行库文件一并加入工程。在 CubeIDE 的编译和链接设置中统一使用 `-mthumb -march=armv7-m -mtune=cortex-m4 -mfloat-abi=soft`，并使用 F407 启动文件、链接脚本和软浮点 ABI 数学库。检查编译日志，确认指令集为 ARMv7-M、浮点 ABI 为 soft。固件调用方式见[第 6 节](#c-api)。
 
-对于单独链接的 C 运行库或旧模板导出包，可通过 `nn_get_backend()` 检查后端，期望值为 `NN_BACKEND_ID_PORTABLE`。通用图自带标量算子，清单的 `bundled_runtime.sources` 为空。下表及下述历史后端实测均针对 C 运行库及旧模板。[旧模板 F407 标量导出验证](assets/f407-portable-verification.json)
+使用 C 算子库时，可通过 `nn_get_backend()` 检查后端，期望值为 `NN_BACKEND_ID_PORTABLE`。通用图自带标量算子，清单的 `bundled_runtime.sources` 为空。下表列出 C 算子库支持的后端。[F407 标量导出验证](assets/f407-portable-verification.json)
 
 选择默认的 `auto` 时，同一份 C 模型可以重新编译给其他 CPU。静态激活的 GAP CNN 已在主机标量、AVX2 和十种 Arm 编译配置下分别运行，每种都检查实际后端编号。三个真实输入帧的 INT8 和 FP32 输出各有四个分数，全部与主机标量参考逐位匹配。Arm 配置覆盖 M4 的标量与 DSP、M7 DSP、A7/A9 NEON、A9 标量，以及 A35/A53 的 AArch32 和 AArch64。A35/A53 的 AArch32 程序使用 Unicorn 的通用 ARM32 模型，A35 的 AArch64 程序使用 A53 模型执行。计时与能耗仍需在目标板上测量。[各 CPU 的编译参数、模拟器和输出误差](assets/modern-cnn-platforms.json)
 
@@ -674,7 +656,7 @@ python ai_baseon_c/tools/check_repository.py --build-system make --require-gui
 可通过`--compiler`、`--cmake`、`--make`指定工具。CMake检查默认使用Ninja，需要Ninja位于PATH；
 也可用`--generator "Unix Makefiles"`（Linux）或`--generator "MinGW Makefiles"`（对应Windows工具链）
 指定实际可用的生成器，或直接选择`--build-system make`。
-检查为每次运行分配独立临时目录，构建 C 测试，生成一个 RGB 算子图及三个旧模板检查点，逐一导出并编译运行独立 C 示例，再执行可移植 Python 测试。本次生成的合成准确率报告随临时目录清理。需要保留验收记录时，可传入 `--output <新的JSON路径>`。真实录音和板测使用报告中列出的独立流程。
+检查为每次运行分配独立临时目录，构建 C 测试，生成一个 RGB 算子图及 CNN、RNN、LSTM 三个时序检查点，逐一导出并编译运行独立 C 示例，再执行可移植 Python 测试。本次生成的合成准确率报告随临时目录清理。需要保留验收记录时，可传入 `--output <新的JSON路径>`。真实录音和板测使用报告中列出的独立流程。
 
 开发检查需要可导入 Tk 模块。`--require-gui` 还会打开实际窗口并运行 GUI 控制器回归，Linux CI 使用 Xvfb 提供显示环境。公开检查使用合成输入，报告单列测试数、错误、跳过项，以及需要其他资源的用例。其中两项实测依赖私有语音或检查点，另两项须另备 Arm 工具链或指令模拟器。真实识别率和板上耗时以对应实板记录为准。
 
@@ -702,7 +684,7 @@ python ai_baseon_c/tests/verify_operator_boundaries.py --output build/operator-b
 <a id="qemu-validation"></a>
 ### 用 Vitis QEMU 验证导出的 C 部署包
 
-通用图提供一个无 DSP Cortex-M 裸机回归，涵盖带残差的二维 CNN、两层双向 RNN 和 LSTM。脚本生成临时模型与固件，从模拟设备读取输出，对照主机参考结果。运行平台矩阵时还可检查旧模板在不同架构上的后端。
+通用图提供一个无 DSP Cortex-M 裸机回归，涵盖带残差的二维 CNN、两层双向 RNN 和 LSTM。脚本生成临时模型与固件，从模拟设备读取输出，对照主机参考结果。运行平台矩阵时还可检查 C 算子库在不同架构上选择的后端。
 
 ```sh
 python ai_baseon_c/tests/qemu/check_operator_graph.py --vitis "<Vitis-2022.2目录>" --m-compiler "<arm-none-eabi-gcc路径>"

@@ -1,7 +1,7 @@
 """Run invalid CNN inputs in separate processes; crashes and timeouts are failures.
 
-Usage: python tools/test_robustness.py --exe test_kernels.exe [--json report.json]
-The executable is built from test_kernels.c and the selected library version.
+Usage: python tools/test_robustness.py --exe build/make/auto/test_kernels.exe [--json report.json]
+The executable is built from tests/test_kernels.c and the C library.
 """
 
 import argparse

@@ -10,7 +10,7 @@ from .quantization import quantize_rows
 from .schema import ConversionError
 
 
-_LEGACY_FORMAT = "ai4c_static_head_v1"
+_FLOAT_FORMAT = "ai4c_static_head_v1"
 _QUANTIZED_FORMAT = "ai4c_static_head_v2"
 _MAX_BYTES = 64 * 1024 * 1024
 
@@ -41,7 +41,7 @@ def _binding(spec, checkpoint_sha256, calibration, tables, quantized, input_scal
     graph = {"architecture": spec.architecture, "schema": spec.schema, "dimensions": spec.dimensions}
     activation = {"scale": float(input_scale), "zero_point": int(input_zero_point),
                   "layers": calibration["layers"], "baseline_offsets": calibration["classifier_bias_adjustment"]["offsets"]}
-    return {"format": _LEGACY_FORMAT, "checkpoint_sha256": checkpoint_sha256,
+    return {"format": _FLOAT_FORMAT, "checkpoint_sha256": checkpoint_sha256,
             "graph_sha256": _array_digest(graph, spec.arrays),
             "activation_sha256": _array_digest(activation, {**quantized, **tables}),
             "input_u8_sha256": calibration["input_u8_sha256"]}
@@ -69,7 +69,7 @@ def _real_array(value, shape, name):
 def make_static_head_profile(spec, checkpoint_sha256, calibration, tables, quantized, input_scale,
                              input_zero_point, weight, bias, *, weight_scaling="maxabs",
                              mse_min_ratio=0.5, mse_steps=101):
-    """Bind the fitted classifier to its deployed weights, preserving existing maxabs profiles."""
+    """Bind a fitted classifier to the source graph and its selected quantization."""
     result = _binding(spec, checkpoint_sha256, calibration, tables, quantized, input_scale, input_zero_point)
     weight = _real_array(weight, spec.arrays["fc2_weight"].shape, "weight")
     if weight_scaling != "maxabs":
@@ -126,9 +126,8 @@ def resolve_static_head(path, spec, checkpoint_sha256, calibration, tables, quan
         if profile["head_quantization_sha256"] != expected["head_quantization_sha256"]:
             raise ConversionError("Fitted classifier codes or scales differ from the profile's weight quantization")
     elif weight_scaling != "maxabs" and error["improved_rows"]:
-        # Historical profiles recorded the graph before fitting. Its original FC2 may
-        # quantize identically even when MSE changes the newly fitted output layer.
-        raise ConversionError("Legacy static head cannot verify changed MSE classifier weights. "
+        # A graph digest alone cannot identify the quantized weights of the fitted classifier.
+        raise ConversionError("Static head profile v1 cannot verify changed MSE classifier weights. "
                               "Use maxabs or regenerate the profile with the fitted MSE settings.")
     head = calibration["layers"]["fc1"]
     # Bound dequantization and addition for every possible affine hidden code.

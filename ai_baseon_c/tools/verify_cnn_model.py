@@ -3,7 +3,7 @@
 Reuses dataset features, speech/weights/model_int8.npz and the native layer-dump format.
 The scalar chain follows integration/demo/scripts/verify_dynamic_layers.py, with an
 independent quotient/remainder oracle for half-even rounding. No model is trained.
-Only NumPy is required. --exe must explicitly link ai_baseon_c/cnn.c.
+Only NumPy is required. Link the layer-dump runner with ai_baseon_c/src/cnn.c.
 """
 import argparse
 import csv
@@ -252,11 +252,7 @@ def main(argv=None):
     parser.add_argument("--frames", type=int, default=100)
     parser.add_argument("--manifest", type=Path,
                         default=ROOT / "datasets/test_int8/manifest.csv")
-    default_model = ROOT / "speech/weights/model_int8.npz"
-    legacy_model = ROOT / "model/model_int8.npz"
-    if not default_model.is_file() and legacy_model.is_file():
-        default_model = legacy_model
-    parser.add_argument("--model", type=Path, default=default_model)
+    parser.add_argument("--model", type=Path, default=ROOT / "speech/weights/model_int8.npz")
     parser.add_argument("--output-dir", type=Path, help="New or empty directory; defaults to "
                         "ai_baseon_c/build/cnn-verification/run-*")
     args = parser.parse_args(argv)

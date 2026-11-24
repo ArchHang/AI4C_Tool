@@ -143,7 +143,7 @@ class ServicesTests(unittest.TestCase):
                 convert_checkpoint(source, destination, **options)
             self.assertFalse(destination.exists())
         session = load_session(source)
-        with self.assertRaisesRegex(ConversionError, "template"):
+        with self.assertRaisesRegex(ConversionError, "do not support operator graphs"):
             prune_session(session, 0.5)
         for precision in ("fp32", "int8", "both"):
             manifest = convert_checkpoint(source, destination, architecture="graph", precision=precision)

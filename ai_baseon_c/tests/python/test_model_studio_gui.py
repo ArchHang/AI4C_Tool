@@ -16,7 +16,7 @@ import torch
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
 sys.path.insert(0, str(TOOLS))
 from model_converter.schema import ConversionError
-from model_studio.gui import ModelStudio
+from model_studio.gui import ModelStudio, main
 from model_studio.presentation import HELP, reduction, validation_view
 
 
@@ -203,6 +203,44 @@ class GuiControllerTests(unittest.TestCase):
         self.assertFalse(self.app.busy)
         self.assertTrue(self.errors)
 
+    def test_input_dimensions_belong_to_the_selected_checkpoint(self):
+        state = torch.nn.ModuleDict({"rnn": torch.nn.LSTM(3, 2), "head": torch.nn.Linear(2, 3)}).state_dict()
+        with tempfile.TemporaryDirectory() as temporary:
+            bare, declared = Path(temporary) / "a.pth", Path(temporary) / "b.pth"
+            torch.save(state, bare)
+            torch.save({"state_dict": state, "metadata": {"schema": "lstm_ifgo_v1", "seq_length": 32}}, declared)
+
+            with patch("model_studio.gui.tk.Tk", return_value=self.root), \
+                 patch("model_studio.gui.ModelStudio", return_value=self.app), \
+                 patch.object(self.root, "mainloop"), patch.object(self.root, "after") as schedule:
+                self.assertEqual(main([str(bare), "--seq-length", "7"]), 0)
+            schedule.assert_called_once_with(100, self.app.import_model)
+            self.app.import_model()
+            self.wait_idle()
+            self.assertEqual(self.app.current.spec.dimensions["seq_length"], 7)
+
+            # Selecting the same file again retains the only available sequence length.
+            with patch("model_studio.gui.filedialog.askopenfilename", return_value=bare.as_posix()):
+                self.app._open_checkpoint()
+            self.wait_idle()
+            self.assertEqual(self.app.current.spec.dimensions["seq_length"], 7)
+
+            self.app.input_length.set("64")
+            with patch("model_studio.gui.filedialog.askopenfilename", return_value=str(declared)):
+                self.app._open_checkpoint()
+            self.wait_idle()
+            self.assertEqual(self.app.current.spec.dimensions["seq_length"], 32)
+            self.assertEqual((self.app.input_length.get(), self.app.seq_length.get()), ("", ""))
+
+            self.app.seq_length.set("15")
+            for text in ("", str(bare)[:-2], str(bare)):
+                self.app.model_path.set(text)
+            self.app.import_model()
+            self.wait_idle()
+            self.assertIsNone(self.app.current.spec)
+            self.assertEqual(self.app.seq_length.get(), "")
+            self.assertFalse(self.errors)
+
     def test_invalid_import_dimensions_clear_model_before_validation(self):
         self.load_fixture()
         self.app.validation = {"samples": 2}
@@ -385,6 +423,8 @@ class GuiControllerTests(unittest.TestCase):
         self.assertFalse(content.winfo_manager())
         toggle.invoke()
         self.assertEqual(content.winfo_manager(), "pack")
+        self.assertFalse(any(widget.winfo_class() == "TCombobox" for widget in content.winfo_children()))
+        self.assertEqual(set(self.app._import_options()), {"input_length", "seq_length"})
         self.app.input_length.set("256")
         toggle.invoke()
         self.assertFalse(content.winfo_manager())

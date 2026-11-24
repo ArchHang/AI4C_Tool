@@ -1,7 +1,6 @@
 """Canonical source inventory and deterministic, flat embedded runtime export.
 
 Export rewrites include paths and records compact recurrent ARM DSP settings.
-Historical deployment snapshots are independent of this evolving source tree.
 """
 
 import hashlib

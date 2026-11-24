@@ -3,9 +3,8 @@
  * @brief Deterministic CNN reference, boundary and timing tests, without model training.
  *
  * NCHW input and output; independent scalar references use channel -> row -> column MACs.
- * Build against either the snapshot or current cnn.c using identical compiler options.
  * Default: functional tests. --bench: median timing CSV. --robust-case NAME: one invalid case.
- * Invalid cases should be isolated by tools/test_robustness.py because old versions may crash.
+ * tools/test_robustness.py runs each invalid input in a separate process and enforces a timeout.
  */
 #include "../include/ai_baseon_c/cnn.h"
 

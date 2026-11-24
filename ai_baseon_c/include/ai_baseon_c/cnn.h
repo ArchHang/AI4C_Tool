@@ -76,13 +76,13 @@ extern "C" {
 typedef enum cnn_error {
     CNN_ERR_GENERIC = -1,   ///< 通用错误
     CNN_NORMAL = 0,         ///< 成功
-    CNN_MALLOC_FAIL,        ///< 内存分配失败（本库不主动分配，保留兼容）
+    CNN_MALLOC_FAIL,        ///< 内存分配失败（预留状态码）
     CNN_DATA_NOT_ENOUGH,    ///< 数据长度不足
     CNN_DATA_EXCEPTION,     ///< 数据/参数异常（形状、步长、核大小等不合法）
     CNN_DATA_NULL,          ///< 数据指针为空
     CNN_DATA_INVALID,       ///< 数据内容非法
     CNN_DATA_TOO_MANY,      ///< 数据量过大
-    CNN_ERR_LOCAL_FREE,     ///< 本地释放失败（保留兼容）
+    CNN_ERR_LOCAL_FREE,     ///< 本地释放失败（预留状态码）
     CNN_POINTER_NULL,       ///< 必要指针为空（NULL 参数）
     CNN_DATA_QUALITY_POOR,  ///< 数据质量差
     CNN_IO_EXCEPTION        ///< IO 异常
@@ -572,7 +572,7 @@ void quantize_u8_run(const float *input, uint32_t size, const quant_param_t *qua
                      uint8_t *output);
 
 /**
- * @brief float -> uint8 非对称量化（兼容封装，等价于 quantize_u8_run）
+ * @brief float -> uint8 非对称量化，分别传入 scale 和零点。
  *
  * 公式：
  *   quant = clamp(round(x / scale) + zp, 0, 255)
@@ -588,14 +588,12 @@ void quantize_u8_run(const float *input, uint32_t size, const quant_param_t *qua
  */
 void quantize_u8(const float *input, uint32_t size, float scale, int zp, uint8_t *output);
 
-/* -------------------- int8 兼容层（散参数旧 API） --------------------
- * 以下函数为兼容旧调用方保留：内部构造结构体后转调上面的统一入口
- * （conv2d_int8_run / linear_int8_run），行为与结果逐位一致。
- * 新代码建议直接使用统一入口。
+/* -------------------- int8 独立参数接口 --------------------
+ * 直接传入权重、比例和零点；与使用结构体的 conv2d_int8_run / linear_int8_run 共用内核。
  */
 
 /**
- * @brief int8 1D 卷积 + ReLU + 输出量化（静态量化，兼容封装）
+ * @brief int8 1D 卷积 + ReLU + 静态输出量化。
  *
  * 等价于 conv2d_int8_run：in_act_zp == 0 时自动走免减法快路径，
  * 非对称输入在界内窗口把零点折进权重行和（整数恒等）。
@@ -627,7 +625,7 @@ int conv1d_int8(const uint8_t *input, uint32_t in_col, uint32_t in_chan, const i
                 float out_act_scale, int out_act_zp, uint8_t *output);
 
 /**
- * @brief int8 卷积统一入口 + ReLU + 输出量化（兼容封装，1D/2D 自动分派）
+ * @brief int8 卷积 + ReLU + 静态输出量化，按形状分派 1D/2D。
  *
  * 等价于 conv2d_int8_run：当 in_row==1 且 k_row==1 时自动分派到 1D
  * 优化算法，否则走 2D 通用算法；零点分派规则同 conv1d_int8。
@@ -663,7 +661,7 @@ int conv2d_int8(const uint8_t *input, uint32_t in_row, uint32_t in_col, uint32_t
                 uint8_t *output);
 
 /**
- * @brief int8 1D 卷积 + 动态量化（兼容封装，无需校准数据）
+ * @brief int8 1D 卷积 + 动态量化，无需校准数据。
  *
  * 等价于 conv2d_int8_run 的 dynamic=1 模式：整数域两遍法在线计算
  * 激活 scale（第一遍找每通道最大 acc，第二遍定点重量化，零额外内存），
@@ -691,7 +689,7 @@ int conv1d_int8_dynamic(const uint8_t *input, uint32_t in_col, uint32_t in_chan,
                         float in_act_scale, int in_act_zp, float *out_act_scale, uint8_t *output);
 
 /**
- * @brief int8 卷积统一入口 + 动态量化（兼容封装，1D/2D 自动分派）
+ * @brief int8 卷积 + 动态量化，按形状分派 1D/2D。
  *
  * 等价于 conv2d_int8_run 的 dynamic=1 模式；1D/2D 自动分派规则同
  * conv2d_int8，返回 out_act_scale 供下一层使用。

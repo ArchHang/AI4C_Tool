@@ -196,14 +196,14 @@ def _write_model_source(stream, spec, prefix, precision, scale, input_zero_point
 
 def validate_graph_options(cache_policy, cache_budget_bytes, recurrent_block, activation_policy,
                            calibration_method):
-    """Keep legacy graph-specific transformations out of operator-graph exports."""
+    """Check which optimizations the operator-graph emitter implements."""
     if cache_policy != "none" or cache_budget_bytes is not None:
         raise ConversionError("Operator graphs read constant weights directly. Use cache_policy=none without a cache budget.")
     if type(recurrent_block) is not int or recurrent_block != 1:
-        raise ConversionError("Two-step projection is specific to the legacy recurrent templates. Use recurrent_block=1.")
+        raise ConversionError("Operator graphs process one recurrent step at a time. Use recurrent_block=1.")
     if activation_policy != "dynamic" or calibration_method != "minmax":
-        raise ConversionError("Operator graphs use dynamic activation quantization. Static calibration "
-                              "is available for legacy CNN templates only.")
+        raise ConversionError("Operator graphs use dynamic activation quantization. Use activation_policy=dynamic "
+                              "and leave calibration_method at its default.")
 
 
 def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scale=1 / 255,
@@ -231,7 +231,7 @@ def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scal
         from .graph_emit import emit_graph
         validate_graph_options(cache_policy, cache_budget_bytes, recurrent_block, activation_policy, calibration_method)
         if calibration_samples != 256 or calibration_protected_classes is not None:
-            raise ConversionError("Calibration settings require a legacy static CNN template.")
+            raise ConversionError("Operator graphs use dynamic activation quantization. Omit static calibration settings.")
         return emit_graph(spec, output_dir, prefix=prefix, precision=precision, input_scale=input_scale,
                           input_zero_point=input_zero_point, checkpoint_sha256=checkpoint_sha256,
                           weight_scaling=weight_scaling, mse_min_ratio=mse_min_ratio, mse_steps=mse_steps,

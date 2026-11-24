@@ -11,21 +11,21 @@ from .schema import ConversionError, normalize_cnn_checkpoint
 
 
 class CNNVoiceClassifier(nn.Module):
-    """Compatibility identity for this repository's historical full-module checkpoints."""
+    """Allowlisted identity for serialized CNNVoiceClassifier modules."""
 
     def forward(self, values):
         values = self.model(values)
         return self.fc2(self.dropout(self.fc1(values.reshape(values.shape[0], -1))))
 
 
-# Historical train.py was executed as a script and saved this exact global name.
+# The serialized class name includes the module where it was defined.
 CNNVoiceClassifier.__module__ = "__main__"
 
 
 def validate_cnn_module(module):
     if type(module) is not CNNVoiceClassifier:
-        raise ConversionError("Full-module export supports only the known CNNVoiceClassifier class; "
-                              "save other models as state_dict plus explicit schema metadata")
+        raise ConversionError("Full-module import supports CNNVoiceClassifier. For other models, "
+                              "capture the architecture and example input with save_graph_checkpoint.")
     expected = (nn.Conv1d, nn.BatchNorm1d, nn.ReLU, nn.MaxPool1d,
                 nn.Conv1d, nn.BatchNorm1d, nn.ReLU, nn.MaxPool1d,
                 nn.Conv1d, nn.BatchNorm1d, nn.ReLU, nn.MaxPool1d, nn.Flatten)
@@ -74,9 +74,7 @@ def load_checkpoint(path, trusted_module=False):
             checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     except Exception as error:
         raise ConversionError("Safe checkpoint loading failed. For a custom model, use save_graph_checkpoint "
-                              "in its training environment; "
-                              "for this repository's trusted legacy CNN full module, use "
-                              "--trusted-module. Arbitrary pickle classes are never executed. "
+                              "in its training environment. "
                               f"Detail: {error}") from error
     metadata = {}
     if isinstance(checkpoint, nn.Module):

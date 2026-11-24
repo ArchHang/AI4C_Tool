@@ -26,7 +26,7 @@ class RepositoryToolsTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.directory = Path(self.temporary.name)
 
-    def test_make_clean_preserves_sibling_data_and_removes_both_new_test_programs(self):
+    def test_make_clean_only_removes_products_inside_the_selected_build_directory(self):
         build = self.directory / "build" / "portable"
         build.mkdir(parents=True)
         reference = build / "reference.json"
@@ -39,8 +39,8 @@ class RepositoryToolsTests(unittest.TestCase):
             configure_make.clean_build(configure_make.validated_directory(build))
             self.assertEqual(list(build.iterdir()), [reference])
             self.assertEqual(reference.read_bytes(), b"experiment result")
-            self.assertFalse((self.directory / "test_folded_pool.exe").exists())
-            self.assertFalse((self.directory / "test_recurrent_compact.exe").exists())
+            self.assertTrue((self.directory / "test_folded_pool.exe").is_file())
+            self.assertTrue((self.directory / "test_recurrent_compact.exe").is_file())
             reference.unlink()
             configure_make.clean_build(configure_make.validated_directory(build))
             self.assertFalse(build.exists())

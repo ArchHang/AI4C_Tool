@@ -1,4 +1,4 @@
-"""Export portable PyTorch operator graphs and legacy deployment checkpoints."""
+"""Export PyTorch operator graphs and supported CNN/RNN/LSTM checkpoints to C."""
 
 import argparse
 from pathlib import Path
@@ -22,8 +22,8 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
     """Write a validated checkpoint's C package atomically and return its manifest.
 
     Use save_graph_checkpoint in the training environment to capture a custom
-    model's operators, parameters and fixed input shape. Legacy template files
-    may still supply their missing dimensions using input_length or seq_length.
+    model's operators, parameters and fixed input shape. For a supported weight
+    layout without input dimensions, supply input_length or seq_length.
     """
     if runtime_target not in RUNTIME_TARGETS:
         raise ConversionError("Unknown runtime target: " + str(runtime_target))
@@ -43,13 +43,13 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Export PyTorch operator graphs and legacy CNN/RNN/LSTM "
-                                                 "checkpoints to heap-free C")
+    parser = argparse.ArgumentParser(description="Convert a PyTorch operator graph or supported "
+                                                 "CNN/RNN/LSTM checkpoint to heap-free C")
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--architecture", choices=("auto", "graph", "cnn", "rnn", "lstm"), default="auto",
-                        help="auto reads the checkpoint schema. graph requires an operator graph saved "
-                             "with save_graph_checkpoint. cnn/rnn/lstm select a legacy template.")
+                        help="Detect the model automatically (default), or require a specific weight layout. "
+                             "Use rnn to confirm tanh for a matching state_dict that omits the activation.")
     parser.add_argument("--precision", choices=("int8", "fp32", "both"), default="int8")
     parser.add_argument("--prefix", default="ai_model")
     parser.add_argument("--input-length", type=int, help="CNN input width; cnn_voice_v1 defaults to 2048")
@@ -83,7 +83,7 @@ def main(argv=None):
                         help="Max total bytes of cached weights; default 4096 for copy, "
                              "unlimited for eligible packed layers. Excludes state and alignment.")
     parser.add_argument("--trusted-module", action="store_true",
-                        help="Allow only the known legacy CNNVoiceClassifier and audited torch module types")
+                        help="Allow the CNNVoiceClassifier full module and its validated layer types")
     parser.add_argument("--bundle-runtime", action="store_true",
                         help="Copy the required C runtime into the export for a self-contained build")
     parser.add_argument("--runtime-target", choices=RUNTIME_TARGETS, default="auto",
@@ -96,8 +96,8 @@ def main(argv=None):
         return 2
     print(f"exported {manifest['schema']} ({manifest['precision']}) to {args.output_dir.absolute()}")
     if manifest.get("graph_source") == "legacy_template_from_state_dict":
-        print("Using a legacy template for weights without an operator graph. Verify the original "
-              "forward matches the template; use save_graph_checkpoint for a custom model.", file=sys.stderr)
+        print(f"Weights match {manifest['schema']}. Verify that the training model uses these connections, "
+              "or capture its forward with save_graph_checkpoint.", file=sys.stderr)
     dimensions = manifest["dimensions"]
     output_elements = dimensions.get("output_elements", dimensions["num_classes"])
     print(f"input={dimensions['input_elements']}, output={output_elements}, "

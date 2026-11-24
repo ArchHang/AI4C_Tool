@@ -12,9 +12,6 @@
 !/ai_baseon_c/
 !/docs/
 
-# Local-only research archive: publish the portable docs/ guide instead.
-/ai_baseon_c/docs/guide.md
-
 # Reproducible build products and developer caches.
 **/build/
 **/Debug/

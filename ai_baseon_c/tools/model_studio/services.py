@@ -36,7 +36,7 @@ def export_session(session, output_dir, prefix="ai_model", precision="int8",
     if session.spec is None:
         raise ConversionError("当前仅能查看张量；缺少受支持的计算图，不能生成 C。")
     if session.spec.architecture == "graph" and validation is not None:
-        raise ConversionError("通用图导出无法接受旧模板的 FP32 候选验证记录。请用相同输入对比 C 与原模型。")
+        raise ConversionError("导出通用图时请省略 FP32 候选验证记录，并用相同输入对比 C 与原模型。")
     from library_sources import RUNTIME_TARGETS
     if runtime_target not in RUNTIME_TARGETS:
         raise ConversionError("未知部署目标：" + str(runtime_target))

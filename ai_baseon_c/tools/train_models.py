@@ -11,7 +11,7 @@
   2) GPU 训练 nn.RNN / nn.LSTM + 分类头；
   3) 权重 per-row 对称 int8 量化，导出：
        - model/rnn_params.npz / lstm_params.npz（Python 验证用）
-       - examples/models/{rnn,lstm}_model.h（兼容旧测试入口）
+       - examples/models/{rnn,lstm}_model.h（C 端数值验证用）
        - model/{rnn,lstm}.pth（张量 checkpoint + schema 元数据）
        - model/generated/{rnn,lstm}/（完整 C 模型与独立运行库）
 
@@ -164,9 +164,9 @@ def export_params(kind, rnn, head, args, *, output_root=None):
 
     npz_path = model_dir / f"{kind}_params.npz"
     np.savez(npz_path, **d)
-    legacy_model_dir = root / "examples" / "models"
-    legacy_model_dir.mkdir(parents=True, exist_ok=True)
-    write_c_header(kind, d, legacy_model_dir / f"{kind}_model.h")
+    example_dir = root / "examples" / "models"
+    example_dir.mkdir(parents=True, exist_ok=True)
+    write_c_header(kind, d, example_dir / f"{kind}_model.h")
 
     # Store graph semantics explicitly; tensor shapes alone do not encode RNN nonlinearity.
     state = {"rnn." + name: value.detach().cpu() for name, value in rnn.state_dict().items()}

@@ -80,7 +80,7 @@ def build_model(session):
         model.model = nn.Sequential(*layers)
         model.fc1 = nn.Linear(spec.dimensions["flatten_size"], spec.dimensions["hidden_size"])
         model.fc2 = nn.Linear(spec.dimensions["hidden_size"], spec.dimensions["num_classes"])
-        # Historical graph has dropout after fc1, with no fc1 ReLU. Eval disables it.
+        # Dropout between the two linear layers is an identity at inference.
         model.dropout = nn.Dropout(0.4)
         model.load_state_dict(state)
     else:

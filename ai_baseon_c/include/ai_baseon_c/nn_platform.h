@@ -32,7 +32,7 @@
 #error "NN_FORCE_PORTABLE must be 0 or 1"
 #endif
 
-/* Legacy switches remain numeric: 1 requests a backend; 0 disables its auto selection. */
+/* Each NN_USE_* switch requests a backend at 1 and disables auto selection of it at 0. */
 #if defined(NN_USE_ARM_DSP) && (NN_USE_ARM_DSP != 0)
 #define NN_REQUEST_ARM_DSP 1
 #else
@@ -53,7 +53,7 @@
 #error "Select only one integer dot backend"
 #endif
 #if NN_FORCE_PORTABLE && (NN_REQUEST_ARM_DSP || NN_REQUEST_NEON || NN_REQUEST_AVX2)
-#error "NN_FORCE_PORTABLE conflicts with an enabled legacy backend switch"
+#error "NN_FORCE_PORTABLE conflicts with an enabled NN_USE_* backend switch"
 #endif
 #if NN_FORCE_PORTABLE && (NN_BACKEND != NN_BACKEND_AUTO) && \
     (NN_BACKEND != NN_BACKEND_PORTABLE)

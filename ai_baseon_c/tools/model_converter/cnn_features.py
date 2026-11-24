@@ -68,7 +68,7 @@ class FeatureVoiceCNN(nn.Module):
             layers.extend((nn.Conv1d(inputs, outputs, 5, bias=False), nn.BatchNorm1d(outputs),
                            nn.ReLU(), nn.MaxPool1d(2)))
             inputs = outputs
-        # A distinct prefix prevents a bare residual checkpoint from matching the legacy CNN.
+        # Distinct keys keep residual weights distinguishable from single-branch convolutions.
         self.features = nn.Sequential(*layers)
         self.eca = nn.Conv1d(1, 1, kernel, padding=kernel // 2, bias=False) if kernel else None
         hidden = positive_dimension(hidden_size, "hidden_size")

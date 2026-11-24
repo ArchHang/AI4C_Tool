@@ -32,7 +32,7 @@ def check_candidate_support(session):
             try:
                 prune_session(session, amount, method)
             except ConversionError as error:
-                if "require a legacy template" not in str(error):
+                if "do not support operator graphs" not in str(error):
                     raise AssertionError(f"{method} at {amount:g} failed for another reason: {error}") from error
                 refusals[method] = str(error)
             else:

@@ -316,7 +316,7 @@ def verify_one(kind, n, exe_dir, use_torch=True, accuracy_only=False, device="cp
                         seed=20260807 + 1)
     x_q = np.clip(np.round(x * 255.0), 0, 255).astype(np.uint8)
 
-    with tempfile.TemporaryDirectory(prefix=f"verify_{kind}_", dir=ROOT) as tmp:
+    with tempfile.TemporaryDirectory(prefix=f"verify_{kind}_") as tmp:
         df, di = run_c(kind, x, x_q, n, exe_dir, tmp)
         h_seq_c, lg_fp32_c, h_q_c, h_s_c, h_z_c, lg_int8_c = read_dumps(kind, n, p, df, di)
         # fromfile arrays own their memory, so temporary files can be removed here.
@@ -428,7 +428,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=1000)
     ap.add_argument("--models", default="rnn,lstm")
-    ap.add_argument("--exe-dir", default=ROOT)
+    ap.add_argument("--exe-dir", default=os.path.join(ROOT, "build", "make", "auto"),
+                    help="Directory containing test_rnn.exe and test_lstm.exe (default: build/make/auto)")
     ap.add_argument("--no-torch", action="store_true")
     ap.add_argument("--accuracy-only", action="store_true")
     ap.add_argument("--device", choices=("cpu", "cuda"), default="cpu",

@@ -66,7 +66,7 @@ class CompatibilityTests(unittest.TestCase):
             candidate = load_session(path, input_length=64)
         self.assertEqual(candidate.spec.schema, "cnn_voice_v1")
         self.assertEqual(candidate.spec.dimensions["flatten_size"], 16)
-        self.assertTrue(any("自动兼容" in notice for notice in candidate.warnings))
+        self.assertTrue(any("CNNVoiceClassifier" in notice for notice in candidate.warnings))
         self.assertEqual(candidate.changes, [])
         self.assertEqual(candidate.sha256, original)
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), original)

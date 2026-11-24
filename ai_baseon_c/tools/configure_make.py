@@ -11,10 +11,8 @@ LIBRARY = Path(os.path.abspath(__file__)).parents[1]
 RUNTIME_UNITS = ("cnn", "rnn", "lstm", "platform")
 TEST_UNITS = tuple("test_" + name for name in (
     "kernels", "fused", "rnn", "lstm", "backend", "weight_cache", "folded_pool", "recurrent_compact"))
-LEGACY_PRODUCTS = ("libai_baseon_c.a", *(name + ".o" for name in RUNTIME_UNITS),
-                   *(name + ".exe" for name in TEST_UNITS))
-BUILD_PRODUCTS = (*LEGACY_PRODUCTS, "build_config.json", *(name + ".o" for name in TEST_UNITS),
-                  *(name + ".d" for name in (*RUNTIME_UNITS, *TEST_UNITS)))
+BUILD_PRODUCTS = ("libai_baseon_c.a", "build_config.json", *(name + ".exe" for name in TEST_UNITS),
+                  *(name + suffix for name in (*RUNTIME_UNITS, *TEST_UNITS) for suffix in (".o", ".d")))
 
 
 def validated_directory(path):
@@ -29,11 +27,10 @@ def validated_directory(path):
 
 def clean_build(directory):
     """Remove Make outputs while preserving other files beside them."""
-    for parent, names in ((directory, BUILD_PRODUCTS), (LIBRARY, LEGACY_PRODUCTS)):
-        for name in names:
-            path = parent / name
-            if path.is_file() or path.is_symlink():
-                path.unlink()
+    for name in BUILD_PRODUCTS:
+        path = directory / name
+        if path.is_file() or path.is_symlink():
+            path.unlink()
     if directory.is_dir() and not any(directory.iterdir()):
         directory.rmdir()
 

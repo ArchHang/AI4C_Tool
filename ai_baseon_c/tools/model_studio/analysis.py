@@ -74,7 +74,7 @@ def load_session(path, architecture="auto", input_length=None, seq_length=None,
     _validate_state(state, allow_empty=metadata.get("schema") == "torch_graph_v1")
     warnings = list(notices)
     if metadata.get("schema") == "torch_graph_v1" and (input_length is not None or seq_length is not None):
-        warnings.append("已使用通用图记录的输入形状。高级导入设置中的宽度和序列长度仅应用于旧模板。")
+        warnings.append("已使用图中记录的输入形状。更改形状时，请用新的样例输入重新捕获计算图。")
         input_length = seq_length = None
     if metadata.get("source_schema") in CNN_REP_SCHEMAS:
         warnings.append(f"训练图含 {metadata.get('source_training_parameters', '未知数量的')} 个参数，"
@@ -367,8 +367,8 @@ def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_po
                "weight_sparsity": None}
     warnings = [str(warning) for warning in session.warnings]
     if session.spec is not None and not session.metadata.get("schema"):
-        warnings.append(f"此权重文件未记录计算图。已按旧模板 {session.spec.schema} 解释，请确认原模型的 "
-                        "forward 与该模板一致。自定义模型请使用 save_graph_checkpoint 保存计算图。")
+        warnings.append(f"权重与 {session.spec.schema} 的参数布局匹配。请确认训练模型的 forward "
+                        "与报告中的连接关系一致，或用 save_graph_checkpoint 保存实际计算图。")
     layers, deployment = [], {"precision": precision, "weight_scaling": weight_scaling,
                               "cache_policy": cache_policy, "cache_budget_bytes": cache_budget_bytes,
                               "recurrent_block": recurrent_block, "activation_policy": activation_policy,

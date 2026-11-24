@@ -1,5 +1,4 @@
-# Default builds keep objects and binaries below build/make/<backend>.
-# Explicit legacy targets copy a binary to its historical root path.
+# All objects, libraries and test programs are written below BUILD_DIR.
 CC = gcc
 AR = $(shell "$(CC)" -print-prog-name=ar)
 PYTHON ?= python
@@ -36,7 +35,7 @@ TEST_OBJECTS = $(addprefix $(BUILD_DIR)/test_,$(addsuffix .o,$(TEST_NAMES)))
 LIBRARY = $(BUILD_DIR)/libai_baseon_c.a
 CONFIG = $(BUILD_DIR)/build_config.json
 
-.PHONY: all library tests check check-models legacy clean FORCE
+.PHONY: all library tests check check-models clean FORCE
 all: library tests
 library: $(LIBRARY)
 tests: $(TEST_EXES)
@@ -57,16 +56,6 @@ $(LIBRARY): $(OBJECTS)
 
 $(BUILD_DIR)/test_%.exe: $(BUILD_DIR)/test_%.o $(LIBRARY)
 	"$(CC)" $(CFLAGS) $(FP_FLAGS) $(ARCH_FLAGS) $(NN_ARCH_FLAGS) -o "$@" $< "$(LIBRARY)" $(LDLIBS)
-
-# Keep existing scripts usable when they explicitly request historical paths.
-.PHONY: libai_baseon_c.a $(addprefix test_,$(addsuffix .exe,$(TEST_NAMES)))
-libai_baseon_c.a: $(LIBRARY)
-	$(PYTHON) -c "import shutil; shutil.copy2(r'$(LIBRARY)', 'libai_baseon_c.a')"
-
-$(addprefix test_,$(addsuffix .exe,$(TEST_NAMES))): test_%.exe: $(BUILD_DIR)/test_%.exe
-	$(PYTHON) -c "import shutil; shutil.copy2(r'$<', '$@')"
-
-legacy: libai_baseon_c.a $(addprefix test_,$(addsuffix .exe,$(TEST_NAMES)))
 
 check: tests
 	"$(BUILD_DIR)/test_backend.exe"

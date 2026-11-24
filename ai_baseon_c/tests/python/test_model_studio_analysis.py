@@ -290,7 +290,7 @@ class LoadSessionTests(unittest.TestCase):
         torch.save(torch.nn.Linear(2, 2), path)
         with self.assertRaisesRegex(ConversionError, "Safe checkpoint loading failed"):
             load_session(path)
-        with self.assertRaisesRegex(ConversionError, "known CNNVoiceClassifier"):
+        with self.assertRaisesRegex(ConversionError, "CNNVoiceClassifier"):
             load_session(path, trusted_module=True)
         with self.assertRaisesRegex(ConversionError, "Checkpoint not found"):
             load_session(self.root / "missing.pth")

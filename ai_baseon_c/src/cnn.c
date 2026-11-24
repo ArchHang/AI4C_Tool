@@ -40,7 +40,7 @@
  *        量化模式（静态/动态）、权重指针全部封装在结构体中；
  *      - 共用整数内核：stride=1 界内窗口按 8 个输出位置分块，
  *        边界和其它步长逐点计算；动态模式可保存 acc 避免重复 MAC；
- *      - 兼容层（散参数旧 API）：conv1d_int8 / conv2d_int8 /
+ *      - 独立参数入口：conv1d_int8 / conv2d_int8 /
  *        conv1d_int8_dynamic / conv2d_int8_dynamic / linear_int8 /
  *        quantize_u8，内部构造结构体转调统一入口，行为逐位一致。
  *
@@ -1645,7 +1645,7 @@ int32_t conv2d_int8_maxpool2_run_with_scratch(const conv2d_data_i8_t *input,
     return CNN_NORMAL;
 }
 
-/* The optional packed path is separate so the original Flash/int8 hot loop is unchanged. */
+/* Keep RAM-packed weights out of the per-tap loop used for weights read directly from Flash. */
 typedef struct nn_packed_conv {
     const conv2d_data_i8_t *input;
     const conv2d_config_i8_t *config;
@@ -2334,7 +2334,7 @@ int linear_int8_run(const uint8_t *input, const linear_param_i8_t *config,
 
 
 /**
- * @brief int8 全连接层（兼容封装，等价于 linear_int8_run）。
+ * @brief int8 全连接层，接受独立的权重与量化参数并调用 linear_int8_run。
  *
  * 构造结构体后转调 linear_int8_run，行为与结果与直接调用统一入口
  * 逐位一致。

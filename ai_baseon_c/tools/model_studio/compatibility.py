@@ -1,8 +1,4 @@
-"""Restricted automatic compatibility for this project's historical CNN files.
-
-This is deliberately a GUI policy layered over the converter's opt-in loader.
-It neither imports a training script nor falls back to unrestricted pickle.
-"""
+"""Load tensors and the allowlisted CNNVoiceClassifier through restricted deserialization."""
 
 import torch
 
@@ -10,9 +6,9 @@ from model_converter.loaders import load_checkpoint
 from model_converter.schema import ConversionError
 
 
-_LEGACY_IDENTITY = "__main__.CNNVoiceClassifier"
-_LEGACY_GLOBALS = frozenset({
-    _LEGACY_IDENTITY,
+_CNN_IDENTITY = "__main__.CNNVoiceClassifier"
+_CNN_GLOBALS = frozenset({
+    _CNN_IDENTITY,
     "torch.nn.modules.container.Sequential",
     "torch.nn.modules.conv.Conv1d",
     "torch.nn.modules.batchnorm.BatchNorm1d",
@@ -28,11 +24,9 @@ _LEGACY_GLOBALS = frozenset({
 def load_studio_checkpoint(path, *, trusted_module=False, auto_legacy=True):
     """Return ``(state, metadata, sha256, notices)`` without arbitrary execution.
 
-    Tensor checkpoints always use the original weights-only path first. Only a
-    statically identified historical CNN may retry the existing allowlisted
-    weights-only loader, whose exact module types and graph are then checked.
-    ``trusted_module`` remains available to existing callers; it never permits
-    an unrestricted loader. ``auto_legacy=False`` restores strict opt-in policy.
+    By default, read tensors first. Retry with the CNN allowlist only when the
+    serialized globals match, then check each layer and the network structure.
+    Set auto_legacy=False to limit the default policy to plain tensor files.
     """
     if trusted_module:
         state, metadata, digest = load_checkpoint(path, trusted_module=True)
@@ -49,12 +43,10 @@ def load_studio_checkpoint(path, *, trusted_module=False, auto_legacy=True):
             # Missing/corrupt/non-ZIP files preserve their original actionable
             # error. Static inspection is not a reason to permit extra globals.
             raise initial_error from None
-        if _LEGACY_IDENTITY not in globals_found or not globals_found <= _LEGACY_GLOBALS:
+        if _CNN_IDENTITY not in globals_found or not globals_found <= _CNN_GLOBALS:
             raise initial_error from None
-    # Keep this outside the initial exception handler: an invalid historical
-    # graph should report its graph failure, not the first missing-global error.
+    # Report layer validation failures separately from deserialization errors.
     state, metadata, digest = load_checkpoint(path, trusted_module=True)
     return state, metadata, digest, [
-        "已自动兼容本工程旧版 CNN 整模型：使用已知类白名单和受限加载，"
-        "并检查模型结构；原始文件未修改。"
+        "已检查 CNNVoiceClassifier 的层类型、连接布局和卷积参数。"
     ]

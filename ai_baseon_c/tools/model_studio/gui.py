@@ -19,7 +19,7 @@ from .services import export_session, write_analysis_report
 from .validation import evaluate_sessions
 from .help_ui import help_icon
 from .preparation import PreparationDialog, prepared_checkpoint
-from .presentation import (ARCHITECTURES, CACHE_POLICIES, GRAPH_CANDIDATE_HINT, HELP, METHODS, METHOD_HINTS,
+from .presentation import (CACHE_POLICIES, GRAPH_CANDIDATE_HINT, HELP, METHODS, METHOD_HINTS,
                            PRECISIONS, SCALINGS, change_description, reduction, validation_view)
 
 
@@ -72,10 +72,10 @@ class ModelStudio:
         self.show_activity = tk.BooleanVar(root, False)
         self.activity_title = tk.StringVar(root, "查看操作记录")
         self.model_path = tk.StringVar(root)
-        self.architecture = tk.StringVar(root, "auto")
         self.input_length = tk.StringVar(root)
         self.seq_length = tk.StringVar(root)
-        self.trusted = tk.BooleanVar(root, False)
+        self._dimension_path = None
+        self.model_path.trace_add("write", self._reset_dimensions_on_file_change)
         self.precision = tk.StringVar(root, "int8")
         self.scaling = tk.StringVar(root, "maxabs")
         self.cache_policy = tk.StringVar(root, "none")
@@ -407,16 +407,11 @@ class ModelStudio:
         self._label(source, "模型文件")
         self._entry(source, self.model_path)
         self._button(source, "选择 .pth / .pt 文件…", self.choose_model)
-        tk.Label(source, text="图像、时序或其他张量均可导入。自定义模型需在训练环境用 save_graph_checkpoint 保存计算图。", bg=SIDEBAR,
+        tk.Label(source, text="工作台自动读取计算图。只有权重且结构未知时，可在导入后补充模型定义和样例输入。", bg=SIDEBAR,
                  fg="#a5bdce", justify="left", anchor="w", wraplength=258).pack(fill="x", pady=(8, 14))
-        compatibility = tk.Frame(source, bg=SIDEBAR)
-        compatibility.pack(fill="x", pady=(0, 10))
-        tk.Label(compatibility, text="旧版 CNN 自动兼容", bg=SIDEBAR, fg="#9ed4cd").pack(side="left")
-        self._help(compatibility, HELP["compatibility"], sidebar=True)
-        import_options = self._foldout(source, "import", "高级导入设置")
-        self._field(import_options, "模型类型", self.architecture, ARCHITECTURES)
-        self._field(import_options, "旧 CNN 模板输入宽度（可选）", self.input_length)
-        self._field(import_options, "旧循环模板序列长度（可选）", self.seq_length)
+        import_options = self._foldout(source, "import", "补充权重文件的输入尺寸")
+        self._field(import_options, "一维 CNN 输入宽度（可选）", self.input_length)
+        self._field(import_options, "RNN / LSTM 序列长度（可选）", self.seq_length)
 
         optimize = self.side_pages["optimize"]
         self.pruning_box = self._field(optimize, "压缩 / 剪枝方法", self.pruning, tuple(METHODS), help_text=HELP["pruning"])
@@ -694,6 +689,15 @@ class ModelStudio:
         frame.columnconfigure(0, weight=1)
         return tree
 
+    def _reset_dimensions_on_file_change(self, *_):
+        # Compare names lexically: this trace also runs while a path is being typed.
+        name = self.model_path.get()
+        path = Path(os.path.abspath(os.path.expanduser(name))) if name else None
+        if path != self._dimension_path:
+            self._dimension_path = path
+            self.input_length.set("")
+            self.seq_length.set("")
+
     def _import_options(self):
         def optional(value, label):
             if not value.strip():
@@ -702,10 +706,8 @@ class ModelStudio:
             if result <= 0:
                 raise ValueError(f"{label}必须为正整数")
             return result
-        return {"architecture": self.architecture.get(),
-                "input_length": optional(self.input_length.get(), "CNN 输入宽度"),
-                "seq_length": optional(self.seq_length.get(), "序列长度"),
-                "trusted_module": self.trusted.get()}
+        return {"input_length": optional(self.input_length.get(), "CNN 输入宽度"),
+                "seq_length": optional(self.seq_length.get(), "序列长度")}
 
     def _identity(self):
         return (str(Path(self.model_path.get()).expanduser().resolve()), self._import_options())
@@ -931,10 +933,6 @@ class ModelStudio:
                 self.original = self.current = self.analysis = self.baseline = self.validation = None
                 self._clear()
                 self.model_path.set(str(result[0].source))
-                self.architecture.set("auto")
-                self.input_length.set("")
-                self.seq_length.set("")
-                self.trusted.set(False)
                 self._accept_import(result, self._identity())
                 self.status.set("新计算图已保存并打开 · 可分析与导出 C")
             self._start("运行训练模型构造函数并检查计算图", work, done)
@@ -1249,7 +1247,8 @@ class ModelStudio:
         if graph:
             explanations += "\n\n节点按执行次序排列。点击节点可查看实际输入来自哪些节点。"
         elif report["supported"] and hasattr(self.current, "metadata") and not self.current.metadata.get("schema"):
-            explanations += "\n\n此文件只含权重，计算图按旧模板解释。请确认训练模型采用相同的连接方式。"
+            explanations += (f"\n\n权重与 {report['schema']} 的参数布局匹配。"
+                             "请确认训练模型的 forward 与上图一致。")
         if (not report["supported"] and getattr(self.current, "metadata", {}).get("schema") == "torch_graph_v1"
                 and self.current.warnings):
             explanations = "计算图无法导出。请根据诊断修改模型或导入设置。\n\n" + self.current.warnings[-1]
@@ -1437,21 +1436,18 @@ def main(argv=None):
     import argparse
     parser = argparse.ArgumentParser(description="Model Studio: analyze, prune, validate and export C")
     parser.add_argument("checkpoint", nargs="?")
-    parser.add_argument("--architecture", default="auto", choices=("auto", "graph", "cnn", "rnn", "lstm"))
     parser.add_argument("--input-length", type=int)
     parser.add_argument("--seq-length", type=int)
-    parser.add_argument("--trusted-module", action="store_true")
     args = parser.parse_args(argv)
     root = tk.Tk()
     application = ModelStudio(root)
-    application.architecture.set(args.architecture)
+    if args.checkpoint:
+        application.model_path.set(args.checkpoint)
     if args.input_length is not None:
         application.input_length.set(str(args.input_length))
     if args.seq_length is not None:
         application.seq_length.set(str(args.seq_length))
-    application.trusted.set(args.trusted_module)
     if args.checkpoint:
-        application.model_path.set(args.checkpoint)
         root.after(100, application.import_model)
     root.mainloop()
     return 0

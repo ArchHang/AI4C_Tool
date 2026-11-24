@@ -122,8 +122,8 @@ static inline float nn_sigmoid_f32(float value)
     if (magnitude > UINT32_C(0x7f800000)) {
         return nn_from_bits(UINT32_C(0x7fc00000));
     }
-    /* Preserve the LSTM's original reciprocal formulation and evaluation order.
-     * nn_exp_f32 explicitly handles overflow, so large negative inputs yield 0. */
+    /* Round the exponential and sum to binary32 before taking the reciprocal.
+     * nn_exp_f32 handles overflow, so large negative inputs yield zero. */
     const float exponential = nn_exp_f32(-value);
     const float denominator = 1.0f + exponential;
     return 1.0f / denominator;
