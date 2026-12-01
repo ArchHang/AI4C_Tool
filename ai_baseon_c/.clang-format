@@ -1,16 +1,16 @@
-BasedOnStyle: Google
+BasedOnStyle: LLVM
 IndentWidth: 4
 ContinuationIndentWidth: 4
-TabWidth: 4
-UseTab: Never
 ColumnLimit: 100
-SortIncludes: false
-DerivePointerAlignment: false
+UseTab: Never
 PointerAlignment: Right
-BreakBeforeBraces: Custom
-BraceWrapping:
-  AfterFunction: true
+BreakBeforeBraces: Linux
+IndentCaseLabels: true
+InsertBraces: true
 AllowShortFunctionsOnASingleLine: None
 AllowShortIfStatementsOnASingleLine: Never
 AllowShortLoopsOnASingleLine: false
-IndentCaseLabels: true
+AllowShortBlocksOnASingleLine: Never
+BreakBeforeBinaryOperators: NonAssignment
+SortIncludes: Never
+ReflowComments: false

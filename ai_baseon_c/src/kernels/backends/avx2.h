@@ -1,34 +1,57 @@
-/** @file avx2.h
- *  @brief Widen uint8 inputs and signed weights before exact AVX2 accumulation.
+/**
+ * @file avx2.h
+ * @brief Widen byte operands to halfwords for exact AVX2 dot products.
+ *
+ * VPMADDWD combines adjacent products into int32 sums. VPMADDUBSW would
+ * saturate the pair to int16 before accumulation (e.g. 2 * 255 * 127).
  */
 #ifndef AI_BASEON_C_SRC_KERNELS_BACKENDS_AVX2_H_
 #define AI_BASEON_C_SRC_KERNELS_BACKENDS_AVX2_H_
 
 #include <stdint.h>
+#include <string.h>
 
 #include <immintrin.h>
 
+/* A fixed 16-byte copy accepts any byte alignment and strict-aliasing mode.
+ * Optimizing compilers fold the load into the widening instruction. */
+static inline __m128i nn_avx2_load_bytes(const void *source)
+{
+    __m128i bytes;
+    (void)memcpy(&bytes, source, sizeof(bytes));
+    return bytes;
+}
+
+static inline __m256i nn_avx2_load_u8x16(const uint8_t *source)
+{
+    return _mm256_cvtepu8_epi16(nn_avx2_load_bytes(source));
+}
+
+static inline __m256i nn_avx2_load_s8x16(const int8_t *source)
+{
+    return _mm256_cvtepi8_epi16(nn_avx2_load_bytes(source));
+}
+
+static inline __m256i nn_avx2_mac16(__m256i sum, __m256i input, const int8_t *weights)
+{
+    return _mm256_add_epi32(sum, _mm256_madd_epi16(input, nn_avx2_load_s8x16(weights)));
+}
+
 static inline int32_t nn_sum_i32x8(__m256i value)
 {
-    __m128i sum = _mm_add_epi32(_mm256_castsi256_si128(value),
-                              _mm256_extracti128_si256(value, 1));
+    __m128i sum = _mm_add_epi32(_mm256_castsi256_si128(value), _mm256_extracti128_si256(value, 1));
     sum = _mm_hadd_epi32(sum, sum);
     sum = _mm_hadd_epi32(sum, sum);
     return _mm_cvtsi128_si32(sum);
 }
 
-static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights,
-                                 uint32_t size)
+static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights, uint32_t size)
 {
     uint32_t index = 0;
     __m256i accum = _mm256_setzero_si256();
     for (; size - index >= 16; index += 16) {
-        const __m256i inputs = _mm256_cvtepu8_epi16(
-            _mm_loadu_si128((const __m128i *)(const void *)(input + index)));
-        const __m256i values = _mm256_cvtepi8_epi16(
-            _mm_loadu_si128((const __m128i *)(const void *)(weights + index)));
-        /* maddubs saturates adjacent int16 sums; widening preserves all products. */
-        accum = _mm256_add_epi32(accum, _mm256_madd_epi16(inputs, values));
+        const __m256i inputs = nn_avx2_load_u8x16(input + index);
+        accum = nn_avx2_mac16(accum, inputs, weights + index);
     }
     int32_t sum = nn_sum_i32x8(accum);
     for (; index < size; index++) {
@@ -37,9 +60,8 @@ static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights,
     return sum;
 }
 
-static inline void nn_dot4_u8_s8_centered(const uint8_t *input,
-                                        const int8_t *const weights[4], uint32_t size,
-                                        int32_t zero_point, int32_t sums[4])
+static inline void nn_dot4_u8_s8_centered(const uint8_t *input, const int8_t *const weights[4],
+                                          uint32_t size, int32_t zero_point, int32_t sums[4])
 {
     const __m256i offset = _mm256_set1_epi16((int16_t)zero_point);
     uint32_t index = 0;
@@ -48,20 +70,11 @@ static inline void nn_dot4_u8_s8_centered(const uint8_t *input,
     __m256i accum2 = accum0;
     __m256i accum3 = accum0;
     for (; size - index >= 16; index += 16) {
-        const __m256i inputs = _mm256_sub_epi16(_mm256_cvtepu8_epi16(
-            _mm_loadu_si128((const __m128i *)(const void *)(input + index))), offset);
-        const __m256i w0 = _mm256_cvtepi8_epi16(
-            _mm_loadu_si128((const __m128i *)(const void *)(weights[0] + index)));
-        const __m256i w1 = _mm256_cvtepi8_epi16(
-            _mm_loadu_si128((const __m128i *)(const void *)(weights[1] + index)));
-        const __m256i w2 = _mm256_cvtepi8_epi16(
-            _mm_loadu_si128((const __m128i *)(const void *)(weights[2] + index)));
-        const __m256i w3 = _mm256_cvtepi8_epi16(
-            _mm_loadu_si128((const __m128i *)(const void *)(weights[3] + index)));
-        accum0 = _mm256_add_epi32(accum0, _mm256_madd_epi16(inputs, w0));
-        accum1 = _mm256_add_epi32(accum1, _mm256_madd_epi16(inputs, w1));
-        accum2 = _mm256_add_epi32(accum2, _mm256_madd_epi16(inputs, w2));
-        accum3 = _mm256_add_epi32(accum3, _mm256_madd_epi16(inputs, w3));
+        const __m256i inputs = _mm256_sub_epi16(nn_avx2_load_u8x16(input + index), offset);
+        accum0 = nn_avx2_mac16(accum0, inputs, weights[0] + index);
+        accum1 = nn_avx2_mac16(accum1, inputs, weights[1] + index);
+        accum2 = nn_avx2_mac16(accum2, inputs, weights[2] + index);
+        accum3 = nn_avx2_mac16(accum3, inputs, weights[3] + index);
     }
     int32_t sum0 = nn_sum_i32x8(accum0);
     int32_t sum1 = nn_sum_i32x8(accum1);

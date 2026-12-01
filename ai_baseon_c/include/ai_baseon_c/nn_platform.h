@@ -11,11 +11,11 @@
 
 #include <stdint.h>
 
-#define NN_BACKEND_AUTO       0
-#define NN_BACKEND_PORTABLE   1
-#define NN_BACKEND_ARM_DSP    2
-#define NN_BACKEND_NEON       3
-#define NN_BACKEND_AVX2       4
+#define NN_BACKEND_AUTO 0
+#define NN_BACKEND_PORTABLE 1
+#define NN_BACKEND_ARM_DSP 2
+#define NN_BACKEND_NEON 3
+#define NN_BACKEND_AVX2 4
 
 #ifndef NN_BACKEND
 #define NN_BACKEND NN_BACKEND_AUTO
@@ -32,7 +32,7 @@
 #error "NN_FORCE_PORTABLE must be 0 or 1"
 #endif
 
-/* Each NN_USE_* switch requests a backend at 1 and disables auto selection of it at 0. */
+/* A nonzero NN_USE_* requests that backend; zero excludes it from automatic selection. */
 #if defined(NN_USE_ARM_DSP) && (NN_USE_ARM_DSP != 0)
 #define NN_REQUEST_ARM_DSP 1
 #else
@@ -55,12 +55,10 @@
 #if NN_FORCE_PORTABLE && (NN_REQUEST_ARM_DSP || NN_REQUEST_NEON || NN_REQUEST_AVX2)
 #error "NN_FORCE_PORTABLE conflicts with an enabled NN_USE_* backend switch"
 #endif
-#if NN_FORCE_PORTABLE && (NN_BACKEND != NN_BACKEND_AUTO) && \
-    (NN_BACKEND != NN_BACKEND_PORTABLE)
+#if NN_FORCE_PORTABLE && (NN_BACKEND != NN_BACKEND_AUTO) && (NN_BACKEND != NN_BACKEND_PORTABLE)
 #error "NN_FORCE_PORTABLE conflicts with NN_BACKEND"
 #endif
-#if NN_REQUEST_ARM_DSP && (NN_BACKEND != NN_BACKEND_AUTO) && \
-    (NN_BACKEND != NN_BACKEND_ARM_DSP)
+#if NN_REQUEST_ARM_DSP && (NN_BACKEND != NN_BACKEND_AUTO) && (NN_BACKEND != NN_BACKEND_ARM_DSP)
 #error "NN_USE_ARM_DSP conflicts with NN_BACKEND"
 #endif
 #if NN_REQUEST_NEON && (NN_BACKEND != NN_BACKEND_AUTO) && (NN_BACKEND != NN_BACKEND_NEON)
@@ -93,9 +91,8 @@
 #else
 #define NN_TARGET_HAS_NEON 0
 #endif
-#if defined(__ARM_FEATURE_DSP) && (__ARM_FEATURE_DSP != 0) && \
-    defined(__ARM_FEATURE_SIMD32) && (__ARM_FEATURE_SIMD32 != 0) && \
-    NN_PLATFORM_LITTLE_ENDIAN
+#if defined(__ARM_FEATURE_DSP) && (__ARM_FEATURE_DSP != 0) && defined(__ARM_FEATURE_SIMD32)        \
+    && (__ARM_FEATURE_SIMD32 != 0) && NN_PLATFORM_LITTLE_ENDIAN
 #define NN_TARGET_HAS_ARM_DSP 1
 #else
 #define NN_TARGET_HAS_ARM_DSP 0
@@ -118,8 +115,8 @@
 #define NN_SELECTED_BACKEND NN_BACKEND
 #elif NN_TARGET_HAS_NEON && (!defined(NN_USE_NEON) || (NN_USE_NEON != 0))
 #define NN_SELECTED_BACKEND NN_BACKEND_NEON
-#elif NN_TARGET_HAS_ARM_DSP && defined(__ARM_ARCH_PROFILE) && \
-    (__ARM_ARCH_PROFILE == 'M') && (!defined(NN_USE_ARM_DSP) || (NN_USE_ARM_DSP != 0))
+#elif NN_TARGET_HAS_ARM_DSP && defined(__ARM_ARCH_PROFILE) && (__ARM_ARCH_PROFILE == 'M')          \
+    && (!defined(NN_USE_ARM_DSP) || (NN_USE_ARM_DSP != 0))
 #define NN_SELECTED_BACKEND NN_BACKEND_ARM_DSP
 #elif NN_TARGET_HAS_AVX2 && (!defined(NN_USE_AVX2) || (NN_USE_AVX2 != 0))
 #define NN_SELECTED_BACKEND NN_BACKEND_AVX2
@@ -136,8 +133,7 @@
 #if (NN_SELECTED_BACKEND == NN_BACKEND_AVX2) && !NN_TARGET_HAS_AVX2
 #error "AVX2 requires compiling with AVX2 enabled"
 #endif
-#if (NN_SELECTED_BACKEND == NN_BACKEND_ARM_DSP) && defined(NN_USE_ARM_DSP) && \
-    (NN_USE_ARM_DSP == 0)
+#if (NN_SELECTED_BACKEND == NN_BACKEND_ARM_DSP) && defined(NN_USE_ARM_DSP) && (NN_USE_ARM_DSP == 0)
 #error "NN_USE_ARM_DSP=0 conflicts with NN_BACKEND=ARM_DSP"
 #endif
 #if (NN_SELECTED_BACKEND == NN_BACKEND_NEON) && defined(NN_USE_NEON) && (NN_USE_NEON == 0)
@@ -160,24 +156,33 @@ typedef enum nn_backend {
 } nn_backend_t;
 
 typedef struct nn_platform_info {
-    const char *backend_name;
-    const char *architecture_name;
+    const char *backend_name;      /**< Static name of the selected integer dot kernel. */
+    const char *architecture_name; /**< Static name of the compiler target family. */
     nn_backend_t backend;
-    uint32_t integer_vector_bits;
-    uint32_t required_buffer_alignment;
+    uint32_t integer_vector_bits;       /**< Packed integer register width, or zero for scalar. */
+    uint32_t required_buffer_alignment; /**< Byte alignment required of INT8 operand arrays. */
 } nn_platform_info_t;
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/** @return Backend compiled into the library; no runtime probing is performed. */
+/**
+ * @brief Identify the integer kernel compiled into this library.
+ * @return A concrete backend ID, including when automatic selection was used at build time.
+ */
 nn_backend_t nn_get_backend(void);
 
-/** @return Static backend name: portable, arm_dsp, neon, or avx2. */
+/**
+ * @brief Get the printable name corresponding to nn_get_backend().
+ * @return A library-owned, null-terminated string valid for the lifetime of the program.
+ */
 const char *nn_get_backend_name(void);
 
-/** @return Immutable information owned by the library; never free the pointer. */
+/**
+ * @brief Inspect the compile-time target and its byte-buffer requirements.
+ * @return A non-null, read-only descriptor shared by all callers for the program lifetime.
+ */
 const nn_platform_info_t *nn_get_platform_info(void);
 
 #ifdef __cplusplus

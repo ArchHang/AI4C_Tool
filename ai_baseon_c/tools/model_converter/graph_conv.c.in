@@ -1,4 +1,7 @@
-/* Both specializations use NCHW input and PyTorch weight order. */
+/** @file graph_conv.c.in
+ *  @brief FP32 and INT8 spatial projections in NCHW / PyTorch weight order.
+ *  The emitter selects the accumulator type and final rescaling for each precision.
+ */
 typedef struct graph_filter_@KIND@ {
     const @TYPE@ *weights;
     const float *bias;
@@ -6,6 +9,45 @@ typedef struct graph_filter_@KIND@ {
 } graph_filter_@KIND@_t;
 
 #if GRAPH_CONV
+/* Adjacent unit-stride windows share a filter. Each accumulator still sees the
+ * same channel / row / column order as a single output. Padding and the final
+ * partial tile use one accumulator; no load crosses an input row. */
+static inline void graph_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *group,
+                                       const @TYPE@ *filter, graph_window_t window,
+                                       @ACC@ sums[GRAPH_TILE_WIDTH])
+{
+    const graph_spatial_t *s = &cfg->spatial;
+    const int32_t channels = cfg->inputs / cfg->groups;
+    const int32_t plane = s->height * s->width;
+    const int32_t kernel = s->kernel_height * s->kernel_width;
+    for (int32_t ic = 0; ic < channels; ic++) {
+        for (int32_t y = 0; y < s->kernel_height; y++) {
+            const int32_t iy = window.y + y * s->dilation_y;
+            if ((uint32_t)iy >= (uint32_t)s->height) {
+                continue;
+            }
+            const @TYPE@ *row = group + ic * plane + iy * s->width;
+            const @TYPE@ *weights = filter + ic * kernel + y * s->kernel_width;
+            if (GRAPH_TILE_WIDTH > 1 && window.outputs == GRAPH_TILE_WIDTH) {
+                row += window.x;
+                for (int32_t x = 0; x < s->kernel_width; x++) {
+                    const @ACC@ weight = (@ACC@)weights[x];
+                    for (int32_t lane = 0; lane < GRAPH_TILE_WIDTH; lane++) {
+                        sums[lane] += (@ACC@)row[x + lane] * weight;
+                    }
+                }
+            } else {
+                for (int32_t x = 0; x < s->kernel_width; x++) {
+                    const int32_t ix = window.x + x * s->dilation_x;
+                    if ((uint32_t)ix < (uint32_t)s->width) {
+                        sums[0] += (@ACC@)row[ix] * (@ACC@)weights[x];
+                    }
+                }
+            }
+        }
+    }
+}
+
 static void graph_conv_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
                               const graph_filter_@KIND@_t *params, @SCALE_ARG@float *output)
 {
@@ -21,25 +63,24 @@ static void graph_conv_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
             const @TYPE@ *filter = params->weights + oc * group_inputs * kernel;
             const float offset = params->bias == NULL ? 0.0f : params->bias[oc];
             for (int32_t oy = 0; oy < s->output_height; oy++) {
-                for (int32_t ox = 0; ox < s->output_width; ox++) {
-                    @ACC@ sum = 0;
-                    for (int32_t ic = 0; ic < group_inputs; ic++) {
-                        for (int32_t y = 0; y < s->kernel_height; y++) {
-                            const int32_t iy = oy * s->stride_y - s->pad_y + y * s->dilation_y;
-                            if ((uint32_t)iy >= (uint32_t)s->height) {
-                                continue;
-                            }
-                            const @TYPE@ *row = group + ic * plane + iy * s->width;
-                            const @TYPE@ *weights = filter + ic * kernel + y * s->kernel_width;
-                            for (int32_t x = 0; x < s->kernel_width; x++) {
-                                const int32_t ix = ox * s->stride_x - s->pad_x + x * s->dilation_x;
-                                if ((uint32_t)ix < (uint32_t)s->width) {
-                                    sum += (@ACC@)row[ix] * (@ACC@)weights[x];
-                                }
-                            }
-                        }
+                const int32_t origin_y = oy * s->stride_y - s->pad_y;
+                for (int32_t ox = 0; ox < s->output_width;) {
+                    const int32_t origin = ox * s->stride_x - s->pad_x;
+                    const int32_t full_tile = GRAPH_TILE_WIDTH > 1
+                        && s->kernel_width >= @MIN_TILE_KERNEL@
+                        && s->stride_x == 1 && s->dilation_x == 1 && origin >= 0
+                        && s->output_width - ox >= GRAPH_TILE_WIDTH
+                        && s->width - origin - s->kernel_width >= GRAPH_TILE_WIDTH - 1;
+                    const graph_window_t window = {
+                        origin_y, origin, full_tile ? GRAPH_TILE_WIDTH : 1
+                    };
+                    @ACC@ sums[GRAPH_TILE_WIDTH] = {0};
+                    graph_window_@KIND@(cfg, group, filter, window, sums);
+                    for (int32_t lane = 0; lane < window.outputs; lane++) {
+                        const @ACC@ sum = sums[lane];
+                        *output++ = @VALUE@ + offset;
                     }
-                    *output++ = @VALUE@ + offset;
+                    ox += window.outputs;
                 }
             }
         }

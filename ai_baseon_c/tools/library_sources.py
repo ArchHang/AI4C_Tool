@@ -89,9 +89,11 @@ def _bundle_files(library, components):
               for name in components]
     paths += [(library / "src/platform.c", Path("platform.c")),
               (library / "include/ai_baseon_c/nn_platform.h", Path("nn_platform.h")),
+              (library / "include/ai_baseon_c/nn_status.h", Path("nn_status.h")),
               (library / "src/quantization.h", Path("quantization.h")),
               (library / "src/kernels/nn_dot.h", Path("kernels/nn_dot.h"))]
     if "rnn" in components or "lstm" in components:
+        paths.append((library / "include/ai_baseon_c/nn_recurrent.h", Path("nn_recurrent.h")))
         for name in ("nn_activations.h", "recurrent_internal.h", "kernels/nn_recurrent_projection.h"):
             paths.append((library / "src" / name, Path(name)))
     paths += [(path, Path("kernels/backends") / path.name)

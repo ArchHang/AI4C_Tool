@@ -19,11 +19,11 @@ def emit_header(spec, prefix, precision, members):
     declarations = []
     def entry_doc(description):
         return (f"/**\n * @brief {description}\n"
-                " * @param input [in] Complete contiguous input, disjoint from workspace/logits.\n"
-                f" * @param input_elements [in] Exactly {upper}_INPUT_ELEMENTS.\n"
-                f" * @param logits [out] At least {upper}_OUTPUT_ELEMENTS floats.\n"
-                " * @param logits_capacity [in] Actual logits capacity in float elements.\n"
-                " * @param workspace [in,out] Complete aligned storage; separate for each caller.\n"
+                " * @param[in] input Complete contiguous input, disjoint from workspace/logits.\n"
+                f" * @param[in] input_elements Exactly {upper}_INPUT_ELEMENTS.\n"
+                f" * @param[out] logits At least {upper}_OUTPUT_ELEMENTS floats.\n"
+                " * @param[in] logits_capacity Actual logits capacity in float elements.\n"
+                " * @param[in,out] workspace Complete aligned storage; separate for each caller.\n"
                 " * @return CNN_NORMAL or a CNN pointer/data error. States reset for each call.\n */\n")
     if precision in ("fp32", "both"):
         declarations.append(entry_doc("Run the FP32 graph; finite input and output are required.") +
@@ -68,18 +68,18 @@ size_t {prefix}_workspace_size(void);
 size_t {prefix}_workspace_alignment(void);
 /**
  * @brief Validate storage, clear states and initialize optional weight caches once.
- * @param workspace [in,out] Caller storage aligned to the queried requirement.
- * @param workspace_bytes [in] Actual capacity in bytes, at least the queried size.
+ * @param[in,out] workspace Caller storage aligned to the queried requirement.
+ * @param[in] workspace_bytes Actual capacity in bytes, at least the queried size.
  * @return CNN_NORMAL or a CNN pointer/data error.
  */
 int32_t {prefix}_init({prefix}_workspace_t *workspace, size_t workspace_bytes);
 /**
  * @brief Infer one fixed-shape input. Recurrent states start at zero for each call.
- * @param input [in] Contiguous tensor in the input order declared in the manifest.
- * @param input_elements [in] Must equal {upper}_INPUT_ELEMENTS exactly.
- * @param logits [out] Contiguous output tensor, disjoint from input and workspace.
- * @param logits_capacity [in] At least {upper}_OUTPUT_ELEMENTS float elements.
- * @param workspace [in,out] Initialized, aligned caller-owned storage; no concurrent reuse.
+ * @param[in] input Contiguous tensor in the input order declared in the manifest.
+ * @param[in] input_elements Must equal {upper}_INPUT_ELEMENTS exactly.
+ * @param[out] logits Contiguous output tensor, disjoint from input and workspace.
+ * @param[in] logits_capacity At least {upper}_OUTPUT_ELEMENTS float elements.
+ * @param[in,out] workspace Initialized, aligned caller-owned storage; no concurrent reuse.
  * @return CNN_NORMAL on success; CNN_POINTER_NULL/CNN_DATA_EXCEPTION on invalid input.
  * Float inputs and results must be finite. Separate workspaces support concurrent callers.
  */
@@ -115,15 +115,6 @@ def emit_common(prefix, cache=()):
     }}''')
         initialization = "\n".join(calls) + "\n    workspace->weight_cache_ready[0] = 1;\n"
     return f'''
-typedef struct {prefix}_aligned_probe {{
-    uint8_t byte;
-    {prefix}_workspace_t workspace;
-}} {prefix}_aligned_probe_t;
-typedef struct {prefix}_float_probe {{
-    uint8_t byte;
-    float value;
-}} {prefix}_float_probe_t;
-
 size_t {prefix}_workspace_size(void)
 {{
     return sizeof({prefix}_workspace_t);
@@ -131,7 +122,7 @@ size_t {prefix}_workspace_size(void)
 
 size_t {prefix}_workspace_alignment(void)
 {{
-    return offsetof({prefix}_aligned_probe_t, workspace);
+    return _Alignof({prefix}_workspace_t);
 }}
 
 int32_t {prefix}_init({prefix}_workspace_t *workspace, size_t workspace_bytes)
@@ -167,7 +158,7 @@ static int32_t {prefix}_check(const void *input, size_t input_bytes,
         return CNN_POINTER_NULL;
     }}
     if (capacity < {prefix.upper()}_OUTPUT_ELEMENTS
-        || (uintptr_t)logits % offsetof({prefix}_float_probe_t, value) != 0u
+        || (uintptr_t)logits % _Alignof(float) != 0u
         || (uintptr_t)workspace % {prefix}_workspace_alignment() != 0u
         || {prefix}_overlaps(input, input_bytes, workspace, sizeof(*workspace))
         || {prefix}_overlaps(logits, {prefix.upper()}_OUTPUT_ELEMENTS * sizeof(float),
@@ -181,7 +172,7 @@ static int32_t {prefix}_check(const void *input, size_t input_bytes,
 
 static int32_t {prefix}_finite(const float *values, size_t elements)
 {{
-    if ((uintptr_t)values % offsetof({prefix}_float_probe_t, value) != 0u) {{
+    if ((uintptr_t)values % _Alignof(float) != 0u) {{
         return CNN_DATA_EXCEPTION;
     }}
     for (size_t index = 0; index < elements; index++) {{
@@ -307,9 +298,11 @@ static int32_t {p}_infer_int8(const uint8_t *input, size_t input_elements,
     activation.scale = {float_literal(head['scale'])};
     activation.zp = {head['zero_point']};''')
         else:
-            code.append(f'''    status = linear_int8(feature.data, {d['flatten_size']}u, {p}_fc1_weight_q,
-                         {p}_fc1_weight_scale, {p}_fc1_bias, {d['hidden_size']}u,
-                         activation.scale, activation.zp, workspace->fc_hidden);
+            code.append(f'''    static const linear_param_i8_t hidden_head = {{
+        {d['flatten_size']}u, {d['hidden_size']}u, {p}_fc1_weight_q,
+        {p}_fc1_weight_scale, {p}_fc1_bias
+    }};
+    status = linear_int8_run(feature.data, &hidden_head, &activation, workspace->fc_hidden);
     if (status != CNN_NORMAL) {{
         return status;
     }}
@@ -348,9 +341,11 @@ static int32_t {p}_infer_int8(const uint8_t *input, size_t input_elements,
     quantize_u8(workspace->fc_hidden, {d['hidden_size']}u, activation.scale, activation.zp,
                 workspace->fc_hidden_q);''')
         head_bias = "fc2_bias_static" if calibration and "classifier_bias_adjustment" in calibration else "fc2_bias"
-        code.append(f'''    status = linear_int8(workspace->fc_hidden_q, {d['hidden_size']}u, {p}_fc2_weight_q,
-                         {p}_fc2_weight_scale, {p}_{head_bias}, {d['num_classes']}u,
-                         activation.scale, activation.zp, logits);
+        code.append(f'''    static const linear_param_i8_t output_head = {{
+        {d['hidden_size']}u, {d['num_classes']}u, {p}_fc2_weight_q,
+        {p}_fc2_weight_scale, {p}_{head_bias}
+    }};
+    status = linear_int8_run(workspace->fc_hidden_q, &output_head, &activation, logits);
     return status == CNN_NORMAL ? {p}_finite(logits, {p.upper()}_OUTPUT_ELEMENTS) : status;
 }}
 ''')
@@ -412,6 +407,9 @@ def emit_recurrent(spec, prefix, precision, scale, zero_point, recurrent_block=1
     code = []
     if precision in ("fp32", "both"):
         biases = f"{p}_b_ih, {p}_w_hh, {p}_b_hh" if kind == "rnn" else f"{p}_w_hh, {p}_bias"
+        cell = """
+        .cell = workspace->cell,
+        .cell_capacity = sizeof(workspace->cell) / sizeof(workspace->cell[0]),""" if kind == "lstm" else ""
         code.append(f'''static const {kind}_fp32_param_t {p}_float_parameters =
     {{{i}u, {h}u, {p}_w_ih, {biases}}};
 static const {kind}_out_fp32_t {p}_float_head =
@@ -428,9 +426,16 @@ int32_t {p}_run_fp32(const float *input, size_t input_elements,
     if (status != CNN_NORMAL || {p}_finite(input, input_elements) != CNN_NORMAL) {{
         return status != CNN_NORMAL ? status : CNN_DATA_EXCEPTION;
     }}
-    status = {kind}_classify_fp32(&{p}_float_parameters, &{p}_float_head, input, {t}u,
-                                 {f"workspace->cell, {h}u, " if kind == "lstm" else ""}workspace->hidden,
-                                 {min(t, 2) * h}u, logits);
+    const nn_recurrent_fp32_io_t io = {{
+        .input = input,
+        .input_count = input_elements,
+        .seq_len = {t}u,
+        .hidden = workspace->hidden,
+        .hidden_capacity = sizeof(workspace->hidden) / sizeof(workspace->hidden[0]),{cell}
+        .logits = logits,
+        .logits_capacity = logits_capacity,
+    }};
+    status = {kind}_classify_fp32_run(&{p}_float_parameters, &{p}_float_head, &io);
     return status == CNN_NORMAL ? {p}_finite(logits, {p.upper()}_OUTPUT_ELEMENTS) : status;
 }}
 ''')
@@ -438,8 +443,9 @@ int32_t {p}_run_fp32(const float *input, size_t input_elements,
         biases = (f"{p}_b_ih, {p}_w_hh_q, {p}_w_hh_scale, {p}_w_hh_rowsum, {p}_b_hh"
                   if kind == "rnn" else
                   f"{p}_w_hh_q, {p}_w_hh_scale, {p}_w_hh_rowsum, {p}_bias")
-        projection = (f"workspace->input_projection, {h * (2 if kind == 'rnn' else 8)}u"
-                      if recurrent_block == 2 and t >= 2 else "NULL, 0u")
+        projection = """
+        .projection = workspace->input_projection,
+        .projection_capacity = sizeof(workspace->input_projection) / sizeof(int32_t),""" if recurrent_block == 2 and t >= 2 else ""
         code.append(f'''static const {kind}_int8_param_t {p}_int8_parameters =
     {{{i}u, {h}u, {p}_w_ih_q, {p}_w_ih_scale, {p}_w_ih_rowsum, {biases}}};
 static const {kind}_out_int8_t {p}_int8_head =
@@ -452,11 +458,20 @@ static int32_t {p}_infer_int8(const uint8_t *input, size_t input_elements,
     if (input_elements != {p.upper()}_INPUT_ELEMENTS) {{
         return CNN_DATA_EXCEPTION;
     }}
-    (void)logits_capacity;
-    status = {kind}_classify_int8(&{p}_int8_parameters, &{p}_int8_head, input, {t}u,
-                                 {float_literal(scale)}, {zero_point}, workspace->hidden_q, {h}u,
-                                 workspace->int8_work, {h if kind == "rnn" else 2*h}u,
-                                 {projection}, logits);
+    const nn_recurrent_int8_io_t io = {{
+        .input = input,
+        .input_count = input_elements,
+        .seq_len = {t}u,
+        .input_scale = {float_literal(scale)},
+        .input_zero_point = {zero_point},
+        .hidden = workspace->hidden_q,
+        .hidden_capacity = sizeof(workspace->hidden_q) / sizeof(workspace->hidden_q[0]),
+        .work = workspace->int8_work,
+        .work_capacity = sizeof(workspace->int8_work) / sizeof(workspace->int8_work[0]),{projection}
+        .logits = logits,
+        .logits_capacity = logits_capacity,
+    }};
+    status = {kind}_classify_int8_run(&{p}_int8_parameters, &{p}_int8_head, &io);
     return status == CNN_NORMAL ? {p}_finite(logits, {p.upper()}_OUTPUT_ELEMENTS) : status;
 }}
 ''')
@@ -496,7 +511,7 @@ int32_t {p}_run_quantized(const float *input, size_t input_elements,
     if (status != CNN_NORMAL) {{
         return status;
     }}
-    if ((uintptr_t)input % offsetof({p}_float_probe_t, value) != 0u) {{
+    if ((uintptr_t)input % _Alignof(float) != 0u) {{
         return CNN_DATA_EXCEPTION;
     }}
     /* Validate and quantize in one pass. Divide in float before rounding,

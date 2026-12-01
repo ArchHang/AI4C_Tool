@@ -568,6 +568,35 @@ static void test_pool_shape(const test_shape_t *shape)
     check_u8_array(output_u8.data, test_buffers.reference_u8, output_size, "pool u8 in-place");
 }
 
+static void test_pool2x2_comparison_order(void)
+{
+    /* Two odd-sized planes exercise compacted in-place stores and discarded edges. */
+    const float samples[2][3][7] = {
+        {{NAN, 1.0f, -0.0f, 0.0f, 1.0f, NAN, 99.0f},
+         {8.0f, 2.0f, 0.0f, -0.0f, 3.0f, 2.0f, 99.0f},
+         {99.0f}},
+        {{1.0f, 2.0f, 4.0f, 2.0f, 0.0f, -0.0f, 99.0f},
+         {8.0f, 3.0f, NAN, 5.0f, -0.0f, 0.0f, 99.0f},
+         {99.0f}}
+    };
+    const float expected[6] = {NAN, -0.0f, 3.0f, 8.0f, 5.0f, 0.0f};
+    max_pool_config_t config = {2u, 2u, 2u, 0u};
+    float values[42];
+    float output[6];
+    for (uint32_t in_place = 0; in_place < 2u; in_place++) {
+        memcpy(values, samples, sizeof(values));
+        conv2d_data_t input = {3u, 7u, 2u, values};
+        conv2d_data_t separate = {0u, 0u, 0u, output};
+        conv2d_data_t *result = in_place ? &input : &separate;
+        check_condition(maxpool(&input, &config, result) == CNN_NORMAL
+                        && result->row == 1u && result->col == 3u && result->channel == 2u,
+                        "2x2 pool compacts odd CHW dimensions");
+        check_condition(isnan(result->data[0])
+                        && memcmp(result->data + 1, expected + 1, 5u * sizeof(float)) == 0,
+                        "2x2 pool preserves leading NaN, first signed zero and row-major order");
+    }
+}
+
 static void test_maximum_dot(void)
 {
     const uint32_t width = 32896u;
@@ -728,6 +757,7 @@ static int run_functional_tests(void)
     test_quantization_alias();
     test_dynamic_coefficient_fallback();
     test_maximum_dot();
+    test_pool2x2_comparison_order();
     for (uint32_t zero = 0; zero < 3u; zero++) {
         for (uint32_t index = 0; index < sizeof(shapes) / sizeof(shapes[0]); index++) {
             test_conv_shape(&shapes[index], zero_points[zero]);

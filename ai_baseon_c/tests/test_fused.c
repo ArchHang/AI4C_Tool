@@ -403,6 +403,50 @@ static void test_overlapping_dense_buffers(void)
                     && output[0] == 1u && output[1] == 2u, "Q28 dense after rejected overlap");
 }
 
+/* An arena may contain descriptors, coefficients and workspace side by side.
+ * Reject accidental overlap before an accumulator or a new scale corrupts the next call. */
+static void test_convolution_metadata_aliases(void)
+{
+    typedef int32_t (*conv_runner_t)(const conv2d_data_i8_t *, const conv2d_config_i8_t *,
+                                    conv2d_data_i8_t *, int32_t *, size_t);
+    const conv_runner_t runners[] = {conv2d_int8_run_with_scratch,
+                                    conv2d_int8_maxpool2_run_with_scratch};
+    uint8_t samples[] = {1u, 2u, 3u, 4u};
+    int32_t weight_arena[4] = {1, 0, 0, 0};
+    const float scale = 1.0f;
+    const float bias = 0.0f;
+    conv2d_filter_i8_t filter = {1u, 1u, 1u, 1u, (int8_t *)weight_arena, &scale, &bias};
+    conv2d_data_i8_t input = {1u, 4u, 1u, samples};
+
+    for (size_t index = 0; index < sizeof(runners) / sizeof(runners[0]); index++) {
+        uint8_t result[] = {23u, 23u, 23u, 23u};
+        conv2d_data_i8_t output = {14u, 15u, 16u, result};
+        quant_param_t quant = {0.25f, 17};
+        conv2d_config_i8_t config = {1u, 0u, &filter, {1.0f, 0}, 1, &quant};
+        check_condition(runners[index](&input, &config, &output, weight_arena,
+                                       sizeof(weight_arena)) == CNN_DATA_EXCEPTION,
+                        "scratch must not overwrite weights");
+        check_condition(weight_arena[0] == 1 && weight_arena[1] == 0 && weight_arena[2] == 0
+                            && weight_arena[3] == 0, "overlapping weights unchanged");
+        output.data = (uint8_t *)&input;
+        check_condition(runners[index](&input, &config, &output, NULL, 0) == CNN_DATA_EXCEPTION,
+                        "output must not overwrite input descriptor");
+        output.data = result;
+        filter.bias = &quant.scale;
+        check_condition(runners[index](&input, &config, &output, NULL, 0) == CNN_DATA_EXCEPTION,
+                        "dynamic quantizer must not overwrite a filter coefficient");
+        check_condition(input.row == 1u && output.row == 14u && output.col == 15u
+                            && output.channel == 16u && result[0] == 23u
+                            && quant.scale == 0.25f && quant.zp == 17,
+                        "metadata rejection is transactional");
+        filter.bias = &bias;
+        config.out_act = &config.in_act;
+        check_condition(runners[index](&input, &config, &output, NULL, 0) == CNN_NORMAL
+                            && config.in_act.scale > 0.0f && config.in_act.zp == 0,
+                        "input quantizer can be reused after rejected overlap");
+    }
+}
+
 int main(void)
 {
     test_random_cases();
@@ -410,6 +454,7 @@ int main(void)
     test_invalid_cases();
     test_overlapping_conv_buffers();
     test_overlapping_dense_buffers();
+    test_convolution_metadata_aliases();
     printf("fused checks=%" PRIu32 " failures=%" PRIu32 " seed=0x361547a1\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

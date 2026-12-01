@@ -14,21 +14,24 @@
 
 static inline int32_t nn_neon_sum_i32x4(int32x4_t value)
 {
+#if defined(__aarch64__)
+    /* AArch64 can reduce all four int32 lanes with a single ADDV. */
+    return vaddvq_s32(value);
+#else
     int32x2_t sum = vadd_s32(vget_low_s32(value), vget_high_s32(value));
     sum = vpadd_s32(sum, sum);
     return vget_lane_s32(sum, 0);
+#endif
 }
 
-static inline int32x4_t nn_neon_mac8_i16(int32x4_t sum, int16x8_t input,
-                                       const int8_t *weights)
+static inline int32x4_t nn_neon_mac8_i16(int32x4_t sum, int16x8_t input, const int8_t *weights)
 {
     const int16x8_t values = vmovl_s8(vld1_s8(weights));
     sum = vmlal_s16(sum, vget_low_s16(input), vget_low_s16(values));
     return vmlal_s16(sum, vget_high_s16(input), vget_high_s16(values));
 }
 
-static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights,
-                                 uint32_t size)
+static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights, uint32_t size)
 {
     uint32_t index = 0;
     int32x4_t accum = vdupq_n_s32(0);
@@ -43,9 +46,8 @@ static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights,
     return sum;
 }
 
-static inline void nn_dot4_u8_s8_centered(const uint8_t *input,
-                                        const int8_t *const weights[4], uint32_t size,
-                                        int32_t zero_point, int32_t sums[4])
+static inline void nn_dot4_u8_s8_centered(const uint8_t *input, const int8_t *const weights[4],
+                                          uint32_t size, int32_t zero_point, int32_t sums[4])
 {
     const int16x8_t offset = vdupq_n_s16((int16_t)zero_point);
     uint32_t index = 0;
@@ -54,8 +56,8 @@ static inline void nn_dot4_u8_s8_centered(const uint8_t *input,
     int32x4_t accum2 = accum0;
     int32x4_t accum3 = accum0;
     for (; size - index >= 8; index += 8) {
-        const int16x8_t values = vsubq_s16(
-            vreinterpretq_s16_u16(vmovl_u8(vld1_u8(input + index))), offset);
+        const int16x8_t values =
+            vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(input + index))), offset);
         accum0 = nn_neon_mac8_i16(accum0, values, weights[0] + index);
         accum1 = nn_neon_mac8_i16(accum1, values, weights[1] + index);
         accum2 = nn_neon_mac8_i16(accum2, values, weights[2] + index);

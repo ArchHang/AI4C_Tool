@@ -155,9 +155,24 @@ def can_execute_avx2(compiler, output, environment):
     return result["passed"]
 
 
-def cxx_smoke(compiler, output, environment):
+def cxx_smoke(cc, cxx, output, environment):
     directory = output / "host_cxx_integration"
     directory.mkdir(exist_ok=True)
+    include = LIBRARY / "include"
+    flags = ["-Wall", "-Wextra", "-Werror", "-I" + str(include), "-DNN_BACKEND=NN_BACKEND_PORTABLE"]
+    row = {"name": "host_cxx_integration", "evidence": "desktop_execution", "commands": []}
+    # Each translation unit includes one public header; umbrella headers can
+    # otherwise hide a missing include when an application includes a leaf first.
+    for header in sorted(include.rglob("*.h")):
+        relative = header.relative_to(include)
+        for compiler, standard, extension in ((cc, "c11", "c"), (cxx, "c++17", "cpp")):
+            unit = (directory / relative).with_suffix(".h." + extension)
+            unit.parent.mkdir(parents=True, exist_ok=True)
+            unit.write_text(f'#include "{relative.as_posix()}"\n', encoding="utf-8")
+            label = "_".join(relative.parts) + "_" + extension
+            row["commands"].append(logged(
+                [compiler, "-std=" + standard, *flags, "-fsyntax-only", str(unit)],
+                directory, label, environment))
     source = directory / "integration.cpp"
     source.write_text(
         '#include "ai_baseon_c/cnn.h"\n#include "ai_baseon_c/rnn.h"\n'
@@ -166,18 +181,21 @@ def cxx_smoke(compiler, output, environment):
         '    auto volatile cnn = &conv2d_int8_run;\n'
         '    auto volatile rnn = &rnn_forward_int8;\n'
         '    auto volatile lstm = &lstm_forward_int8;\n'
+        '    auto volatile rnn_fp = &rnn_classify_fp32_run;\n'
+        '    auto volatile rnn_q = &rnn_classify_int8_run;\n'
+        '    auto volatile lstm_fp = &lstm_classify_fp32_run;\n'
+        '    auto volatile lstm_q = &lstm_classify_int8_run;\n'
         '    (void)cnn; (void)rnn; (void)lstm;\n'
+        '    (void)rnn_fp; (void)rnn_q; (void)lstm_fp; (void)lstm_q;\n'
         '    const nn_platform_info_t *info = nn_get_platform_info();\n'
         '    return info != nullptr && info->backend == nn_get_backend() ? 0 : 1;\n}\n',
         encoding="utf-8")
     executable = directory / "integration.exe"
-    row = {"name": "host_cxx_integration", "evidence": "desktop_execution", "commands": []}
     archive = output / "host_portable_O3/libai_baseon_c.a"
-    row["commands"].append(logged(
-        [compiler, "-std=c++17", "-O3", "-Wall", "-Wextra", "-Werror",
-         "-I" + str(LIBRARY / "include"), "-DNN_BACKEND=NN_BACKEND_PORTABLE", str(source),
-         str(archive), "-lm", "-o", str(executable)], directory, "build", environment))
-    if row["commands"][0]["passed"]:
+    build = logged([cxx, "-std=c++17", "-O3", *flags, str(source), str(archive), "-lm",
+                    "-o", str(executable)], directory, "build", environment)
+    row["commands"].append(build)
+    if build["passed"]:
         row["commands"].append(logged([str(executable)], directory, "run", environment))
     row["passed"] = all(command["passed"] for command in row["commands"])
     print(("PASS " if row["passed"] else "FAIL ") + row["name"], flush=True)
@@ -229,7 +247,7 @@ def run_matrix(args, output):
                                           "reason": "Host OS/CPU AVX2 probe failed"})
         if args.cxx:
             report["compilers"]["cxx"] = compiler_information(args.cxx, output / "desktop_cxx", environment)
-            report["rows"].append(cxx_smoke(args.cxx, output, environment))
+            report["rows"].append(cxx_smoke(args.cc, args.cxx, output, environment))
     else:
         report["skipped"].append({"name": "desktop", "reason": "Desktop GCC/Clang not found"})
     if args.arm_gcc:

@@ -49,434 +49,330 @@
 
 #include <math.h>
 #include <stddef.h>
+#include <string.h>
 
-#include "kernels/nn_recurrent_projection.h"
 #include "nn_activations.h"
-#include "quantization.h"
-#define NN_INTERNAL_LSTM_SHAPE 1
 #include "recurrent_internal.h"
-#undef NN_INTERNAL_LSTM_SHAPE
 
-/* 覆盖 raw dot 与零点校正的最坏中间值，包括合法的 -128 权重。 */
-enum { LSTM_MAX_DOT_SIZE = NN_MAX_MACS,
-       LSTM_SIMD_MIN_SIZE = NN_HAS_AVX2 ? 64 : (NN_HAS_NEON ? 32 : 16) };
+enum lstm_gate {
+    LSTM_INPUT_GATE = 0,
+    LSTM_FORGET_GATE,
+    LSTM_CANDIDATE_GATE,
+    LSTM_OUTPUT_GATE,
+    LSTM_GATE_COUNT
+};
 
-/**
- * @brief LSTM fp32 前向推理。
- *
- * 隐藏单元按 4 行分块，每行同时累加 4 个门（共 16 个独立累加器），
- * 打破乘加依赖链并复用 x/h 向量读取；每行内的累加顺序与朴素实现
- * 相同（bias -> x 维度 -> h 维度）。
- */
-static int lstm_run_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out,
-                         const float *restrict x, uint32_t seq_len, float *restrict c_state,
-                         float *restrict h_seq, float *restrict logits, uint32_t row_mask)
+enum { LSTM_SIMD_MIN_SIZE = NN_HAS_AVX2 ? 64 : (NN_HAS_NEON ? 32 : 16) };
+
+/* Four adjacent entries are the preactivations of one cell, in PyTorch IFGO order.
+ * The cell remains FP32 across steps for both FP32 and INT8 weights. */
+static inline float lstm_update_cell(const float gates[LSTM_GATE_COUNT], float *cell)
 {
-    uint32_t i, j, t;
-    const uint32_t in = p ? p->input_size : 0;
-    const uint32_t hid = p ? p->hidden_size : 0;
+    const float retain = nn_sigmoid_f32(gates[LSTM_FORGET_GATE]);
+    const float write = nn_sigmoid_f32(gates[LSTM_INPUT_GATE]);
+    const float candidate = nn_tanh_f32(gates[LSTM_CANDIDATE_GATE]);
+    const float output = nn_sigmoid_f32(gates[LSTM_OUTPUT_GATE]);
+    *cell = retain * *cell + write * candidate;
+    return output * nn_tanh_f32(*cell);
+}
 
-    if (!p || !p->w_ih || !p->w_hh || !p->bias || !x || !c_state || !h_seq) {
+/* Four adjacent neurons are accumulated together so all four IFGO gates reuse
+ * each activation load. Arrays have fixed length for scalar replacement on MCUs. */
+typedef struct lstm_rows_fp32 {
+    const float *rows[4];
+} lstm_rows_fp32_t;
+
+typedef struct lstm_tile_fp32 {
+    float gates[LSTM_GATE_COUNT][4];
+} lstm_tile_fp32_t;
+
+static inline lstm_rows_fp32_t lstm_rows_fp32(const float *weights, uint32_t width)
+{
+    return (lstm_rows_fp32_t){
+        {weights, weights + width, weights + (size_t)2u * width, weights + (size_t)3u * width}};
+}
+
+static inline void lstm_mac4_fp32(float sums[4], lstm_rows_fp32_t weights, uint32_t i, float x)
+{
+    sums[0] += weights.rows[0][i] * x;
+    sums[1] += weights.rows[1][i] * x;
+    sums[2] += weights.rows[2][i] * x;
+    sums[3] += weights.rows[3][i] * x;
+}
+
+/* Each row must add bias, then input terms, then hidden terms in that order.
+ * Compiler inlining keeps the tile in registers across both passes. */
+static inline void lstm_project_tile_fp32(const float *input, uint32_t width, const float *weights,
+                                          uint32_t size, lstm_tile_fp32_t *tile)
+{
+    const size_t stride = (size_t)size * width;
+    const lstm_rows_fp32_t wi = lstm_rows_fp32(weights, width);
+    const lstm_rows_fp32_t wf = lstm_rows_fp32(weights + stride, width);
+    const lstm_rows_fp32_t wg = lstm_rows_fp32(weights + 2u * stride, width);
+    const lstm_rows_fp32_t wo = lstm_rows_fp32(weights + 3u * stride, width);
+    for (uint32_t i = 0; i < width; i++) {
+        const float x = input[i];
+        lstm_mac4_fp32(tile->gates[LSTM_INPUT_GATE], wi, i, x);
+        lstm_mac4_fp32(tile->gates[LSTM_FORGET_GATE], wf, i, x);
+        lstm_mac4_fp32(tile->gates[LSTM_CANDIDATE_GATE], wg, i, x);
+        lstm_mac4_fp32(tile->gates[LSTM_OUTPUT_GATE], wo, i, x);
+    }
+}
+
+static inline bool lstm_update_tile_fp32(const lstm_tile_fp32_t *tile, float *c_state, float *ht)
+{
+    const float gi0 = nn_sigmoid_f32(tile->gates[LSTM_INPUT_GATE][0]);
+    const float gi1 = nn_sigmoid_f32(tile->gates[LSTM_INPUT_GATE][1]);
+    const float gi2 = nn_sigmoid_f32(tile->gates[LSTM_INPUT_GATE][2]);
+    const float gi3 = nn_sigmoid_f32(tile->gates[LSTM_INPUT_GATE][3]);
+    const float gf0 = nn_sigmoid_f32(tile->gates[LSTM_FORGET_GATE][0]);
+    const float gf1 = nn_sigmoid_f32(tile->gates[LSTM_FORGET_GATE][1]);
+    const float gf2 = nn_sigmoid_f32(tile->gates[LSTM_FORGET_GATE][2]);
+    const float gf3 = nn_sigmoid_f32(tile->gates[LSTM_FORGET_GATE][3]);
+    const float gg0 = nn_tanh_f32(tile->gates[LSTM_CANDIDATE_GATE][0]);
+    const float gg1 = nn_tanh_f32(tile->gates[LSTM_CANDIDATE_GATE][1]);
+    const float gg2 = nn_tanh_f32(tile->gates[LSTM_CANDIDATE_GATE][2]);
+    const float gg3 = nn_tanh_f32(tile->gates[LSTM_CANDIDATE_GATE][3]);
+    const float go0 = nn_sigmoid_f32(tile->gates[LSTM_OUTPUT_GATE][0]);
+    const float go1 = nn_sigmoid_f32(tile->gates[LSTM_OUTPUT_GATE][1]);
+    const float go2 = nn_sigmoid_f32(tile->gates[LSTM_OUTPUT_GATE][2]);
+    const float go3 = nn_sigmoid_f32(tile->gates[LSTM_OUTPUT_GATE][3]);
+    const float cn0 = gf0 * c_state[0] + gi0 * gg0;
+    const float cn1 = gf1 * c_state[1] + gi1 * gg1;
+    const float cn2 = gf2 * c_state[2] + gi2 * gg2;
+    const float cn3 = gf3 * c_state[3] + gi3 * gg3;
+    c_state[0] = cn0;
+    c_state[1] = cn1;
+    c_state[2] = cn2;
+    c_state[3] = cn3;
+    ht[0] = go0 * nn_tanh_f32(cn0);
+    ht[1] = go1 * nn_tanh_f32(cn1);
+    ht[2] = go2 * nn_tanh_f32(cn2);
+    ht[3] = go3 * nn_tanh_f32(cn3);
+    /* 不把无效隐藏状态传播到后续时间步。 */
+    if (!isfinite(ht[0]) || !isfinite(ht[1]) || !isfinite(ht[2]) || !isfinite(ht[3])) {
+        return false;
+    }
+    return true;
+}
+
+static bool lstm_step_fp32(const lstm_fp32_param_t *p, const float *restrict xt,
+                           const float *restrict hp, float *restrict c_state, float *restrict ht)
+{
+    const uint32_t in = p->input_size;
+    const uint32_t hid = p->hidden_size;
+    uint32_t j;
+    for (j = 0; hid - j >= 4u; j += 4u) {
+        lstm_tile_fp32_t tile;
+        for (uint32_t gate = 0; gate < LSTM_GATE_COUNT; gate++) {
+            memcpy(tile.gates[gate], p->bias + gate * hid + j, sizeof(tile.gates[gate]));
+        }
+        lstm_project_tile_fp32(xt, in, p->w_ih + (size_t)j * in, hid, &tile);
+        if (hp != NULL) {
+            lstm_project_tile_fp32(hp, hid, p->w_hh + (size_t)j * hid, hid, &tile);
+        }
+        if (!lstm_update_tile_fp32(&tile, c_state + j, ht + j)) {
+            return false;
+        }
+    }
+    /* A partial tile uses one cell with four gate rows, without reading a fifth row. */
+    for (; j < hid; j++) {
+        float gates[LSTM_GATE_COUNT];
+        for (uint32_t gate = 0; gate < LSTM_GATE_COUNT; gate++) {
+            gates[gate] = p->bias[gate * hid + j];
+        }
+        nn_recurrent_accumulate4_fp32(xt, in, p->w_ih + (size_t)j * in, (size_t)hid * in, gates);
+        if (hp != NULL) {
+            nn_recurrent_accumulate4_fp32(hp, hid, p->w_hh + (size_t)j * hid, (size_t)hid * hid,
+                                          gates);
+        }
+        ht[j] = lstm_update_cell(gates, &c_state[j]);
+        if (!isfinite(ht[j])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int lstm_run_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out,
+                         const nn_sequence_fp32_t *seq, float *cell)
+{
+    if (!p || !p->w_ih || !p->w_hh || !p->bias || !seq->input || !seq->hidden || !cell) {
         return CNN_POINTER_NULL;
     }
-    if (hid > UINT32_MAX / 6u ||
-        !nn_recurrent_shape_is_valid(in, hid, seq_len, out ? out->num_classes : 0u, true) ||
-        (out && (!out->w || !out->b || out->hidden_size != hid || out->num_classes == 0)) ||
-        (out && !logits)) {
+    const uint32_t size = p->hidden_size;
+    if (size > UINT32_MAX / 6u
+        || !nn_recurrent_shape_is_valid(p->input_size, size, seq->frames,
+                                        out ? out->num_classes : 0u, true)
+        || (out
+            && (!out->w || !out->b || !seq->logits || out->hidden_size != size
+                || out->num_classes == 0u))) {
         return CNN_DATA_EXCEPTION;
     }
-
-    // 初始细胞状态为 0。
-    for (j = 0; j < hid; j++) {
-        c_state[j] = 0.0f;
-    }
-
-    for (t = 0; t < seq_len; t++) {
-        const float *restrict xt = x + (size_t)t * in;
-        const float *restrict hp = (t == 0) ? NULL : h_seq + (size_t)((t - 1u) & row_mask) * hid;
-        float *restrict ht = h_seq + (size_t)(t & row_mask) * hid;
-
-        // 4 行 x 4 门：16 个独立累加器。
-        for (j = 0; j + 4 <= hid; j += 4) {
-            float yi0 = p->bias[j + 0];
-            float yi1 = p->bias[j + 1];
-            float yi2 = p->bias[j + 2];
-            float yi3 = p->bias[j + 3];
-            float yf0 = p->bias[hid + j + 0];
-            float yf1 = p->bias[hid + j + 1];
-            float yf2 = p->bias[hid + j + 2];
-            float yf3 = p->bias[hid + j + 3];
-            float yg0 = p->bias[2 * hid + j + 0];
-            float yg1 = p->bias[2 * hid + j + 1];
-            float yg2 = p->bias[2 * hid + j + 2];
-            float yg3 = p->bias[2 * hid + j + 3];
-            float yo0 = p->bias[3 * hid + j + 0];
-            float yo1 = p->bias[3 * hid + j + 1];
-            float yo2 = p->bias[3 * hid + j + 2];
-            float yo3 = p->bias[3 * hid + j + 3];
-            const float *w_ih_i0 = p->w_ih + (size_t)(j + 0) * in;
-            const float *w_ih_i1 = p->w_ih + (size_t)(j + 1) * in;
-            const float *w_ih_i2 = p->w_ih + (size_t)(j + 2) * in;
-            const float *w_ih_i3 = p->w_ih + (size_t)(j + 3) * in;
-            const float *w_ih_f0 = p->w_ih + (size_t)(hid + j + 0) * in;
-            const float *w_ih_f1 = p->w_ih + (size_t)(hid + j + 1) * in;
-            const float *w_ih_f2 = p->w_ih + (size_t)(hid + j + 2) * in;
-            const float *w_ih_f3 = p->w_ih + (size_t)(hid + j + 3) * in;
-            const float *w_ih_g0 = p->w_ih + (size_t)(2 * hid + j + 0) * in;
-            const float *w_ih_g1 = p->w_ih + (size_t)(2 * hid + j + 1) * in;
-            const float *w_ih_g2 = p->w_ih + (size_t)(2 * hid + j + 2) * in;
-            const float *w_ih_g3 = p->w_ih + (size_t)(2 * hid + j + 3) * in;
-            const float *w_ih_o0 = p->w_ih + (size_t)(3 * hid + j + 0) * in;
-            const float *w_ih_o1 = p->w_ih + (size_t)(3 * hid + j + 1) * in;
-            const float *w_ih_o2 = p->w_ih + (size_t)(3 * hid + j + 2) * in;
-            const float *w_ih_o3 = p->w_ih + (size_t)(3 * hid + j + 3) * in;
-            const float *w_hh_i0 = p->w_hh + (size_t)(j + 0) * hid;
-            const float *w_hh_i1 = p->w_hh + (size_t)(j + 1) * hid;
-            const float *w_hh_i2 = p->w_hh + (size_t)(j + 2) * hid;
-            const float *w_hh_i3 = p->w_hh + (size_t)(j + 3) * hid;
-            const float *w_hh_f0 = p->w_hh + (size_t)(hid + j + 0) * hid;
-            const float *w_hh_f1 = p->w_hh + (size_t)(hid + j + 1) * hid;
-            const float *w_hh_f2 = p->w_hh + (size_t)(hid + j + 2) * hid;
-            const float *w_hh_f3 = p->w_hh + (size_t)(hid + j + 3) * hid;
-            const float *w_hh_g0 = p->w_hh + (size_t)(2 * hid + j + 0) * hid;
-            const float *w_hh_g1 = p->w_hh + (size_t)(2 * hid + j + 1) * hid;
-            const float *w_hh_g2 = p->w_hh + (size_t)(2 * hid + j + 2) * hid;
-            const float *w_hh_g3 = p->w_hh + (size_t)(2 * hid + j + 3) * hid;
-            const float *w_hh_o0 = p->w_hh + (size_t)(3 * hid + j + 0) * hid;
-            const float *w_hh_o1 = p->w_hh + (size_t)(3 * hid + j + 1) * hid;
-            const float *w_hh_o2 = p->w_hh + (size_t)(3 * hid + j + 2) * hid;
-            const float *w_hh_o3 = p->w_hh + (size_t)(3 * hid + j + 3) * hid;
-
-            for (i = 0; i < in; i++) {
-                const float xv = xt[i];
-                yi0 += w_ih_i0[i] * xv;
-                yi1 += w_ih_i1[i] * xv;
-                yi2 += w_ih_i2[i] * xv;
-                yi3 += w_ih_i3[i] * xv;
-                yf0 += w_ih_f0[i] * xv;
-                yf1 += w_ih_f1[i] * xv;
-                yf2 += w_ih_f2[i] * xv;
-                yf3 += w_ih_f3[i] * xv;
-                yg0 += w_ih_g0[i] * xv;
-                yg1 += w_ih_g1[i] * xv;
-                yg2 += w_ih_g2[i] * xv;
-                yg3 += w_ih_g3[i] * xv;
-                yo0 += w_ih_o0[i] * xv;
-                yo1 += w_ih_o1[i] * xv;
-                yo2 += w_ih_o2[i] * xv;
-                yo3 += w_ih_o3[i] * xv;
-            }
-            if (hp) {
-                for (i = 0; i < hid; i++) {
-                    const float hv = hp[i];
-                    yi0 += w_hh_i0[i] * hv;
-                    yi1 += w_hh_i1[i] * hv;
-                    yi2 += w_hh_i2[i] * hv;
-                    yi3 += w_hh_i3[i] * hv;
-                    yf0 += w_hh_f0[i] * hv;
-                    yf1 += w_hh_f1[i] * hv;
-                    yf2 += w_hh_f2[i] * hv;
-                    yf3 += w_hh_f3[i] * hv;
-                    yg0 += w_hh_g0[i] * hv;
-                    yg1 += w_hh_g1[i] * hv;
-                    yg2 += w_hh_g2[i] * hv;
-                    yg3 += w_hh_g3[i] * hv;
-                    yo0 += w_hh_o0[i] * hv;
-                    yo1 += w_hh_o1[i] * hv;
-                    yo2 += w_hh_o2[i] * hv;
-                    yo3 += w_hh_o3[i] * hv;
-                }
-            }
-            {
-                const float gi0 = nn_sigmoid_f32(yi0);
-                const float gi1 = nn_sigmoid_f32(yi1);
-                const float gi2 = nn_sigmoid_f32(yi2);
-                const float gi3 = nn_sigmoid_f32(yi3);
-                const float gf0 = nn_sigmoid_f32(yf0);
-                const float gf1 = nn_sigmoid_f32(yf1);
-                const float gf2 = nn_sigmoid_f32(yf2);
-                const float gf3 = nn_sigmoid_f32(yf3);
-                const float gg0 = nn_tanh_f32(yg0);
-                const float gg1 = nn_tanh_f32(yg1);
-                const float gg2 = nn_tanh_f32(yg2);
-                const float gg3 = nn_tanh_f32(yg3);
-                const float go0 = nn_sigmoid_f32(yo0);
-                const float go1 = nn_sigmoid_f32(yo1);
-                const float go2 = nn_sigmoid_f32(yo2);
-                const float go3 = nn_sigmoid_f32(yo3);
-                const float cn0 = gf0 * c_state[j + 0] + gi0 * gg0;
-                const float cn1 = gf1 * c_state[j + 1] + gi1 * gg1;
-                const float cn2 = gf2 * c_state[j + 2] + gi2 * gg2;
-                const float cn3 = gf3 * c_state[j + 3] + gi3 * gg3;
-                c_state[j + 0] = cn0;
-                c_state[j + 1] = cn1;
-                c_state[j + 2] = cn2;
-                c_state[j + 3] = cn3;
-                ht[j + 0] = go0 * nn_tanh_f32(cn0);
-                ht[j + 1] = go1 * nn_tanh_f32(cn1);
-                ht[j + 2] = go2 * nn_tanh_f32(cn2);
-                ht[j + 3] = go3 * nn_tanh_f32(cn3);
-                /* 不把无效隐藏状态传播到后续时间步。 */
-                if (!isfinite(ht[j + 0]) || !isfinite(ht[j + 1]) ||
-                    !isfinite(ht[j + 2]) || !isfinite(ht[j + 3])) {
-                    return CNN_DATA_EXCEPTION;
-                }
-            }
+    memset(cell, 0, size * sizeof(*cell));
+    const float *previous = NULL;
+    for (uint32_t step = 0; step < seq->frames; step++) {
+        float *hidden = seq->hidden + (size_t)(step & seq->row_mask) * size;
+        const float *input = seq->input + (size_t)step * p->input_size;
+        if (!lstm_step_fp32(p, input, previous, cell, hidden)) {
+            return CNN_DATA_EXCEPTION;
         }
-        // 尾部（hidden 不是 4 的倍数时）。
-        for (; j < hid; j++) {
-            float yi = p->bias[j];
-            float yf = p->bias[hid + j];
-            float yg = p->bias[2 * hid + j];
-            float yo = p->bias[3 * hid + j];
-            const float *w_ih_i = p->w_ih + (size_t)j * in;
-            const float *w_ih_f = p->w_ih + (size_t)(hid + j) * in;
-            const float *w_ih_g = p->w_ih + (size_t)(2 * hid + j) * in;
-            const float *w_ih_o = p->w_ih + (size_t)(3 * hid + j) * in;
-            const float *w_hh_i = p->w_hh + (size_t)j * hid;
-            const float *w_hh_f = p->w_hh + (size_t)(hid + j) * hid;
-            const float *w_hh_g = p->w_hh + (size_t)(2 * hid + j) * hid;
-            const float *w_hh_o = p->w_hh + (size_t)(3 * hid + j) * hid;
-
-            for (i = 0; i < in; i++) {
-                const float xv = xt[i];
-                yi += w_ih_i[i] * xv;
-                yf += w_ih_f[i] * xv;
-                yg += w_ih_g[i] * xv;
-                yo += w_ih_o[i] * xv;
-            }
-            if (hp) {
-                for (i = 0; i < hid; i++) {
-                    const float hv = hp[i];
-                    yi += w_hh_i[i] * hv;
-                    yf += w_hh_f[i] * hv;
-                    yg += w_hh_g[i] * hv;
-                    yo += w_hh_o[i] * hv;
-                }
-            }
-            {
-                const float gi = nn_sigmoid_f32(yi);
-                const float gf = nn_sigmoid_f32(yf);
-                const float gg = nn_tanh_f32(yg);
-                const float go = nn_sigmoid_f32(yo);
-                const float cnew = gf * c_state[j] + gi * gg;
-                c_state[j] = cnew;
-                ht[j] = go * nn_tanh_f32(cnew);
-                if (!isfinite(ht[j])) {
-                    return CNN_DATA_EXCEPTION;
-                }
-            }
-        }
+        previous = hidden;
     }
-
-    if (out) {
-        const float *last = h_seq + (size_t)((seq_len - 1u) & row_mask) * hid;
+    if (out != NULL) {
         const nn_recurrent_head_t head = {out->w, out->b, out->num_classes};
-        return nn_recurrent_classify_fp32(last, hid, &head, logits);
+        return nn_recurrent_classify_fp32(previous, size, &head, seq->logits);
     }
     return CNN_NORMAL;
 }
 
-/**
- * @brief LSTM int8 动态量化前向推理。
- *
- * work 布局（长度 6*hidden）：
- *   [0,  H)       -> y_i
- *   [H,  2H)      -> y_f
- *   [2H, 3H)      -> y_g
- *   [3H, 4H)      -> y_o
- *   [4H, 5H)      -> h_raw（tanh 后、量化前）
- *   [5H, 6H)      -> c_state
- *
- * 零点折进权重行和：acc = sum(w*q) - zp*rowsum，整数运算等价于逐 MAC
- * 减零点，但省去每次乘加前的减法。
- */
-static int lstm_run_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out,
-                         const uint8_t *restrict x_q, uint32_t seq_len, float x_scale, int x_zp,
-                         float *restrict work, uint8_t *restrict h_q_seq,
-                         float *restrict h_scale_seq, int *restrict h_zp_seq,
-                         float *restrict logits, uint32_t row_mask, int32_t *restrict projection)
+/* All four gates reuse each input value. Very short rows do not amortize
+ * setting up vector loads, so they use the four scalar accumulators. */
+static inline void lstm_gate_dots(const uint8_t *input, const int8_t *weights, uint32_t width,
+                                  size_t stride, int32_t sums[LSTM_GATE_COUNT])
 {
-    uint32_t i, j, t;
-    const uint32_t in = p ? p->input_size : 0;
-    const uint32_t hid = p ? p->hidden_size : 0;
+    const int8_t *rows[LSTM_GATE_COUNT] = {weights, weights + stride, weights + 2u * stride,
+                                           weights + 3u * stride};
+#if NN_HAS_VECTOR_DOT
+    if (width >= LSTM_SIMD_MIN_SIZE) {
+        nn_dot4_u8_s8(input, rows, width, sums);
+        return;
+    }
+#endif
+    int32_t input_sum = 0;
+    int32_t forget_sum = 0;
+    int32_t candidate_sum = 0;
+    int32_t output_sum = 0;
+    for (uint32_t i = 0; i < width; i++) {
+        const int32_t x = (int32_t)input[i];
+        input_sum += (int32_t)rows[LSTM_INPUT_GATE][i] * x;
+        forget_sum += (int32_t)rows[LSTM_FORGET_GATE][i] * x;
+        candidate_sum += (int32_t)rows[LSTM_CANDIDATE_GATE][i] * x;
+        output_sum += (int32_t)rows[LSTM_OUTPUT_GATE][i] * x;
+    }
+    sums[LSTM_INPUT_GATE] = input_sum;
+    sums[LSTM_FORGET_GATE] = forget_sum;
+    sums[LSTM_CANDIDATE_GATE] = candidate_sum;
+    sums[LSTM_OUTPUT_GATE] = output_sum;
+}
 
-    if (!p || !p->w_ih || !p->w_ih_scale || !p->w_ih_rowsum || !p->w_hh || !p->w_hh_scale ||
-        !p->w_hh_rowsum || !p->bias || !x_q || !work || !h_q_seq || !h_scale_seq || !h_zp_seq) {
+/* Raw dot products can be reused by both frames. A row's zero-point correction
+ * and scales belong to that frame and are applied only once, after the dot. */
+static inline void lstm_gates_int8(const lstm_int8_param_t *p, const nn_frame_int8_t *frame,
+                                   uint32_t row, float gates[LSTM_GATE_COUNT])
+{
+    const uint32_t width = p->input_size;
+    const uint32_t size = p->hidden_size;
+    int32_t input_dots[LSTM_GATE_COUNT];
+    int32_t hidden_dots[LSTM_GATE_COUNT] = {0};
+
+    if (frame->projection != NULL) {
+        for (uint32_t gate = 0; gate < LSTM_GATE_COUNT; gate++) {
+            input_dots[gate] = frame->projection[gate * size + row];
+        }
+    } else {
+        lstm_gate_dots(frame->input, p->w_ih + (size_t)row * width, width, (size_t)size * width,
+                       input_dots);
+    }
+    if (frame->previous != NULL) {
+        lstm_gate_dots(frame->previous, p->w_hh + (size_t)row * size, size, (size_t)size * size,
+                       hidden_dots);
+    }
+    for (uint32_t gate = 0; gate < LSTM_GATE_COUNT; gate++) {
+        const uint32_t index = gate * size + row;
+        const int32_t input = input_dots[gate] - frame->input_zero_point * p->w_ih_rowsum[index];
+        const int32_t hidden =
+            hidden_dots[gate] - frame->previous_zero_point * p->w_hh_rowsum[index];
+        gates[gate] = (float)input * (p->w_ih_scale[index] * frame->input_scale)
+                      + (float)hidden * (p->w_hh_scale[index] * frame->previous_scale)
+                      + p->bias[index];
+    }
+}
+
+typedef struct lstm_state {
+    float *hidden;
+    float *cell;
+    float *gate_history;
+} lstm_state_t;
+
+/* Keep the final preactivations for full-sequence callers. The compact path
+ * stores only the cell and hidden row. On DSP, separating four dot products
+ * from their nonlinear updates reduces register pressure. */
+static bool lstm_step_int8(const lstm_int8_param_t *p, const nn_frame_int8_t *frame,
+                           lstm_state_t state, nn_hidden_range_t *range)
+{
+#if NN_HAS_ARM_DSP && defined(NN_RECURRENT_DSP_TILE) && NN_RECURRENT_DSP_TILE
+    enum { TILE_SIZE = 4 };
+#else
+    enum { TILE_SIZE = 1 };
+#endif
+    const uint32_t size = p->hidden_size;
+    for (uint32_t base = 0; base < size; base += TILE_SIZE) {
+        const uint32_t count = size - base < TILE_SIZE ? size - base : TILE_SIZE;
+        float gates[TILE_SIZE][LSTM_GATE_COUNT];
+        for (uint32_t i = 0; i < count; i++) {
+            const uint32_t row = base + i;
+            lstm_gates_int8(p, frame, row, gates[i]);
+            if (state.gate_history != NULL) {
+                for (uint32_t gate = 0; gate < LSTM_GATE_COUNT; gate++) {
+                    state.gate_history[gate * size + row] = gates[i][gate];
+                }
+            }
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            const uint32_t row = base + i;
+            state.hidden[row] = lstm_update_cell(gates[i], &state.cell[row]);
+            if (!nn_recurrent_track_hidden(state.hidden[row], range)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static int lstm_run_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out,
+                         const nn_sequence_int8_t *seq)
+{
+    if (!p || !p->w_ih || !p->w_ih_scale || !p->w_ih_rowsum || !p->w_hh || !p->w_hh_scale
+        || !p->w_hh_rowsum || !p->bias || !seq->input || !seq->work || !seq->hidden || !seq->scales
+        || !seq->zero_points) {
         return CNN_POINTER_NULL;
     }
-    if (hid > UINT32_MAX / 6u ||
-        !nn_recurrent_shape_is_valid(in, hid, seq_len, out ? out->num_classes : 0u, true) ||
-        in > LSTM_MAX_DOT_SIZE || hid > LSTM_MAX_DOT_SIZE ||
-        !isfinite(x_scale) || x_scale <= 0.0f || x_zp < 0 || x_zp > 255 ||
-        (out && (!out->w || !out->w_scale || !out->b || out->hidden_size != hid ||
-                 out->num_classes == 0)) ||
-        (out && !logits)) {
+    const uint32_t width = p->input_size;
+    const uint32_t size = p->hidden_size;
+    if (!nn_recurrent_shape_is_valid(width, size, seq->frames, out ? out->num_classes : 0u, true)
+        || width > NN_MAX_MACS || size > NN_MAX_MACS
+        || !nn_quant_metadata_is_valid(seq->input_scale, seq->input_zero_point)
+        || (out
+            && (!out->w || !out->w_scale || !out->b || !seq->logits || out->hidden_size != size
+                || out->num_classes == 0u))) {
         return CNN_DATA_EXCEPTION;
     }
-    if (!nn_recurrent_rows_are_valid(p->w_ih_scale, p->bias, p->w_ih_rowsum, 4 * hid, in) ||
-        !nn_recurrent_rows_are_valid(p->w_hh_scale, NULL, p->w_hh_rowsum, 4 * hid, hid) ||
-        (out && !nn_recurrent_rows_are_valid(out->w_scale, out->b, NULL, out->num_classes, hid))) {
+    const uint32_t rows = LSTM_GATE_COUNT * size;
+    if (!nn_recurrent_rows_are_valid(p->w_ih_scale, p->bias, p->w_ih_rowsum, rows, width)
+        || !nn_recurrent_rows_are_valid(p->w_hh_scale, NULL, p->w_hh_rowsum, rows, size)
+        || (out
+            && !nn_recurrent_rows_are_valid(out->w_scale, out->b, NULL, out->num_classes, size))) {
         return CNN_DATA_EXCEPTION;
     }
 
-    /* 先校验空指针与尺寸，再形成 work 子区间指针。 */
-    /* Full-sequence callers retain all six documented working rows. */
-    float *h_raw = row_mask ? work + (size_t)4 * hid : work;
-    float *c_state = h_raw + hid;
-
-    for (j = 0; j < hid; j++) {
-        c_state[j] = 0.0f;
-    }
-
-    for (t = 0; t < seq_len; t++) {
-        const uint8_t *restrict xt = x_q + (size_t)t * in;
-        const uint32_t row = t & row_mask;
-        const uint32_t prev_row = (t - 1u) & row_mask;
-        /* In compact mode the previous row is read completely before hq is written. */
-        const uint8_t *hp = (t == 0) ? NULL : h_q_seq + (size_t)prev_row * hid;
-        const float hprev_scale = (t == 0) ? 1.0f : h_scale_seq[prev_row];
-        const int hprev_zp = (t == 0) ? 0 : h_zp_seq[prev_row];
-        uint8_t *hq = h_q_seq + (size_t)row * hid;
-        const int32_t *projected = nn_frame_projection(xt, p->w_ih, in, 4u * hid,
-                                                       t, seq_len, projection);
-        float mn = 1e30f, mx = -1e30f, scale;
-        int32_t zp;
-
-#if NN_HAS_ARM_DSP && defined(NN_RECURRENT_DSP_TILE) && NN_RECURRENT_DSP_TILE
-        /* Stage four cells so the nonlinear update does not share registers
-         * with the dot accumulators. The temporary is independent of hid. */
-        for (uint32_t base = 0; base < hid; base += 4u) {
-            const uint32_t count = hid - base < 4u ? hid - base : 4u;
-            const uint32_t stop = base + count;
-            float gates[4][4];
-            for (j = base; j < stop; j++) {
-#else
-        for (j = 0; j < hid; j++) {
-#endif
-            const int8_t *w_ih_i = p->w_ih + (size_t)j * in;
-            const int8_t *w_ih_f = p->w_ih + (size_t)(hid + j) * in;
-            const int8_t *w_ih_g = p->w_ih + (size_t)(2 * hid + j) * in;
-            const int8_t *w_ih_o = p->w_ih + (size_t)(3 * hid + j) * in;
-            const int8_t *w_hh_i = p->w_hh + (size_t)j * hid;
-            const int8_t *w_hh_f = p->w_hh + (size_t)(hid + j) * hid;
-            const int8_t *w_hh_g = p->w_hh + (size_t)(2 * hid + j) * hid;
-            const int8_t *w_hh_o = p->w_hh + (size_t)(3 * hid + j) * hid;
-            // 零点折进权重行和（整数运算，结果与逐 MAC 减零点完全一致）。
-            int32_t acc_ih_i = -x_zp * p->w_ih_rowsum[j];
-            int32_t acc_ih_f = -x_zp * p->w_ih_rowsum[hid + j];
-            int32_t acc_ih_g = -x_zp * p->w_ih_rowsum[2 * hid + j];
-            int32_t acc_ih_o = -x_zp * p->w_ih_rowsum[3 * hid + j];
-            int32_t acc_hh_i = -hprev_zp * p->w_hh_rowsum[j];
-            int32_t acc_hh_f = -hprev_zp * p->w_hh_rowsum[hid + j];
-            int32_t acc_hh_g = -hprev_zp * p->w_hh_rowsum[2 * hid + j];
-            int32_t acc_hh_o = -hprev_zp * p->w_hh_rowsum[3 * hid + j];
-
-            if (projected) {
-                acc_ih_i += projected[j];
-                acc_ih_f += projected[hid + j];
-                acc_ih_g += projected[2 * hid + j];
-                acc_ih_o += projected[3 * hid + j];
-            } else
-#if NN_HAS_VECTOR_DOT
-            if (in >= LSTM_SIMD_MIN_SIZE) {
-                const int8_t *const weights[4] = {w_ih_i, w_ih_f, w_ih_g, w_ih_o};
-                int32_t sums[4];
-                nn_dot4_u8_s8(xt, weights, in, sums);
-                acc_ih_i += sums[0];
-                acc_ih_f += sums[1];
-                acc_ih_g += sums[2];
-                acc_ih_o += sums[3];
-            } else
-#endif
-            {
-                for (i = 0; i < in; i++) {
-                    const int32_t xv = (int32_t)xt[i];
-                    acc_ih_i += (int32_t)w_ih_i[i] * xv;
-                    acc_ih_f += (int32_t)w_ih_f[i] * xv;
-                    acc_ih_g += (int32_t)w_ih_g[i] * xv;
-                    acc_ih_o += (int32_t)w_ih_o[i] * xv;
-                }
-            }
-            if (hp) {
-#if NN_HAS_VECTOR_DOT
-                if (hid >= LSTM_SIMD_MIN_SIZE) {
-                    const int8_t *const weights[4] = {w_hh_i, w_hh_f, w_hh_g, w_hh_o};
-                    int32_t sums[4];
-                    nn_dot4_u8_s8(hp, weights, hid, sums);
-                    acc_hh_i += sums[0];
-                    acc_hh_f += sums[1];
-                    acc_hh_g += sums[2];
-                    acc_hh_o += sums[3];
-                } else
-#endif
-                {
-                    for (i = 0; i < hid; i++) {
-                        const int32_t hv = (int32_t)hp[i];
-                        acc_hh_i += (int32_t)w_hh_i[i] * hv;
-                        acc_hh_f += (int32_t)w_hh_f[i] * hv;
-                        acc_hh_g += (int32_t)w_hh_g[i] * hv;
-                        acc_hh_o += (int32_t)w_hh_o[i] * hv;
-                    }
-                }
-            }
-            // 偏置已合并（bias_ih + bias_hh），每个门单元只加一次。
-            const float yi = (float)acc_ih_i * (p->w_ih_scale[j] * x_scale) +
-                    (float)acc_hh_i * (p->w_hh_scale[j] * hprev_scale) + p->bias[j];
-            const float yf = (float)acc_ih_f * (p->w_ih_scale[hid + j] * x_scale) +
-                    (float)acc_hh_f * (p->w_hh_scale[hid + j] * hprev_scale) + p->bias[hid + j];
-            const float yg = (float)acc_ih_g * (p->w_ih_scale[2 * hid + j] * x_scale) +
-                    (float)acc_hh_g * (p->w_hh_scale[2 * hid + j] * hprev_scale) +
-                    p->bias[2 * hid + j];
-            const float yo = (float)acc_ih_o * (p->w_ih_scale[3 * hid + j] * x_scale) +
-                    (float)acc_hh_o * (p->w_hh_scale[3 * hid + j] * hprev_scale) +
-                    p->bias[3 * hid + j];
-            if (row_mask) {
-                work[j] = yi;
-                work[hid + j] = yf;
-                work[2 * hid + j] = yg;
-                work[3 * hid + j] = yo;
-            }
-#if NN_HAS_ARM_DSP && defined(NN_RECURRENT_DSP_TILE) && NN_RECURRENT_DSP_TILE
-            gates[j - base][0] = yi;
-            gates[j - base][1] = yf;
-            gates[j - base][2] = yg;
-            gates[j - base][3] = yo;
-            }
-            for (j = base; j < stop; j++) {
-            const float gi = nn_sigmoid_f32(gates[j - base][0]);
-            const float gf = nn_sigmoid_f32(gates[j - base][1]);
-            const float gg = nn_tanh_f32(gates[j - base][2]);
-            const float go = nn_sigmoid_f32(gates[j - base][3]);
-#else
-            const float gi = nn_sigmoid_f32(yi);
-            const float gf = nn_sigmoid_f32(yf);
-            const float gg = nn_tanh_f32(yg);
-            const float go = nn_sigmoid_f32(yo);
-#endif
-            const float cnew = gf * c_state[j] + gi * gg;
-            c_state[j] = cnew;
-            h_raw[j] = go * nn_tanh_f32(cnew);
-            if (!nn_recurrent_track_hidden(h_raw[j], &mn, &mx)) {
-                return CNN_DATA_EXCEPTION;
-            }
+    float *hidden = seq->row_mask == NN_HISTORY_ALL ? seq->work + rows : seq->work;
+    const lstm_state_t state = {hidden, hidden + size, hidden == seq->work ? NULL : seq->work};
+    memset(state.cell, 0, size * sizeof(*state.cell));
+    const nn_input_projection_t projection = {p->w_ih, seq->projection, width, rows};
+    for (uint32_t step = 0; step < seq->frames; step++) {
+        const nn_frame_int8_t frame = nn_recurrent_frame(seq, &projection, step, size);
+        nn_hidden_range_t range = {1.0f, -1.0f};
+        if (!lstm_step_int8(p, &frame, state, &range)) {
+            return CNN_DATA_EXCEPTION;
         }
-
-#if NN_HAS_ARM_DSP && defined(NN_RECURRENT_DSP_TILE) && NN_RECURRENT_DSP_TILE
-        }
-#endif
-
-        // 隐藏状态动态量化（uint8 非对称；退化情形对称兜底）。
-        nn_recurrent_quant_params(mn, mx, &scale, &zp);
-        quantize_u8(h_raw, hid, scale, zp, hq);
-        h_scale_seq[row] = scale;
-        h_zp_seq[row] = zp;
+        nn_recurrent_store_hidden(hidden, size, range, step & seq->row_mask, seq);
     }
-
-    if (out) {
-        const uint32_t last = (seq_len - 1u) & row_mask;
-        return linear_int8(h_q_seq + (size_t)last * hid, hid, out->w, out->w_scale, out->b,
-                           out->num_classes, h_scale_seq[last], h_zp_seq[last], logits);
+    if (out != NULL) {
+        const uint32_t last = (seq->frames - 1u) & seq->row_mask;
+        return linear_int8(seq->hidden + (size_t)last * size, size, out->w, out->w_scale, out->b,
+                           out->num_classes, seq->scales[last], seq->zero_points[last],
+                           seq->logits);
     }
     return CNN_NORMAL;
 }
@@ -485,21 +381,23 @@ int lstm_forward_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out,
                       const float *restrict x, uint32_t seq_len, float *restrict c_state,
                       float *restrict h_seq, float *restrict logits)
 {
-    return lstm_run_fp32(p, out, x, seq_len, c_state, h_seq, logits, UINT32_MAX);
+    const nn_sequence_fp32_t sequence = {x, seq_len, NN_HISTORY_ALL, h_seq, logits};
+    return lstm_run_fp32(p, out, &sequence, c_state);
 }
 
-int lstm_classify_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out,
-                      const float *x, uint32_t seq_len, float *c_state, size_t cell_capacity,
-                      float *hidden, size_t hidden_capacity, float *logits)
+int lstm_classify_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out, const float *x,
+                       uint32_t seq_len, float *c_state, size_t cell_capacity, float *hidden,
+                       size_t hidden_capacity, float *logits)
 {
     if (!p || !out || !logits) {
         return CNN_POINTER_NULL;
     }
-    if (p->hidden_size > hidden_capacity / (seq_len > 1u ? 2u : 1u) ||
-        p->hidden_size > cell_capacity) {
+    if (p->hidden_size > hidden_capacity / (seq_len > 1u ? 2u : 1u)
+        || p->hidden_size > cell_capacity) {
         return CNN_DATA_EXCEPTION;
     }
-    return lstm_run_fp32(p, out, x, seq_len, c_state, hidden, logits, 1u);
+    const nn_sequence_fp32_t sequence = {x, seq_len, NN_HISTORY_TWO, hidden, logits};
+    return lstm_run_fp32(p, out, &sequence, c_state);
 }
 
 int lstm_forward_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out,
@@ -507,25 +405,59 @@ int lstm_forward_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out,
                       float *restrict work, uint8_t *restrict h_q_seq, float *restrict h_scale_seq,
                       int *restrict h_zp_seq, float *restrict logits)
 {
-    return lstm_run_int8(p, out, x_q, seq_len, x_scale, x_zp,
-                        work, h_q_seq, h_scale_seq, h_zp_seq, logits, UINT32_MAX, NULL);
+    const nn_sequence_int8_t sequence = {x_q,     seq_len,     x_scale,  x_zp, NN_HISTORY_ALL,
+                                         h_q_seq, h_scale_seq, h_zp_seq, work, NULL,
+                                         logits};
+    return lstm_run_int8(p, out, &sequence);
 }
 
-int lstm_classify_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out,
-                      const uint8_t *x_q, uint32_t seq_len, float x_scale, int x_zp,
-                      uint8_t *hidden, size_t hidden_capacity, float *work, size_t work_capacity,
-                      int32_t *projection, size_t projection_capacity, float *logits)
+int lstm_classify_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out, const uint8_t *x_q,
+                       uint32_t seq_len, float x_scale, int x_zp, uint8_t *hidden,
+                       size_t hidden_capacity, float *work, size_t work_capacity,
+                       int32_t *projection, size_t projection_capacity, float *logits)
 {
     float scale = 0.0f;
     int zero_point = 0;
     if (!p || !out || !logits) {
         return CNN_POINTER_NULL;
     }
-    if (p->hidden_size > hidden_capacity || p->hidden_size > work_capacity / 2u ||
-        (!projection && projection_capacity != 0u) ||
-        (projection && p->hidden_size > projection_capacity / 8u)) {
+    if (p->hidden_size > hidden_capacity || p->hidden_size > work_capacity / 2u
+        || (!projection && projection_capacity != 0u)
+        || (projection && p->hidden_size > projection_capacity / 8u)) {
         return CNN_DATA_EXCEPTION;
     }
-    return lstm_run_int8(p, out, x_q, seq_len, x_scale, x_zp,
-                        work, hidden, &scale, &zero_point, logits, 0u, projection);
+    const nn_sequence_int8_t sequence = {x_q,    seq_len, x_scale,     x_zp, NN_HISTORY_ONE,
+                                         hidden, &scale,  &zero_point, work, projection,
+                                         logits};
+    return lstm_run_int8(p, out, &sequence);
+}
+
+int lstm_classify_fp32_run(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out,
+                           const nn_recurrent_fp32_io_t *io)
+{
+    if (!p || !out || !io || !io->input || !io->hidden || !io->logits || !io->cell) {
+        return CNN_POINTER_NULL;
+    }
+    if (!nn_recurrent_matrix_fits(io->seq_len, p->input_size, io->input_count)
+        || out->num_classes > io->logits_capacity) {
+        return CNN_DATA_EXCEPTION;
+    }
+    return lstm_classify_fp32(p, out, io->input, io->seq_len, io->cell, io->cell_capacity,
+                              io->hidden, io->hidden_capacity, io->logits);
+}
+
+int lstm_classify_int8_run(const lstm_int8_param_t *p, const lstm_out_int8_t *out,
+                           const nn_recurrent_int8_io_t *io)
+{
+    if (!p || !out || !io || !io->input || !io->hidden || !io->logits || !io->work) {
+        return CNN_POINTER_NULL;
+    }
+    if (!nn_recurrent_matrix_fits(io->seq_len, p->input_size, io->input_count)
+        || out->num_classes > io->logits_capacity || io->input_zero_point < 0
+        || io->input_zero_point > UINT8_MAX) {
+        return CNN_DATA_EXCEPTION;
+    }
+    return lstm_classify_int8(p, out, io->input, io->seq_len, io->input_scale, io->input_zero_point,
+                              io->hidden, io->hidden_capacity, io->work, io->work_capacity,
+                              io->projection, io->projection_capacity, io->logits);
 }

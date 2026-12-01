@@ -1,5 +1,9 @@
-/* Private scalar kernels embedded in generated model.c. All shapes are fixed
- * at conversion time. The exporter checks indexing and accumulator bounds. */
+/**
+ * @file graph_spatial.h
+ * @brief Scalar spatial operators embedded in the generated model translation unit.
+ * Tensors are contiguous in NCHW order. The exporter bounds all signed index
+ * products before emitting a configuration.
+ */
 #ifndef AI4C_GRAPH_SPATIAL_H_
 #define AI4C_GRAPH_SPATIAL_H_
 
@@ -18,6 +22,19 @@ typedef struct graph_conv {
     graph_spatial_t spatial;
     int32_t batches, inputs, outputs, groups;
 } graph_conv_t;
+
+/* With a size-optimized GCC/Clang build, omit the four-lane convolution path. */
+#ifdef __OPTIMIZE_SIZE__
+enum { GRAPH_TILE_WIDTH = 1 };
+#else
+enum { GRAPH_TILE_WIDTH = 4 };
+#endif
+
+typedef struct graph_window {
+    int32_t y;
+    int32_t x;
+    int32_t outputs;
+} graph_window_t;
 #endif
 
 #if GRAPH_LINEAR
@@ -39,16 +56,26 @@ static inline float graph_rescale(int32_t sum, float weight_scale, float input_s
     return weighted * input_scale;
 }
 
-/* Precondition: input is finite. Bound by 127 before converting to integer. */
+/* The graph entry and producer both reject nonfinite values. With this contract
+ * ordinary comparisons suffice for the maximum and clamp. Divide before rounding
+ * so a reciprocal approximation cannot move a half-way input to the next code. */
 static float graph_quantize(const float *input, size_t count, int8_t *codes)
 {
     float maximum = 0.0f;
     for (size_t i = 0; i < count; i++) {
-        maximum = fmaxf(maximum, fabsf(input[i]));
+        const float magnitude = fabsf(input[i]);
+        if (magnitude > maximum) {
+            maximum = magnitude;
+        }
     }
     const float scale = fmaxf(maximum / 127.0f, 1e-12f);
     for (size_t i = 0; i < count; i++) {
-        const float value = fminf(127.0f, fmaxf(-127.0f, input[i] / scale));
+        float value = input[i] / scale;
+        if (value > 127.0f) {
+            value = 127.0f;
+        } else if (value < -127.0f) {
+            value = -127.0f;
+        }
         codes[i] = (int8_t)lrintf(value);
     }
     return scale;
@@ -99,19 +126,19 @@ static void graph_pool(const graph_pool_t *cfg, const float *input, float *outpu
 
 #if GRAPH_ADAPTIVE
 /* PyTorch adaptive pooling regions can overlap for non-divisible axes. */
-static void graph_adaptive(const graph_spatial_t *s, int32_t planes,
-                           const float *input, float *output)
+static void graph_adaptive(const graph_spatial_t *s, int32_t planes, const float *input,
+                           float *output)
 {
     for (int32_t plane = 0; plane < planes; plane++) {
         const float *source = input + plane * s->height * s->width;
         for (int32_t oy = 0; oy < s->output_height; oy++) {
             const int32_t y0 = (int32_t)((int64_t)oy * s->height / s->output_height);
-            const int32_t y1 = 1 + (int32_t)(((int64_t)(oy + 1) * s->height - 1)
-                                            / s->output_height);
+            const int32_t y1 =
+                1 + (int32_t)(((int64_t)(oy + 1) * s->height - 1) / s->output_height);
             for (int32_t ox = 0; ox < s->output_width; ox++) {
                 const int32_t x0 = (int32_t)((int64_t)ox * s->width / s->output_width);
-                const int32_t x1 = 1 + (int32_t)(((int64_t)(ox + 1) * s->width - 1)
-                                                / s->output_width);
+                const int32_t x1 =
+                    1 + (int32_t)(((int64_t)(ox + 1) * s->width - 1) / s->output_width);
                 float sum = 0.0f;
                 for (int32_t y = y0; y < y1; y++) {
                     for (int32_t x = x0; x < x1; x++) {

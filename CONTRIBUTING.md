@@ -43,16 +43,20 @@ includes. Match each declaration against its implementation and its documented
 parameters. Exercise boundary inputs at both `-O0` and `-O3`. For changes to
 quantized arithmetic, compare outputs against an independent reference.
 
-The November 2026 source review covered 13 implementation files under
-`ai_baseon_c/src/` and five public headers. Each had a file-level Doxygen
-tag, no tabs and a maximum line width of 100 characters. The named Doxygen
-parameters matched the declarations of all 47 public functions. Sixteen
-existing public functions still take more than five parameters. Their signatures
-are part of the ABI. Five internal functions exceed 80 lines when all compile-time
-branches are counted together, including the rolling LSTM steps and paired input
-projection. Some private backend headers define `static inline` kernels for
-compile-time selection and inlining. Keep these constraints visible in reviews;
-verify timing and stack use on the intended target before refactoring a hot loop.
+For each public function, document the buffer element type, element count,
+direction, permitted overlap and return values next to its declaration. Use a
+named configuration or buffer descriptor when a new operation has several
+related arguments. Keep exported signatures available to existing C and C++
+callers. Private backend headers use `static inline` so the compiler can select
+an instruction sequence and fold constant widths without an indirect call.
+
+Check runtime formatting from the repository root with clang-format 15 or newer.
+The same configuration applies to the handwritten C headers used by the emitter.
+
+```powershell
+$files = rg --files ai_baseon_c/src ai_baseon_c/include ai_baseon_c/tools/model_converter -g '*.h' -g '*.c'
+clang-format --dry-run --Werror $files
+```
 
 For a new operator, start with `tools/model_converter/graph_ir_capture.py` for
 PyTorch forms and `graph_ir_ops.py` for the independent shape and parameter

@@ -9,7 +9,8 @@
 
 #include "../include/ai_baseon_c/nn_platform.h"
 
-/* Bound both raw dot and zero-point correction, including int8 -128 weights. */
+/* 32,896 terms leave room in int32_t for both the raw unsigned-input dot
+ * and the zero-point correction, including INT8_MIN weights. */
 #define NN_MAX_MACS 32896u
 #define NN_QUANT_BITS 28u
 
@@ -18,12 +19,9 @@ static inline int32_t nn_quant_metadata_is_valid(float scale, int32_t zero_point
     return isfinite(scale) && scale > 0.0f && zero_point >= 0 && zero_point <= 255;
 }
 
-/* User-requested automatic target optimization: M4/M7 hard-float DSP only.
- * The GNU/Clang instruction is unavailable on soft/softfp ABI, non-7EM cores,
- * or a forced-portable backend. Other targets retain the standard C fallback.
- */
-#if defined(__ARM_ARCH_7EM__) && defined(__ARM_FP) && ((__ARM_FP & 4) != 0) && \
-    defined(__ARM_PCS_VFP) && (defined(__GNUC__) || defined(__clang__)) && NN_HAS_ARM_DSP
+/* Use the VFP rounding instruction only on the supported M4/M7 hard-float ABI. */
+#if defined(__ARM_ARCH_7EM__) && defined(__ARM_FP) && ((__ARM_FP & 4) != 0)                        \
+    && defined(__ARM_PCS_VFP) && (defined(__GNUC__) || defined(__clang__)) && NN_HAS_ARM_DSP
 #define NN_ARM_HW_RNE_AVAILABLE 1
 #else
 #define NN_ARM_HW_RNE_AVAILABLE 0
@@ -68,17 +66,18 @@ static inline uint8_t nn_quantize_u8_scalar(float value, float scale, int32_t ze
     return (uint8_t)(nn_round_bounded_i32(normalized) + zero_point);
 }
 
-/* Preserve the established recurrent rule: zero-point truncates toward zero.
- * Constant hidden states use magnitude/128; ordinary min/max quantization would
- * erase them when its range is zero. The CNN dynamic ReLU rule is separate.
+/* A recurrent hidden row is bounded by its activation. Its zero point truncates
+ * toward zero. Constant rows use magnitude/128 to keep a nonzero hidden state
+ * representable when the ordinary min/max range collapses.
  */
-static inline void nn_recurrent_quant_params(float minimum, float maximum,
-                                             float *scale, int32_t *zero_point)
+static inline void nn_recurrent_quant_params(float minimum, float maximum, float *scale,
+                                             int32_t *zero_point)
 {
     *scale = (maximum - minimum) / 255.0f;
     if (*scale < 1e-9f) {
-        const float magnitude = fabsf(minimum) > fabsf(maximum)
-                                    ? fabsf(minimum) : fabsf(maximum);
+        const float low = fabsf(minimum);
+        const float high = fabsf(maximum);
+        const float magnitude = low > high ? low : high;
         if (magnitude > 1e-9f) {
             *scale = magnitude / 128.0f;
             *zero_point = minimum < 0.0f ? 255 : 0;

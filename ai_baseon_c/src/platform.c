@@ -37,11 +37,11 @@
 #endif
 
 static const nn_platform_info_t platform_info = {
-    NN_PLATFORM_BACKEND_NAME,
-    NN_PLATFORM_ARCHITECTURE_NAME,
-    (nn_backend_t)NN_SELECTED_BACKEND,
-    NN_PLATFORM_VECTOR_BITS,
-    1U
+    .backend_name = NN_PLATFORM_BACKEND_NAME,
+    .architecture_name = NN_PLATFORM_ARCHITECTURE_NAME,
+    .backend = (nn_backend_t)NN_SELECTED_BACKEND,
+    .integer_vector_bits = NN_PLATFORM_VECTOR_BITS,
+    .required_buffer_alignment = 1U,
 };
 
 nn_backend_t nn_get_backend(void)

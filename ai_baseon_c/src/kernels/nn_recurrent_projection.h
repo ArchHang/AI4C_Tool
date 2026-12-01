@@ -8,22 +8,44 @@
 #include <stddef.h>
 #include "nn_dot.h"
 
-#if NN_HAS_ARM_DSP && defined(NN_RECURRENT_DSP_FOLD) && NN_RECURRENT_DSP_FOLD
-#define NN_PROJECT_ODD_INPUT(x) nn_arm_uxtb16_odd(x)
-#define NN_PROJECT_ODD_WEIGHT(w) nn_arm_sxtb16_odd(w)
+typedef struct nn_input_projection {
+    const int8_t *weights;
+    int32_t *scratch;
+    uint32_t width;
+    uint32_t rows;
+} nn_input_projection_t;
+
+#if NN_HAS_ARM_DSP
+/* Select odd byte lanes with one rotate-and-extend where the DSP backend supports it. */
+static inline uint32_t nn_projection_odd_input(uint32_t input)
+{
+#if defined(NN_RECURRENT_DSP_FOLD) && NN_RECURRENT_DSP_FOLD
+    return nn_arm_uxtb16_odd(input);
 #else
-#define NN_PROJECT_ODD_INPUT(x) nn_arm_uxtb16(nn_arm_ror8(x))
-#define NN_PROJECT_ODD_WEIGHT(w) nn_arm_sxtb16(nn_arm_ror8(w))
+    return nn_arm_uxtb16(nn_arm_ror8(input));
+#endif
+}
+
+static inline uint32_t nn_projection_odd_weight(uint32_t weight)
+{
+#if defined(NN_RECURRENT_DSP_FOLD) && NN_RECURRENT_DSP_FOLD
+    return nn_arm_sxtb16_odd(weight);
+#else
+    return nn_arm_sxtb16(nn_arm_ror8(weight));
+#endif
+}
 #endif
 
-/* The caller validates dimensions against NN_MAX_MACS.  Accumulation stays in
- * int32 even for the extreme pair 255 * -128.  No row padding is required. */
-static inline void nn_project_input_pair(const uint8_t *input, const int8_t *weights,
-                                        uint32_t width, uint32_t rows, int32_t *scratch)
+#if NN_HAS_ARM_DSP && defined(NN_RECURRENT_DSP_PAIR) && NN_RECURRENT_DSP_PAIR
+static inline uint32_t nn_project_dsp_row_pairs(const uint8_t *input,
+                                                const nn_input_projection_t *plan)
 {
+    const uint32_t width = plan->width;
+    const uint32_t rows = plan->rows;
+    const int8_t *weights = plan->weights;
+    int32_t *scratch = plan->scratch;
     const uint8_t *next = input + width;
     uint32_t row = 0;
-#if NN_HAS_ARM_DSP && defined(NN_RECURRENT_DSP_PAIR) && NN_RECURRENT_DSP_PAIR
     /* Each four-byte input load and unpack feeds both output rows, and each
      * four-byte weight load feeds both frames. Keep four sums live. */
     for (; rows - row >= 2; row += 2) {
@@ -47,10 +69,10 @@ static inline void nn_project_input_pair(const uint8_t *input, const int8_t *wei
             sum01 = nn_arm_smlad(a, d, sum01);
             sum10 = nn_arm_smlad(b, c, sum10);
             sum11 = nn_arm_smlad(b, d, sum11);
-            a = NN_PROJECT_ODD_INPUT(x0);
-            b = NN_PROJECT_ODD_INPUT(x1);
-            c = NN_PROJECT_ODD_WEIGHT(w0);
-            d = NN_PROJECT_ODD_WEIGHT(w1);
+            a = nn_projection_odd_input(x0);
+            b = nn_projection_odd_input(x1);
+            c = nn_projection_odd_weight(w0);
+            d = nn_projection_odd_weight(w1);
             sum00 = nn_arm_smlad(a, c, sum00);
             sum01 = nn_arm_smlad(a, d, sum01);
             sum10 = nn_arm_smlad(b, c, sum10);
@@ -71,6 +93,23 @@ static inline void nn_project_input_pair(const uint8_t *input, const int8_t *wei
         scratch[rows + row] = sum10;
         scratch[rows + row + 1] = sum11;
     }
+    return row;
+}
+#endif
+
+/* Both output frames share each load from the validated matrix. The high-level
+ * shape bound covers -128 * 255 and its zero-point correction in int32_t. */
+static inline void nn_project_input_pair(const uint8_t *input, const nn_input_projection_t *plan)
+{
+    const uint8_t *next = input + plan->width;
+    const uint32_t width = plan->width;
+    const uint32_t rows = plan->rows;
+    const int8_t *weights = plan->weights;
+    int32_t *scratch = plan->scratch;
+#if NN_HAS_ARM_DSP && defined(NN_RECURRENT_DSP_PAIR) && NN_RECURRENT_DSP_PAIR
+    uint32_t row = nn_project_dsp_row_pairs(input, plan);
+#else
+    uint32_t row = 0;
 #endif
     for (; row < rows; row++) {
         const int8_t *weight = weights + (size_t)row * width;
@@ -95,24 +134,21 @@ static inline void nn_project_input_pair(const uint8_t *input, const int8_t *wei
         for (; width - index >= 4; index += 4) {
             const uint32_t w = nn_read_u32(weight + index);
             const uint32_t even = nn_arm_sxtb16(w);
-            const uint32_t odd = NN_PROJECT_ODD_WEIGHT(w);
+            const uint32_t odd = nn_projection_odd_weight(w);
             const uint32_t x0 = nn_read_u32(input + index);
             const uint32_t x1 = nn_read_u32(next + index);
             first = nn_arm_smlad(nn_arm_uxtb16(x0), even, first);
-            first = nn_arm_smlad(NN_PROJECT_ODD_INPUT(x0), odd, first);
+            first = nn_arm_smlad(nn_projection_odd_input(x0), odd, first);
             second = nn_arm_smlad(nn_arm_uxtb16(x1), even, second);
-            second = nn_arm_smlad(NN_PROJECT_ODD_INPUT(x1), odd, second);
+            second = nn_arm_smlad(nn_projection_odd_input(x1), odd, second);
         }
 #elif NN_HAS_AVX2
         __m256i a = _mm256_setzero_si256();
         __m256i b = a;
         for (; width - index >= 16; index += 16) {
-            const __m256i w = _mm256_cvtepi8_epi16(
-                _mm_loadu_si128((const __m128i *)(const void *)(weight + index)));
-            const __m256i x0 = _mm256_cvtepu8_epi16(
-                _mm_loadu_si128((const __m128i *)(const void *)(input + index)));
-            const __m256i x1 = _mm256_cvtepu8_epi16(
-                _mm_loadu_si128((const __m128i *)(const void *)(next + index)));
+            const __m256i w = nn_avx2_load_s8x16(weight + index);
+            const __m256i x0 = nn_avx2_load_u8x16(input + index);
+            const __m256i x1 = nn_avx2_load_u8x16(next + index);
             a = _mm256_add_epi32(a, _mm256_madd_epi16(x0, w));
             b = _mm256_add_epi32(b, _mm256_madd_epi16(x1, w));
         }
@@ -129,22 +165,23 @@ static inline void nn_project_input_pair(const uint8_t *input, const int8_t *wei
     }
 }
 
-/* A trailing single frame uses the ordinary row kernel. */
-static inline const int32_t *nn_frame_projection(const uint8_t *input, const int8_t *weights,
-                                                uint32_t width, uint32_t rows, uint32_t frame,
-                                                uint32_t frames, int32_t *scratch)
+/* An even step fills both scratch rows. The next odd step consumes row two.
+ * The unpaired final step falls back to the ordinary per-neuron kernel. */
+static inline const int32_t *nn_frame_projection(const uint8_t *input,
+                                                 const nn_input_projection_t *plan, uint32_t frame,
+                                                 uint32_t frames)
 {
-    if (!scratch) {
+    if (plan->scratch == NULL) {
         return NULL;
     }
     if ((frame & 1u) != 0u) {
-        return scratch + rows;
+        return plan->scratch + plan->rows;
     }
     if (frames - frame < 2u) {
         return NULL;
     }
-    nn_project_input_pair(input, weights, width, rows, scratch);
-    return scratch;
+    nn_project_input_pair(input, plan);
+    return plan->scratch;
 }
 
 #endif

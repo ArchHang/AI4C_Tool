@@ -6,7 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define BACKEND_TEST_MAX_SIZE 65280U
+/* At the last universally safe length, even 255 * -128 fits every int32 sum. */
+#define BACKEND_TEST_MAX_SIZE ((uint32_t)INT32_MAX / (UINT32_C(255) * UINT32_C(128)))
 #define BACKEND_TEST_OFFSET_SIZE 32U
 
 static uint32_t random_state = UINT32_C(0x71ac52e9);

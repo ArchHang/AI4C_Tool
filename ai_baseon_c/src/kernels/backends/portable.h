@@ -1,13 +1,16 @@
-/** @file portable.h
- *  @brief Scalar uint8 by int8 dot products with no ISA or alignment requirements.
+/**
+ * @file portable.h
+ * @brief Scalar reference for raw and zero-point-centered integer dot products.
+ *
+ * Weight rows are contiguous. Keeping four independent output sums allows
+ * the compiler to reuse each centered input without storing an intermediate row.
  */
 #ifndef AI_BASEON_C_SRC_KERNELS_BACKENDS_PORTABLE_H_
 #define AI_BASEON_C_SRC_KERNELS_BACKENDS_PORTABLE_H_
 
 #include <stdint.h>
 
-static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights,
-                                 uint32_t size)
+static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights, uint32_t size)
 {
     int32_t sum = 0;
     for (uint32_t index = 0; index < size; index++) {
@@ -16,9 +19,8 @@ static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights,
     return sum;
 }
 
-static inline void nn_dot4_u8_s8_centered(const uint8_t *input,
-                                        const int8_t *const weights[4], uint32_t size,
-                                        int32_t zero_point, int32_t sums[4])
+static inline void nn_dot4_u8_s8_centered(const uint8_t *input, const int8_t *const weights[4],
+                                          uint32_t size, int32_t zero_point, int32_t sums[4])
 {
     int32_t sum0 = 0;
     int32_t sum1 = 0;

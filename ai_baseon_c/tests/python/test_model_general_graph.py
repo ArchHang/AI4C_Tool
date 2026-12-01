@@ -44,13 +44,13 @@ class SequenceHead(nn.Module):
 
 
 @contextmanager
-def compiled(model, example, directory, precision="both"):
+def compiled(model, example, directory, precision="both", extra_flags=()):
     checkpoint = save_graph_checkpoint(model.eval(), example, directory / "deployment.pth")
     package = directory / "package"
     convert_checkpoint(checkpoint, package, precision=precision, input_zero_point=128, input_scale=1/64)
     state, metadata, _ = load_checkpoint(checkpoint)
     spec = parse_spec(state, metadata)
-    binary = ExportedModel(package, spec, precision)
+    binary = ExportedModel(package, spec, precision, extra_flags=extra_flags)
     try:
         yield binary
     finally:
@@ -101,6 +101,39 @@ def reference(model, x):
 
 
 class GeneralGraphTests(unittest.TestCase):
+    def test_spatial_tiles_and_size_build_match_at_both_padded_edges(self):
+        with torch.no_grad(), tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = nn.Conv2d(4, 4, (1, 3), padding=(0, 1), groups=2)
+            signs = torch.tensor([-1.0, 1.0])
+            model.weight.copy_(signs.repeat(model.weight.numel() // 2).reshape_as(model.weight))
+            model.bias.zero_()
+            sample = ((torch.arange(4 * 2 * 11).reshape(1, 4, 2, 11) % 3) - 1).float()
+            expected = model(sample).numpy().ravel()
+            for name, flags in (("speed", ()), ("size", ("-Os",))):
+                directory = root / name
+                directory.mkdir()
+                with self.subTest(build=name), compiled(model, sample, directory,
+                                                       extra_flags=flags) as binary:
+                    np.testing.assert_array_equal(binary.run(sample.numpy(), "run_fp32"), expected)
+                    np.testing.assert_allclose(binary.run(sample.numpy(), "run_quantized"), expected,
+                                               atol=3e-7, rtol=1e-7)
+
+    def test_dilated_conv_padding_only_and_partial_windows(self):
+        # With dilation 3, several padded windows never touch the single input row.
+        # Unit weights/codes make the independent FP32 result exact in both modes.
+        with torch.no_grad(), tempfile.TemporaryDirectory() as tmp:
+            model = nn.Conv2d(2, 2, (2, 3), stride=(1, 2), padding=(4, 5),
+                              dilation=(3, 2), groups=2)
+            model.weight.fill_(1.0)
+            model.bias.copy_(torch.tensor([2.0, -3.0]))
+            sample = torch.tensor([[[[1.0, -1.0, 0.0]], [[-1.0, 1.0, 1.0]]]])
+            expected = model(sample).numpy().ravel()
+            with compiled(model, sample, Path(tmp)) as binary:
+                np.testing.assert_array_equal(binary.run(sample.numpy(), "run_fp32"), expected)
+                np.testing.assert_allclose(binary.run(sample.numpy(), "run_quantized"), expected,
+                                           rtol=0, atol=3e-7)
+
     def test_extreme_weight_and_small_input_keep_a_finite_int8_dot_product(self):
         layers = (nn.Linear(1, 1, bias=False), nn.Conv1d(1, 1, 1, bias=False),
                   nn.Conv2d(1, 1, 1, bias=False))

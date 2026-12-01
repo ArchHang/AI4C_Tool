@@ -1,28 +1,38 @@
-/* Private implementation embedded in generated model.c. All tensor extents
- * and the INT8 accumulator bounds are validated by the exporter. */
+/**
+ * @file recurrent_graph_kernel.h
+ * @brief Recurrent projections for generated fixed-shape PyTorch graphs.
+ * The exporter bounds matrix products and reserves separate storage for each
+ * direction's final state and the sequence consumed by the next layer.
+ */
 #ifndef AI4C_GRAPH_RECURRENT_KERNEL_H_
 #define AI4C_GRAPH_RECURRENT_KERNEL_H_
 
-typedef struct {
+typedef struct graph_projection {
     const float *weights;
     const int8_t *codes;
     const float *scales;
     const float *bias;
 } graph_projection_t;
 
-typedef struct {
+typedef struct graph_direction {
     graph_projection_t input;
     graph_projection_t recurrent;
     size_t steps, inputs, hidden, directions, reverse, gates;
-    int relu;
+    int32_t relu;
 } graph_direction_t;
 
-typedef struct {
+typedef struct graph_vector {
     const float *values;
     const int8_t *codes;
     float scale;
     size_t count;
 } graph_vector_t;
+
+typedef struct graph_state {
+    float *hidden;
+    float *cell;  /* NULL for a vanilla RNN, one float per hidden unit for LSTM. */
+    float *gates; /* Followed by the two byte-code vectors in INT8 graphs. */
+} graph_state_t;
 
 static float graph_project(const graph_projection_t *matrix, size_t row, graph_vector_t vector)
 {
@@ -69,8 +79,7 @@ static float graph_rnn_tanh(float value)
      * exactly representable. Restore the range with the double-angle identity. */
     const float square = x * x;
     const float numerator = 135135.0f + square * (17325.0f + square * (378.0f + square));
-    const float denominator = 135135.0f
-                            + square * (62370.0f + square * (3150.0f + 28.0f * square));
+    const float denominator = 135135.0f + square * (62370.0f + square * (3150.0f + 28.0f * square));
     float result = x * (numerator / denominator);
     while (reductions != 0u) {
         const float tail = 1.0f - result;
@@ -86,8 +95,11 @@ static float graph_rnn_tanh(float value)
 /* Compute all projections against the previous hidden state before changing
  * it. Each direction owns its state and writes only its part of each time row. */
 static int32_t graph_run_direction(const graph_direction_t *cfg, const float *input,
-                                   float *sequence, float *hidden, float *cell, float *gates)
+                                   float *sequence, graph_state_t state)
 {
+    float *hidden = state.hidden;
+    float *cell = state.cell;
+    float *gates = state.gates;
     const size_t h = cfg->hidden;
     const size_t rows = cfg->gates * h;
     memset(hidden, 0, h * sizeof(*hidden));
@@ -108,8 +120,8 @@ static int32_t graph_run_direction(const graph_direction_t *cfg, const float *in
         }
 #endif
         for (size_t row = 0; row < rows; ++row) {
-            gates[row] = graph_project(&cfg->input, row, x)
-                       + graph_project(&cfg->recurrent, row, previous);
+            gates[row] =
+                graph_project(&cfg->input, row, x) + graph_project(&cfg->recurrent, row, previous);
             if (!isfinite(gates[row])) {
                 return CNN_DATA_EXCEPTION;
             }
@@ -120,7 +132,7 @@ static int32_t graph_run_direction(const graph_direction_t *cfg, const float *in
             } else {
                 /* PyTorch stores the four gate rows in input, forget, cell, output order. */
                 cell[i] = graph_gate_sigmoid(gates[h + i]) * cell[i]
-                        + graph_gate_sigmoid(gates[i]) * tanhf(gates[2u * h + i]);
+                          + graph_gate_sigmoid(gates[i]) * tanhf(gates[2u * h + i]);
                 hidden[i] = graph_gate_sigmoid(gates[3u * h + i]) * tanhf(cell[i]);
             }
         }

@@ -5,12 +5,11 @@
  * Mathematical construction: exp(x) = 2^n exp(r), |r| <= log(2)/2;
  * exp(r) uses a degree-7 Taylor polynomial. Small tanh uses its degree-13
  * odd Taylor polynomial, avoiding cancellation in (1-exp(-2*x))/(1+exp(-2*x)).
- * No third-party implementation or fitted coefficient table was copied.
  *
  * Contract: IEEE binary32, round-to-nearest-even, gradual underflow, no FMA,
  * no fast-math. Compile with -ffp-contract=off. Extended evaluation is rejected.
  * NaNs become canonical quiet NaN, tanh preserves signed zero, sigmoid(+-0)=.5.
- * Infinities saturate naturally. This is not a correctly-rounded libm claim.
+ * Infinities saturate. The polynomial results are deterministic approximations.
  */
 #ifndef AI_BASEON_C_SRC_NN_ACTIVATIONS_H_
 #define AI_BASEON_C_SRC_NN_ACTIVATIONS_H_
@@ -24,6 +23,15 @@
 #if FLT_RADIX != 2 || FLT_MANT_DIG != 24 || FLT_MAX_EXP != 128 || FLT_EVAL_METHOD != 0
 #error "Deterministic activations require binary32 without excess precision"
 #endif
+
+/* Binary32 storage and the corresponding integer word must have identical size.
+ * Reading the alternate union member interprets the stored representation in C11. */
+_Static_assert(sizeof(float) == sizeof(uint32_t), "Activations require a 32-bit float object");
+
+#define NN_F32_ABS_MASK UINT32_C(0x7fffffff)
+#define NN_F32_INF_BITS UINT32_C(0x7f800000)
+#define NN_F32_NAN_BITS UINT32_C(0x7fc00000)
+#define NN_F32_SIGN_BIT UINT32_C(0x80000000)
 
 typedef union nn_float_bits {
     float value;
@@ -44,15 +52,17 @@ static inline uint32_t nn_to_bits(float value)
     return item.bits;
 }
 
+/* Split x into an exponent and a small residual. Branch before the integer
+ * conversion for values that round to infinity or zero in binary32. */
 static inline float nn_exp_f32(float value)
 {
     const uint32_t bits = nn_to_bits(value);
-    const uint32_t magnitude = bits & UINT32_C(0x7fffffff);
-    if (magnitude > UINT32_C(0x7f800000)) {
-        return nn_from_bits(UINT32_C(0x7fc00000));
+    const uint32_t magnitude = bits & NN_F32_ABS_MASK;
+    if (magnitude > NN_F32_INF_BITS) {
+        return nn_from_bits(NN_F32_NAN_BITS);
     }
     if (value >= 88.72283935546875f) {
-        return nn_from_bits(UINT32_C(0x7f800000));
+        return nn_from_bits(NN_F32_INF_BITS);
     }
     if (value <= -104.0f) {
         return 0.0f;
@@ -83,12 +93,13 @@ static inline float nn_exp_f32(float value)
     return polynomial * nn_from_bits(power);
 }
 
+/* Small magnitudes use the odd polynomial directly to preserve precision near zero. */
 static inline float nn_tanh_f32(float value)
 {
     const uint32_t bits = nn_to_bits(value);
-    const uint32_t magnitude = bits & UINT32_C(0x7fffffff);
-    if (magnitude > UINT32_C(0x7f800000)) {
-        return nn_from_bits(UINT32_C(0x7fc00000));
+    const uint32_t magnitude = bits & NN_F32_ABS_MASK;
+    if (magnitude > NN_F32_INF_BITS) {
+        return nn_from_bits(NN_F32_NAN_BITS);
     }
     if (magnitude == 0) {
         return value;
@@ -112,15 +123,15 @@ static inline float nn_tanh_f32(float value)
         const float denominator = 1.0f + exponential;
         result = numerator / denominator;
     }
-    return (bits & UINT32_C(0x80000000)) != 0 ? -result : result;
+    return (bits & NN_F32_SIGN_BIT) != 0 ? -result : result;
 }
 
 static inline float nn_sigmoid_f32(float value)
 {
     const uint32_t bits = nn_to_bits(value);
-    const uint32_t magnitude = bits & UINT32_C(0x7fffffff);
-    if (magnitude > UINT32_C(0x7f800000)) {
-        return nn_from_bits(UINT32_C(0x7fc00000));
+    const uint32_t magnitude = bits & NN_F32_ABS_MASK;
+    if (magnitude > NN_F32_INF_BITS) {
+        return nn_from_bits(NN_F32_NAN_BITS);
     }
     /* Round the exponential and sum to binary32 before taking the reciprocal.
      * nn_exp_f32 handles overflow, so large negative inputs yield zero. */

@@ -213,6 +213,8 @@ def _conv_source(quantized):
     source = (_TEMPLATES / "graph_conv.c.in").read_text(encoding="utf-8")
     values = {"KIND": "int8" if quantized else "fp32", "TYPE": "int8_t" if quantized else "float",
               "ACC": "int32_t" if quantized else "float",
+              # A one-column INT8 filter gets no adjacent-tap reuse to offset lane setup.
+              "MIN_TILE_KERNEL": "2" if quantized else "1",
               "SCALE_MEMBER": "const float *scales;" if quantized else "",
               "SCALE_ARG": "float input_scale, " if quantized else "",
               "VALUE": "graph_rescale(sum, params->scales[oc], input_scale)" if quantized else "sum"}
@@ -382,13 +384,13 @@ if ({prefix}_finite({dst}, input_elements) != CNN_NORMAL) {{
 memcpy({dst}, input, input_elements * sizeof(float));"""
     return f"""
 int32_t {prefix}_{suffix}(const {input_type} *input, size_t input_elements,
-                         float *logits, size_t capacity, {prefix}_workspace_t *workspace)
+                         float *logits, size_t logits_capacity, {prefix}_workspace_t *workspace)
 {{
     if (input_elements != {prefix.upper()}_INPUT_ELEMENTS) {{
         return CNN_DATA_EXCEPTION;
     }}
     const int32_t status = {prefix}_check(input, input_elements * sizeof(*input),
-                                          logits, capacity, workspace);
+                                          logits, logits_capacity, workspace);
     if (status != CNN_NORMAL) {{
         return status;
     }}
@@ -481,9 +483,9 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
     delegate = "run_quantized" if precision == "int8" else "run_fp32"
     source.append(f"""
 int32_t {prefix}_run(const float *input, size_t input_elements, float *logits,
-                    size_t capacity, {prefix}_workspace_t *workspace)
+                    size_t logits_capacity, {prefix}_workspace_t *workspace)
 {{
-    return {prefix}_{delegate}(input, input_elements, logits, capacity, workspace);
+    return {prefix}_{delegate}(input, input_elements, logits, logits_capacity, workspace);
 }}
 """)
     output = Path(output_dir)
@@ -491,7 +493,8 @@ int32_t {prefix}_run(const float *input, size_t input_elements, float *logits,
     (output / "model.h").write_text(emit_header(spec, prefix, precision, members), encoding="utf-8")
     errors = {}
     with (output / "model.c").open("w", encoding="utf-8") as stream:
-        stream.write('/* Generated operator graph. All parameters are immutable. */\n'
+        stream.write('/** @file model.c\n'
+                     ' *  @brief Executes the exported operator graph with read-only parameters.\n */\n'
                      '#include "model.h"\n#include <float.h>\n#include <math.h>\n#include <string.h>\n\n'
                      '_Static_assert(sizeof(float) == 4 && FLT_RADIX == 2 && FLT_MANT_DIG == 24\n'
                      '               && FLT_MAX_EXP == 128, "This model requires binary32 float");\n'

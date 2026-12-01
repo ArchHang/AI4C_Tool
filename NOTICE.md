@@ -7,6 +7,7 @@ The existing C implementation carries the BSD 3-Clause notice reproduced in
 - `ai_baseon_c/src/rnn.c`
 - `ai_baseon_c/src/lstm.c`
 - `ai_baseon_c/include/ai_baseon_c/cnn.h`
+- `ai_baseon_c/include/ai_baseon_c/nn_status.h` (status codes extracted from `cnn.h`)
 - `ai_baseon_c/include/ai_baseon_c/rnn.h`
 - `ai_baseon_c/include/ai_baseon_c/lstm.h`
 

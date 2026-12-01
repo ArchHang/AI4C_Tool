@@ -82,8 +82,10 @@ def recurrent_statement(node, inputs, out, params, scratch):
                 f"        {_matrix(params, 'ih', suffix)}, {_matrix(params, 'hh', suffix)},",
                 f"        {steps}u, {width}u, {hidden}u, {directions}u, {d}u, {gates}u, {relu}",
                 "    };",
-                f"    if (graph_run_direction(&{name}, {source}, {dest}, {out} + {h_start}u,",
-                f"                            {cell}, {gate_ptr}) != CNN_NORMAL) {{",
+                f"    const graph_state_t state_{layer}_{d} = {{",
+                f"        {out} + {h_start}u, {cell}, {gate_ptr}",
+                "    };",
+                f"    if (graph_run_direction(&{name}, {source}, {dest}, state_{layer}_{d}) != CNN_NORMAL) {{",
                 "        return CNN_DATA_EXCEPTION;",
                 "    }",
             ])
