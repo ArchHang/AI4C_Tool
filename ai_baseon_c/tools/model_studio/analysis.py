@@ -49,7 +49,10 @@ def _validate_state(state, *, allow_empty=False):
         if value.numel() == 0:
             raise ConversionError(f"Tensor {name} is empty")
         try:
-            finite = bool(torch.isfinite(value.detach()).all().item())
+            if not value.is_floating_point():
+                continue
+            low, high = torch.aminmax(value.detach())
+            finite = math.isfinite(low.item()) and math.isfinite(high.item())
         except (RuntimeError, TypeError, ValueError, NotImplementedError) as error:
             raise ConversionError(f"Tensor {name} cannot be inspected: {error}") from error
         if not finite:
@@ -95,21 +98,34 @@ def load_session(path, architecture="auto", input_length=None, seq_length=None,
 
 
 def _tensor_inventory(name, value):
-    """Population statistics scaled to stay finite even for extreme float64 input."""
+    """Merge bounded blocks of population moments, scaled to handle float64 extrema."""
     detached = value.detach().cpu().resolve_neg()
     try:
-        array = detached.to(dtype=torch.float64).numpy()
-        minimum, maximum = detached.min().item(), detached.max().item()
+        # NumPy has no native bfloat16 view. NumPy can view regular dtypes and strides directly.
+        array = (detached.float() if detached.dtype == torch.bfloat16 else detached).numpy()
+        minimum, maximum = array.min().item(), array.max().item()
         magnitude = max(abs(float(minimum)), abs(float(maximum)))
         if magnitude:
-            normalized = array / magnitude
-            mean_normalized = float(np.mean(normalized, dtype=np.float64))
-            variance = float(np.mean((normalized - mean_normalized) ** 2, dtype=np.float64))
+            count = nonzero = 0
+            mean_normalized = squared_deviations = 0.0
+            for values in np.nditer(array, flags=["external_loop", "buffered"], buffersize=65536):
+                block = np.divide(values, magnitude, dtype=np.float64)
+                block_mean = float(block.mean())
+                nonzero += np.count_nonzero(values)
+                block -= block_mean
+                np.square(block, out=block)
+                total = count + block.size
+                delta = block_mean - mean_normalized
+                squared_deviations += float(block.sum()) + delta * delta * count * block.size / total
+                mean_normalized += delta * (block.size / total)
+                count = total
+            variance = squared_deviations / count
             mean = max(-1.0, min(1.0, mean_normalized)) * magnitude
             std = min(1.0, math.sqrt(max(0.0, variance))) * magnitude
+            zeros = count - nonzero
         else:
             mean = std = 0.0
-        zeros = array.size - int(np.count_nonzero(array))
+            zeros = array.size
     except (RuntimeError, TypeError, ValueError, NotImplementedError) as error:
         raise ConversionError(f"Tensor {name} cannot be summarized: {error}") from error
     return {"name": name, "shape": [int(size) for size in value.shape],

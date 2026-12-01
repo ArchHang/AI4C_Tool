@@ -30,7 +30,7 @@ ctest --test-dir build/portable -C Release --output-on-failure
 <a id="windows-exe"></a>
 ### Windows x64 桌面版
 
-取得 `AI4C-Model-Studio.exe` 后，可以把它复制到有写入权限的工作目录并双击。工作台自带 Python、Tk、NumPy 和 CPU 版 PyTorch。首次打开时，请等待程序将运行组件解压到 Windows 临时目录。模型和导出目录由你在界面中指定，可以与 EXE 分开存放。[PyInstaller 单文件程序的启动过程](https://pyinstaller.org/en/stable/operating-mode.html#how-the-one-file-program-works)
+取得 `AI4C-Model-Studio.exe` 后可以直接双击，电脑无需另装 Python 或 GPU 驱动。首页只加载界面，首次读取模型时工作台会在后台还原并加载随包附带的 CPU 计算库。单文件程序使用 Windows 临时目录，正常退出时清理本次解包文件。自己保存的模型与导出目录可以放在其他位置。[桌面版磁盘和内存实测](benchmark_report.md#studio-desktop)
 
 1. 按 **Ctrl+O** 打开受支持的 `.pth`。如果文件只含自定义模型的权重，先按[自定义模型接入流程](#custom-checkpoint)准备结构与输入尺寸。
 2. 在结构视图核对输入形状和输出节点，然后打开**量化与导出**，指定精度和输出目录。
@@ -42,7 +42,7 @@ ctest --test-dir build/portable -C Release --output-on-failure
 py -3.10 -m venv ai_baseon_c/build/studio-venv
 $py = (Resolve-Path 'ai_baseon_c/build/studio-venv/Scripts/python.exe').Path
 & $py -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch==2.12.1+cpu'
-& $py -m pip install 'numpy==2.2.6' 'pyinstaller==6.22.3' 'pyinstaller-hooks-contrib==2026.10'
+& $py -m pip install 'numpy==2.2.6' 'pyinstaller==6.22.3' 'pyinstaller-hooks-contrib==2026.10' 'zstandard==0.25.0'
 & $py -m PyInstaller --noconfirm --distpath ai_baseon_c/build/windows-x64 --workpath ai_baseon_c/build/studio-work ai_baseon_c/packaging/windows/model_studio.spec
 ```
 
@@ -53,6 +53,15 @@ $py = (Resolve-Path 'ai_baseon_c/build/studio-venv/Scripts/python.exe').Path
 ```powershell
 & $py -B ai_baseon_c/tests/verify_windows_exe.py ai_baseon_c/build/windows-x64/AI4C-Model-Studio.exe
 ```
+
+打包维护者还可运行 `& $py -B ai_baseon_c/tests/python/test_model_studio_windows_cpu_kernel.py`，用小型合成文件检查计算库校验、解包失败后的重试和多个进程同时启动。在 PowerShell 先设置 `$env:AI4C_SLOW_TESTS='1'`，该用例会让三个进程实际等待 12 秒，覆盖较慢磁盘上的文件锁竞争。
+
+要比较两个版本的桌面性能，可以给同一命令追加下列参数。两个模式均从独立位置启动成品，可用 `--report <文件路径>` 保存逐次结果。
+
+| 想测的操作 | 追加参数 | 记录内容 |
+|---|---|---|
+| 双击到首页出现 | `--startup-runs 5` | 记录可见窗口出现时间，等待两秒后采样进程树的工作集、专用内存和解包目录大小。测试机的 Python 需要安装 `psutil` |
+| 从启动到导出可用的 C 包 | `--export-runs 5 --checkpoint build/example_models/image.pth` | 每次从新的临时用户目录导出同一模型的 FP32 和 INT8，计时到进程退出，检查多次生成的 `model.c` 是否逐字节相同。示例权重可由 README 中的命令生成 |
 
 ### 从源码运行 Python 转换器和 GUI
 
@@ -313,14 +322,12 @@ Windows启动器依次使用`MODEL_STUDIO_PYTHON`指定的解释器、仓库根`
 `python ai_baseon_c/tools/model_studio_gui.py --check-environment` 查看解释器路径、版本和 CPU 自检结果。
 验证页会显示实际解释器。PyTorch 原始模型与剪枝候选都在 CPU 上比较，机器可安装 CPU 版或 CUDA 版 PyTorch。
 
-1. 按 **Ctrl+O** 打开检查点。工作台自动识别文件，导入后核对显示的结构和输入形状。通用图点击任一节点可查看输入来自哪一层、权重角色及对应张量。
-2. 在结构与逐层分析中查看shape、参数、MAC及逻辑图。BN running statistics是buffer，
-   不计入可训练参数；MAC不包含全部非线性和量化成本。
-3. 选择FP32/INT8及MaxAbs/MSE，更新存储估计。参数个数、参数字节、workspace下界和芯片
-   ELF实测是不同指标。
-4. 通用图直接进入“量化与导出”，选择目标和精度，再按部署预览导出 C。仅含池化、激活等无可量化矩阵的图会自动选择 FP32。
-5. 打开“压缩与验证”前，先看导入页的模型格式。下表七种方法适用于上文列出的固定结构时序检查点。对于 `torch_graph_v1`，可以在“量化与导出”分别导出 FP32、MaxAbs INT8 和 MSE INT8，再用独立数据比较生成的 C。通用图若需物理减少通道或隐藏单元，可在原 PyTorch 工程剪枝后重新捕获。不同格式和模型的实测准确率见[压缩验收](benchmark_report.md#studio-compression-compatibility)。
-6. 修改checkpoint、前端、输入scale或压缩政策后，重新执行数值与目标设备验证。
+1. 在首页点击**打开模型文件**或按 **Ctrl+O**。工作台自动识别模型。只有自定义权重而缺少连接关系时，可从首页准备计算图。
+2. 在**导入与分析**中核对输入、输出形状。点击节点可查看来源、参数和理论乘加次数（MAC）。MAC 用来判断哪些层计算量大，芯片上的实际毫秒数需要用目标设备测量。
+3. 点击**量化与导出 →**。选择精度；使用 INT8 时还可选择 MaxAbs 或 MSE 权重尺度。仅含激活、池化等无可量化矩阵的通用图会自动选择 FP32。核对部署预览中的参数字节和工作区，必要时更新估算。
+4. 点击**导出 C 模型**并选择位置。完成后，“最近一次导出”显示实际目录。点击**打开输出文件夹**即可找到 `model.c`、`model.h` 和编译说明，也可复制目录路径。
+
+**需要比较压缩方案时**，进入**压缩与验证**。下表七种方法适用于上文列出的固定结构时序检查点。对于 `torch_graph_v1`，可以分别导出 FP32、MaxAbs INT8 和 MSE INT8，再用同一份独立数据比较生成的 C。通用图若需物理减少通道或隐藏单元，可在原 PyTorch 工程剪枝后重新捕获。修改权重、输入预处理或压缩设置后，应重新核对目标设备上的结果。[不同模型的压缩验收](benchmark_report.md#studio-compression-compatibility)
 
 | 方法 | 实现思路 | 必须注意 |
 |---|---|---|
@@ -391,6 +398,8 @@ q_{w,c,j}=\operatorname{clip}\bigl(\operatorname{RNE}(w_{c,j}/s_{w,c}),-127,127\
 $$
 
 127 是对称权重可用的正码值上限，255 是无符号激活的码值跨度。权重零点为 0。MaxAbs 的尺度下限保证全零或极小权重行也能定标，全零行会得到全零权重码。各行单独选择尺度，可以避免一个幅值特别大的输出行降低其他行的分辨率。
+
+选择 MSE 时，转换器用若干候选比例缩小每行的 MaxAbs 尺度，把权重量化后再还原，选择平均平方误差最小的尺度。误差并列时保留先选的较大尺度。各行互不依赖，因此桌面端按整行分块，复用一块 FP32 舍入缓冲和一块 FP64 误差缓冲。默认一批约 65,536 个权重；单行更宽时至少容纳一整行。权重码和尺度会写入生成的 C，设备推理时无需重复进行这次搜索。[量化时间和临时内存实测](benchmark_report.md#studio-desktop)
 
 ### 5.2 BN融合与整数累加
 

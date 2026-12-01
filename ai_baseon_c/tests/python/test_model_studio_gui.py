@@ -1,8 +1,9 @@
-"""Tk controller tests with isolated backend substitutes, no end-to-end inference."""
+"""Tk controller tests for model inspection, conversion, and deployment feedback."""
 
 from copy import deepcopy
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -37,6 +38,24 @@ def report_fixture(session=None, **options):
 
 
 class GuiControllerTests(unittest.TestCase):
+    def test_empty_window_runs_without_scientific_packages_or_worker_polling(self):
+        script = """
+import sys
+import tkinter as tk
+sys.path.insert(0, sys.argv[1])
+from model_studio.gui import ModelStudio
+root = tk.Tk()
+root.withdraw()
+app = ModelStudio(root)
+root.update()
+assert app.poll_id is None
+assert 'torch' not in sys.modules and 'numpy' not in sys.modules
+app.close()
+"""
+        run = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", script, str(TOOLS)],
+                             capture_output=True, text=True, timeout=25)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
     def setUp(self):
         try:
             self.root = tk.Tk()
@@ -65,8 +84,8 @@ class GuiControllerTests(unittest.TestCase):
 
     def load_fixture(self):
         self.app.model_path.set("fixture.pth")
-        with patch("model_studio.gui.load_session", return_value=session_fixture()), \
-             patch("model_studio.gui.analyze_session", side_effect=report_fixture):
+        with patch("model_studio.analysis.load_session", return_value=session_fixture()), \
+             patch("model_studio.analysis.analyze_session", side_effect=report_fixture):
             self.app.import_model()
             self.wait_idle()
 
@@ -86,6 +105,11 @@ class GuiControllerTests(unittest.TestCase):
         nn = torch.nn
         model = nn.Sequential(nn.Conv2d(3, 4, 3), nn.ReLU(), nn.AdaptiveAvgPool2d(1),
                               nn.Flatten(), nn.Linear(4, 2)).eval()
+        self.assertEqual(self.app.welcome.winfo_manager(), "pack")
+        self.assertFalse(self.app.workspace.winfo_manager())
+        with patch("model_studio.gui.filedialog.askdirectory") as destination:
+            self.app._export_shortcut()
+            destination.assert_not_called()
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
             source = Path(temp) / "image.pth"
             sample = torch.zeros(1, 3, 5, 7)
@@ -94,30 +118,68 @@ class GuiControllerTests(unittest.TestCase):
             self.app.input_length.set("64")
             self.app.activation_policy.set("static")
             self.app.recurrent_block.set("2")
-            self.app.import_model()
-            self.wait_idle()
+            with patch("model_studio.gui.filedialog.askopenfilename", return_value=str(source)) as picker:
+                self.app.welcome_open.invoke()
+                self.wait_idle()
+                picker.assert_called_once()
             self.assertFalse(self.errors)
+            self.assertFalse(self.app.welcome.winfo_manager())
+            self.assertEqual(self.app.workspace.winfo_manager(), "pack")
+            tabs = self.app.tabs
+            def visible_tabs():
+                return [tabs.tab(tab, "text") for tab in tabs.tabs() if tabs.tab(tab, "state") == "normal"]
+            self.assertEqual(visible_tabs(), ["模型结构", "逐层分析", "张量参数"])
+            self.assertFalse(self.app.import_dimensions.winfo_manager())
             self.assertEqual(self.app.analysis["dimensions"]["input_shape"], list(sample.shape))
             self.assertEqual(self.app.analysis["summary"]["macs"], 4 * 3 * 5 * 27 + 8)
             self.assertEqual(self.app.activation_policy.get(), "dynamic")
             self.assertEqual(self.app.recurrent_block.get(), "1")
             self.app._select_step("optimize")
+            self.assertEqual(visible_tabs(), ["优化对比", "验证结果"])
             self.assertTrue(self.app.side_primary.instate(["disabled"]))
             self.assertTrue(self.app.evaluate_button.instate(["disabled"]))
             self.app._select_step("export")
+            self.assertEqual(visible_tabs(), ["部署预览"])
+            self.assertFalse(self.app.cnn_options.winfo_manager())
+            self.assertFalse(self.app.kernel_options_host.winfo_manager())
             self.assertTrue(self.app.side_primary.instate(["!disabled"]))
             self.assertTrue(self.app.side_secondary.instate(["disabled"]))
             self.assertTrue(self.app.ptq_anchor.instate(["disabled"]))
             with patch("model_studio.gui.filedialog.askdirectory", return_value=temp), \
-                 patch("model_studio.gui.messagebox.showinfo"):
-                self.app.export_c()
+                 patch("model_studio.gui.messagebox.showinfo") as popup:
+                self.app._export_shortcut()
                 self.wait_idle()
+                popup.assert_not_called()
             self.assertFalse(self.errors)
             package = Path(self.app.export_location.get())
+            self.assertEqual(self.app.export_receipt.winfo_manager(), "pack")
+            self.assertIn("model.h", self.app.export_summary.get())
             manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["dimensions"]["output_shape"], [1, 2])
             self.assertEqual(manifest["studio_analysis"]["macs"], self.app.analysis["summary"]["macs"])
             self.assertTrue((package / "model.c").is_file())
+            with patch.object(self.root, "clipboard_clear") as clear, patch.object(self.root, "clipboard_append") as copy:
+                self.app._copy_export_path()
+                clear.assert_called_once_with()
+                copy.assert_called_once_with(str(package))
+            if sys.platform == "win32":
+                with patch("model_studio.gui.os.startfile") as launch:
+                    self.app._open_export_folder()
+                    launch.assert_called_once_with(str(package.resolve()))
+            else:
+                with patch("subprocess.Popen") as launch:
+                    self.app._open_export_folder()
+                    launch.assert_called_once_with(["open" if sys.platform == "darwin" else "xdg-open", str(package.resolve())])
+            self.app._select_step("import")
+            self.app.side_primary.invoke()
+            self.assertEqual(tabs.select(), str(self.app.deploy_tab))
+            self.assertEqual(self.app.export_location.get(), str(package))
+        self.app._open_export_folder()
+        self.assertIn("找不到导出目录", str(self.errors[-1]))
+        self.errors.clear()
+        self.load_fixture()
+        self.assertEqual(self.app.export_location.get(), "")
+        self.assertFalse(self.app.export_receipt.winfo_manager())
 
     def test_parameter_free_graph_import_selects_fp32(self):
         from model_converter import save_graph_checkpoint
@@ -184,7 +246,7 @@ class GuiControllerTests(unittest.TestCase):
     def test_failed_import_clears_stale_graph_and_recovers(self):
         self.load_fixture()
         self.app.model_path.set("bad.pth")
-        with patch("model_studio.gui.load_session", side_effect=ConversionError("bad checkpoint")):
+        with patch("model_studio.analysis.load_session", side_effect=ConversionError("bad checkpoint")):
             self.app.import_model()
             self.wait_idle()
         self.assertIsNone(self.app.current)
@@ -196,8 +258,10 @@ class GuiControllerTests(unittest.TestCase):
 
     def test_import_configuration_changes_require_reload(self):
         self.load_fixture()
+        self.assertEqual(self.app.side_primary.cget("text"), "量化与导出 →")
         self.app.input_length.set("64")
-        with self.assertRaises(ConversionError):
+        self.assertEqual(self.app.side_primary.cget("text"), "重新分析当前文件")
+        with self.assertRaises(ValueError):
             self.app._require_model()
         self.app.prune()
         self.assertFalse(self.app.busy)
@@ -263,7 +327,7 @@ class GuiControllerTests(unittest.TestCase):
     def test_reanalysis_recomputes_baseline_with_selected_precision(self):
         self.load_fixture()
         self.app.precision.set("fp32")
-        with patch("model_studio.gui.analyze_session", side_effect=report_fixture):
+        with patch("model_studio.analysis.analyze_session", side_effect=report_fixture):
             self.app.reanalyze()
             self.wait_idle()
         self.assertEqual(self.app.analysis["summary"]["deployed_parameter_bytes"], 8)
@@ -279,7 +343,7 @@ class GuiControllerTests(unittest.TestCase):
             result["deployment"].update(options)
             return result
 
-        with patch("model_studio.gui.analyze_session", side_effect=report):
+        with patch("model_studio.analysis.analyze_session", side_effect=report):
             self.app.reanalyze()
             self.wait_idle()
             self.assertNotIn("请更新估算", self.app.subtitle.cget("text"))
@@ -306,8 +370,8 @@ class GuiControllerTests(unittest.TestCase):
         candidate = deepcopy(original)
         candidate.changes = [{"method": "structured"}]
         self.app.validation = {"samples": 1}
-        with patch("model_studio.gui.prune_session", return_value=(candidate, {"method": "structured"})), \
-             patch("model_studio.gui.analyze_session", side_effect=report_fixture):
+        with patch("model_studio.compression.prune_session", return_value=(candidate, {"method": "structured"})), \
+             patch("model_studio.analysis.analyze_session", side_effect=report_fixture):
             self.app.prune()
             self.wait_idle()
         self.assertIs(self.app.original, original)
@@ -460,8 +524,8 @@ class GuiControllerTests(unittest.TestCase):
                 self.app.pruning.set(method)
                 self.assertFalse(self.app.calibration_panel.winfo_manager())
                 session = self.app.current
-                with patch("model_studio.gui.prune_session", return_value=(session, {"method": method})) as prune, \
-                        patch("model_studio.gui.analyze_session", side_effect=report_fixture):
+                with patch("model_studio.compression.prune_session", return_value=(session, {"method": method})) as prune, \
+                        patch("model_studio.analysis.analyze_session", side_effect=report_fixture):
                     self.app.prune()
                     self.wait_idle()
                 prune.assert_called_once_with(session, 0, method)
@@ -476,8 +540,8 @@ class GuiControllerTests(unittest.TestCase):
                     self.app.model_path.set(architecture + ".pth")
                     recurrent = session_fixture()
                     recurrent.spec.architecture = architecture
-                    with patch("model_studio.gui.load_session", return_value=recurrent), \
-                            patch("model_studio.gui.analyze_session", side_effect=report_fixture):
+                    with patch("model_studio.analysis.load_session", return_value=recurrent), \
+                            patch("model_studio.analysis.analyze_session", side_effect=report_fixture):
                         self.app.import_model()
                         self.wait_idle()
                     self.assertEqual(self.app.pruning.get(), "FPGM 冗余通道")
@@ -508,10 +572,12 @@ class GuiControllerTests(unittest.TestCase):
                                         weight_cache={"bytes": 512, "layers": []})
             report["summary"]["workspace_bytes_lower_bound"] += 512
             return report
-        with patch("model_studio.gui.analyze_session", side_effect=packed_report) as analyze:
+        with patch("model_studio.analysis.analyze_session", side_effect=packed_report) as analyze:
             self.app.reanalyze()
             self.wait_idle()
-        self.assertEqual([call.kwargs["cache_policy"] for call in analyze.call_args_list], ["packed", "packed"])
+        analyze.assert_called_once()
+        self.assertEqual(analyze.call_args.kwargs["cache_policy"], "packed")
+        self.assertIs(self.app.analysis, self.app.baseline)
         self.assertNotIn("请更新估算", self.app.subtitle.cget("text"))
         self.assertIn("512 B 已含在工作区", self.app.deployment_note.get())
         self.assertEqual(self.app.compare_table.item("workspace_bytes_lower_bound", "values")[1:3], ("516 B", "516 B"))
@@ -525,8 +591,8 @@ class GuiControllerTests(unittest.TestCase):
         result = {"directory": "export-fixture", "analysis": report_fixture(),
                   "manifest": {"quality_status": "FP32 only"}}
         with patch("model_studio.gui.filedialog.askdirectory", return_value="export-fixture"), \
-             patch("model_studio.gui.export_session", return_value=result) as export, \
-             patch("model_studio.gui.analyze_session", side_effect=report_fixture), \
+             patch("model_studio.services.export_session", return_value=result) as export, \
+             patch("model_studio.analysis.analyze_session", side_effect=report_fixture), \
              patch("model_studio.gui.messagebox.showinfo"):
             self.app.export_c()
             self.wait_idle()
@@ -563,8 +629,8 @@ class GuiControllerTests(unittest.TestCase):
         self.app.cache_budget.set("256")
         result = {"directory": "fixture", "analysis": report_fixture(), "manifest": {"quality_status": "pending"}}
         with patch("model_studio.gui.filedialog.askdirectory", return_value="fixture"), \
-             patch("model_studio.gui.export_session", return_value=result) as export, \
-             patch("model_studio.gui.analyze_session", side_effect=report_fixture), \
+             patch("model_studio.services.export_session", return_value=result) as export, \
+             patch("model_studio.analysis.analyze_session", side_effect=report_fixture), \
              patch("model_studio.gui.messagebox.showinfo"):
             self.app.export_c()
             self.wait_idle()
@@ -589,8 +655,8 @@ class GuiControllerTests(unittest.TestCase):
             self.app.calibration_method.set(method)
             with self.subTest(policy=policy, method=method), \
                  patch("model_studio.gui.filedialog.askdirectory", return_value="fixture"), \
-                 patch("model_studio.gui.export_session", return_value=result) as export, \
-                 patch("model_studio.gui.analyze_session", side_effect=report_fixture), \
+                 patch("model_studio.services.export_session", return_value=result) as export, \
+                 patch("model_studio.analysis.analyze_session", side_effect=report_fixture), \
                  patch("model_studio.gui.messagebox.showinfo"):
                 self.app.export_c()
                 self.wait_idle()

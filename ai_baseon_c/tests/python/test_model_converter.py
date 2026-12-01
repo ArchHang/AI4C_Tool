@@ -649,6 +649,35 @@ class ConverterTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 quantize_rows(arrays[-1], weight_scaling="mse", **options)
 
+    def test_row_blocks_match_independent_scale_search(self):
+        rng = np.random.default_rng(5841)
+        weights = rng.normal(size=(19, 11, 3)).astype(np.float32).transpose(0, 2, 1)
+        weights[4] = 0
+        for mode in ("maxabs", "mse"):
+            with self.subTest(mode=mode), patch("model_converter.quantization._BLOCK_ELEMENTS", 73):
+                codes, scales, sums, metrics = quantize_rows(weights, mode, mse_steps=17)
+                expected_mse = []
+                for index, row in enumerate(weights):
+                    baseline = max(np.max(np.abs(row)) / np.float32(127), np.float32(1e-12))
+                    ratios = np.linspace(1, .5, 17, dtype=np.float32) if mode == "mse" else [np.float32(1)]
+                    best = float("inf")
+                    for ratio in ratios:
+                        scale = max(baseline * ratio, np.float32(1e-12))
+                        q = np.clip(np.rint(row / scale), -127, 127).astype(np.int8)
+                        error = np.mean((q.astype(np.float64) * scale - row) ** 2)
+                        if error < best:
+                            best, best_scale, best_codes = error, scale, q
+                    self.assertEqual(scales[index], best_scale)
+                    np.testing.assert_array_equal(codes[index], best_codes)
+                    self.assertEqual(sums[index], best_codes.sum())
+                    expected_mse.append(best)
+                self.assertAlmostEqual(metrics["mse"], np.mean(expected_mse), places=15)
+                self.assertEqual(metrics["zero_rows"], 1)
+                weights_with_nan = weights.copy()
+                weights_with_nan[-1, -1, -1] = np.nan
+                with self.assertRaisesRegex(ValueError, "finite"):
+                    quantize_rows(weights_with_nan, mode, mse_steps=17)
+
     def test_mse_export_matches_integer_oracle(self):
         model = make_cnn()
         native, spec, manifest = self.export(model.state_dict(), {"input_length": 64},

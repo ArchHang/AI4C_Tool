@@ -11,12 +11,6 @@ import tkinter as tk
 from tkinter import filedialog, font, messagebox, ttk
 import traceback
 
-from model_converter.schema import ConversionError, GRAPH_QUANTIZABLE_OPS
-
-from .analysis import analyze_session, load_session
-from .compression import prune_session, save_checkpoint
-from .services import export_session, write_analysis_report
-from .validation import evaluate_sessions
 from .help_ui import help_icon
 from .preparation import PreparationDialog, prepared_checkpoint
 from .presentation import (CACHE_POLICIES, GRAPH_CANDIDATE_HINT, HELP, METHODS, METHOD_HINTS,
@@ -52,6 +46,13 @@ def shape_text(value):
     return " × ".join(map(str, value)) if value else "—"
 
 
+def _fp32_only_graph(spec):
+    if spec is None or spec.architecture != "graph":
+        return False
+    from model_converter.schema import GRAPH_QUANTIZABLE_OPS
+    return not any(node["op"] in GRAPH_QUANTIZABLE_OPS for node in spec.metadata["nodes"])
+
+
 class ModelStudio:
     def __init__(self, root):
         self.root = root
@@ -59,6 +60,7 @@ class ModelStudio:
         self.analysis = self.baseline = None
         self.validation = None
         self.import_identity = None
+        self.loaded_input_fields = None
         self.last_preparation = None
         self.busy = False
         self.closed = False
@@ -101,6 +103,8 @@ class ModelStudio:
         self.status = tk.StringVar(root, "就绪 · 导入模型开始分析")
         self.quality = tk.StringVar(root, "质量尚未评估")
         self._build()
+        for variable in (self.model_path, self.input_length, self.seq_length):
+            variable.trace_add("write", self._sync_import_actions)
         for variable in (self.scale, self.zero_point, self.dataset, self.samples):
             variable.trace_add("write", self._invalidate_validation)
         for variable in (self.precision, self.scaling, self.cache_policy, self.cache_budget,
@@ -117,11 +121,15 @@ class ModelStudio:
             variable.trace_add("write", self._sync_graph_controls)
         self.root.bind("<Control-o>", lambda event: self._open_checkpoint())
         self.root.protocol("WM_DELETE_WINDOW", self.close)
-        self.poll_id = self.root.after(80, self._poll)
+        self.poll_id = None
 
     def _build(self):
         self.root.title("Model Studio · 模型分析与 C 部署")
         menu = tk.Menu(self.root)
+        files_menu = tk.Menu(menu, tearoff=False)
+        files_menu.add_command(label="打开模型…", accelerator="Ctrl+O", command=self._open_checkpoint)
+        files_menu.add_command(label="导出 C 模型…", accelerator="Ctrl+E", command=self._export_shortcut)
+        menu.add_cascade(label="文件", menu=files_menu)
         tools_menu = tk.Menu(menu, tearoff=False)
         tools_menu.add_command(label="从训练权重准备计算图…", command=self.open_preparation)
         menu.add_cascade(label="工具", menu=tools_menu)
@@ -156,14 +164,14 @@ class ModelStudio:
         outer.pack(fill="both", expand=True)
         self._build_sidebar(outer)
 
-        main = ttk.Frame(outer, padding=(22, 17))
+        main = self.workspace = ttk.Frame(outer, padding=(18, 14))
         main.pack(side="left", fill="both", expand=True)
         head = ttk.Frame(main)
         head.pack(fill="x")
         self.workspace_heading = tk.StringVar(self.root, "模型工作台")
         ttk.Label(head, textvariable=self.workspace_heading, font=("Microsoft YaHei UI", 20, "bold")).pack(side="left")
-        ttk.Label(head, textvariable=self.quality, foreground=ACCENT, wraplength=310,
-                  justify="right").pack(side="right")
+        self.quality_tag = ttk.Label(head, textvariable=self.quality, foreground=ACCENT,
+                                     wraplength=260, justify="right")
         self.subtitle = ttk.Label(main, text="导入模型，查看结构和资源，再比较优化候选。", wraplength=950)
         self.subtitle.pack(fill="x", pady=(5, 15))
         cards = self.metric_cards = ttk.Frame(main)
@@ -194,6 +202,8 @@ class ModelStudio:
                               ("模型结构", "逐层分析", "张量参数", "优化对比", "验证结果", "部署预览")):
             self.tabs.add(tab, text=title)
         self.graph_tab, self.verify_tab, self.compare_tab = graph_tab, verify_tab, compare_tab
+        self.step_tabs = {"import": (graph_tab, layers_tab, tensors_tab),
+                          "optimize": (compare_tab, verify_tab), "export": (deploy_tab,)}
         self.deploy_tab = deploy_tab
         self._build_deployment_preview(deploy_tab)
         compare_tab = self._scroll_body(compare_tab)
@@ -215,19 +225,7 @@ class ModelStudio:
         self.details.pack(fill="both", expand=True)
         self.graph.bind("<Configure>", lambda _: self._draw_graph() if self.analysis else None)
         self.graph.bind("<MouseWheel>", lambda event: self.graph.yview_scroll(int(-event.delta / 120), "units"))
-        self.welcome = tk.Frame(graph_tab, bg="white")
-        welcome_body = tk.Frame(self.welcome, bg="white")
-        welcome_body.place(relx=.5, rely=.48, anchor="center")
-        tk.Label(welcome_body, text="打开模型", bg="white", fg=INK,
-                 font=("Microsoft YaHei UI", 22, "bold")).pack()
-        tk.Label(welcome_body, text="选择 PyTorch 检查点，查看计算图、逐层参数和部署开销。",
-                 bg="white", fg="#52696b", wraplength=360).pack(pady=(7, 18))
-        open_button = ttk.Button(welcome_body, text="选择并分析模型…", style="Accent.TButton",
-                                 command=self._open_checkpoint)
-        open_button.pack()
-        self.controls.append((open_button, "normal"))
-        tk.Label(welcome_body, text=".pth  /  .pt     ·     Ctrl + O", bg="white", fg="#586f71").pack(pady=(10, 0))
-        self.welcome.place(relwidth=1, relheight=1)
+        self._build_welcome(outer)
         self.layers = self._tree(layers_tab, (
             ("name", "层", 130), ("op", "算子", 150), ("input", "输入", 125),
             ("output", "输出", 125), ("params", "参数", 90), ("macs", "MAC", 110),
@@ -351,7 +349,64 @@ class ModelStudio:
                 tag_children(child)
         tag_children(self.side_host)
         self._select_step("import")
+        self._show_welcome()
+        self.root.bind("<Control-e>", self._export_shortcut)
         self.root.bind("<Configure>", self._responsive_sidebar, add="+")
+
+    def _build_welcome(self, outer):
+        self.welcome = tk.Frame(outer, bg=BACKGROUND)
+        brand = tk.Frame(self.welcome, bg=SIDEBAR, padx=26, pady=11)
+        brand.pack(fill="x")
+        tk.Label(brand, text="AI4C  /  Model Studio", bg=SIDEBAR, fg="white",
+                 font=("Segoe UI", 14, "bold")).pack(side="left")
+        body = tk.Frame(self.welcome, bg=BACKGROUND)
+        body.pack(fill="both", expand=True, padx=24, pady=20)
+        card = tk.Frame(body, bg="white", highlightthickness=1, highlightbackground="#d1dfdf")
+        card.place(relx=.5, rely=.46, anchor="center")
+        form = tk.Frame(card, bg="white", padx=30, pady=24)
+        form.pack(side="left", fill="both")
+        tk.Label(form, text="将 PyTorch 模型导出为 C", bg="white", fg=INK,
+                 font=("Microsoft YaHei UI", 20, "bold")).pack(anchor="w")
+        tk.Label(form, text="打开 .pth 或 .pt 文件，\n查看模型结构、计算量和部署所需的内存。",
+                 bg="white", fg="#52696b", justify="left", wraplength=320).pack(anchor="w", pady=(8, 20))
+        launch = tk.Frame(form, bg="white")
+        launch.pack(fill="x")
+        self.welcome_open = ttk.Button(launch, text="打开模型文件…", style="Accent.TButton",
+                                       command=self._open_checkpoint)
+        self.welcome_open.pack(side="left")
+        self.controls.append((self.welcome_open, "normal"))
+        tk.Label(launch, text="Ctrl + O", bg="white", fg="#667a79",
+                 font=("Segoe UI", 10)).pack(side="left", padx=12)
+        ttk.Separator(form, orient="horizontal").pack(fill="x", pady=(22, 10))
+        ttk.Button(form, text="从训练权重准备计算图…", command=self.open_preparation).pack(anchor="w")
+        outputs = tk.Frame(card, bg="#e1f1ec", padx=24, pady=27)
+        outputs.pack(side="right", fill="both")
+        tk.Label(outputs, text="部署文件", bg="#e1f1ec", fg="#315a54",
+                 font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w", pady=(0, 10))
+        for filename, purpose in (("model.c", "参数与推理实现"), ("model.h", "C 调用接口"),
+                                  ("README.txt", "编译说明")):
+            tk.Label(outputs, text=filename, bg="#e1f1ec", fg=INK,
+                     font=("Consolas", 12, "bold")).pack(anchor="w")
+            tk.Label(outputs, text=purpose, bg="#e1f1ec", fg="#49665e",
+                     font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(0, 8))
+
+    def _show_welcome(self):
+        self.side_host.pack_forget()
+        self.workspace.pack_forget()
+        self.welcome.pack(fill="both", expand=True)
+        self.welcome_open.focus_set()
+
+    def _show_workspace(self):
+        if self.welcome.winfo_manager():
+            self.welcome.pack_forget()
+            self.side_host.pack(side="left", fill="y")
+            self.workspace.pack(side="left", fill="both", expand=True)
+
+    def _export_shortcut(self, event=None):
+        if not self.busy and self.current and self.current.spec:
+            self._select_step("export")
+            self.export_c()
+        return "break"
 
     def _responsive_sidebar(self, event):
         if event.widget is self.root:
@@ -382,11 +437,13 @@ class ModelStudio:
             self.step_buttons[key] = button
             self.controls.append((button, "normal"))
 
-        actions = tk.Frame(self.side_host, bg="#11243c", padx=16, pady=14)
+        actions = tk.Frame(self.side_host, bg="#112c2e", padx=16, pady=12)
         actions.pack(side="bottom", fill="x")
         self.step_action_hint = tk.StringVar(self.root)
-        tk.Label(actions, textvariable=self.step_action_hint, bg="#11243c", fg="#a7c2d0",
-                 font=("Microsoft YaHei UI", 9), anchor="w", justify="left", wraplength=265).pack(fill="x", pady=(0, 8))
+        hint = tk.Label(actions, textvariable=self.step_action_hint, bg="#112c2e", fg="#bad3d0",
+                        font=("Microsoft YaHei UI", 9), anchor="w", justify="left")
+        hint.pack(fill="x", pady=(0, 5))
+        actions.bind("<Configure>", lambda event: hint.configure(wraplength=max(100, event.width - 36)))
         self.side_primary = self._button(actions, "导入并分析", self.import_model, accent=True)
         self.side_secondary = self._button(actions, "查看模型结构", lambda: self.tabs.select(self.graph_tab))
         tk.Frame(self.side_host, bg="#304359", height=1).pack(side="bottom", fill="x")
@@ -404,12 +461,12 @@ class ModelStudio:
         self.side_pages = {key: tk.Frame(side, bg=SIDEBAR) for key in self.step_buttons}
         self.advanced_sections = {}
         source = self.side_pages["import"]
-        self._label(source, "模型文件")
-        self._entry(source, self.model_path)
-        self._button(source, "选择 .pth / .pt 文件…", self.choose_model)
-        tk.Label(source, text="工作台自动读取计算图。只有权重且结构未知时，可在导入后补充模型定义和样例输入。", bg=SIDEBAR,
-                 fg="#a5bdce", justify="left", anchor="w", wraplength=258).pack(fill="x", pady=(8, 14))
+        self._label(source, "当前模型文件")
+        path_entry = self._entry(source, self.model_path)
+        path_entry.bind("<Return>", lambda event: self.import_model())
+        self._button(source, "打开其他模型…", self._open_checkpoint)
         import_options = self._foldout(source, "import", "补充权重文件的输入尺寸")
+        self.import_dimensions = import_options.master
         self._field(import_options, "一维 CNN 输入宽度（可选）", self.input_length)
         self._field(import_options, "RNN / LSTM 序列长度（可选）", self.seq_length)
 
@@ -425,16 +482,15 @@ class ModelStudio:
         calibration_options = self._foldout(self.calibration_panel, "calibration", "校准与输入预处理")
         self._field(calibration_options, "最多校准样本 (1～128)", self.calibration_samples)
         self._input_fields(calibration_options)
-        tk.Label(optimize, text="生成候选后，在右侧查看收益，\n再用独立数据验证精度。", bg=SIDEBAR,
-                 fg="#a5bdce", justify="left", anchor="w", font=("Microsoft YaHei UI", 9)).pack(fill="x", pady=13)
 
         deploy = self.side_pages["export"]
         self._field(deploy, "部署平台", self.runtime_target, TARGETS, help_text=HELP["target"])
         self.precision_box = self._field(deploy, "导出精度", self.precision, PRECISIONS, help_text=HELP["precision"])
         self.scaling_box = self._field(deploy, "权重量化方法", self.scaling, SCALINGS, help_text=lambda: HELP[self.scaling.get()])
-        self.ptq_anchor = self._field(deploy, "激活量化", self.activation_policy,
+        self.cnn_options = tk.Frame(deploy, bg=SIDEBAR)
+        self.ptq_anchor = self._field(self.cnn_options, "激活量化", self.activation_policy,
             {"动态 · 逐样本": "dynamic", "静态 · 校准 INT8 CNN": "static"}, help_text=HELP["activations"])
-        self.ptq_panel = tk.Frame(deploy, bg=SIDEBAR)
+        self.ptq_panel = tk.Frame(self.cnn_options, bg=SIDEBAR)
         self._field(self.ptq_panel, "校准方法", self.calibration_method,
                     {"范围定标 · MinMax": "minmax", "均衡校准 · 需标签": "balanced"},
                     help_text=HELP["calibration_method"])
@@ -448,17 +504,18 @@ class ModelStudio:
         self._button(self.ptq_panel, "选择量化校准文件…", self.choose_ptq_data)
         self._field(self.ptq_panel, "最多使用样本数", self.ptq_samples)
         kernel_options = self._foldout(deploy, "kernels", "内存与算子设置")
-        self.cache_box = self._field(kernel_options, "INT8 卷积权重读取", self.cache_policy, CACHE_POLICIES, help_text=HELP["cache"])
-        self.cache_budget_box = self._field(kernel_options, "权重缓存预算（字节，留空用默认值）", self.cache_budget)
-        self.recurrent_box = self._field(kernel_options, "INT8 循环层的输入投影", self.recurrent_block,
+        self.kernel_options_host = kernel_options.master
+        self.cache_fields = tk.Frame(kernel_options, bg=SIDEBAR)
+        self.projection_fields = tk.Frame(kernel_options, bg=SIDEBAR)
+        self.cache_box = self._field(self.cache_fields, "INT8 卷积权重读取", self.cache_policy, CACHE_POLICIES, help_text=HELP["cache"])
+        self.cache_budget_box = self._field(self.cache_fields, "权重缓存预算（字节，留空用默认值）", self.cache_budget)
+        self.recurrent_box = self._field(self.projection_fields, "INT8 循环层的输入投影", self.recurrent_block,
                     {"逐步 · 最小工作区": "1", "两步 · 复用权重": "2"}, help_text=HELP["recurrent_block"])
-        self._button(deploy, "更新资源估算", self.reanalyze)
-        self._field(deploy, "C 符号前缀", self.prefix)
-        input_options = self._foldout(deploy, "export", "输入预处理设置")
+        self.estimate_button = self._button(deploy, "更新资源估算", self.reanalyze)
+        input_options = self._foldout(deploy, "export", "输入预处理与 C 接口")
         self._input_fields(input_options)
+        self._field(input_options, "C 符号前缀", self.prefix)
         self._button(deploy, "保存分析 JSON / CSV…", self.save_report)
-        tk.Label(deploy, text="常量负载 ≠ 最终 Flash\n工作区下界 ≠ 整机 RAM", justify="left",
-                 bg=SIDEBAR, fg="#a5bdce", font=("Microsoft YaHei UI", 9), anchor="w").pack(fill="x", pady=10)
         self._sync_method_options()
 
     def _foldout(self, parent, key, title):
@@ -489,24 +546,57 @@ class ModelStudio:
         self.current_step = step
         for key, page in self.side_pages.items():
             page.pack_forget()
-            self.step_buttons[key].configure(bg="#294b66" if key == step else SIDEBAR,
+            self.step_buttons[key].configure(bg="#2d5554" if key == step else SIDEBAR,
                                              fg="white" if key == step else "#b7c9da")
         self.side_pages[step].pack(fill="x")
+        self.side_secondary.pack(fill="x", pady=3)
         primary, secondary, hint = {
-            "import": (("导入并分析", self.import_model), ("查看模型结构", lambda: self.tabs.select(self.graph_tab)),
-                       "先确认模型与输入尺寸，再开始分析。"),
+            "import": (("量化与导出 →", lambda: self._select_step("export")), ("重新分析当前文件", self.import_model), ""),
             "optimize": (("生成优化候选", self.prune), ("恢复原始模型", self.restore),
                          "保留导入基线，可随时恢复。"),
-            "export": (("导出 C + 独立运行库…", self.export_c), ("另存候选 .pth…", self.save_candidate),
-                       "导出后仍需 C 对拍与目标板验收。"),
+            "export": (("导出 C 模型…", self.export_c), ("另存候选 .pth…", self.save_candidate),
+                       "将自动建立独立的导出目录。"),
         }[step]
         self.side_primary.configure(text=primary[0], command=primary[1])
         self.side_secondary.configure(text=secondary[0], command=secondary[1])
         self.step_action_hint.set(hint)
         self.side_canvas.yview_moveto(0)
-        self.tabs.select({"import": self.graph_tab, "optimize": self.compare_tab, "export": self.deploy_tab}[step])
+        active = self.step_tabs[step]
+        for tab in self.tabs.tabs():
+            self.tabs.tab(tab, state="normal" if any(tab == str(child) for child in active) else "hidden")
+        self.tabs.select(active[0])
         self._sync_graph_controls()
         self._refresh_deployment()
+
+    def _import_fields(self):
+        return tuple(value.get().strip() for value in (self.model_path, self.input_length, self.seq_length))
+
+    def _sync_import_actions(self, *args):
+        if self.current_step != "import":
+            return
+        fields = self._import_fields()
+        ready = self.current is not None and fields == self.loaded_input_fields
+        if ready and self.current.spec and self.current.spec.architecture == "graph":
+            self.import_dimensions.pack_forget()
+        else:
+            self.import_dimensions.pack(fill="x", pady=(8, 5))
+        if ready:
+            if self.current.spec:
+                text, command = "量化与导出 →", lambda: self._select_step("export")
+                hint = ("已从计算图读取输入形状，可直接导出。" if self.current.spec.architecture == "graph"
+                        else "可直接部署，或先进入「压缩与验证」。")
+            else:
+                text, command, hint = "补充训练模型结构…", self.open_preparation, "已读取参数，补充模型结构后即可部署。"
+            self.side_secondary.pack(fill="x", pady=3)
+        elif fields[0]:
+            text, command = "重新分析当前文件", self.import_model
+            hint = "输入设置已更改。" if self.current else "请检查文件或输入尺寸，再重新分析。"
+            self.side_secondary.pack_forget()
+        else:
+            text, command, hint = "打开模型文件…", self._open_checkpoint, ""
+            self.side_secondary.pack_forget()
+        self.side_primary.configure(text=text, command=command)
+        self.step_action_hint.set(hint)
 
     def _scroll_body(self, tab):
         canvas = tk.Canvas(tab, bg="white", highlightthickness=0, height=1)
@@ -534,8 +624,24 @@ class ModelStudio:
     def _build_deployment_preview(self, tab):
         panel = tk.Frame(self._scroll_body(tab), bg="white", padx=24, pady=16)
         panel.pack(fill="both", expand=True)
-        tk.Label(panel, text="导出配置", bg="white", fg=INK, anchor="w",
-                 font=("Microsoft YaHei UI", 15, "bold")).pack(fill="x", pady=(0, 8))
+        self.export_receipt = tk.Frame(panel, bg="#e2f2eb", padx=14, pady=10)
+        tk.Label(self.export_receipt, text="最近一次导出", bg="#e2f2eb", fg="#175843",
+                 anchor="w", font=("Microsoft YaHei UI", 12, "bold")).pack(fill="x")
+        self.export_summary = tk.StringVar(self.root)
+        note = tk.Label(self.export_receipt, textvariable=self.export_summary, anchor="w", justify="left",
+                        bg="#e2f2eb", fg=INK)
+        note.pack(fill="x", pady=(2, 5))
+        self.export_receipt.bind("<Configure>", lambda e: note.configure(wraplength=max(100, e.width - 32)))
+        ttk.Entry(self.export_receipt, textvariable=self.export_location, state="readonly").pack(fill="x")
+        buttons = tk.Frame(self.export_receipt, bg="#e2f2eb")
+        buttons.pack(fill="x", pady=(8, 0))
+        self.open_export = ttk.Button(buttons, text="打开输出文件夹", command=self._open_export_folder,
+                                      style="Accent.TButton")
+        self.open_export.pack(side="left")
+        ttk.Button(buttons, text="复制路径", command=self._copy_export_path).pack(side="left", padx=(6, 0))
+        self.export_heading = tk.Label(panel, text="导出配置", bg="white", fg=INK, anchor="w",
+                                       font=("Microsoft YaHei UI", 15, "bold"))
+        self.export_heading.pack(fill="x", pady=(0, 8))
         self.deploy_values = {}
         for key, title in (("model", "当前模型"), ("target", "目标平台"), ("precision", "数值格式"),
                            ("kernel", "算子设置"), ("files", "生成文件")):
@@ -549,7 +655,19 @@ class ModelStudio:
         self.deploy_guidance = tk.StringVar(self.root)
         tk.Label(panel, textvariable=self.deploy_guidance, bg="#e6f1ed", fg="#205747", justify="left",
                  padx=12, pady=8, anchor="w", wraplength=470).pack(fill="x", pady=(10, 4))
-        self.open_export = ttk.Button(panel, text="复制上次导出目录", command=self._copy_export_path)
+
+    def _open_export_folder(self):
+        def open_folder():
+            value = self.export_location.get()
+            if not value or not Path(value).is_dir():
+                raise ValueError("找不到导出目录，请检查文件夹是否已移动。")
+            path = str(Path(value).resolve())
+            if os.name == "nt":
+                os.startfile(path)
+            else:
+                import subprocess
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", path])
+        self._guard(open_folder)
 
     def _copy_export_path(self):
         path = self.export_location.get()
@@ -714,16 +832,16 @@ class ModelStudio:
 
     def _require_model(self, supported=True):
         if self.current is None:
-            raise ConversionError("请先导入模型。")
+            raise ValueError("请先导入模型。")
         if self._identity() != self.import_identity:
-            raise ConversionError("导入设置已更改，请先点击“导入并分析”。")
+            raise ValueError("导入设置已更改，请先重新分析当前文件。")
         if supported and self.current.spec is None:
-            raise ConversionError("当前为张量查看模式；需要受支持的图语义才能剪枝、验证或导出 C。")
+            raise ValueError("当前为张量查看模式；需要受支持的图语义才能剪枝、验证或导出 C。")
 
     def _require_candidate_tools(self):
         self._require_model()
         if self.current.spec.architecture == "graph":
-            raise ConversionError(GRAPH_CANDIDATE_HINT)
+            raise ValueError(GRAPH_CANDIDATE_HINT)
 
     def _report_options(self):
         budget = self.cache_budget.get().strip()
@@ -737,6 +855,22 @@ class ModelStudio:
         return options
 
     def _sync_ptq_options(self, *args):
+        arch = self.current.spec.architecture if self.current and self.current.spec else None
+        int8 = self.precision.get() != "fp32"
+        if int8 and arch == "cnn":
+            self.cnn_options.pack(fill="x", before=self.estimate_button)
+            self.cache_fields.pack(fill="x")
+        else:
+            self.cnn_options.pack_forget()
+            self.cache_fields.pack_forget()
+        if int8 and arch in ("rnn", "lstm"):
+            self.projection_fields.pack(fill="x")
+        else:
+            self.projection_fields.pack_forget()
+        if int8 and arch in ("cnn", "rnn", "lstm"):
+            self.kernel_options_host.pack(fill="x", before=self.estimate_button, pady=(8, 5))
+        else:
+            self.kernel_options_host.pack_forget()
         if self.calibration_method.get() == "balanced":
             self.protection_panel.pack(fill="x")
         else:
@@ -748,8 +882,7 @@ class ModelStudio:
 
     def _sync_graph_controls(self, *args):
         arch = self.current.spec.architecture if self.current and self.current.spec else None
-        fp32_only = arch == "graph" and not any(node["op"] in GRAPH_QUANTIZABLE_OPS
-                                                for node in self.current.spec.metadata["nodes"])
+        fp32_only = _fp32_only_graph(self.current.spec if self.current else None)
         self.precision_box.configure(values=tuple(label for label, value in PRECISIONS.items()
                                                   if not fp32_only or value == "fp32"))
         if fp32_only and self.precision.get() != "fp32":
@@ -785,6 +918,7 @@ class ModelStudio:
         self.side_secondary.configure(state="disabled" if self.busy or (arch == "graph" and self.current_step != "import") else "normal")
         self._sync_method_options()
         self._sync_ptq_options()
+        self._sync_import_actions()
 
     def _start(self, title, work, complete):
         if self.busy or self.closed:
@@ -803,6 +937,7 @@ class ModelStudio:
             except Exception as error:
                 self.events.put((None, error, traceback.format_exc()))
         future.add_done_callback(finished)
+        self.poll_id = self.root.after(80, self._poll)
 
     def _poll(self):
         self.poll_id = None
@@ -830,18 +965,17 @@ class ModelStudio:
             self.status.set("界面更新失败")
             messagebox.showerror("界面更新失败", str(error), parent=self.root)
         self._sync_graph_controls()
-        self.poll_id = self.root.after(80, self._poll)
 
     def _guard(self, action):
         try:
             action()
-        except (ValueError, OSError, ConversionError) as error:
+        except (ValueError, OSError) as error:
             self.status.set(str(error))
             messagebox.showerror("请检查设置", str(error), parent=self.root)
 
     def choose_model(self):
-        path = filedialog.askopenfilename(parent=self.root, title="选择模型 checkpoint",
-                                         filetypes=[("PyTorch checkpoint", "*.pth *.pt"), ("所有文件", "*.*")])
+        path = filedialog.askopenfilename(parent=self.root, title="打开 PyTorch 模型",
+                                         filetypes=[("PyTorch 模型", "*.pth *.pt"), ("所有文件", "*.*")])
         if path:
             self.model_path.set(path)
         return path
@@ -885,10 +1019,10 @@ class ModelStudio:
 
     @staticmethod
     def _read_import(path, options, report_options):
+        from .analysis import analyze_session, load_session
         session = load_session(path, **options)
         settings = dict(report_options)
-        if session.spec and session.spec.architecture == "graph" and not any(
-                node["op"] in GRAPH_QUANTIZABLE_OPS for node in session.spec.metadata["nodes"]):
+        if _fp32_only_graph(session.spec):
             settings["precision"] = "fp32"
         if session.spec and (session.spec.architecture != "cnn" or settings["precision"] == "fp32"):
             settings["activation_policy"] = "dynamic"
@@ -909,11 +1043,12 @@ class ModelStudio:
             self.cache_budget.set("")
         self.analysis = self.baseline = analysis
         self.import_identity = identity
+        self.loaded_input_fields = self._import_fields()
         method = METHODS.get(self.pruning.get(), self.pruning.get())
         if session.spec and session.spec.architecture in ("rnn", "lstm") and method in ("svd", "reconstruction"):
             self.pruning.set("FPGM 冗余通道")
         self._render()
-        self.tabs.select(self.graph_tab)
+        self._select_step("import")
         self.append_log("导入成功：" + Path(identity[0]).name + (" · 仅张量查看" if not session.spec else ""),
                         detail={"warnings": session.warnings, "source": identity[0]})
         self.status.set("导入完成" if session.spec else "仅张量查看 · 可补充训练模型结构")
@@ -956,12 +1091,19 @@ class ModelStudio:
         self._guard(begin)
 
     def _clear(self):
+        self.loaded_input_fields = None
+        self.quality_tag.pack_forget()
         self.prepare_button.pack_forget()
         self.metric_cards.pack_forget()
-        self.welcome.place(relwidth=1, relheight=1)
+        if self.model_path.get().strip():
+            self._show_workspace()
+            self._select_step("import")
+        else:
+            self._show_welcome()
         self.workspace_heading.set("模型工作台")
         self.export_location.set("")
-        self.open_export.pack_forget()
+        self.export_receipt.pack_forget()
+        self.export_summary.set("")
         self._refresh_deployment()
         for value in self.card_values.values():
             value.set("—")
@@ -1009,8 +1151,11 @@ class ModelStudio:
                 self.analysis, self.baseline = result
                 self._render()
                 self.status.set("当前精度估算已更新")
-            self._start("更新资源估算", lambda: (analyze_session(current, **options),
-                        analyze_session(original, **options)), done)
+            def work():
+                from .analysis import analyze_session
+                report = analyze_session(current, **options)
+                return report, report if original is current else analyze_session(original, **options)
+            self._start("更新资源估算", work, done)
         self._guard(begin)
 
     def prune(self):
@@ -1037,6 +1182,8 @@ class ModelStudio:
                     raise ValueError("校准数据与验证数据指向同一文件。请分别准备校准集和独立验证集。")
             current, original, options = self.current, self.original, self._report_options()
             def work():
+                from .analysis import analyze_session
+                from .compression import prune_session
                 candidate, report = prune_session(current, amount, method, **calibration_options)
                 return candidate, report, analyze_session(candidate, **options), analyze_session(original, **options)
             def done(result):
@@ -1045,7 +1192,7 @@ class ModelStudio:
                 self.quality.set("剪枝候选 · 质量待验证")
                 self._render()
                 self.append_log("候选已生成：" + change_description(report), detail=report)
-                self.tabs.select(self.compare_tab)
+                self._select_step("optimize")
                 self.status.set("候选已生成 · 原始模型保留，可恢复")
             self._start("生成剪枝候选", work, done)
         self._guard(begin)
@@ -1062,6 +1209,7 @@ class ModelStudio:
                 self._render()
                 self.append_log("已恢复原始模型。")
                 self.status.set("已恢复原始模型")
+            from .analysis import analyze_session
             self._start("恢复原始模型", lambda: analyze_session(original, **options), done)
         self._guard(begin)
 
@@ -1084,10 +1232,14 @@ class ModelStudio:
                 view = validation_view(result)
                 self.append_log(f"验证完成：{result['samples']} 个样本 · 候选准确率 {view['candidate']} · {view['delta']}",
                                 detail=result)
+                self._select_step("optimize")
                 self.tabs.select(self.verify_tab)
                 self.status.set("原始/候选 FP32 比较完成；INT8 C 仍需单独验证")
-            self._start("验证候选输出", lambda: evaluate_sessions(reference, candidate, path,
-                        max_samples=count, input_scale=scale, input_zero_point=zp), done)
+            def work():
+                from .validation import evaluate_sessions
+                return evaluate_sessions(reference, candidate, path, max_samples=count,
+                                         input_scale=scale, input_zero_point=zp)
+            self._start("验证候选输出", work, done)
         self._guard(begin)
 
     def save_candidate(self):
@@ -1096,6 +1248,7 @@ class ModelStudio:
             path = filedialog.asksaveasfilename(parent=self.root, title="另存候选（请选择新文件名）",
                     initialfile="candidate.pth", defaultextension=".pth", filetypes=[("Checkpoint", "*.pth")])
             if path:
+                from .compression import save_checkpoint
                 session = self.current
                 self._start("保存候选", lambda: save_checkpoint(session, path),
                             lambda result: self._saved(result))
@@ -1112,11 +1265,11 @@ class ModelStudio:
             calibration = {}
             target = self.runtime_target.get()
             if target != "auto" and options["cache_policy"] == "packed":
-                raise ConversionError("无 DSP 目标请使用常量直读或复制到 RAM。")
+                raise ValueError("无 DSP 目标请使用常量直读或复制到 RAM。")
             if options["activation_policy"] == "static":
                 path = self.ptq_data.get().strip()
                 if not path:
-                    raise ConversionError("静态激活量化需要显式提供代表性校准数据。")
+                    raise ValueError("静态激活量化需要显式提供代表性校准数据。")
                 calibration = dict(calibration_data=path, calibration_samples=int(self.ptq_samples.get()))
                 if options["calibration_method"] == "balanced":
                     profile = self.static_head_profile.get().strip()
@@ -1126,7 +1279,7 @@ class ModelStudio:
                     if protected:
                         values = [part.strip() for part in protected.replace("，", ",").split(",")]
                         if any(not part.isascii() or not part.isdecimal() for part in values):
-                            raise ConversionError("请输入从 0 开始的类别索引，用逗号分隔。")
+                            raise ValueError("请输入从 0 开始的类别索引，用逗号分隔。")
                         calibration["calibration_protected_classes"] = tuple(map(int, values))
                 if self._same_dataset(path, self.dataset.get()):
                     self.append_log("量化校准与验证使用同一文件。要衡量泛化误差，请另选独立验证样本。")
@@ -1139,10 +1292,13 @@ class ModelStudio:
             candidate, reference, validation = self.current, self.original, self.validation
             prefix, scale, zp = self.prefix.get(), float(self.scale.get()), int(self.zero_point.get())
             def work():
+                from .analysis import analyze_session
+                from .services import export_session
                 result = export_session(candidate, destination, prefix=prefix,
                         input_scale=scale, input_zero_point=zp, validation=validation, runtime_target=target,
                         **options, **calibration)
-                result["baseline"] = analyze_session(reference, **options)
+                result["baseline"] = (result["analysis"] if candidate is reference
+                                      else analyze_session(reference, **options))
                 return result
             def done(result):
                 self.analysis = result["analysis"]
@@ -1150,21 +1306,18 @@ class ModelStudio:
                 self._render()
                 manifest = result["manifest"]
                 self.export_location.set(result["directory"])
-                self.open_export.pack(anchor="w", pady=(4, 0))
-                self.tabs.select(self.deploy_tab)
-                calibration_note = ""
+                self._select_step("export")
+                summary = "已生成 model.c、model.h 和编译说明 README.txt。"
                 if "activation_calibration" in manifest:
                     record = manifest["activation_calibration"]
-                    calibration_note = (f"\n\n静态校准使用了 {record['samples']} 个样本。逐层范围和尺度见 manifest.json。"
-                                        "\n请使用独立标注数据比较 INT8 的准确率与逐类召回。")
+                    summary += f" 静态校准使用 {record['samples']} 个样本，逐层尺度见 manifest.json。"
                     if record.get("warnings"):
-                        calibration_note += "\n" + "\n".join(record["warnings"])
+                        summary += "\n" + "\n".join(record["warnings"])
+                self.export_summary.set(summary)
+                self.export_receipt.pack(fill="x", pady=(0, 13), before=self.export_heading)
                 self.append_log("导出目录：" + result["directory"] + "\n候选质量：" + manifest["quality_status"],
                                 detail=manifest.get("activation_calibration"))
-                self.status.set("已导出 C 模型与编译说明 · 请核对输出并在目标设备验收")
-                runtime_note = "（算子已包含在 model.c）" if candidate.spec.architecture == "graph" else "和 runtime 目录"
-                messagebox.showinfo("导出完成", result["directory"] + "\n\n含 model.c、model.h、example.c、分析与清单" + runtime_note + "。"
-                                    + calibration_note, parent=self.root)
+                self.status.set("C 模型已导出")
             self._start("生成候选 C 模型", work, done)
         self._guard(begin)
 
@@ -1178,8 +1331,11 @@ class ModelStudio:
                 return
             session, original, options = self.current, self.original, self._report_options()
             def work():
+                from .analysis import analyze_session
+                from .services import write_analysis_report
                 report = analyze_session(session, **options)
-                return report, write_analysis_report(report, path), analyze_session(original, **options)
+                baseline = report if original is session else analyze_session(original, **options)
+                return report, write_analysis_report(report, path), baseline
             def done(result):
                 self.analysis = result[0]
                 self.baseline = result[2]
@@ -1197,13 +1353,16 @@ class ModelStudio:
         report = self.analysis
         if not self.metric_cards.winfo_manager():
             self.metric_cards.pack(fill="x", before=self.tabs, pady=(0, 10))
-        self.welcome.place_forget()
-        self.workspace_heading.set(Path(self.current.source).stem if self.current.source else "当前模型")
+        self._show_workspace()
+        self.workspace_heading.set(Path(self.current.source).name if self.current.source else "当前模型")
+        if self.current.changes or self.validation:
+            self.quality_tag.pack(side="right")
+        else:
+            self.quality_tag.pack_forget()
         self._refresh_deployment()
         summary = report["summary"]
         for key, variable in self.card_values.items():
             variable.set(size_text(summary[key]) if "bytes" in key else number(summary[key]))
-        title = Path(self.current.source).name if self.current.source else "内存模型"
         report_precision = report.get("deployment", {}).get("precision", "未标明")
         deployment = report.get("deployment", {})
         changed = report_precision != self.precision.get() or deployment.get("cache_policy", "none") != self.cache_policy.get()
@@ -1215,8 +1374,11 @@ class ModelStudio:
         if self.activation_policy.get() == "static":
             changed |= deployment.get("calibration_method") != self.calibration_method.get()
         pending = "（部署设置已改，请更新估算）" if changed else ""
-        self.subtitle.configure(text=f"{title}  /  {report.get('schema') or '图未知 · 仅张量'}  /  "
-                                     f"报告 {report_precision}{pending}  /  已应用 {len(self.current.changes)} 次优化")
+        subtitle = (f"{report.get('schema') or '仅张量查看'}   ·   报告 {report_precision}{pending}"
+                    f"   ·   {len(report['layers'])} 个计算节点")
+        if self.current.changes:
+            subtitle += f"   ·   {len(self.current.changes)} 次优化"
+        self.subtitle.configure(text=subtitle)
         self._set_text(self.layer_details, "")
         self._set_text(self.tensor_details, "")
         self.layers.delete(*self.layers.get_children())

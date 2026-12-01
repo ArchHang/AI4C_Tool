@@ -3,6 +3,22 @@
 import numpy as np
 
 
+# Keep repeated MSE scans cache-sized. Always process whole output rows.
+_BLOCK_ELEMENTS = 64 * 1024
+
+
+def _evaluate(rows, scales, codes, squared_error):
+    """Round in FP32, then measure reconstruction error in FP64 using reusable buffers."""
+    with np.errstate(over="ignore", under="ignore"):
+        np.divide(rows, scales[:, None], out=codes)
+    np.rint(codes, out=codes)
+    np.clip(codes, -127, 127, out=codes)
+    np.multiply(codes, scales[:, None], dtype=np.float64, out=squared_error)
+    np.subtract(squared_error, rows, out=squared_error)
+    np.square(squared_error, out=squared_error)
+    return np.mean(squared_error, axis=1)
+
+
 def quantize_rows(weights, weight_scaling="maxabs", mse_min_ratio=0.5, mse_steps=101):
     if weight_scaling not in ("maxabs", "mse"):
         raise ValueError("weight_scaling must be maxabs or mse")
@@ -14,55 +30,70 @@ def quantize_rows(weights, weight_scaling="maxabs", mse_min_ratio=0.5, mse_steps
         raise ValueError("weights must be real-valued")
     with np.errstate(over="ignore", invalid="ignore"):
         weights = np.asarray(weights, dtype=np.float32)
-    if weights.ndim < 2 or weights.size == 0 or not np.all(np.isfinite(weights)):
+    if weights.ndim < 2 or weights.size == 0:
         raise ValueError("weights must have nonempty finite float32 rows")
-    flat = weights.reshape(weights.shape[0], -1)
-    if flat.shape[1] > np.iinfo(np.int32).max // 127:
+    row_count = weights.shape[0]
+    width = weights.size // row_count
+    if width > np.iinfo(np.int32).max // 127:
         raise ValueError("weight row sum may exceed int32 capacity")
-    scale = np.maximum(np.max(np.abs(flat), axis=1) / np.float32(127),
-                       np.float32(1e-12)).astype(np.float32)
-    quantized = np.clip(np.rint(flat / scale[:, None]), -127, 127).astype(np.int8)
-    flat_double = flat.astype(np.float64)
-    reconstructed = quantized.astype(np.float64) * scale.astype(np.float64)[:, None]
-    error = reconstructed - flat_double
-    maxabs_mse = np.mean(error ** 2, axis=1)
-    best_mse = maxabs_mse.copy()
-    base_scale = scale.copy()
-    chosen_ratio = np.ones(scale.size, np.float32)
-    if weight_scaling == "mse":
-        # The baseline remains a candidate. Strictly smaller per-row MSE is required to replace it.
-        # A subnormal ratio may round down; the positive scale floor still applies.
+
+    block_rows = min(row_count, max(1, _BLOCK_ELEMENTS // width))
+    work = np.empty((block_rows, width), dtype=np.float32)
+    errors = np.empty((block_rows, width), dtype=np.float64)
+    quantized = np.empty((row_count, width), dtype=np.int8)
+    scales = np.empty(row_count, dtype=np.float32)
+    baseline_mse = np.empty(row_count, dtype=np.float64)
+    best_mse = np.empty_like(baseline_mse)
+    chosen_ratio = np.ones(row_count, dtype=np.float32)
+    ratios = ()
+    if weight_scaling == "mse" and mse_min_ratio < 1.0:
         with np.errstate(under="ignore"):
             ratios = np.linspace(1.0, mse_min_ratio, mse_steps, dtype=np.float32)[1:]
+
+    zero_rows = clipped = 0
+    max_squared_error = 0.0
+    for first in range(0, row_count, block_rows):
+        batch = slice(first, min(first + block_rows, row_count))
+        rows = weights[batch].reshape(-1, width)
+        codes = work[:len(rows)]
+        squared_error = errors[:len(rows)]
+        np.abs(rows, out=codes)
+        peaks = np.max(codes, axis=1)
+        if not np.all(np.isfinite(peaks)):
+            raise ValueError("weights must have nonempty finite float32 rows")
+        zero_rows += int(np.count_nonzero(peaks == 0))
+        with np.errstate(under="ignore"):
+            base_scale = np.maximum(peaks / np.float32(127), np.float32(1e-12))
+        selected = scales[batch]
+        selected[:] = base_scale
+        best = best_mse[batch]
+        best[:] = _evaluate(rows, selected, codes, squared_error)
+        baseline_mse[batch] = best
         for ratio in ratios:
             with np.errstate(under="ignore"):
-                candidate_scale = np.maximum(base_scale * ratio, np.float32(1e-12)).astype(np.float32)
-            # Tiny user-specified candidates can overflow the normalized float;
-            # signed infinities intentionally saturate to the int8 endpoints.
-            with np.errstate(over="ignore"):
-                candidate_q = np.clip(np.rint(flat / candidate_scale[:, None]), -127, 127).astype(np.int8)
-            candidate_float = candidate_q.astype(np.float64) * candidate_scale.astype(np.float64)[:, None]
-            candidate_mse = np.mean((candidate_float - flat_double) ** 2, axis=1)
-            accept = candidate_mse < best_mse
-            quantized[accept] = candidate_q[accept]
-            scale[accept] = candidate_scale[accept]
-            best_mse[accept] = candidate_mse[accept]
-            chosen_ratio[accept] = ratio
-        reconstructed = quantized.astype(np.float64) * scale.astype(np.float64)[:, None]
-        error = reconstructed - flat_double
-    metrics = {"max_abs_error": float(np.max(np.abs(error))),
-               "rmse": float(np.sqrt(np.mean(error ** 2))),
-               "zero_rows": int(np.count_nonzero(np.max(np.abs(flat), axis=1) == 0)),
-               "scheme": "symmetric_per_output_channel", "range": [-127, 127],
-               "scale_selection": weight_scaling, "mse": float(np.mean(best_mse)),
-               "maxabs_baseline_mse": float(np.mean(maxabs_mse)),
-               "improved_rows": int(np.count_nonzero(best_mse < maxabs_mse)),
+                candidate = np.maximum(base_scale * ratio, np.float32(1e-12))
+            score = _evaluate(rows, candidate, codes, squared_error)
+            # Strict comparison preserves MaxAbs when errors tie.
+            improves = score < best
+            np.copyto(best, score, where=improves)
+            np.copyto(selected, candidate, where=improves)
+            np.copyto(chosen_ratio[batch], ratio, where=improves)
+        if len(ratios):
+            _evaluate(rows, selected, codes, squared_error)
+        quantized[batch] = codes
+        max_squared_error = max(max_squared_error, float(np.max(squared_error)))
+        np.abs(rows, out=codes)
+        clipped += int(np.count_nonzero(codes > selected.astype(np.float64)[:, None] * 127))
+
+    mse = float(np.mean(best_mse))
+    metrics = {"max_abs_error": float(np.sqrt(max_squared_error)), "rmse": float(np.sqrt(mse)),
+               "zero_rows": zero_rows, "scheme": "symmetric_per_output_channel", "range": [-127, 127],
+               "scale_selection": weight_scaling, "mse": mse,
+               "maxabs_baseline_mse": float(np.mean(baseline_mse)),
+               "improved_rows": int(np.count_nonzero(best_mse < baseline_mse)),
                "selected_ratio_min": float(np.min(chosen_ratio)),
-               "selected_ratio_max": float(np.max(chosen_ratio)),
-               "clipped_weights": int(np.count_nonzero(np.abs(flat_double)
-                    > scale.astype(np.float64)[:, None] * 127.0))}
-    rowsum = quantized.astype(np.int64).sum(axis=1)
-    return quantized.reshape(weights.shape), scale, rowsum.astype(np.int32), metrics
+               "selected_ratio_max": float(np.max(chosen_ratio)), "clipped_weights": clipped}
+    return quantized.reshape(weights.shape), scales, quantized.sum(axis=1, dtype=np.int32), metrics
 
 
 def fold_batch_norm(weight, bias, gamma, beta, mean, variance, epsilon):

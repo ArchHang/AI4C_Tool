@@ -182,6 +182,16 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(result["tensors"][2]["max"], 2 ** 63 - 1)
         json.dumps(result, allow_nan=False)
 
+    def test_strided_inventory_merges_partial_blocks_and_preserves_weights(self):
+        values = torch.linspace(-3, 7, 3 * 90001).reshape(3, -1).T
+        values[::31, 0] = 0
+        reference = values.double().numpy().copy()
+        summary = analyze_session(ModelSession(None, "", {"w": values}, {}, None))["tensors"][0]
+        self.assertAlmostEqual(summary["mean"], reference.mean(), places=12)
+        self.assertAlmostEqual(summary["std"], reference.std(), places=12)
+        self.assertEqual(summary["zero_elements"], np.count_nonzero(reference == 0))
+        np.testing.assert_array_equal(values.numpy(), reference)
+
     def test_invalid_tensors_rejected_before_inventory_statistics(self):
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="Sparse invariant checks are implicitly disabled.*",

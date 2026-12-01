@@ -32,7 +32,13 @@ C 库本身不需要 PyTorch。上面的 CTest 不等于完整模型准确率验
 
 ## 快速开始：转换器与 GUI
 
-**Windows x64 桌面版**可直接双击 `AI4C-Model-Studio.exe`。按 **Ctrl+O** 打开模型，在“量化与导出”中选择精度并指定输出目录。本地生成的 EXE 位于 `ai_baseon_c/build/windows-x64/`。[桌面版使用与打包](docs/guide.md#windows-exe)
+**Windows x64 桌面版**自带 CPU 计算环境，可直接双击 `ai_baseon_c/build/windows-x64/AI4C-Model-Studio.exe`。
+
+1. 在首页点击**打开模型文件**（Ctrl+O）。打开带计算图的模型后，可以直接查看输入形状、各层参数和计算量。只有自定义训练权重时，请选择**从训练权重准备计算图**，提供训练时的模型构造函数。
+2. 点击**量化与导出 →**，选择 FP32、INT8 或两者。部署预览会显示目标平台、数值格式和将要生成的文件。
+3. 点击**导出 C 模型**，选择保存位置。完成后点击**打开输出文件夹**，即可取得 C 源码、头文件及该模型的编译说明。[桌面版使用与打包](docs/guide.md#windows-exe) · [启动、磁盘占用与首次转换实测](docs/benchmark_report.md#studio-desktop)
+
+![打开二维图像 CNN 后，工作台显示输入形状、参数、工作区和逐层计算量](docs/assets/model-studio.png)
 
 **从源码运行**需要 Python 3.10+、NumPy、PyTorch 2.6+ 和 Tk。CPU 版 PyTorch 即可。建议新建虚拟环境，按[安装说明](docs/guide.md#installation)安装依赖。
 

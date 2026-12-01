@@ -14,21 +14,9 @@ import sys
 import tempfile
 import time
 
-import numpy as np
-import torch
-
 LIBRARY = Path(__file__).resolve().parents[1]
 TESTS = LIBRARY / "tests"
 sys.path[:0] = [str(TESTS / "fixtures"), str(TESTS / "python"), str(LIBRARY / "tools")]
-
-from generate_example_models import generate_examples
-from model_studio.analysis import load_session
-from model_studio.validation import build_model
-from studio_packaged_factory import network
-from test_model_converter import cnn_reference, oracle_parameters
-from test_model_general_graph import _affine, _q
-from test_model_studio_system import BundledExportedModel
-import verify_models as recurrent_oracle
 
 
 def file_digest(path):
@@ -89,7 +77,10 @@ def window_for(executable):
     return next(iter(matches), None)
 
 
-def verify_window(executable, cwd, env):
+def verify_window(executable, cwd, env, *, measure=False):
+    if measure:
+        import psutil
+    started = time.perf_counter()
     process = subprocess.Popen([str(executable)], cwd=cwd, env=env, stdin=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + 180
@@ -97,11 +88,25 @@ def verify_window(executable, cwd, env):
             match = window_for(executable)
             if match:
                 hwnd, title = match
+                if measure:
+                    visible_seconds = time.perf_counter() - started
+                    time.sleep(2)
+                    parent = psutil.Process(process.pid)
+                    processes = [parent, *parent.children(recursive=True)]
+                    memory = [p.memory_info() for p in processes]
+                    files = [p for p in Path(env["TEMP"]).rglob("*") if p.is_file()]
+                    reading = {
+                        "visible_seconds": visible_seconds,
+                        "working_set_bytes": sum(m.rss for m in memory),
+                        "private_bytes": sum(m.private for m in memory),
+                        "extracted_bytes": sum(p.stat().st_size for p in files),
+                        "extracted_files": len(files),
+                    }
                 ctypes.windll.user32.PostMessageW(wintypes.HWND(hwnd), 0x0010, 0, 0)
                 if process.wait(timeout=45) != 0:
                     raise RuntimeError("Studio returned an error while closing its window")
-                return title
-            time.sleep(.25)
+                return reading if measure else title
+            time.sleep(.05)
         raise RuntimeError(f"Studio window did not appear (exit code {process.poll()})")
     finally:
         if process.poll() is None:
@@ -110,7 +115,30 @@ def verify_window(executable, cwd, env):
             process.wait(timeout=30)
 
 
+def measure_exports(executable, checkpoint, directory, runs):
+    """Time a complete one-file invocation with a fresh profile and both output precisions."""
+    durations, source_hashes = [], set()
+    for _ in range(runs):
+        with tempfile.TemporaryDirectory(dir=directory) as name:
+            work = Path(name)
+            out = work / "model"
+            command = [str(executable), "--convert", str(checkpoint), "--output-dir", str(out),
+                       "--precision", "both", "--runtime-target", "portable"]
+            env = clean_environment(work)
+            started = time.perf_counter()
+            subprocess.run(command, cwd=work, env=env, capture_output=True, check=True, timeout=300)
+            durations.append(time.perf_counter() - started)
+            source_hashes.add(file_digest(out / "model.c"))
+    if len(source_hashes) != 1:
+        raise AssertionError("Repeated exports of the same model produced different C source")
+    return {"durations_seconds": durations, "source_sha256": source_hashes.pop(),
+            "graph_sha256": file_digest(checkpoint)}
+
+
 def graph_int8_reference(model, x):
+    import numpy as np
+    from test_model_general_graph import _affine, _q
+
     # 1x1 convolution shares one input scale across all pixels; weights have one scale per channel.
     weight, bias = (p.detach().numpy() for p in model[0].parameters())
     qx, sx = _q(x.ravel())
@@ -122,6 +150,14 @@ def graph_int8_reference(model, x):
 
 
 def check_bundle(directory, kind, checkpoint, graph_model):
+    import numpy as np
+    import torch
+    from model_studio.analysis import load_session
+    from model_studio.validation import build_model
+    from test_model_converter import cnn_reference, oracle_parameters
+    from test_model_studio_system import BundledExportedModel
+    import verify_models as recurrent_oracle
+
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     runtime = manifest["bundled_runtime"]
     if manifest["precision"] != "both" or runtime["target"] != "portable":
@@ -163,6 +199,11 @@ def check_bundle(directory, kind, checkpoint, graph_model):
 
 def run_check(prepare, convert, directory, cwd, env, frozen=True):
     """Only the synthetic training project is visible to the child processes."""
+    import numpy as np
+    import torch
+    from generate_example_models import generate_examples
+    from studio_packaged_factory import network
+
     project = directory / "training project"
     project.mkdir()
     shutil.copy2(TESTS / "fixtures" / "studio_packaged_factory.py", project)
@@ -222,10 +263,22 @@ def main():
     parser.add_argument("executable", type=Path)
     parser.add_argument("--work-parent", type=Path, help="Existing scratch directory outside the library checkout")
     parser.add_argument("--report", type=Path, help="Optional JSON result; the synthetic models are removed")
+    timing = parser.add_mutually_exclusive_group()
+    timing.add_argument("--startup-runs", type=int, metavar="N",
+                        help="Measure N empty-window launches (test host needs psutil)")
+    timing.add_argument("--export-runs", type=int, metavar="N",
+                        help="Measure N fresh-process portable FP32 + INT8 exports of the specified checkpoint")
+    parser.add_argument("--checkpoint", type=Path, help="Model input for --export-runs")
     args = parser.parse_args()
     executable = args.executable.resolve(strict=True)
-    if os.name != "nt" or not shutil.which("gcc"):
-        parser.error("This acceptance check needs Windows and a host gcc")
+    if any(n is not None and n < 1 for n in (args.startup_runs, args.export_runs)):
+        parser.error("Run counts must be positive")
+    if bool(args.export_runs) != bool(args.checkpoint):
+        parser.error("--export-runs and --checkpoint must be used together")
+    if os.name != "nt":
+        parser.error("This executable check needs Windows")
+    if not (args.startup_runs or args.export_runs or shutil.which("gcc")):
+        parser.error("Model acceptance needs a host gcc on PATH")
     with tempfile.TemporaryDirectory(prefix="studio-accept-", dir=args.work_parent) as name:
         directory = Path(name).resolve()
         if directory.is_relative_to(LIBRARY):
@@ -236,12 +289,22 @@ def main():
         support = executable.parent / "_internal"
         if support.is_dir():
             shutil.copytree(support, deploy / "_internal")
-        env = clean_environment(directory)
         cwd = directory / "empty-cwd"
         cwd.mkdir()
-        title = verify_window(copy, cwd, env)
-        result = run_check([str(copy), "--prepare-graph"], [str(copy), "--convert"], directory, cwd, env)
-        result.update(window_title=title, executable_sha256=file_digest(copy))
+        if args.startup_runs:
+            readings = []
+            for _ in range(args.startup_runs):
+                with tempfile.TemporaryDirectory(dir=directory) as profile:
+                    readings.append(verify_window(copy, cwd, clean_environment(Path(profile)), measure=True))
+            result = {"startup": readings, "executable_bytes": copy.stat().st_size}
+        elif args.export_runs:
+            result = {"export": measure_exports(copy, args.checkpoint.resolve(strict=True), directory, args.export_runs)}
+        else:
+            env = clean_environment(directory)
+            title = verify_window(copy, cwd, env)
+            result = run_check([str(copy), "--prepare-graph"], [str(copy), "--convert"], directory, cwd, env)
+            result["window_title"] = title
+        result["executable_sha256"] = file_digest(copy)
     data = json.dumps(result, ensure_ascii=False, indent=2)
     if args.report:
         args.report.write_text(data + "\n", encoding="utf-8")

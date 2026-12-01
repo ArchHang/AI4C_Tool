@@ -1,0 +1,324 @@
+{
+  "date": "2026-12-02",
+  "platform": "Windows x64 10.0.26200, Intel Core i5-13600KF",
+  "sampling": "Five fresh processes per mode and version, isolated profile/TEMP and system-only PATH, same build host; OS disk cache not cleared. Working set and private commit summed over the process tree two seconds after window visibility, not peaks. First export timed until process exit.",
+  "desktop": {
+    "previous": {
+      "exe_bytes": 144662907,
+      "exe_sha256": "2f26ffa01cc07764b9e143bf998f466e9f7c723d3158910e32684994e44768ea",
+      "runs": {
+        "visible_seconds": [
+          4.993634399994335,
+          4.951849400000356,
+          4.875741400006518,
+          4.906949500000337,
+          4.739222999996855
+        ],
+        "working_set_bytes": [
+          233562112,
+          233619456,
+          233459712,
+          233738240,
+          233668608
+        ],
+        "private_bytes": [
+          838537216,
+          838524928,
+          838299648,
+          838455296,
+          838275072
+        ],
+        "extracted_bytes": [
+          428911932,
+          428911932,
+          428911932,
+          428911932,
+          428911932
+        ],
+        "extracted_files": [
+          3292,
+          3292,
+          3292,
+          3292,
+          3292
+        ],
+        "first_export_seconds": [
+          5.458405000004859,
+          5.6575263000049745,
+          5.781559199996991,
+          5.445665100000042,
+          5.505548100001761
+        ]
+      },
+      "median": {
+        "visible_seconds": 4.906949500000337,
+        "working_set_bytes": 233619456,
+        "private_bytes": 838455296,
+        "extracted_bytes": 428911932,
+        "extracted_files": 3292,
+        "first_export_seconds": 5.505548100001761
+      },
+      "graph_sha256": "98c5890e4189fe5074809a5d2e0fc1c3ee4666f0edd6c5658867823d6574bd35",
+      "generated_model_c_sha256": "8284907b7e9c2e9738a8ecb4fd0675efa42ef7f988f76aad9988f9ac86ddbec0"
+    },
+    "current": {
+      "exe_bytes": 115807410,
+      "exe_sha256": "603919c3ae6ded01bbe7c1f4e5b29355e154c1fa95719b744d59cddf82b85c9c",
+      "runs": {
+        "visible_seconds": [
+          2.9263885999971535,
+          3.084605600000941,
+          2.936185500002466,
+          2.921896399995603,
+          2.961918400003924
+        ],
+        "working_set_bytes": [
+          67231744,
+          67350528,
+          67182592,
+          67637248,
+          67174400
+        ],
+        "private_bytes": [
+          38350848,
+          38359040,
+          38137856,
+          38576128,
+          37933056
+        ],
+        "extracted_bytes": [
+          183833807,
+          183833807,
+          183833807,
+          183833807,
+          183833807
+        ],
+        "extracted_files": [
+          3295,
+          3295,
+          3295,
+          3295,
+          3295
+        ],
+        "first_export_seconds": [
+          5.409994699999515,
+          5.447545600000012,
+          5.335546800000884,
+          5.292047499999171,
+          5.317399200001091
+        ]
+      },
+      "median": {
+        "visible_seconds": 2.936185500002466,
+        "working_set_bytes": 67231744,
+        "private_bytes": 38350848,
+        "extracted_bytes": 183833807,
+        "extracted_files": 3295,
+        "first_export_seconds": 5.335546800000884
+      },
+      "graph_sha256": "98c5890e4189fe5074809a5d2e0fc1c3ee4666f0edd6c5658867823d6574bd35",
+      "generated_model_c_sha256": "8284907b7e9c2e9738a8ecb4fd0675efa42ef7f988f76aad9988f9ac86ddbec0"
+    }
+  },
+  "weight_quantization": {
+    "shape": [
+      1000,
+      1280
+    ],
+    "numpy": "2.2.6",
+    "tensor_sha256": "6c67a7d414f9a7447c45eb2783d8836498e2cb0a9f11fc1d17d745130f6eecb2",
+    "maxabs": {
+      "before": {
+        "times": [
+          0.028391300002112985,
+          0.026842799998121336,
+          0.03061370000068564,
+          0.03201020000415156,
+          0.03348279999772785
+        ],
+        "peak_traced_bytes": 43624080
+      },
+      "after": {
+        "times": [
+          0.0061118999947211705,
+          0.006318700005067512,
+          0.00793540000449866,
+          0.008387900001253001,
+          0.007795800003805198
+        ],
+        "peak_traced_bytes": 2288172
+      }
+    },
+    "mse": {
+      "before": {
+        "times": [
+          1.3645593999972334,
+          1.3305439999967348,
+          1.33116549999977,
+          1.301140800002031,
+          1.234485200002382
+        ],
+        "peak_traced_bytes": 64119252
+      },
+      "after": {
+        "times": [
+          0.3031145999993896,
+          0.2979574000055436,
+          0.31090620000031777,
+          0.3014019999973243,
+          0.31373960000200896
+        ],
+        "peak_traced_bytes": 2289319
+      }
+    },
+    "model": "MobileNetV2",
+    "parameter": "classifier.1.weight",
+    "mse_candidates": 101,
+    "codes_scales_row_sums_equal": true,
+    "peak_measurement": "tracemalloc, input already resident; measured separately from time"
+  },
+  "repository_check": {
+    "python_tests": 242,
+    "ctest": 7,
+    "python_tests_skipped": 0,
+    "fixtures_unchanged": true,
+    "temporary_files_cleaned": true
+  },
+  "frozen_acceptance": {
+    "frozen": true,
+    "torch": "2.12.1+cpu",
+    "torch_cuda_build": null,
+    "imports_from_bundle": true,
+    "distillation": {
+      "weights_before": 55,
+      "weights_after": 27,
+      "epochs": 24,
+      "selected_epoch": 19,
+      "holdout_kl_before": 1.355446897832735e-06,
+      "holdout_kl_after": -2.452929095397849e-07
+    },
+    "torch_dynamo_loaded": true,
+    "invalid_factory_rejected": true,
+    "bundles": {
+      "graph": {
+        "frames": 12,
+        "runtime_files": 0,
+        "max_fp32_pytorch_error": 5.960464477539063e-08,
+        "max_int8_numpy_error": 0.0
+      },
+      "cli": {
+        "frames": 12,
+        "runtime_files": 0,
+        "max_fp32_pytorch_error": 5.960464477539063e-08,
+        "max_int8_numpy_error": 0.0
+      },
+      "cnn": {
+        "frames": 12,
+        "runtime_files": 10,
+        "max_fp32_pytorch_error": 2.2737367544323206e-12,
+        "max_int8_numpy_error": 0.0
+      },
+      "rnn": {
+        "frames": 12,
+        "runtime_files": 15,
+        "max_fp32_pytorch_error": 1.1641532182693481e-09,
+        "max_int8_numpy_error": 0.0
+      },
+      "lstm": {
+        "frames": 12,
+        "runtime_files": 15,
+        "max_fp32_pytorch_error": 1.1641532182693481e-09,
+        "max_int8_numpy_error": 0.0
+      },
+      "candidate": {
+        "frames": 12,
+        "runtime_files": 15,
+        "max_fp32_pytorch_error": 9.313225746154785e-10,
+        "max_int8_numpy_error": 0.0
+      }
+    },
+    "window_title": "Model Studio · 模型分析与 C 部署",
+    "executable_sha256": "603919c3ae6ded01bbe7c1f4e5b29355e154c1fa95719b744d59cddf82b85c9c"
+  },
+  "packaging_checks": {
+    "pe": "Windows x64 GUI",
+    "source_files_verified": 57,
+    "c_template_copies_verified": 3,
+    "official_cpu_kernel_sha256": "37a50e582be942d5b62f4ff669ab365213e8d04d9f127279f70cae9bb02131e2",
+    "zstd_frame_bytes": 64964745,
+    "restored_dll_bytes": 307778048,
+    "torch_wheel_sha256": "bc5335453723e03f92603d98b05ad9416edd2d47fc401d29a98c20008bf74268",
+    "third_party_license_groups": [
+      "AI4C",
+      "Python",
+      "filelock",
+      "fsspec",
+      "jinja2",
+      "markupsafe",
+      "mpmath",
+      "networkx",
+      "numpy",
+      "pyinstaller",
+      "setuptools",
+      "sympy",
+      "tk8.6",
+      "torch",
+      "typing_extensions",
+      "zstandard"
+    ],
+    "supported_crt": [
+      "msvcp140.dll",
+      "msvcp140_atomic_wait.dll",
+      "vcruntime140.dll",
+      "vcruntime140_1.dll"
+    ],
+    "cpu_only_dlls": true,
+    "training_data_or_checkpoints": false,
+    "executable_sha256": "603919c3ae6ded01bbe7c1f4e5b29355e154c1fa95719b744d59cddf82b85c9c",
+    "package_bytes": {
+      "before": 144662907,
+      "after": 115807410
+    },
+    "empty_archive_payload_bytes": {
+      "before": 428911932,
+      "after": 183833807
+    },
+    "onefile_extra_during_first_model_bytes": 307778048,
+    "onefile_extra_after_first_model_bytes": 242813303,
+    "torch_bytecode_PYZ_bytes": {
+      "before": 12266587,
+      "after": 3636202
+    },
+    "cpu_dll_compressed_in_CArchive_bytes": {
+      "before": 84145508,
+      "after": 64908062
+    },
+    "windows_range_lock": {
+      "hash_mismatch_rejected": true,
+      "waited_through_12_second_lock": true,
+      "interrupted_writer_recovered": true,
+      "simultaneous_requests": 3,
+      "verified_native_library": true
+    },
+    "external_interpreters": [
+      "Python 3.10.11 | PyTorch 2.12.1+cpu | NumPy 2.2.6 | CPU",
+      "Python 3.10.20 | PyTorch 2.12.1+cu132 | NumPy 2.2.6 | CPU"
+    ],
+    "external_interpreter_test": "Actual --choose-python checks; only native picker responses supplied by fixture",
+    "gui_checkpoint": "image.pth",
+    "worker_loaded_private_wheel_dll": true,
+    "clean_normal_gui_shutdown": true,
+    "native_interpreter_picker": {
+      "dialog_opened": true,
+      "dialog_submit_driven_end_to_end": false,
+      "scope": "Both external runtimes were invoked by the actual launcher with a fixture supplying the picker result."
+    },
+    "rendered_gui_model": {
+      "status": "Import finished",
+      "graph_nodes": 8,
+      "parameters": 340,
+      "MACs": 89888,
+      "export_payload_bytes": 480
+    }
+  }
+}

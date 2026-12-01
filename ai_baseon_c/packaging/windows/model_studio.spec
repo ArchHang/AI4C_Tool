@@ -1,10 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
 """Build from an isolated Win64 environment with the official CPU-only torch wheel."""
 import importlib.metadata as metadata
+import hashlib
 import os
 import platform
 from pathlib import Path
 import sys
+import zstandard
 
 if sys.platform != "win32" or platform.machine().upper() not in {"AMD64", "X86_64"} or sys.maxsize <= 2**32:
     raise SystemExit("Build the Windows x64 executable with a native 64-bit Windows Python.")
@@ -16,6 +18,7 @@ environment = Path(sys.prefix).resolve(strict=True)
 # programs often prepend unrelated copies of Microsoft's CRT and UCRT there.
 os.environ["PATH"] = os.pathsep.join(map(str, (environment / "Scripts", python, python / "DLLs", system32, windows)))
 import torch
+torch_startup_modules = frozenset(sys.modules)
 
 if torch.version.cuda is not None:
     raise SystemExit("Install the CPU-only PyTorch wheel in a separate packaging environment.")
@@ -67,7 +70,7 @@ for name in ("tcl8.6", "tk8.6"):
 # Include the license texts from wheels (including bundled native components)
 # under stable paths. PyInstaller supplies the native bootloader.
 for name in ("torch", "numpy", "sympy", "mpmath", "networkx", "jinja2", "markupsafe",
-             "filelock", "typing_extensions", "fsspec", "setuptools", "pyinstaller"):
+             "filelock", "typing_extensions", "fsspec", "setuptools", "pyinstaller", "zstandard"):
     distribution = metadata.distribution(name)
     for entry in distribution.files or ():
         if any(component.lower().startswith(("license", "licence", "copying", "notice"))
@@ -80,8 +83,8 @@ a = Analysis(
     [str(tools_dir / "model_studio_gui.py")],
     pathex=[str(tools_dir)], binaries=crt, datas=datas,
     hiddenimports=[], hookspath=[],
-    runtime_hooks=[str(spec_dir / "windowed_streams.py")],
-    excludes=["IPython", "matplotlib", "pytest", "scipy", "torchaudio", "torchvision"],
+    runtime_hooks=[str(spec_dir / "windowed_streams.py"), str(spec_dir / "cpu_kernel.py")],
+    excludes=["IPython", "matplotlib", "pytest", "scipy", "torchaudio", "torchvision", "zstandard.backend_cffi"],
     noarchive=False,
 )
 # Deployment targets Windows 10/11, both of which supply the UCRT and API sets.
@@ -89,6 +92,8 @@ a = Analysis(
 checked_binaries = []
 for name, location, kind in a.binaries:
     leaf = Path(name).name.lower()
+    if Path(name).as_posix().lower() == "torch/bin/protoc.exe":
+        continue  # The protobuf compiler belongs to the PyTorch build toolchain.
     if leaf in ("ucrtbase.dll", "ucrtbased.dll") or leaf.startswith(("api-ms-win-", "ext-ms-win-")):
         continue
     source = Path(location).resolve(strict=True)
@@ -99,8 +104,29 @@ for name, location, kind in a.binaries:
         source = (system32 / leaf).resolve(strict=True)
     if not any(source.is_relative_to(root) for root in (environment, python, system32)):
         raise ValueError(f"Unexpected native dependency outside Python/Windows: {name} -> {source}")
+    if Path(name).as_posix().lower() == "torch/lib/torch_cpu.dll":
+        # Analysis has already collected this DLL's own native dependencies.
+        # Defer its 300 MB expansion until first use and verify the wheel bytes.
+        packed = Path(workpath) / "torch_cpu.dll.zst"
+        signature = packed.with_suffix(".sha256")
+        digest = hashlib.sha256()
+        with source.open("rb") as raw, packed.open("wb") as output:
+            encoder = zstandard.ZstdCompressor(level=15, write_checksum=True)
+            with encoder.stream_writer(output, size=source.stat().st_size) as writer:
+                while block := raw.read(1024 * 1024):
+                    writer.write(block)
+                    digest.update(block)
+        signature.write_text(digest.hexdigest(), encoding="ascii")
+        for item in (packed, signature):
+            a.datas.append((str(Path(name).parent / item.name), str(item), "DATA"))
+        continue
     checked_binaries.append((name, str(source), kind))
 a.binaries = checked_binaries
+# TorchScript/FX inspect .py files supplied by the torch hook. Keep precompiled
+# bytecode for the normal import path so opening the first model stays fast.
+# Less frequent torch features import their bundled sources on demand.
+a.pure = [(name, location, kind) for name, location, kind in a.pure
+          if not name.startswith("torch.") or name in torch_startup_modules]
 pyz = PYZ(a.pure)
 exe = EXE(
     pyz, a.scripts, a.binaries, a.datas, [],

@@ -10,8 +10,6 @@ import tempfile
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from model_converter.schema import ConversionError
-
 
 @dataclass(frozen=True)
 class Preparation:
@@ -26,6 +24,7 @@ class Preparation:
 @contextmanager
 def prepared_checkpoint(request):
     """Publish a new file exclusively after the caller successfully imports the staged graph."""
+    from model_converter.schema import ConversionError
     target = request.output.absolute()
     if target.exists() or target.is_symlink():
         raise ConversionError(f"请选择新的输出文件名，目标已经存在：{target}")

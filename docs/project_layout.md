@@ -11,7 +11,7 @@
 | 图捕获、权重与量化 | `tools/model_converter/`；`graph_ir_capture.py` 捕获算子，`graph_ir_ops.py` 验证形状，`schema.py` 读取结构说明，`quantization.py` 计算权重量化参数 | `tests/python/` 中的图、量化和导出回归 |
 | 部署包 | `tools/prepare_graph.py` 从训练工程准备检查点，`tools/convert_model.py` 导出；`tools/model_converter/graph_emit.py` 生成通用图代码，`tools/library_sources.py` 收集模型需要的 C 算子库文件 | 编译导出的 C 并与 PyTorch 和独立整数参考比较 |
 | 桌面工作台 | `tools/model_studio_gui.py` 启动界面，`tools/model_studio/` 提供导入、分析、压缩、验证和导出服务 | `tests/python/test_model_studio_gui.py` |
-| Windows 桌面版 | `packaging/windows/` 管理打包配置；本地成品在 `build/windows-x64/AI4C-Model-Studio.exe` | `tests/verify_windows_exe.py` 从独立目录启动成品并编译其导出的模型。[打包与验收](guide.md#windows-exe) |
+| Windows 桌面版 | `packaging/windows/` 管理单文件打包与 CPU 计算库的按需还原。本地成品在 `build/windows-x64/AI4C-Model-Studio.exe` | `tests/verify_windows_exe.py` 验证独立运行、C 导出和桌面性能。`tests/python/test_model_studio_windows_cpu_kernel.py` 验证损坏和并发时的还原行为。[打包与验收](guide.md#windows-exe) |
 | 合成测试数据 | `examples/models/` 中的参数头供 C 测试编译，`model/` 中的参数文件供 Python 数值参考读取 | `tools/verify_models.py` 核对两端计算 |
 
 ## 测试、实验与交付
