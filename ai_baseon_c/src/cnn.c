@@ -878,25 +878,23 @@ typedef struct nn_patch_target {
     int32_t is_pooled;
 } nn_patch_target_t;
 
-/* Consecutive CHW windows share width - 1 samples per channel. Lower each
- * overlapping byte once and carry it to the next tap of the first window. */
-static inline void nn_patch_fill(const nn_conv_patch_context_t *context, uint32_t col,
-                                 nn_patch_windows_t *patches)
+/* The final unpaired input window is duplicated for the dot kernel. Its maximum
+ * still participates in dynamic calibration, but pooling never emits this pair. */
+static inline void nn_patch_fill(const nn_conv_patch_context_t *context, uint32_t first_col,
+                                 uint32_t second_col, nn_patch_windows_t *patches)
 {
     const conv2d_data_i8_t *input = context->input;
     const uint32_t width = context->config->filter->col;
-    const int32_t zero_point = context->config->in_act.zp;
     for (uint32_t channel = 0; channel < input->channel; channel++) {
-        const uint8_t *source = input->data + (size_t)channel * input->col + col;
-        int16_t previous = (int16_t)((int32_t)source[0] - zero_point);
+        const uint8_t *source = input->data + (size_t)channel * input->col;
         for (uint32_t tap = 0; tap < width; tap++) {
             const uint32_t index = channel * width + tap;
             const uint32_t lane = nn_patch_lane(index) & 3u;
             nn_patch_group_t *group = &patches->groups[index / 4u];
-            const int16_t next = (int16_t)((int32_t)source[tap + 1u] - zero_point);
-            group->values[0][lane] = previous;
-            group->values[1][lane] = next;
-            previous = next;
+            group->values[0][lane] =
+                (int16_t)((int32_t)source[first_col + tap] - context->config->in_act.zp);
+            group->values[1][lane] =
+                (int16_t)((int32_t)source[second_col + tap] - context->config->in_act.zp);
         }
     }
 }
@@ -981,6 +979,7 @@ static NN_PATCH_INLINE nn_patch_dot_t nn_patch_dot_one(const nn_patch_windows_t 
 typedef struct nn_patch_position {
     uint32_t column;
     uint32_t stored_width;
+    int32_t has_second;
 } nn_patch_position_t;
 
 /* The call sites specialize the destination policy: static Q28 writes bytes
@@ -1001,10 +1000,14 @@ static NN_PATCH_INLINE void nn_patch_store(const nn_patch_target_t *target,
         channel_maximum[channel] = peak;
     }
     if (target->is_pooled) {
-        target->scratch[offset + col / 2u] = peak;
+        if (position->has_second) {
+            target->scratch[offset + col / 2u] = peak;
+        }
     } else {
         target->scratch[offset + col] = pair.first;
-        target->scratch[offset + col + 1u] = pair.second;
+        if (position->has_second) {
+            target->scratch[offset + col + 1u] = pair.second;
+        }
     }
 }
 
@@ -1017,58 +1020,33 @@ static NN_PATCH_INLINE int32_t nn_conv_patch_compute(const nn_conv_patch_context
     const uint32_t kernel_size = context->shape->kernel_size;
     const uint32_t width = context->shape->output_col;
     const uint32_t stored = target->is_pooled ? width / 2u : width;
-    const uint32_t paired_width = width & ~UINT32_C(1);
-    union {
-        nn_patch_windows_t pair;
-        uint8_t single[NN_M4_PATCH_MAX];
-    } patch;
+    const uint32_t end = target->coefficients == NULL ? width : stored * 2u;
+    nn_patch_windows_t patches;
     int32_t channel_maximum[32];
     if (target->coefficients == NULL) {
         for (uint32_t channel = 0; channel < filter->filter_num; channel++) {
             channel_maximum[channel] = INT32_MIN;
         }
     }
-    for (uint32_t col = 0; col < paired_width; col += 2u) {
-        const nn_patch_position_t position = {col, stored};
-        nn_patch_fill(context, col, &patch.pair);
+    for (uint32_t col = 0; col < end; col += 2u) {
+        const nn_patch_position_t position = {col, stored, col + 1u < width};
+        nn_patch_fill(context, col, position.has_second ? col + 1u : col, &patches);
         uint32_t channel = 0;
         for (; filter->filter_num - channel >= 2u; channel += 2u) {
             const int8_t *weights = filter->data + (size_t)channel * kernel_size;
             nn_patch_dot_t result[2];
-            nn_patch_dot_two(&patch.pair, weights, kernel_size, result);
+            nn_patch_dot_two(&patches, weights, kernel_size, result);
             nn_patch_store(target, &position, channel, result[0], channel_maximum);
             nn_patch_store(target, &position, channel + 1u, result[1], channel_maximum);
         }
         if (channel < filter->filter_num) {
             const int8_t *weights = filter->data + (size_t)channel * kernel_size;
-            const nn_patch_dot_t result = nn_patch_dot_one(&patch.pair, weights, kernel_size);
+            const nn_patch_dot_t result = nn_patch_dot_one(&patches, weights, kernel_size);
             nn_patch_store(target, &position, channel, result, channel_maximum);
         }
     }
     if (target->coefficients != NULL) {
         return CNN_NORMAL;
-    }
-    /* Dynamic range includes the final unpaired position even for pooled output.
-     * Reuse the pair's storage for this single contiguous byte window. */
-    if (paired_width < width) {
-        const conv2d_data_i8_t *input = context->input;
-        for (uint32_t channel = 0; channel < input->channel; channel++) {
-            const uint8_t *source = input->data + (size_t)channel * input->col + paired_width;
-            (void)memcpy(patch.single + (size_t)channel * filter->col, source, filter->col);
-        }
-        for (uint32_t channel = 0; channel < filter->filter_num; channel++) {
-            const int8_t *weights = filter->data + (size_t)channel * kernel_size;
-            int32_t sum = nn_dot_u8_s8(patch.single, weights, kernel_size);
-            if (config->in_act.zp != 0) {
-                sum -= config->in_act.zp * nn_weight_sum(weights, kernel_size);
-            }
-            if (sum > channel_maximum[channel]) {
-                channel_maximum[channel] = sum;
-            }
-            if (!target->is_pooled) {
-                target->scratch[(size_t)channel * stored + paired_width] = sum;
-            }
-        }
     }
     *maximum = 0.0f;
     for (uint32_t channel = 0; channel < filter->filter_num; channel++) {

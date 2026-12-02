@@ -71,7 +71,7 @@ python ai_baseon_c/tools/check_repository.py --build-system cmake
 
 **图像分类。** 在 360 张留出的手写数字图上，PyTorch 和生成的 FP32 C 均答对 353 张，动态混合 INT8 C 答对 354 张。将同一二维 CNN 编译给 F407 无 DSP 的 QEMU 模拟设备后，两种精度各自的 3,600 个分数均与主机 C 逐位一致。报告也给出了双层双向 RNN、LSTM 和卷积接循环层的验证结果。[图像与时序模型的转换验证](docs/benchmark_report.md#operator-graph-validation)
 
-**F446 实板。** 同一块 168 MHz NUCLEO-F446RE 上，静态 INT8 CNN 每帧中位耗时从 7.267 降至 **6.818 ms**，模型工作区为 **3,584 B**，答对 **1,622/1,769 帧（91.69%）**。动态 INT8 CNN 从 8.993 降至 8.639 ms。两种配置在全部测试帧上均比各自基线快，四个输出分数逐位一致。报告还给出 RNN 和 LSTM 的同板结果，以及展开循环、复用相邻窗口和调整传参方式各自的收益与代价。两个目标说话人的测试片段各来自一段录音。[三种模型的实板对照](docs/benchmark_report.md#f446-abi-loops) · [逐层回退定位](docs/benchmark_report.md#f446-runtime-20261202) · [静态校准与目标召回](docs/benchmark_report.md#f446-static-target-a)
+**F446 实板。** 在 168 MHz NUCLEO-F446RE 上，当前发布配置的静态 INT8 CNN 单帧中位耗时为 **6.943 ms**，工作区为 **3,584 B**，答对 **1,622/1,769 帧（91.69%）**。同一批输入上，动态 INT8 CNN、两步 INT8 RNN、两步 INT8 LSTM 的中位耗时分别为 8.717、7.267、27.082 ms。七种模式共 49,532 个分数与两个基线固件分别逐位相同。两个目标说话人的测试片段各来自一段录音。[当前配置的板测与多模型边界验证](docs/benchmark_report.md#f446-retained-features) · [静态校准与目标召回](docs/benchmark_report.md#f446-static-target-a)
 
 公开仓库只包含脱敏的聚合结果和必要图片。真实语音、已训练说话人权重、原始串口记录、
 板卡 SDK/RTOS 工程、工具链和本机环境快照不随源码分发；公开聚合结果不能代替完整原始审计。

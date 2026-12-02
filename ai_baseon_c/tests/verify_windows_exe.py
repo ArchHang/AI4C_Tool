@@ -197,6 +197,61 @@ def check_bundle(directory, kind, checkpoint, graph_model):
             "max_fp32_pytorch_error": max_fp32, "max_int8_numpy_error": max_int8}
 
 
+def check_rejected_exports(convert, checkpoint, destination, cwd, env):
+    """Run the packaged CLI against a known-good export and verify recovery on disk."""
+    import torch
+
+    def inventory():
+        return {p.relative_to(destination): file_digest(p)
+                for p in destination.rglob("*") if p.is_file()}
+
+    def run(source, target, *options):
+        return subprocess.run([*convert, source, "--output-dir", target, "--precision", "both",
+                               "--runtime-target", "portable", *options], cwd=cwd, env=env,
+                              capture_output=True, timeout=180)
+
+    with tempfile.TemporaryDirectory(dir=cwd) as name:
+        inputs = Path(name)
+        corrupt = inputs / "truncated.pth"
+        corrupt.write_bytes(checkpoint.read_bytes()[:32])
+        cases = [("missing_checkpoint", inputs / "missing.pth", [], b"not found"),
+                 ("truncated_checkpoint", corrupt, [], b"Safe checkpoint loading failed"),
+                 ("nonfinite_input_scale", checkpoint, ["--input-scale", "nan"], b"finite")]
+        for case, message in (("unsupported_operator", b"Unsupported graph operator"),
+                              ("inconsistent_shape", b"differs from inferred"),
+                              ("nonfinite_weight", b"NaN/Inf")):
+            bad = torch.load(checkpoint, map_location="cpu", weights_only=True)
+            nodes = bad["metadata"]["nodes"]
+            if case == "unsupported_operator":
+                next(node for node in nodes if node["op"] == "relu")["op"] = "unknown_operator"
+            elif case == "inconsistent_shape":
+                nodes[-1]["shape"][-1] += 1
+            else:
+                next(iter(bad["state_dict"].values())).view(-1)[0] = float("nan")
+            source = inputs / (case + ".pth")
+            torch.save(bad, source)
+            cases.append((case, source, [], message))
+
+        note = destination / "local-notes.txt"
+        note.write_bytes(b"Caller-owned integration notes.\n")
+        before = inventory()
+        for case, source, options, message in cases:
+            rejected = run(source, destination, *options)
+            if rejected.returncode != 2 or message not in rejected.stderr or inventory() != before:
+                raise AssertionError(f"{case}: exit={rejected.returncode}, stderr={rejected.stderr[-1500:]!r}")
+        # Validation of the quantization policy happens after the staging directory is opened.
+        fresh = inputs / "new-package"
+        rejected = run(checkpoint, fresh, "--input-scale", "nan")
+        if rejected.returncode != 2 or fresh.exists() or list(inputs.glob(".studio-export-*")):
+            raise AssertionError("A failed first export left a partial package or staging directory")
+        recovered = run(checkpoint, destination)
+        if (recovered.returncode or inventory() != before
+                or list(destination.parent.glob(".studio-export-*"))):
+            raise AssertionError(f"The valid package did not recover: {recovered.stderr[-1500:]!r}")
+        return {"invalid_inputs": [case[0] for case in cases],
+                "fresh_export_clean": True, "retry_byte_identical": True}
+
+
 def run_check(prepare, convert, directory, cwd, env, frozen=True):
     """Only the synthetic training project is visible to the child processes."""
     import numpy as np
@@ -255,7 +310,8 @@ def run_check(prepare, convert, directory, cwd, env, frozen=True):
         else:
             path = project / "examples" / (name + ".pth")
         bundles[name] = check_bundle(project / name, kind, path, model)
-    return {**result, "bundles": bundles}
+    recovery = check_rejected_exports(convert, staged, project / "cli", cwd, env)
+    return {**result, "bundles": bundles, "conversion_recovery": recovery}
 
 
 def main():

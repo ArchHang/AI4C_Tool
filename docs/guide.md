@@ -651,7 +651,7 @@ MMU。DMA/cache/DTCM放置、时钟与链接地址由板级工程负责，库不
 
 自动分派由编译目标特征决定。需要用标量 C 对拍时，可显式选择 `portable`。在 Arm DSP 后端，满足形状条件的一维卷积会把相邻窗口中的数据暂存在任务栈上，各输出通道复用这份数据。`NN_M4_PATCH_MAX` 控制可进入此路径的最大核元素数。减小它可以降低临时窗口的栈预算，超出上限的卷积走通用路径。权重复制和预展开另占模型工作区，由导出选项控制。
 
-Armv7E-M 的 DSP 构建使用 GCC 8 及以上版本、启用速度优化且目标允许非对齐字访问时，运行库会对两个热点作局部循环展开。使用 `-Os`、严格对齐或其他编译器时采用普通循环。使用手册上方的无 DSP 配置即可在 F407 选择标量实现。M4/M7 的硬浮点配置还可用 `NN_USE_ARM_HW_RNE=0` 关闭硬件舍入。部署时应以实际编译器、模型和板子的时延、栈高水位及数值结果选定配置。[F446 循环展开与内存布局实测](benchmark_report.md#f446-abi-loops)
+Armv7E-M 的 DSP 构建使用 GCC 8 及以上版本、启用速度优化且目标允许非对齐字访问时，小卷积的双通道点积采用四倍循环展开，循环网络的四行整数点积采用两倍展开。使用 `-Os`、严格对齐或其他编译器时，源码保留普通循环。FP32 LSTM 在一次序列前向中复用同一份状态结构体。这些选择均由运行库处理，调用者使用导出的 `model.h` 即可。F407 可按上方无 DSP 配置选择标量实现。M4/M7 的硬浮点配置还可用 `NN_USE_ARM_HW_RNE=0` 关闭硬件舍入。[F446 当前版本的性能与边界实测](benchmark_report.md#f446-retained-features)
 
 本项目F446有实际整网测量；其他ARM目标的交叉编译/指令语义覆盖不等于对应设备的吞吐、功耗
 或长期可靠性验证。不要将架构理论向量宽度直接当成端到端加速倍数。
@@ -695,6 +695,22 @@ python ai_baseon_c/tests/verify_operator_boundaries.py --output build/operator-b
 
 出现误差时先定位第一层/第一时间步的分歧，区分浮点归约/非线性、量化参数与状态传播。
 不为让测试通过而单独放宽容差或静默替换参考。没有标签时，只能报告数值差异和预测一致性。
+
+### 在 NUCLEO-F446RE 上验证转换边界
+
+模型测试夹具通过转换器导出小型 CNN、RNN 和 LSTM，在同一份裸机 ELF 中执行。主机需安装本手册所列的 PyTorch、NumPy、原生 GCC，以及带 newlib 的 Cortex-M GCC。在仓库根目录运行下列命令，把编译器路径改为本机实际位置。构建、结果、检查点使用三个独立目录。前两者使用新的空目录，检查点可供下一组对照复用。
+
+```sh
+python ai_baseon_c/tests/f446/check_models.py build --gcc "<arm-none-eabi-gcc 路径>" --work build/f446-work --out build/f446-results --checkpoints build/f446-inputs
+```
+
+默认使用 F446 的 16 MHz 复位时钟。复测生产时钟可加 `--clock-project "<f446_rtos 工程目录>"`，用新的构建及结果目录。先保存板上现用固件，再用 CubeProgrammer 烧写并校验结果目录中的 `models.elf`。复位运行后，通过 SWD 热连接从 `0x20000000` 读回 16 KiB SRAM，保存为 `mail.bin`。此步骤用热连接读取运行结果，读取前再次复位会重新开始测试。
+
+```sh
+python ai_baseon_c/tests/f446/check_models.py audit --cases build/f446-results/models.json --capture build/mail.bin --out build/f446-audit.json
+```
+
+`audit` 会核对测试固件标记、完成状态、时钟寄存器、各模型的分数及参考值。结果包括工作区字节数和每次前向的平均 DWT 周期数。裸机模型测试完成后可写回原固件，读回核对备份。带 RTOS 的真实语音模型使用串口回放，报告单帧 P50 和 P95，两种实验各有独立的计时边界。[板上模型、数据与实测结果](benchmark_report.md#f446-retained-features)
 
 <a id="qemu-validation"></a>
 ### 用 Vitis QEMU 验证导出的 C 部署包
