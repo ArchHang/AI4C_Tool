@@ -45,6 +45,8 @@ static inline uint32_t nn_project_dsp_row_pairs(const uint8_t *input,
     const int8_t *weights = plan->weights;
     int32_t *scratch = plan->scratch;
     const uint8_t *next = input + width;
+    const uint32_t packed_width = width & ~UINT32_C(3);
+    const uint8_t *packed_end = input + packed_width;
     uint32_t row = 0;
     /* Each four-byte input load and unpack feeds both output rows, and each
      * four-byte weight load feeds both frames. Keep four sums live. */
@@ -55,30 +57,39 @@ static inline uint32_t nn_project_dsp_row_pairs(const uint8_t *input,
         int32_t sum01 = 0;
         int32_t sum10 = 0;
         int32_t sum11 = 0;
-        uint32_t index = 0;
-        for (; width - index >= 4; index += 4) {
-            const uint32_t x0 = nn_read_u32(input + index);
-            const uint32_t x1 = nn_read_u32(next + index);
-            const uint32_t w0 = nn_read_u32(weight0 + index);
-            const uint32_t w1 = nn_read_u32(weight1 + index);
-            uint32_t a = nn_arm_uxtb16(x0);
-            uint32_t b = nn_arm_uxtb16(x1);
-            uint32_t c = nn_arm_sxtb16(w0);
-            uint32_t d = nn_arm_sxtb16(w1);
-            sum00 = nn_arm_smlad(a, c, sum00);
-            sum01 = nn_arm_smlad(a, d, sum01);
-            sum10 = nn_arm_smlad(b, c, sum10);
-            sum11 = nn_arm_smlad(b, d, sum11);
-            a = nn_projection_odd_input(x0);
-            b = nn_projection_odd_input(x1);
-            c = nn_projection_odd_weight(w0);
-            d = nn_projection_odd_weight(w1);
-            sum00 = nn_arm_smlad(a, c, sum00);
-            sum01 = nn_arm_smlad(a, d, sum01);
-            sum10 = nn_arm_smlad(b, c, sum10);
-            sum11 = nn_arm_smlad(b, d, sum11);
+        const uint8_t *first = input;
+        const uint8_t *second = next;
+        const int8_t *row0 = weight0;
+        const int8_t *row1 = weight1;
+        /* Consume each unpacked weight in both frames before loading the next
+         * row. Only the two activation pairs stay live across the row change. */
+        while (first != packed_end) {
+            const uint32_t x0 = nn_read_u32(first);
+            const uint32_t x1 = nn_read_u32(second);
+            const uint32_t even0 = nn_arm_uxtb16(x0);
+            const uint32_t odd0 = nn_projection_odd_input(x0);
+            const uint32_t even1 = nn_arm_uxtb16(x1);
+            const uint32_t odd1 = nn_projection_odd_input(x1);
+            const uint32_t w0 = nn_read_u32(row0);
+            const uint32_t even_w0 = nn_arm_sxtb16(w0);
+            const uint32_t odd_w0 = nn_projection_odd_weight(w0);
+            sum00 = nn_arm_smlad(even0, even_w0, sum00);
+            sum10 = nn_arm_smlad(even1, even_w0, sum10);
+            sum00 = nn_arm_smlad(odd0, odd_w0, sum00);
+            sum10 = nn_arm_smlad(odd1, odd_w0, sum10);
+            const uint32_t w1 = nn_read_u32(row1);
+            const uint32_t even_w1 = nn_arm_sxtb16(w1);
+            const uint32_t odd_w1 = nn_projection_odd_weight(w1);
+            sum01 = nn_arm_smlad(even0, even_w1, sum01);
+            sum11 = nn_arm_smlad(even1, even_w1, sum11);
+            sum01 = nn_arm_smlad(odd0, odd_w1, sum01);
+            sum11 = nn_arm_smlad(odd1, odd_w1, sum11);
+            first += 4;
+            second += 4;
+            row0 += 4;
+            row1 += 4;
         }
-        for (; index < width; index++) {
+        for (uint32_t index = packed_width; index < width; index++) {
             const int32_t a = input[index];
             const int32_t b = next[index];
             const int32_t c = weight0[index];

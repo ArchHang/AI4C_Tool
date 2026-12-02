@@ -129,6 +129,47 @@ static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights, 
     return sum;
 }
 
+/* Leave the four sums and five byte streams in registers independently of the
+ * calling gate or activation function. The compiler can use one loop bound
+ * for complete words even when the original row has a one-to-three-byte tail. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void nn_arm_dot4_raw(const uint8_t *input, const int8_t *const weights[4], uint32_t size,
+                            int32_t sums[4])
+{
+    const uint32_t word_end = size & ~UINT32_C(3);
+    const int8_t *row0 = weights[0];
+    const int8_t *row1 = weights[1];
+    const int8_t *row2 = weights[2];
+    const int8_t *row3 = weights[3];
+    int32_t sum0 = 0;
+    int32_t sum1 = 0;
+    int32_t sum2 = 0;
+    int32_t sum3 = 0;
+    uint32_t index = 0;
+    for (; index < word_end; index += 4u) {
+        const uint32_t packed = nn_read_u32(input + index);
+        const uint32_t even = nn_arm_uxtb16(packed);
+        const uint32_t odd = nn_arm_dot_odd_input(packed);
+        sum0 = nn_arm_mac4(even, odd, row0 + index, sum0);
+        sum1 = nn_arm_mac4(even, odd, row1 + index, sum1);
+        sum2 = nn_arm_mac4(even, odd, row2 + index, sum2);
+        sum3 = nn_arm_mac4(even, odd, row3 + index, sum3);
+    }
+    for (; index < size; index++) {
+        const int32_t value = (int32_t)input[index];
+        sum0 += value * (int32_t)row0[index];
+        sum1 += value * (int32_t)row1[index];
+        sum2 += value * (int32_t)row2[index];
+        sum3 += value * (int32_t)row3[index];
+    }
+    sums[0] = sum0;
+    sums[1] = sum1;
+    sums[2] = sum2;
+    sums[3] = sum3;
+}
+
 static inline void nn_dot4_u8_s8_centered(const uint8_t *input, const int8_t *const weights[4],
                                           uint32_t size, int32_t zero_point, int32_t sums[4])
 {
@@ -137,28 +178,20 @@ static inline void nn_dot4_u8_s8_centered(const uint8_t *input, const int8_t *co
     int32_t sum1 = 0;
     int32_t sum2 = 0;
     int32_t sum3 = 0;
-    /* Common ReLU/FC inputs need no halfword zero-point subtraction. */
+    /* Most recurrent rows and ReLU outputs need no zero-point subtraction. */
     if (zero_point == 0) {
-        for (; size - index >= 4; index += 4) {
-            const uint32_t packed = nn_read_u32(input + index);
-            const uint32_t even = nn_arm_uxtb16(packed);
-            const uint32_t odd = nn_arm_dot_odd_input(packed);
-            sum0 = nn_arm_mac4(even, odd, weights[0] + index, sum0);
-            sum1 = nn_arm_mac4(even, odd, weights[1] + index, sum1);
-            sum2 = nn_arm_mac4(even, odd, weights[2] + index, sum2);
-            sum3 = nn_arm_mac4(even, odd, weights[3] + index, sum3);
-        }
-    } else {
-        const uint32_t offset = (uint32_t)zero_point * UINT32_C(0x00010001);
-        for (; size - index >= 4; index += 4) {
-            const uint32_t packed = nn_read_u32(input + index);
-            const uint32_t even = nn_arm_ssub16(nn_arm_uxtb16(packed), offset);
-            const uint32_t odd = nn_arm_ssub16(nn_arm_dot_odd_input(packed), offset);
-            sum0 = nn_arm_mac4(even, odd, weights[0] + index, sum0);
-            sum1 = nn_arm_mac4(even, odd, weights[1] + index, sum1);
-            sum2 = nn_arm_mac4(even, odd, weights[2] + index, sum2);
-            sum3 = nn_arm_mac4(even, odd, weights[3] + index, sum3);
-        }
+        nn_arm_dot4_raw(input, weights, size, sums);
+        return;
+    }
+    const uint32_t offset = (uint32_t)zero_point * UINT32_C(0x00010001);
+    for (; size - index >= 4; index += 4) {
+        const uint32_t packed = nn_read_u32(input + index);
+        const uint32_t even = nn_arm_ssub16(nn_arm_uxtb16(packed), offset);
+        const uint32_t odd = nn_arm_ssub16(nn_arm_dot_odd_input(packed), offset);
+        sum0 = nn_arm_mac4(even, odd, weights[0] + index, sum0);
+        sum1 = nn_arm_mac4(even, odd, weights[1] + index, sum1);
+        sum2 = nn_arm_mac4(even, odd, weights[2] + index, sum2);
+        sum3 = nn_arm_mac4(even, odd, weights[3] + index, sum3);
     }
     for (; index < size; index++) {
         const int32_t value = (int32_t)input[index] - zero_point;

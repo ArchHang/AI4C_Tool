@@ -856,8 +856,14 @@ static int32_t nn_conv_patch_eligible(const conv2d_data_i8_t *input,
 #else
 #define NN_PATCH_INLINE inline
 #endif
+/* Store the same four taps from both windows together. A dot iteration can
+ * address all four halfword pairs through one base register. */
+typedef struct nn_patch_group {
+    int16_t values[2][4];
+} nn_patch_group_t;
+
 typedef struct nn_patch_windows {
-    int16_t values[2][NN_M4_PATCH_MAX];
+    _Alignas(uint32_t) nn_patch_group_t groups[NN_M4_PATCH_MAX / 4u];
 } nn_patch_windows_t;
 
 typedef struct nn_patch_dot {
@@ -882,52 +888,63 @@ static inline void nn_patch_fill(const nn_conv_patch_context_t *context, uint32_
     for (uint32_t channel = 0; channel < input->channel; channel++) {
         const uint8_t *source = input->data + (size_t)channel * input->col;
         for (uint32_t tap = 0; tap < width; tap++) {
-            const uint32_t lane = nn_patch_lane(channel * width + tap);
-            patches->values[0][lane] =
+            const uint32_t index = channel * width + tap;
+            const uint32_t lane = nn_patch_lane(index) & 3u;
+            nn_patch_group_t *group = &patches->groups[index / 4u];
+            group->values[0][lane] =
                 (int16_t)((int32_t)source[first_col + tap] - context->config->in_act.zp);
-            patches->values[1][lane] =
+            group->values[1][lane] =
                 (int16_t)((int32_t)source[second_col + tap] - context->config->in_act.zp);
         }
     }
 }
 
-/* Two output channels reuse the same four packed input loads per group of taps. */
-static NN_PATCH_INLINE void nn_patch_dot_two(const nn_patch_windows_t *patches,
-                                             const int8_t *first_weights, uint32_t kernel_size,
-                                             nn_patch_dot_t result[2])
+/* Keep quantization and pooling state out of the register-heavy four-sum loop. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void nn_patch_dot_two(const nn_patch_windows_t *patches, const int8_t *first_weights,
+                             uint32_t kernel_size, nn_patch_dot_t result[2])
 {
     const int8_t *second_weights = first_weights + kernel_size;
     const uint32_t packed_size = kernel_size & ~3u;
     int32_t sum00 = 0, sum01 = 0, sum10 = 0, sum11 = 0;
-    uint32_t index = 0;
-    for (; index < packed_size; index += 4) {
-        const uint32_t input00 = nn_read_u32(patches->values[0] + index);
-        const uint32_t input01 = nn_read_u32(patches->values[0] + index + 2);
-        const uint32_t input10 = nn_read_u32(patches->values[1] + index);
-        const uint32_t input11 = nn_read_u32(patches->values[1] + index + 2);
-        const uint32_t packed_first = nn_read_u32(first_weights + index);
+    const nn_patch_group_t *group = patches->groups;
+    const nn_patch_group_t *tail_group = group + kernel_size / 4u;
+    /* Handle up to three remaining taps first so the packed loop can consume
+     * both weight cursors. Eligibility bounds the sum by 256 * 255 * 128. */
+    for (uint32_t tail = 0; tail < kernel_size - packed_size; tail++) {
+        const uint32_t lane = nn_patch_lane(tail);
+        const int32_t first_input = (int32_t)tail_group->values[0][lane];
+        const int32_t second_input = (int32_t)tail_group->values[1][lane];
+        sum00 += first_input * (int32_t)first_weights[packed_size + tail];
+        sum01 += second_input * (int32_t)first_weights[packed_size + tail];
+        sum10 += first_input * (int32_t)second_weights[packed_size + tail];
+        sum11 += second_input * (int32_t)second_weights[packed_size + tail];
+    }
+
+    for (; group != tail_group; group++) {
+        const uint32_t input00 = nn_read_u32(group->values[0]);
+        const uint32_t input01 = nn_read_u32(group->values[0] + 2);
+        const uint32_t input10 = nn_read_u32(group->values[1]);
+        const uint32_t input11 = nn_read_u32(group->values[1] + 2);
+        const uint32_t packed_first = nn_read_u32(first_weights);
         const uint32_t first_even = nn_arm_sxtb16(packed_first);
-        const uint32_t first_odd = nn_arm_sxtb16(nn_arm_ror8(packed_first));
-        const uint32_t packed_second = nn_read_u32(second_weights + index);
-        const uint32_t second_even = nn_arm_sxtb16(packed_second);
-        const uint32_t second_odd = nn_arm_sxtb16(nn_arm_ror8(packed_second));
+        const uint32_t first_odd = nn_arm_sxtb16_odd(packed_first);
         sum00 = nn_arm_smlad(input00, first_even, sum00);
         sum00 = nn_arm_smlad(input01, first_odd, sum00);
         sum01 = nn_arm_smlad(input10, first_even, sum01);
         sum01 = nn_arm_smlad(input11, first_odd, sum01);
+
+        const uint32_t packed_second = nn_read_u32(second_weights);
+        const uint32_t second_even = nn_arm_sxtb16(packed_second);
+        const uint32_t second_odd = nn_arm_sxtb16_odd(packed_second);
         sum10 = nn_arm_smlad(input00, second_even, sum10);
         sum10 = nn_arm_smlad(input01, second_odd, sum10);
         sum11 = nn_arm_smlad(input10, second_even, sum11);
         sum11 = nn_arm_smlad(input11, second_odd, sum11);
-    }
-    for (; index < kernel_size; index++) {
-        const uint32_t shuffled = nn_patch_lane(index);
-        const int32_t first_input = (int32_t)patches->values[0][shuffled];
-        const int32_t second_input = (int32_t)patches->values[1][shuffled];
-        sum00 += first_input * (int32_t)first_weights[index];
-        sum01 += second_input * (int32_t)first_weights[index];
-        sum10 += first_input * (int32_t)second_weights[index];
-        sum11 += second_input * (int32_t)second_weights[index];
+        first_weights += 4;
+        second_weights += 4;
     }
     result[0] = (nn_patch_dot_t){sum00, sum01};
     result[1] = (nn_patch_dot_t){sum10, sum11};
@@ -941,18 +958,20 @@ static NN_PATCH_INLINE nn_patch_dot_t nn_patch_dot_one(const nn_patch_windows_t 
     int32_t sum0 = 0, sum1 = 0;
     uint32_t index = 0;
     for (; index < packed_size; index += 4) {
+        const nn_patch_group_t *group = &patches->groups[index / 4u];
         const uint32_t packed = nn_read_u32(weights + index);
         const uint32_t even = nn_arm_sxtb16(packed);
         const uint32_t odd = nn_arm_sxtb16(nn_arm_ror8(packed));
-        sum0 = (int32_t)nn_arm_smlad(nn_read_u32(patches->values[0] + index), even, sum0);
-        sum0 = (int32_t)nn_arm_smlad(nn_read_u32(patches->values[0] + index + 2), odd, sum0);
-        sum1 = (int32_t)nn_arm_smlad(nn_read_u32(patches->values[1] + index), even, sum1);
-        sum1 = (int32_t)nn_arm_smlad(nn_read_u32(patches->values[1] + index + 2), odd, sum1);
+        sum0 = nn_arm_smlad(nn_read_u32(group->values[0]), even, sum0);
+        sum0 = nn_arm_smlad(nn_read_u32(group->values[0] + 2), odd, sum0);
+        sum1 = nn_arm_smlad(nn_read_u32(group->values[1]), even, sum1);
+        sum1 = nn_arm_smlad(nn_read_u32(group->values[1] + 2), odd, sum1);
     }
     for (; index < kernel_size; index++) {
-        const uint32_t shuffled = nn_patch_lane(index);
-        sum0 += (int32_t)patches->values[0][shuffled] * (int32_t)weights[index];
-        sum1 += (int32_t)patches->values[1][shuffled] * (int32_t)weights[index];
+        const nn_patch_group_t *group = &patches->groups[index / 4u];
+        const uint32_t lane = nn_patch_lane(index) & 3u;
+        sum0 += (int32_t)group->values[0][lane] * (int32_t)weights[index];
+        sum1 += (int32_t)group->values[1][lane] * (int32_t)weights[index];
     }
     return (nn_patch_dot_t){sum0, sum1};
 }

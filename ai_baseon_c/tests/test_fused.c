@@ -1,6 +1,6 @@
 /**
  * @file test_fused.c
- * @brief Independent scalar tests for dynamic CHW convolution plus maxpool2 fusion.
+ * @brief Independent scalar tests for dynamic and static CHW convolution with maxpool2.
  *
  * References quantize both convolution positions before pooling, include discarded odd tails
  * in dynamic scale, and use division/remainder for the Q28 half-even rounding reference.
@@ -209,6 +209,63 @@ static void test_random_cases(void)
         conv2d_config_i8_t config = {1, 0, &filter,
             {(float)(1 + next_random() % 1024) / 65536.0f, zero_point}, 1, &output_quant};
         check_case(&input, &config);
+    }
+}
+
+/* Five filters exercise both paired and unpaired rows. With five convolution
+ * positions, dynamic calibration sees the last position and static pooling drops it. */
+static void test_patch_tails(void)
+{
+    const uint32_t widths[] = {4, 5, 6, 7, 157, 158, 159, 160, 161};
+    const uint32_t rows = 5;
+    cnn_requant_q28_t coefficients[5];
+    const cnn_static_conv_params_t params = {coefficients, rows, NULL, 0};
+    uint8_t *input_data = storage.input + 1;
+    int8_t *weights = storage.weights + 1;
+    for (uint32_t row = 0; row < rows; row++) {
+        storage.scales[row] = 1.0f;
+        storage.biases[row] = (float)(96u + row);
+        coefficients[row].multiplier = TEST_FIXED_UNIT / 128;
+        coefficients[row].bias = (int64_t)(96u + row) * TEST_FIXED_UNIT;
+    }
+    for (size_t test = 0; test < sizeof(widths) / sizeof(widths[0]); test++) {
+        const uint32_t width = widths[test];
+        const uint32_t columns = width + 4u;
+        for (uint32_t col = 0; col < columns; col++) {
+            input_data[col] = (uint8_t)((col * 61u + 19u) % 256u);
+        }
+        for (uint32_t index = 0; index < rows * width; index++) {
+            weights[index] = (int8_t)((int32_t)((index * 11u + index / 5u) % 17u) - 8);
+        }
+        conv2d_data_i8_t input = {1, columns, 1, input_data};
+        const conv2d_filter_i8_t filter = {
+            1, width, 1, rows, weights, storage.scales, storage.biases};
+        quant_param_t output_quant = {1.0f, 0};
+        conv2d_config_i8_t config = {1, 0, &filter, {1.0f / 128.0f, 127}, 1, &output_quant};
+        check_case(&input, &config);
+
+        config.dynamic = 0;
+        output_quant.scale = 1.0f;
+        conv2d_data_i8_t output = {0, 0, 0, storage.actual + 1};
+        memset(storage.actual, TEST_GUARD, 2u * rows + 2u);
+        check_condition(
+            conv2d_int8_maxpool2_run_static(&input, &config, &output, 2u * rows, &params)
+                == CNN_NORMAL,
+            "static tail return");
+        for (uint32_t row = 0; row < rows; row++) {
+            const int32_t *sums = storage.accumulators + row * 5u;
+            for (uint32_t col = 0; col < 2; col++) {
+                const int32_t left = sums[2u * col];
+                const int32_t right = sums[2u * col + 1u];
+                const uint8_t expected =
+                    reference_quantize(left > right ? left : right, config.in_act.scale,
+                                       storage.biases[row], output_quant.scale, width);
+                check_condition(output.data[row * 2u + col] == expected, "static tail value");
+            }
+        }
+        check_condition(storage.actual[0] == TEST_GUARD
+                            && storage.actual[2u * rows + 1u] == TEST_GUARD,
+                        "static tail guards");
     }
 }
 
@@ -450,6 +507,7 @@ static void test_convolution_metadata_aliases(void)
 int main(void)
 {
     test_random_cases();
+    test_patch_tails();
     test_boundaries();
     test_invalid_cases();
     test_overlapping_conv_buffers();

@@ -1,6 +1,7 @@
 #include "ai_baseon_c/nn_platform.h"
 #include "kernels/nn_dot.h"
 
+#include <inttypes.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,14 +38,16 @@ static int32_t check_dot(const uint8_t *input, const int8_t *const weights[4], u
         }
         if ((expected < INT32_MIN) || (expected > INT32_MAX) ||
             (expected_raw < INT32_MIN) || (expected_raw > INT32_MAX)) {
-            (void)fprintf(stderr, "Test oracle overflow: size=%u row=%u\n", size, row);
+            (void)fprintf(stderr, "Test oracle overflow: size=%" PRIu32 " row=%" PRIu32 "\n",
+                          size, row);
             return 1;
         }
         const int32_t actual_raw = nn_dot_u8_s8(input, weights[row], size);
         if ((actual[row] != (int32_t)expected) || (raw[row] != (int32_t)expected_raw) ||
             (actual_raw != (int32_t)expected_raw)) {
             (void)fprintf(stderr,
-                          "Dot mismatch: backend=%s size=%u zp=%d row=%u\n",
+                          "Dot mismatch: backend=%s size=%" PRIu32 " zp=%" PRId32
+                          " row=%" PRIu32 "\n",
                           nn_get_backend_name(), size, zero_point, row);
             return 1;
         }
@@ -149,7 +152,7 @@ int main(void)
         status = 1;
         goto cleanup;
     }
-    (void)printf("backend=%s architecture=%s cases=%u all exact\n", nn_get_backend_name(),
+    (void)printf("backend=%s architecture=%s cases=%" PRIu32 " all exact\n", nn_get_backend_name(),
                  nn_get_platform_info()->architecture_name, test_count);
 
 cleanup:
