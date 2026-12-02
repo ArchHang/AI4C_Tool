@@ -156,9 +156,20 @@ static inline bool lstm_update_tile_fp32(const lstm_tile_fp32_t *tile, float *c_
     return true;
 }
 
-static bool lstm_step_fp32(const lstm_fp32_param_t *p, const float *restrict xt,
-                           const float *restrict hp, float *restrict c_state, float *restrict ht)
+/* Retain the model, cell buffer and last successful hidden row for one sequence.
+ * The first step starts without a previous hidden row. */
+typedef struct lstm_fp32_step_context {
+    const lstm_fp32_param_t *parameters;
+    float *cell;
+    const float *previous;
+} lstm_fp32_step_context_t;
+
+static bool lstm_step_fp32(lstm_fp32_step_context_t *context, const float *restrict xt,
+                           float *restrict ht)
 {
+    const lstm_fp32_param_t *p = context->parameters;
+    const float *restrict hp = context->previous;
+    float *restrict c_state = context->cell;
     const uint32_t in = p->input_size;
     const uint32_t hid = p->hidden_size;
     uint32_t j;
@@ -191,6 +202,7 @@ static bool lstm_step_fp32(const lstm_fp32_param_t *p, const float *restrict xt,
             return false;
         }
     }
+    context->previous = ht;
     return true;
 }
 
@@ -210,18 +222,17 @@ static int lstm_run_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out,
         return CNN_DATA_EXCEPTION;
     }
     memset(cell, 0, size * sizeof(*cell));
-    const float *previous = NULL;
+    lstm_fp32_step_context_t context = {p, cell, NULL};
     for (uint32_t step = 0; step < seq->frames; step++) {
         float *hidden = seq->hidden + (size_t)(step & seq->row_mask) * size;
         const float *input = seq->input + (size_t)step * p->input_size;
-        if (!lstm_step_fp32(p, input, previous, cell, hidden)) {
+        if (!lstm_step_fp32(&context, input, hidden)) {
             return CNN_DATA_EXCEPTION;
         }
-        previous = hidden;
     }
     if (out != NULL) {
         const nn_recurrent_head_t head = {out->w, out->b, out->num_classes};
-        return nn_recurrent_classify_fp32(previous, size, &head, seq->logits);
+        return nn_recurrent_classify_fp32(context.previous, size, &head, seq->logits);
     }
     return CNN_NORMAL;
 }

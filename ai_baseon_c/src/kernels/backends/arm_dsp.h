@@ -13,6 +13,38 @@
 
 #include <arm_acle.h>
 
+/* Limit code growth to speed-oriented GNU Armv7E-M DSP builds with word loads. */
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 8) && defined(__ARM_ARCH_7EM__)       \
+    && defined(__ARM_FEATURE_UNALIGNED) && (__ARM_FEATURE_UNALIGNED != 0) && defined(__OPTIMIZE__) \
+    && !defined(__OPTIMIZE_SIZE__)
+#define NN_ARM_DSP_SPEED_LOOPS 1
+#else
+#define NN_ARM_DSP_SPEED_LOOPS 0
+#endif
+
+#if NN_ARM_DSP_SPEED_LOOPS
+#define NN_ARM_UNROLL_2 _Pragma("GCC unroll 2")
+#define NN_ARM_UNROLL_4 _Pragma("GCC unroll 4")
+#else
+#define NN_ARM_UNROLL_2
+#define NN_ARM_UNROLL_4
+#endif
+
+/* Advance both filter rows past four consumed taps. In an unrolled DSP
+ * loop, keeping the next cursors as separate register operands shortens
+ * the lifetime of address expressions across copies of the loop body. */
+static inline void nn_arm_advance_weight_rows(const int8_t **first_row, const int8_t **second_row)
+{
+    const int8_t *first = *first_row + 4;
+    const int8_t *second = *second_row + 4;
+#if NN_ARM_DSP_SPEED_LOOPS
+    /* Empty template: each input register retains its value. No flag or memory side effects. */
+    __asm__ __volatile__("" : [first] "+r"(first), [second] "+r"(second));
+#endif
+    *first_row = first;
+    *second_row = second;
+}
+
 static inline uint32_t nn_read_u32(const void *address)
 {
 #if defined(__ARM_FEATURE_UNALIGNED) && (__ARM_FEATURE_UNALIGNED != 0)
@@ -148,6 +180,7 @@ static void nn_arm_dot4_raw(const uint8_t *input, const int8_t *const weights[4]
     int32_t sum2 = 0;
     int32_t sum3 = 0;
     uint32_t index = 0;
+    NN_ARM_UNROLL_2
     for (; index < word_end; index += 4u) {
         const uint32_t packed = nn_read_u32(input + index);
         const uint32_t even = nn_arm_uxtb16(packed);

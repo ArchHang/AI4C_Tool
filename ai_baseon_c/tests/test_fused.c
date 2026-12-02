@@ -321,6 +321,40 @@ static void test_boundaries(void)
     check_case(&input, &config);
 }
 
+/* Only the discarded third position contains the maximum. The shape selects
+ * the DSP patch kernel, including an unpaired output filter and a byte tail. */
+static void test_unpaired_patch_peak(void)
+{
+    uint8_t samples[] = {127, 127, 127, 127, 128, 143, 255};
+    int8_t weights[25] = {0};
+    float scales[5];
+    float biases[5] = {0};
+    for (uint32_t row = 0; row < 5; row++) {
+        weights[row * 5u + 4u] = 1;
+        scales[row] = 1.0f;
+    }
+    conv2d_data_i8_t input = {1, 7, 1, samples};
+    const conv2d_filter_i8_t filter = {1, 5, 1, 5, weights, scales, biases};
+    quant_param_t output_quant = {0.0f, 0};
+    conv2d_config_i8_t config = {1, 0, &filter, {1.0f, 127}, 1, &output_quant};
+    check_case(&input, &config);
+    check_condition(output_quant.scale == 128.0f / 255.0f, "unpaired window sets dynamic scale");
+    for (uint32_t row = 0; row < 5; row++) {
+        check_condition(storage.reference[row] == 32, "pooled output excludes the unpaired peak");
+    }
+    input.col = 5;
+    input.data = samples + 2;
+    uint8_t codes[5] = {0};
+    int32_t scratch[5];
+    conv2d_data_i8_t output = {0, 0, 0, codes};
+    check_condition(conv2d_int8_run_with_scratch(&input, &config, &output, scratch, sizeof(scratch))
+                        == CNN_NORMAL,
+                    "one-position convolution with scratch");
+    for (uint32_t row = 0; row < 5; row++) {
+        check_condition(codes[row] == 255 && scratch[row] == 128, "single-window dot and code");
+    }
+}
+
 static void test_invalid_cases(void)
 {
     uint8_t input_data[] = {0, 1, 2, 3};
@@ -509,6 +543,7 @@ int main(void)
     test_random_cases();
     test_patch_tails();
     test_boundaries();
+    test_unpaired_patch_peak();
     test_invalid_cases();
     test_overlapping_conv_buffers();
     test_overlapping_dense_buffers();
