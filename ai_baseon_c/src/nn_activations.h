@@ -1,15 +1,13 @@
 /**
  * @file nn_activations.h
- * @brief Deterministic binary32 activation math (deterministic_float32_v1).
+ * @brief 可复现的单精度激活函数（deterministic_float32_v1）。
  *
- * Mathematical construction: exp(x) = 2^n exp(r), |r| <= log(2)/2;
- * exp(r) uses a degree-7 Taylor polynomial. Small tanh uses its degree-13
- * odd Taylor polynomial, avoiding cancellation in (1-exp(-2*x))/(1+exp(-2*x)).
+ * 使用固定多项式近似指数和双曲正切函数。为使不同平台的舍入结果一致，
+ * 要求采用 IEEE binary32、中点取偶的就近舍入和渐进下溢，保留次正规数。
+ * 编译时使用 -ffp-contract=off，禁用 fast-math 和额外的中间计算精度。
  *
- * Contract: IEEE binary32, round-to-nearest-even, gradual underflow, no FMA,
- * no fast-math. Compile with -ffp-contract=off. Extended evaluation is rejected.
- * NaNs become canonical quiet NaN, tanh preserves signed zero, sigmoid(+-0)=.5.
- * Infinities saturate. The polynomial results are deterministic approximations.
+ * NaN 统一转换为固定编码的静默 NaN。tanh 保留零的符号，sigmoid 对正负零均返回 0.5。
+ * 输入为正负无穷时，各函数返回对应的极限值。
  */
 #ifndef AI_BASEON_C_SRC_NN_ACTIVATIONS_H_
 #define AI_BASEON_C_SRC_NN_ACTIVATIONS_H_
@@ -24,8 +22,7 @@
 #error "Deterministic activations require binary32 without excess precision"
 #endif
 
-/* Binary32 storage and the corresponding integer word must have identical size.
- * Reading the alternate union member interprets the stored representation in C11. */
+/* 通过 C11 联合体按位读取浮点编码，两个成员必须等宽。 */
 _Static_assert(sizeof(float) == sizeof(uint32_t), "Activations require a 32-bit float object");
 
 #define NN_F32_ABS_MASK UINT32_C(0x7fffffff)
@@ -52,10 +49,9 @@ static inline uint32_t nn_to_bits(float value)
     return item.bits;
 }
 
-/* Split x into an exponent and a small residual. Branch before the integer
- * conversion for values that round to infinity or zero in binary32. */
 static inline float nn_exp_f32(float value)
 {
+    /* 先处理特殊值和必然溢出或舍入到零的输入，避免后续转整数时越界。 */
     const uint32_t bits = nn_to_bits(value);
     const uint32_t magnitude = bits & NN_F32_ABS_MASK;
     if (magnitude > NN_F32_INF_BITS) {
@@ -68,12 +64,14 @@ static inline float nn_exp_f32(float value)
         return 0.0f;
     }
 
-    /* Split log(2): the leading part has few enough significant bits that
-     * n*hi is exact for every n in the supported exponent range. */
+    /* 将 x / ln(2) 取整为 n，使余量 r = x - n * ln(2) 落在零附近。
+     * 将 ln(2) 拆成高、低两部分，使 n 乘高位部分的结果可精确表示。 */
     const float scaled = value * 1.4426950408889634f;
     const int32_t exponent = (int32_t)(scaled + (scaled < 0.0f ? -0.5f : 0.5f));
     const float reduced_hi = value - (float)exponent * 0.693145751953125f;
     const float reduced = reduced_hi - (float)exponent * 0.000001428606765330187f;
+
+    /* 用七阶泰勒多项式近似 exp(r)，逐层乘加，避免单独计算各次幂。 */
     float polynomial = 0.0001984126984126984f;
     polynomial = 0.001388888888888889f + reduced * polynomial;
     polynomial = 0.008333333333333333f + reduced * polynomial;
@@ -82,6 +80,8 @@ static inline float nn_exp_f32(float value)
     polynomial = 0.5f + reduced * polynomial;
     polynomial = 1.0f + reduced * polynomial;
     polynomial = 1.0f + reduced * polynomial;
+
+    /* 最后乘以 2^n。超出正规指数范围时分两次缩放，避免先构造无穷或丢失次正规数。 */
     if (exponent > 127) {
         return (polynomial * nn_from_bits(UINT32_C(0x7f000000))) * 2.0f;
     }
@@ -93,7 +93,6 @@ static inline float nn_exp_f32(float value)
     return polynomial * nn_from_bits(power);
 }
 
-/* Small magnitudes use the odd polynomial directly to preserve precision near zero. */
 static inline float nn_tanh_f32(float value)
 {
     const uint32_t bits = nn_to_bits(value);
@@ -107,6 +106,7 @@ static inline float nn_tanh_f32(float value)
     const float absolute = nn_from_bits(magnitude);
     float result;
     if (absolute <= 0.5f) {
+        /* 零附近直接用十三阶奇次多项式，避免 1 - exp(-2x) 中两个接近的数相减。 */
         const float square = absolute * absolute;
         float polynomial = 0.003592128036572481f;
         polynomial = -0.008863235529902197f + square * polynomial;
@@ -133,8 +133,7 @@ static inline float nn_sigmoid_f32(float value)
     if (magnitude > NN_F32_INF_BITS) {
         return nn_from_bits(NN_F32_NAN_BITS);
     }
-    /* Round the exponential and sum to binary32 before taking the reciprocal.
-     * nn_exp_f32 handles overflow, so large negative inputs yield zero. */
+    /* 指数和加法结果分别按单精度舍入，再取倒数。指数溢出为正无穷时，结果为零。 */
     const float exponential = nn_exp_f32(-value);
     const float denominator = 1.0f + exponential;
     return 1.0f / denominator;

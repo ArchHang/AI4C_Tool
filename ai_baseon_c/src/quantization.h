@@ -1,5 +1,6 @@
-/** @file quantization.h
- *  @brief Shared scalar quantization rules with a compile-time target fallback.
+/**
+ * @file quantization.h
+ * @brief 标量量化、舍入规则和循环网络隐藏状态的量化参数计算。
  */
 #ifndef AI_BASEON_C_SRC_QUANTIZATION_H_
 #define AI_BASEON_C_SRC_QUANTIZATION_H_
@@ -9,8 +10,8 @@
 
 #include "../include/ai_baseon_c/nn_platform.h"
 
-/* 32,896 terms leave room in int32_t for both the raw unsigned-input dot
- * and the zero-point correction, including INT8_MIN weights. */
+/* 每项的绝对值最多为 255 × 128。将点积长度限制在 32896 项，
+ * 即使分别按最坏情况估算原始点积和零点修正量，两者之差仍在 int32_t 范围内。 */
 #define NN_MAX_MACS 32896u
 #define NN_QUANT_BITS 28u
 
@@ -19,7 +20,7 @@ static inline int32_t nn_quant_metadata_is_valid(float scale, int32_t zero_point
     return isfinite(scale) && scale > 0.0f && zero_point >= 0 && zero_point <= 255;
 }
 
-/* Use the VFP rounding instruction only on the supported M4/M7 hard-float ABI. */
+/* 仅在以下 Arm 硬浮点配置中启用 VFP 舍入指令，其他配置使用 lrintf。 */
 #if defined(__ARM_ARCH_7EM__) && defined(__ARM_FP) && ((__ARM_FP & 4) != 0)                        \
     && defined(__ARM_PCS_VFP) && (defined(__GNUC__) || defined(__clang__)) && NN_HAS_ARM_DSP
 #define NN_ARM_HW_RNE_AVAILABLE 1
@@ -34,15 +35,13 @@ static inline int32_t nn_quant_metadata_is_valid(float scale, int32_t zero_point
 #error "NN_USE_ARM_HW_RNE must be 0 or 1"
 #endif
 
-/* The caller already rejected NaN and saturated values outside (-255,255).
- * VCVTR uses FPSCR rounding (deployment requires nearest-even), unlike VCVT's
- * truncation. The S32 result is in a VFP register; =t makes GCC/Clang move its
- * integer bits to the core register without a second numerical conversion.
- */
+/* 调用方已处理 NaN 和饱和值。传入的数在 (-255, 255) 内，可以直接舍入为整数。 */
 static inline int32_t nn_round_bounded_i32(float value)
 {
 #if NN_USE_ARM_HW_RNE && NN_ARM_HW_RNE_AVAILABLE
     int32_t result;
+    /* VCVTR 按 FPSCR 设置舍入，部署时应选择就近舍入、中点取偶。
+     * 输出约束 =t 指定浮点寄存器，编译器直接读取其中的整数位模式，无需再次转换。 */
     __asm__ __volatile__("vcvtr.s32.f32 %0, %1" : "=t"(result) : "t"(value));
     return result;
 #else
@@ -53,7 +52,7 @@ static inline int32_t nn_round_bounded_i32(float value)
 static inline uint8_t nn_quantize_u8_scalar(float value, float scale, int32_t zero_point)
 {
     const float normalized = value / scale;
-    /* Clamp before bounded rounding, including infinities. NaN maps to zero point. */
+    /* NaN 映射到零点。先按零点平移后的边界限幅，正负无穷也会落到对应端点。 */
     if (isnan(normalized)) {
         return (uint8_t)zero_point;
     }

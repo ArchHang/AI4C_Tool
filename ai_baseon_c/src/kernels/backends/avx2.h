@@ -1,9 +1,10 @@
 /**
  * @file avx2.h
- * @brief Widen byte operands to halfwords for exact AVX2 dot products.
+ * @brief 用 AVX2 将字节扩展到 16 位后计算精确点积。
  *
- * VPMADDWD combines adjacent products into int32 sums. VPMADDUBSW would
- * saturate the pair to int16 before accumulation (e.g. 2 * 255 * 127).
+ * VPMADDWD 将相邻两个乘积相加，结果保存在 32 位整数中。
+ * 若直接使用 VPMADDUBSW，部分和会被限制到有符号 16 位范围。
+ * 例如 2 * 255 * 127 的正确结果是 64770，而饱和后只有 32767。
  */
 #ifndef AI_BASEON_C_SRC_KERNELS_BACKENDS_AVX2_H_
 #define AI_BASEON_C_SRC_KERNELS_BACKENDS_AVX2_H_
@@ -13,8 +14,8 @@
 
 #include <immintrin.h>
 
-/* A fixed 16-byte copy accepts any byte alignment and strict-aliasing mode.
- * Optimizing compilers fold the load into the widening instruction. */
+/* 固定复制 16 字节，允许任意字节对齐，也符合严格别名规则。
+ * 编译器优化时可以把这次读取合入后续的扩展指令。 */
 static inline __m128i nn_avx2_load_bytes(const void *source)
 {
     __m128i bytes;
@@ -39,6 +40,7 @@ static inline __m256i nn_avx2_mac16(__m256i sum, __m256i input, const int8_t *we
 
 static inline int32_t nn_sum_i32x8(__m256i value)
 {
+    /* 先把高低两半的对应项相加，再用两次相邻配对求和，将总和放入最低 32 位。 */
     __m128i sum = _mm_add_epi32(_mm256_castsi256_si128(value), _mm256_extracti128_si256(value, 1));
     sum = _mm_hadd_epi32(sum, sum);
     sum = _mm_hadd_epi32(sum, sum);

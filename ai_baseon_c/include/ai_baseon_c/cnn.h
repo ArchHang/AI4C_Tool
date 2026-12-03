@@ -29,18 +29,15 @@
 
 /**
  * @file cnn.h
- * @brief 可移植 CNN 张量算子库（fp32 与 int8 量化推理）
+ * @brief 可移植 CNN 张量算子库（FP32 与 INT8 量化推理）
  *
- * 本库只实现张量算子：卷积、批归一化、激活、全连接、池化、量化等，
- * 输入为调用方完成预处理的连续张量。
- * 全部代码仅依赖 C 标准库，可直接交叉编译到嵌入式平台（如 RISC-V/DSP），
- * 无第三方依赖、无动态内存分配（调用方提供所有 buffer）。
+ * 本库提供卷积、批归一化、激活、全连接、池化和量化等张量算子。
+ * 调用方完成输入预处理，并提供全部缓冲区。推理期间无需动态分配内存。
  *
- * 每次调用处理一个样本，特征图按 CHW 连续存储，各张量的维度如下。
- *   - 特征图:  [channel][row][col]，data 容量为 channel * row * col
- *   - 卷积核:  [filter_num][channel][k_row][k_col]
- *   - 全连接:  weight 为 [fea_size][inp_size]
- *   - uint8 特征图布局与 fp32 相同（[channel][row][col]）
+ * 每次调用处理一个样本。浮点和量化特征图都按通道、行、列（CHW）连续存储。
+ *   - 特征图的形状为 [channel][row][col]，至少容纳 channel * row * col 个元素。
+ *   - 卷积核的形状为 [filter_num][channel][k_row][k_col]。
+ *   - 全连接权重的形状为 [fea_size][inp_size]。
  *
  * 除明确声明支持原地执行的算子外，输出数据不能覆盖输入或配置。
  * 同一份只读权重可供多个任务使用；并发推理时，每个调用分别提供输出、
@@ -67,11 +64,11 @@ extern "C" {
  *
  * data 指向连续内存，布局为 [channel][row][col]，
  * 容量至少 channel * row * col 个 float。
- * 1D 特征（如 2048 点 FFT 幅度谱）表示为 row=1、col=长度。
+ * 一维特征（如 2048 点 FFT 幅度谱）表示为 row=1、col=长度。
  */
 typedef struct conv2d_data {
-    uint32_t row;     ///< 高；1D 特征恒为 1
-    uint32_t col;     ///< 宽（1D 特征的长度）
+    uint32_t row;     ///< 高；一维特征恒为 1
+    uint32_t col;     ///< 宽（一维特征的长度）
     uint32_t channel; ///< 通道数
     float *data;      ///< 单个样本的 CHW 连续数组
 } conv2d_data_t;
@@ -81,10 +78,10 @@ typedef struct conv2d_data {
  *
  * data 布局为 [filter_num][channel][row][col]，
  * 容量 filter_num * channel * row * col 个 float。
- * 1D 卷积表示为 row=1、col=kernel 宽度。
+ * 一维卷积表示为 row=1、col=核宽。
  */
 typedef struct conv2d_filter {
-    uint32_t row;        ///< 核高（1D 为 1）
+    uint32_t row;        ///< 核高（一维为 1）
     uint32_t col;        ///< 核宽
     uint32_t channel;    ///< 输入通道数（必须等于特征图通道数）
     uint32_t filter_num; ///< 输出通道数
@@ -97,27 +94,26 @@ typedef struct conv2d_filter {
  * 推理公式（eps=1e-5）：
  *   y = gamma * (x - mean) / sqrt(var + eps) + beta
  *
- * 本库内部会将其折叠为每通道 scale/shift 以加速，且不改动调用方数据。
+ * 本库内部会将其折叠为每通道的缩放系数和平移量以加速，且不改动调用方数据。
  * size 必须等于卷积输出通道数 filter_num。
  */
 typedef struct batch_norm2d {
     uint32_t size; ///< 参数长度，必须等于 filter_num
-    float *mean;   ///< running_mean，长度 size
-    float *var;    ///< running_var，长度 size
-    float *gamma;  ///< weight，长度 size
-    float *beta;   ///< bias，长度 size
+    float *mean;   ///< 运行均值（running_mean），长度 size
+    float *var;    ///< 运行方差（running_var），长度 size
+    float *gamma;  ///< 缩放系数（weight），长度 size
+    float *beta;   ///< 平移量（bias），长度 size
 } batch_norm2d_t;
 
 /**
- * @brief 卷积层配置（卷积核 + BN + 步长 + padding）
+ * @brief 卷积层配置，包括卷积核、批归一化参数、滑动步幅和补零宽度。
  *
- * padding 为“虚拟 padding”：不分配临时缓冲、不搬运数据，
- * 卷积内部对越界输入按 0 处理，仅边界输出像素有额外判断，
- * 对嵌入式性能影响很小。
+ * 卷积时将越界位置视为零，无需复制输入或另设补零缓冲区。
+ * 一维信号只在左右补零，二维输入在四边等宽补零。
  */
 typedef struct conv2d_config {
-    uint32_t stride;         ///< 步长，>=1
-    uint32_t pad;            ///< 每侧 zero-padding 宽度（行列相同，>=0）
+    uint32_t stride;         ///< 步幅，至少为 1
+    uint32_t pad;            ///< 每侧补零宽度（行列相同，>=0）
     conv2d_filter_t *filter; ///< 卷积核
     batch_norm2d_t *bn;      ///< BN 参数
 } conv2d_config_t;
@@ -137,39 +133,36 @@ typedef struct linear_param {
 /**
  * @brief 最大池化配置
  *
- * 当前仅支持 pad=0（valid 池化）。
- * 1D 池化表示为 row=1、col=核宽。
+ * 当前仅支持 pad=0（不补零）。
+ * 一维池化表示为 row=1、col=核宽。
  */
 typedef struct max_pool_config {
     uint32_t row;    ///< 池化核高
     uint32_t col;    ///< 池化核宽
-    uint32_t stride; ///< 步长，>=1
-    uint32_t pad;    ///< padding，当前仅支持 0
+    uint32_t stride; ///< 步幅，至少为 1
+    uint32_t pad;    ///< 补零，当前仅支持 0
 } max_pool_config_t;
 
 /**
- * @brief 计算卷积/池化输出长度（valid 输出）
+ * @brief 计算卷积/池化输出长度，不足一个窗口的尾部不计入
  *
  * 公式：output = (raw_len + 2*pad_len - filter_len) / stride + 1
  *
  * @param[in] raw_len 输入长度
- * @param[in] pad_len 每侧 padding 宽度
+ * @param[in] pad_len 每侧补零宽度
  * @param[in] filter_len 核大小
- * @param[in] stride 步长
- * @return 输出长度；非法几何、零步长或溢出时返回 0。
+ * @param[in] stride 步幅
+ * @return 输出长度；尺寸无效、零步幅或溢出时返回 0。
  */
 uint32_t cal_conv_out_len(uint32_t raw_len, uint32_t pad_len, uint32_t filter_len, uint32_t stride);
 
 /**
- * @brief fp32 卷积 + BN（无卷积 bias，BN 的 beta 充当 bias）
+ * @brief 计算不带卷积偏置的 FP32 卷积，并对输出做批归一化。
  *
- * 支持 1D/2D、zero-padding、任意 stride>=1。
- * 内部把 BN 折叠为 per-channel scale/shift，纯 C 实现。
+ * 支持一维和二维卷积，可补零，步幅至少为 1。每个输出通道只计算一次
+ * 批归一化的缩放系数和平移量。卷积按输入通道、核行、核列的顺序累加。
  *
- * 累加顺序（保证与朴素参考实现一致）：
- *   channel(0..C-1) -> kernel_row -> kernel_col
- *
- * @param[in] input 输入特征图；1D 时 row=1。
+ * @param[in] input 输入特征图；一维时 row=1。
  * @param[in] config 卷积配置（stride/pad/filter/bn）。
  * @param[out] output 输出特征图；data 由调用方提供，
  *                    容量至少 filter_num * out_row * out_col 个 float。描述符和输出数组
@@ -188,7 +181,7 @@ typedef struct conv1d_folded_filter {
 } conv1d_folded_filter_t;
 
 /**
- * @brief 计算无填充、步长 1 的折叠卷积、ReLU 和 2 点最大池化。
+ * @brief 计算无填充、步幅为 1 的折叠卷积、ReLU 和 2 点最大池化。
  * @param[in] input 单行 CHW 特征。每通道有 input->col 个连续 float。
  * @param[in] filter 已折叠的 [输出通道][输入通道][核宽] 权重和每输出通道的偏置。
  * @param[out] output 成功后写回形状和数据；描述符及输出数组须与所有输入分离。
@@ -213,7 +206,7 @@ int32_t conv1d_fp32_relu_maxpool2(const conv2d_data_t *input, const conv1d_folde
 int leaky_relu(float neg_slope, float *inp, uint32_t inp_size, float *output);
 
 /**
- * @brief Softmax 激活（数值稳定：先减最大值再 exp，避免溢出）
+ * @brief Softmax 激活（数值稳定：先减最大值再求指数，避免溢出）
  *
  * @param[in] inp 输入数据，长度 size
  * @param[in] size 输入长度，必须 >0
@@ -235,77 +228,70 @@ int softmax(const float *inp, uint32_t size, float *output);
  */
 uint32_t argmax(const float *inp, uint32_t size, float *max_val);
 
-/* ============================ int8 量化算子 ============================ */
+/* ============================ INT8 量化算子 ============================ */
 
 /**
- * @brief uint8 激活量化参数（非对称量化域）
+ * @brief UINT8 激活量化参数（非对称量化域）
  *
  * scale 为量化步长（>0），zp 为零点（量化域中对应浮点 0 的值，[0,255]）。
  * zp == 0 时无需在点积中减去输入零点。
  */
 typedef struct quant_param {
     float scale; ///< 量化步长，>0
-    int zp;      ///< 零点，[0,255]；==0 时自动走免减法快路径
+    int zp;      ///< 零点，范围 [0, 255]
 } quant_param_t;
 
 /**
- * @brief int8 链路量化特征图（uint8 数据）
+ * @brief INT8 推理使用的量化特征图，激活值按 UINT8 编码。
  *
- * 布局与容量约定同 conv2d_data_t（[channel][row][col] 连续存储），
- * 仅数据类型为 uint8（int8 链路的激活以 uint8 编码）。1D 特征表示为
- * row=1。结构体后缀 I8 表示“int8 链路”，与 conv2d_filter_i8_t /
- * conv2d_config_i8_t / linear_param_i8_t 同族。
+ * 布局与 conv2d_data_t 相同。数组按 [channel][row][col] 连续存放，
+ * 至少容纳 channel * row * col 个字节。一维特征的 row 为 1。
  */
 typedef struct conv2d_data_i8 {
-    uint32_t row;     ///< 高；1D 特征恒为 1
-    uint32_t col;     ///< 宽（1D 特征的长度）
+    uint32_t row;     ///< 高；一维特征恒为 1
+    uint32_t col;     ///< 宽（一维特征的长度）
     uint32_t channel; ///< 通道数
     uint8_t *data;    ///< 单个样本的 CHW 连续数组
 } conv2d_data_i8_t;
 
 /**
- * @brief int8 量化卷积核（权重 + per-channel scale + 折叠 bias）
+ * @brief INT8 卷积核及每个输出通道的权重量化步长和偏置。
  *
- * data 布局 [filter_num][channel][row][col]（与 conv2d_filter_t 相同，
- * 元素为 int8）；scale 为 per-output-channel 权重步长（长度 filter_num）；
- * bias 为 BN 折叠后的 float 偏置（长度 filter_num）。
+ * data 按 [filter_num][channel][row][col] 连续存放。
+ * scale 和 bias 各含 filter_num 个浮点数。若模型含批归一化，导出时将其合入权重和偏置。
  */
 typedef struct conv2d_filter_i8 {
-    uint32_t row;        ///< 核高（1D 为 1）
+    uint32_t row;        ///< 核高（一维为 1）
     uint32_t col;        ///< 核宽
     uint32_t channel;    ///< 输入通道数（必须等于特征图通道数）
     uint32_t filter_num; ///< 输出通道数
-    const int8_t *data;  ///< int8 权重
-    const float *scale;  ///< per-channel 权重步长，长度 filter_num
+    const int8_t *data;  ///< INT8 权重
+    const float *scale;  ///< 各输出通道的权重量化步长，长度 filter_num
     const float *bias;   ///< BN 折叠后的偏置，长度 filter_num
 } conv2d_filter_i8_t;
 
 /**
- * @brief int8 卷积配置（量化参数内嵌，自动分派内核）
+ * @brief INT8 卷积配置（量化参数内嵌，自动分派内核）
  *
- * 统一入口 conv2d_int8_run 根据本结构体自动分派：
- *   - 形状：input->row==1 且 filter->row==1 时走 1D 优化算法；
- *   - 零点：in_act.zp == 0（对称量化/零点为 0）走免减法快路径，
- *     否则走通用路径（零点折进权重行和）；
- *   - 模式：dynamic==0 静态量化（out_act 为校准参数，只读语义）；
- *     dynamic==1 动态量化（在线计算 scale 写回 out_act，zp 恒 0，
- *     可直接作为下一层的 in_act）。
+ * 输入和卷积核均为单行时按一维信号处理，其余情况按二维输入处理。
+ * 静态模式读取预先校准的输出量化参数。动态模式根据本次输入计算输出量化步长，
+ * 并将输出零点设为 0。写回的参数可以直接作为下一层的输入量化参数。
  */
 typedef struct conv2d_config_i8 {
-    uint32_t stride;                  ///< 步长，>=1
-    uint32_t pad;                     ///< 每侧 zero-padding 宽度（虚拟 padding）
+    uint32_t stride;                  ///< 步幅，至少为 1
+    uint32_t pad;                     ///< 每侧补零宽度（无需另设缓冲区）
     const conv2d_filter_i8_t *filter; ///< 卷积核
     quant_param_t in_act;             ///< 输入激活量化参数
     int dynamic;                      ///< 0=静态量化；1=动态量化（无需校准）
     quant_param_t *out_act;           ///< 静态：输出量化参数（只读语义）；
-                                      ///< 动态：接收在线计算的 scale/zp（出参）
+                                      ///< 动态：接收本次计算的量化步长和零点（出参）
 } conv2d_config_i8_t;
 
 /** @brief 动态池化卷积的预展开权重和工作区；两项容量均以字节计。 */
 typedef struct conv2d_packed_context {
     const int16_t *weights; ///< 只读预展开权重；生命周期覆盖推理调用。
     size_t weights_size;    ///< weights 容量，字节。
-    int32_t *scratch;       ///< 可在层间复用的池化后 int32 累加值。
+    int32_t *scratch;       ///< 可在层间复用的池化后 INT32 累加值。
     size_t scratch_size;    ///< scratch 容量，字节。
 } conv2d_packed_context_t;
 
@@ -325,7 +311,7 @@ typedef struct cnn_static_conv_params {
 
 /**
  * @brief 以导出时校准的 Q28 系数执行一维卷积、ReLU 和 2 点最大池化。
- * @param[in] input 单行 CHW 布局的 uint8 输入。
+ * @param[in] input 单行 CHW 布局的 UINT8 输入。
  * @param[in] config 配置须满足 stride=1、pad=0、dynamic=0、输出零点为 0。
  *                   此入口只读取整数权重，不使用 filter->scale 或 filter->bias。
  * @param[out] output 调用方提供输出描述符及与源数据、元数据分离的缓冲区。
@@ -340,7 +326,7 @@ int32_t conv2d_int8_maxpool2_run_static(const conv2d_data_i8_t *input,
                                         const cnn_static_conv_params_t *params);
 
 /**
- * @brief 将 uint8 输入与 int8 权重逐行点积，用 Q28 系数直接输出 uint8。
+ * @brief 将 UINT8 输入与 INT8 权重逐行点积，用 Q28 系数直接输出 UINT8。
  * @param[in] input 长度为 columns 的向量，输入零点须为 0。
  * @param[in] columns 每行权重数，也是输入元素数。
  * @param[in] weights 连续的 [rows][columns] 有符号权重。
@@ -362,11 +348,11 @@ int32_t linear_int8_q28(const uint8_t *input, uint32_t columns, const int8_t *we
 size_t conv2d_int8_packed_weights_size(const conv2d_filter_i8_t *filter);
 
 /**
- * @brief 将 int8 权重符号扩展、重排并补零至调用方提供的缓冲。
+ * @brief 将 INT8 权重符号扩展、重排并补零至调用方提供的缓冲。
  *
  * output 必须按 int32_t 对齐，不得覆盖 filter、原始权重、scale 或 bias。
  * 失败时不写 output；不修改 filter 的数据指针，不分配内存。
- * @param[in] filter 原始 int8 卷积核，支持范围与大小查询一致。
+ * @param[in] filter 原始 INT8 卷积核，支持范围与大小查询一致。
  * @param[out] output 预展开权重缓冲。
  * @param[in] output_size output 容量，单位字节。
  * @return CNN_NORMAL、CNN_POINTER_NULL 或 CNN_DATA_EXCEPTION。
@@ -375,19 +361,19 @@ int32_t conv2d_int8_pack_weights(const conv2d_filter_i8_t *filter, int16_t *outp
                                  size_t output_size);
 
 /**
- * @brief 使用预展开权重执行动态 1D 卷积、ReLU、量化与 maxpool2。
+ * @brief 使用预展开权重执行动态一维卷积、ReLU、量化与两点最大池化。
  *
- * 只支持 stride=1、pad=0、dynamic=1、input/filter row=1、卷积输出宽至少 2，
- * 权重形状限制见大小查询。scratch 必须非空且不小于原融合算子的大小查询值。
- * input/output、预展开权重和 scratch 的有效字节范围必须彼此分离；输出和 scratch
- * 也不得覆盖卷积核元数据、原权重、scale 或 bias。所有容量均由调用方保证。
- * out_act 可指向 config.in_act，奇数输出宽被池化丢弃的末位置仍参与动态 scale。
- * ARM DSP 目标使用双位置、双通道 SMLAD；其它后端自动转调原融合入口。
- * 不分配内存；缓存须先由 pack_weights 初始化且匹配原始权重，结果与量化舍入规则相同。
- * @param[in] input CHW 连续 uint8 输入，零点范围 0..255。
- * @param[in] config 动态卷积配置；filter.data 保留原始 int8 权重。
+ * 输入和卷积核都必须为单行，步幅为 1，不补零，启用动态量化，卷积输出至少有两列。
+ * 权重形状限制见 conv2d_int8_packed_weights_size。请先用 conv2d_int8_pack_weights
+ * 展开当前权重。工作区不能为空，容量至少为 conv2d_int8_maxpool2_get_scratch_size 的返回值。
+ * 输入、输出、预展开权重和工作区的有效范围须彼此分离。输出和工作区也不能覆盖
+ * 卷积核描述符、原始权重、量化步长或偏置。调用方负责保证各缓冲区容量足够。
+ * out_act 可指向 config->in_act。输出宽度为奇数时，池化丢弃的末列仍参与动态量化步长的计算。
+ * Arm DSP 后端用 SMLAD 同时计算两个位置、两个通道，其余后端调用通用融合算子。
+ * @param[in] input CHW 连续 UINT8 输入，零点范围 0..255。
+ * @param[in] config 动态卷积配置；filter.data 保留原始 INT8 权重。
  * @param[out] output 池化后特征与成功时写回的形状。
- * @param[in] context 预展开权重和调用方所有的 int32 累加缓冲。
+ * @param[in] context 预展开权重和调用方所有的 INT32 累加缓冲。
  * @return CNN_NORMAL、CNN_POINTER_NULL 或 CNN_DATA_EXCEPTION。
  */
 int32_t conv2d_int8_maxpool2_run_packed(const conv2d_data_i8_t *input,
@@ -395,36 +381,29 @@ int32_t conv2d_int8_maxpool2_run_packed(const conv2d_data_i8_t *input,
                                         const conv2d_packed_context_t *context);
 
 /**
- * @brief int8 全连接配置
+ * @brief INT8 全连接配置
  *
- * weight 布局 [fea_size][inp_size]（int8），scale 为 per-output 权重步长
- * （长度 fea_size），bias 为 float 偏置（长度 fea_size）。
+ * weight 按 [fea_size][inp_size] 存放 INT8 权重。每个输出对应一个权重量化步长和偏置，
+ * 因此 scale 和 bias 均包含 fea_size 个浮点数。
  */
 typedef struct linear_param_i8 {
     uint32_t inp_size;    ///< 输入维度
     uint32_t fea_size;    ///< 输出维度
-    const int8_t *weight; ///< int8 权重，[fea_size][inp_size]
-    const float *scale;   ///< per-output 权重步长，长度 fea_size
+    const int8_t *weight; ///< INT8 权重，[fea_size][inp_size]
+    const float *scale;   ///< 各输出的权重量化步长，长度 fea_size
     const float *bias;    ///< float 偏置，长度 fea_size
 } linear_param_i8_t;
 
 /**
- * @brief int8 卷积统一入口（静态/动态量化、1D/2D、零点分派全自动）
+ * @brief 计算带 ReLU 的一维或二维 INT8 卷积，支持静态量化和动态量化。
  *
- * 与 fp32 的 conv2d_bn_no_bias 同构：输入/配置/输出三个结构体。
- * 分派规则（全部自动，无需调用方选择函数）：
- *   1) input->row==1 且 filter->row==1 -> 1D 优化算法，否则 2D 通用算法；
- *   2) in_act.zp == 0 -> 免减法快路径（内积不做“减零点”），
- *      否则通用路径（界内窗口把零点折进权重行和，整数恒等）；
- *   3) dynamic==0 -> 静态量化（out_act 为校准得到的输出量化参数）；
- *      dynamic==1 -> 动态量化（整数域两遍法在线计算 scale，写回
- *      out_act->scale 并置 out_act->zp=0）。
+ * 输入和卷积核均为单行时按一维信号处理。对于完整窗口，先累加原始编码与权重的乘积，
+ * 再统一扣除输入零点与权重和的乘积。边缘窗口只在有效位置扣除零点。
+ * 静态模式读取 out_act 中的量化参数。动态模式先统计峰值，再用得到的量化步长输出结果。
+ * 如需保存第一遍的累加值以节省计算，可使用 conv2d_int8_run_with_scratch。
  *
- * ReLU 内置于卷积（量化链路约定）；输出几何形状由本函数写回 output 的
- * row/col/channel 字段。
- *
- * @param[in] input 输入量化特征图；data 为 uint8，维度字段必须填好
- * @param[in] config 卷积配置。动态模式将新的 scale 和零点写入 out_act，可复用 in_act。
+ * @param[in] input 输入量化特征图；data 为 UINT8，维度字段必须填好
+ * @param[in] config 卷积配置。动态模式将新的量化步长和零点写入 out_act，可复用 in_act。
  * @param[out] output 输出量化特征图；data 由调用方提供，容量至少
  *                  filter_num * out_row * out_col；维度字段由本函数写回
  * @return CNN_NORMAL / CNN_POINTER_NULL / CNN_DATA_EXCEPTION
@@ -446,14 +425,14 @@ size_t conv2d_int8_get_scratch_size(const conv2d_data_i8_t *input,
 /**
  * @brief 使用可选调用方缓冲执行整数卷积。
  *
- * 动态模式传入工作区时保存每个输出的 int32 累加值，省去第二遍卷积。
+ * 动态模式传入工作区时保存每个输出的 INT32 累加值，省去第二遍卷积。
  * 传入 NULL 和 0 字节时，动态模式执行两遍卷积，静态模式直接计算输出。
  * 无论哪种模式，非空工作区都须按 int32_t 对齐，至少能存放每个输出元素一个累加值。
  * 静态模式校验该工作区后将其闲置。输出和工作区的有效范围须彼此分离，
  * 并与输入、权重、尺度、偏置及描述符分离。所有张量容量由调用方保证。
- * 每个输出的 MAC 项数限制为 32896，防止含 -128 权重的 int32 中间量溢出。
- * @param[in] input 单样本 CHW 布局的 uint8 输入。
- * @param[in] config 卷积配置；动态 out_act 写回 scale/zp。
+ * 每个输出的 MAC 项数限制为 32896，防止含 -128 权重的 INT32 中间量溢出。
+ * @param[in] input 单样本 CHW 布局的 UINT8 输入。
+ * @param[in] config 卷积配置；动态 out_act 写回量化步长和零点。
  * @param[out] output 输出特征和几何形状。
  * @param[out] scratch 可选的调用方工作区；动态模式会改写，可在层间复用。
  * @param[in] scratch_size scratch 为 NULL 时传 0；否则至少为
@@ -465,11 +444,11 @@ int32_t conv2d_int8_run_with_scratch(const conv2d_data_i8_t *input,
                                      int32_t *scratch, size_t scratch_size);
 
 /**
- * @brief 查询动态 1D 卷积与横向 maxpool2 融合的累加缓冲字节数。
+ * @brief 查询动态一维卷积与横向两点最大池化融合的累加缓冲字节数。
  *
  * 仅支持 input/filter 的 row=1、stride=1、pad=0、dynamic=1，卷积输出宽至少 2。
  * 池化固定为 kernel=2、stride=2，输出宽为卷积输出宽除以 2 向下取整。
- * @param[in] input CHW 连续 uint8 输入。
+ * @param[in] input CHW 连续 UINT8 输入。
  * @param[in] config 动态卷积配置。
  * @return 池化输出元素数乘 sizeof(int32_t)；非法或不支持的配置返回 0。
  */
@@ -477,17 +456,17 @@ size_t conv2d_int8_maxpool2_get_scratch_size(const conv2d_data_i8_t *input,
                                              const conv2d_config_i8_t *config);
 
 /**
- * @brief 融合动态 1D 卷积、ReLU、量化和非重叠 maxpool2。
+ * @brief 融合动态一维卷积、ReLU、量化和不重叠的两点最大池化。
  *
- * 形状限制与 conv2d_int8_maxpool2_get_scratch_size 相同。动态 scale 来自全部未池化
+ * 形状限制与 conv2d_int8_maxpool2_get_scratch_size 相同。动态量化步长来自全部未池化
  * 卷积位置，包括奇数宽时池化丢弃的最后位置，结果与卷积后 maxpool_u8_run 逐位一致。
- * scratch 只保存每对位置的 int32 最大值；NULL 且 size=0 使用两遍计算。
+ * scratch 只保存每对位置的 INT32 最大值；传 NULL 且 scratch_size=0 时使用两遍计算。
  * 输出和 scratch 不能覆盖输入、权重、尺度、偏置或描述符，scratch 按 int32_t 对齐。
- * config.out_act 可指向 config.in_act。库内部不分配内存。
- * @param[in] input uint8 输入，布局 CHW。
- * @param[in] config 卷积配置；out_act 写回动态 scale/zp。
- * @param[out] output 池化后 uint8 特征，至少 filter_num * floor(conv_out_col/2) 字节。
- * @param[in,out] scratch 可选调用方 int32 缓冲，可在层间复用。
+ * config->out_act 可指向 config->in_act。库内部不分配内存。
+ * @param[in] input UINT8 输入，布局 CHW。
+ * @param[in] config 卷积配置；out_act 写回量化步长和零点。
+ * @param[out] output 池化后 UINT8 特征，至少 filter_num * floor(conv_out_col/2) 字节。
+ * @param[in,out] scratch 可选调用方 INT32 缓冲，可在层间复用。
  * @param[in] scratch_size scratch 容量，单位字节。
  * @return CNN_NORMAL、CNN_POINTER_NULL 或 CNN_DATA_EXCEPTION。
  */
@@ -497,17 +476,17 @@ int32_t conv2d_int8_maxpool2_run_with_scratch(const conv2d_data_i8_t *input,
                                               size_t scratch_size);
 
 /**
- * @brief int8 全连接统一入口：uint8 输入 -> fp32 输出（不做输出量化）
+ * @brief INT8 全连接统一入口：UINT8 输入 -> FP32 输出（不做输出量化）
  *
  * 计算流程：
- *   1) 整数域累加：acc += w_q * (in_q - zp)，int32 累加
+ *   1) 整数域累加：acc += w_q * (in_q - zp)，INT32 累加
  *      （zp==0 时自动走免减法快路径；zp!=0 时零点折进权重行和）
  *   2) 反量化：output = acc * (scale * in_act->scale) + bias
  *
  * 无法表示的输出字节数或非有限结果返回 CNN_DATA_EXCEPTION；
  * 失败时输出缓冲可能已经部分更新。
  *
- * @param[in] input 输入 uint8，长度 config->inp_size
+ * @param[in] input 输入 UINT8，长度 config->inp_size
  * @param[in] config 连续权重 [fea_size][inp_size]，每输出行一个尺度和偏置。
  * @param[in] in_act 输入激活量化参数
  * @param[out] output 与输入及权重分离的 FP32 数组，长度 config->fea_size。
@@ -517,10 +496,10 @@ int linear_int8_run(const uint8_t *input, const linear_param_i8_t *config,
                     const quant_param_t *in_act, float *output);
 
 /**
- * @brief uint8 最大池化统一入口（1D/2D 自动分派，带校验与维度写回）
+ * @brief UINT8 最大池化统一入口（一维或二维自动分派，带校验与维度写回）
  *
- * 量化函数单调，uint8 直接取 max 与浮点池化等价；支持 in-place
- * （input->data == output->data，输出升序写入安全）。
+ * 同一量化参数下，编码随实数值单调不减，可直接比较编码。支持原地计算
+ * （input->data == output->data），按下标递增的顺序写入输出。
  *
  * @param[in] input 输入量化特征图
  * @param[in] param 池化配置（row/col/stride，pad 仅支持 0）
@@ -531,66 +510,65 @@ int maxpool_u8_run(const conv2d_data_i8_t *input, const max_pool_config_t *param
                    conv2d_data_i8_t *output);
 
 /**
- * @brief float -> uint8 量化统一入口
+ * @brief float -> UINT8 量化统一入口
  *
- * quant = clamp(round(x / quant->scale) + quant->zp, 0, 255)，遵循当前浮点舍入模式
- * （部署使用最近偶数）；有界M4/M7硬件路径与lrintf回退语义相同。参数非法时不写output。
+ * 编码为 clamp(round(x / quant->scale) + quant->zp, 0, 255)。舍入遵循当前浮点模式。
+ * 部署时使用就近舍入，中点取偶数。M4/M7 硬件指令和 lrintf 遵循同一规则。参数无效时不写输出。
  *
  * @param[in] input 输入 float 数组，长度 size
  * @param[in] size 元素个数，必须 >0
  * @param[in] quant 量化参数（scale 必须大于 0）
- * @param[out] output 输出 uint8 数组，长度 size
+ * @param[out] output 输出 UINT8 数组，长度 size
  * @return 无返回值。空指针或非法参数使调用直接返回。
  */
 void quantize_u8_run(const float *input, uint32_t size, const quant_param_t *quant,
                      uint8_t *output);
 
 /**
- * @brief float -> uint8 非对称量化，分别传入 scale 和零点。
+ * @brief float -> UINT8 非对称量化，分别传入量化步长和零点。
  *
  * 公式：
  *   quant = clamp(round(x / scale) + zp, 0, 255)
  *
- * 舍入规则与 C 端其余量化算子一致：部署使用最近偶数，有界硬件或lrintf回退。
- * 注意：本函数为 void，参数非法时直接返回（不写 output）。
+ * 部署时使用就近舍入，中点取偶数。参数无效时直接返回，保留输出原值。
  *
  * @param[in] input 输入 float 数组，长度 size
  * @param[in] size 元素个数，必须 >0
  * @param[in] scale 量化步长，必须 >0
  * @param[in] zp 零点（量化域中对应浮点 0 的值）
- * @param[out] output 输出 uint8 数组，长度 size
+ * @param[out] output 输出 UINT8 数组，长度 size
  * @return 无返回值。空指针或非法参数使调用直接返回。
  */
 void quantize_u8(const float *input, uint32_t size, float scale, int zp, uint8_t *output);
 
-/* -------------------- int8 独立参数接口 --------------------
+/* -------------------- INT8 独立参数接口 --------------------
  * 直接传入权重、比例和零点；与使用结构体的 conv2d_int8_run / linear_int8_run 共用内核。
  */
 
 /**
- * @brief int8 1D 卷积 + ReLU + 静态输出量化。
+ * @brief INT8 一维卷积 + ReLU + 静态输出量化。
  *
  * 等价于 conv2d_int8_run：in_act_zp == 0 时自动走免减法快路径，
  * 非对称输入在界内窗口把零点折进权重行和（整数恒等）。
  *
- * 输入 uint8，布局 [in_chan][in_col]；权重 int8 per-channel，
+ * 输入 UINT8，布局 [in_chan][in_col]；权重按输出通道量化为 INT8，
  * 布局 [out_chan][in_chan][kernel]；bias 为 BN 折叠后的 float 偏置。
  *
- * @param[in] input 输入 uint8 特征，长度 in_chan * in_col
+ * @param[in] input 输入 UINT8 特征，长度 in_chan * in_col
  * @param[in] in_col 输入宽度
  * @param[in] in_chan 输入通道数，>0
- * @param[in] weights int8 权重
+ * @param[in] weights INT8 权重
  * @param[in] kernel 核宽，>0
- * @param[in] stride 步长，>=1（支持任意值，如 2/3）
- * @param[in] pad 每侧 zero-padding 宽度（虚拟 padding）
+ * @param[in] stride 步幅，至少为 1（支持任意值，如 2/3）
+ * @param[in] pad 每侧补零宽度（无需另设缓冲区）
  * @param[in] out_chan 输出通道数，>0
- * @param[in] weights_scale per-channel 权重步长，长度 out_chan
+ * @param[in] weights_scale 各输出通道的权重量化步长，长度 out_chan
  * @param[in] bias 折叠后的偏置，长度 out_chan
- * @param[in] in_act_scale 输入激活步长
+ * @param[in] in_act_scale 输入激活量化步长
  * @param[in] in_act_zp 输入激活零点
- * @param[in] out_act_scale 输出激活步长
+ * @param[in] out_act_scale 输出激活量化步长
  * @param[in] out_act_zp 输出激活零点
- * @param[out] output 输出 uint8，容量 out_chan *
+ * @param[out] output 输出 UINT8，容量 out_chan *
  *                             ((in_col + 2*pad - kernel) / stride + 1)
  * @return CNN_NORMAL / CNN_POINTER_NULL / CNN_DATA_EXCEPTION
  */
@@ -600,31 +578,31 @@ int conv1d_int8(const uint8_t *input, uint32_t in_col, uint32_t in_chan, const i
                 float out_act_scale, int out_act_zp, uint8_t *output);
 
 /**
- * @brief int8 卷积 + ReLU + 静态输出量化，按形状分派 1D/2D。
+ * @brief INT8 卷积 + ReLU + 静态输出量化，按形状选择一维或二维计算。
  *
- * 等价于 conv2d_int8_run：当 in_row==1 且 k_row==1 时自动分派到 1D
- * 优化算法，否则走 2D 通用算法；零点分派规则同 conv1d_int8。
+ * 当 in_row 和 k_row 均为 1 时按一维信号处理，否则按二维输入处理。
+ * 零点校正规则与 conv1d_int8 相同。
  *
- * 输入 uint8，布局 [in_chan][in_row][in_col]；
- * 权重 int8，布局 [out_chan][in_chan][k_row][k_col]。
+ * 输入 UINT8，布局 [in_chan][in_row][in_col]；
+ * 权重 INT8，布局 [out_chan][in_chan][k_row][k_col]。
  *
- * @param[in] input 输入 uint8 特征
- * @param[in] in_row 输入行数（1D 时为 1）
+ * @param[in] input 输入 UINT8 特征
+ * @param[in] in_row 输入行数（一维时为 1）
  * @param[in] in_col 输入列数
  * @param[in] in_chan 输入通道数
- * @param[in] weights int8 权重
- * @param[in] k_row 核高（1D 时为 1）
+ * @param[in] weights INT8 权重
+ * @param[in] k_row 核高（一维时为 1）
  * @param[in] k_col 核宽
- * @param[in] stride 行列共用步长，>=1
- * @param[in] pad 每侧 zero-padding 宽度（行列相同，虚拟 padding）
+ * @param[in] stride 行列共用步幅，至少为 1
+ * @param[in] pad 每侧补零宽度（二维输入的行列相同）
  * @param[in] out_chan 输出通道数
- * @param[in] weights_scale per-channel 权重步长，长度 out_chan
+ * @param[in] weights_scale 各输出通道的权重量化步长，长度 out_chan
  * @param[in] bias 折叠后的偏置，长度 out_chan
- * @param[in] in_act_scale 输入激活步长
+ * @param[in] in_act_scale 输入激活量化步长
  * @param[in] in_act_zp 输入激活零点
- * @param[in] out_act_scale 输出激活步长
+ * @param[in] out_act_scale 输出激活量化步长
  * @param[in] out_act_zp 输出激活零点
- * @param[out] output 输出 uint8，容量
+ * @param[out] output 输出 UINT8，容量
  *   out_chan * ((in_row + 2*pad - k_row) / stride + 1) *
  *              ((in_col + 2*pad - k_col) / stride + 1)
  * @return CNN_NORMAL / CNN_POINTER_NULL / CNN_DATA_EXCEPTION
@@ -636,26 +614,25 @@ int conv2d_int8(const uint8_t *input, uint32_t in_row, uint32_t in_col, uint32_t
                 uint8_t *output);
 
 /**
- * @brief int8 1D 卷积 + 动态量化，无需校准数据。
+ * @brief INT8 一维卷积 + 动态量化，无需校准数据。
  *
- * 等价于 conv2d_int8_run 的 dynamic=1 模式：整数域两遍法在线计算
- * 激活 scale（第一遍找每通道最大 acc，第二遍定点重量化，零额外内存），
- * 本层动态 scale 通过 out_act_scale 返回，供下一层反量化使用。
+ * 与 conv2d_int8_run 的动态模式相同。先统计各通道的峰值，确定整层输出量化步长，
+ * 再重新计算卷积并量化，无需缓存整层累加值。out_act_scale 返回本层步长，供下一层使用。
  *
- * @param[in] input 输入 uint8 特征
+ * @param[in] input 输入 UINT8 特征
  * @param[in] in_col 输入宽度
  * @param[in] in_chan 输入通道数
- * @param[in] weights int8 权重
+ * @param[in] weights INT8 权重
  * @param[in] kernel 核宽
- * @param[in] stride 步长
- * @param[in] pad 每侧 zero-padding 宽度（虚拟 padding）
+ * @param[in] stride 步幅
+ * @param[in] pad 每侧补零宽度（无需另设缓冲区）
  * @param[in] out_chan 输出通道数
- * @param[in] weights_scale per-channel 权重步长
+ * @param[in] weights_scale 各输出通道的权重量化步长
  * @param[in] bias 折叠后的偏置
- * @param[in] in_act_scale 输入激活步长（上一层返回的动态 scale）
+ * @param[in] in_act_scale 输入激活量化步长（上一层返回的动态量化步长）
  * @param[in] in_act_zp 输入激活零点（动态量化链通常为 0）
- * @param[out] out_act_scale 本层动态 scale（= max/255）
- * @param[out] output 输出 uint8，容量 out_chan * out_col
+ * @param[out] out_act_scale 本层量化步长，取峰值除以 255 与 1e-9 中的较大值
+ * @param[out] output 输出 UINT8，容量 out_chan * out_col
  * @return CNN_NORMAL / CNN_POINTER_NULL / CNN_DATA_EXCEPTION
  */
 int conv1d_int8_dynamic(const uint8_t *input, uint32_t in_col, uint32_t in_chan,
@@ -664,27 +641,27 @@ int conv1d_int8_dynamic(const uint8_t *input, uint32_t in_col, uint32_t in_chan,
                         float in_act_scale, int in_act_zp, float *out_act_scale, uint8_t *output);
 
 /**
- * @brief int8 卷积 + 动态量化，按形状分派 1D/2D。
+ * @brief INT8 卷积 + 动态量化，按形状选择一维或二维计算。
  *
- * 等价于 conv2d_int8_run 的 dynamic=1 模式；1D/2D 自动分派规则同
+ * 等价于 conv2d_int8_run 的 dynamic=1 模式；一维或二维自动分派规则同
  * conv2d_int8，返回 out_act_scale 供下一层使用。
  *
- * @param[in] input 输入 uint8 特征
- * @param[in] in_row 输入行数（1D 时为 1）
+ * @param[in] input 输入 UINT8 特征
+ * @param[in] in_row 输入行数（一维时为 1）
  * @param[in] in_col 输入列数
  * @param[in] in_chan 输入通道数
- * @param[in] weights int8 权重
- * @param[in] k_row 核高（1D 时为 1）
+ * @param[in] weights INT8 权重
+ * @param[in] k_row 核高（一维时为 1）
  * @param[in] k_col 核宽
- * @param[in] stride 步长
- * @param[in] pad 每侧 zero-padding 宽度（虚拟 padding）
+ * @param[in] stride 步幅
+ * @param[in] pad 每侧补零宽度（无需另设缓冲区）
  * @param[in] out_chan 输出通道数
- * @param[in] weights_scale per-channel 权重步长
+ * @param[in] weights_scale 各输出通道的权重量化步长
  * @param[in] bias 折叠后的偏置
- * @param[in] in_act_scale 输入激活步长
+ * @param[in] in_act_scale 输入激活量化步长
  * @param[in] in_act_zp 输入激活零点
- * @param[out] out_act_scale 本层动态 scale
- * @param[out] output 输出 uint8
+ * @param[out] out_act_scale 本层动态量化步长
+ * @param[out] output 输出 UINT8
  * @return CNN_NORMAL / CNN_POINTER_NULL / CNN_DATA_EXCEPTION
  */
 int conv2d_int8_dynamic(const uint8_t *input, uint32_t in_row, uint32_t in_col, uint32_t in_chan,
@@ -694,73 +671,73 @@ int conv2d_int8_dynamic(const uint8_t *input, uint32_t in_row, uint32_t in_col, 
                         uint8_t *output);
 
 /**
- * @brief uint8 1D 最大池化（量化域直接取 max，与浮点池化等价）
+ * @brief UINT8 一维最大池化（直接比较量化编码）
  *
- * 输出长度：out_n = (size - kernel) / stride + 1（valid 池化）。
+ * 输出长度：out_n = (size - kernel) / stride + 1（不补零）。
  *
- * @param[in] input 输入 uint8，长度 size
+ * @param[in] input 输入 UINT8，长度 size
  * @param[in] size 输入长度
- * @param[out] output 输出 uint8，长度 out_n
+ * @param[out] output 输出 UINT8，长度 out_n
  * @param[in] kernel 核宽
- * @param[in] stride 步长
+ * @param[in] stride 步幅
  * @return 无返回值。空指针或非法参数使调用直接返回。
  */
 void maxpool1d_u8(const uint8_t *input, uint32_t size, uint8_t *output, uint32_t kernel,
                   uint32_t stride);
 
 /**
- * @brief uint8 2D 最大池化（量化域直接取 max）
+ * @brief UINT8 二维最大池化（直接比较量化编码）
  *
  * 输入布局 [in_row][in_col]（单通道），输出
  * [((in_row-k_row)/stride+1)] x [((in_col-k_col)/stride+1)]。
  * 多通道由调用方按通道平面循环调用。单平面的元素数不能超过 UINT32_MAX；
- * 非法尺寸、步长或空指针会直接返回，保留输出缓冲原值。
+ * 非法尺寸、步幅或空指针会直接返回，保留输出缓冲原值。
  *
- * @param[in] input 输入 uint8，长度 in_row * in_col
+ * @param[in] input 输入 UINT8，长度 in_row * in_col
  * @param[in] in_row 输入行数
  * @param[in] in_col 输入列数
- * @param[out] output 输出 uint8
+ * @param[out] output 输出 UINT8
  * @param[in] k_row 核高
  * @param[in] k_col 核宽
- * @param[in] stride 步长
+ * @param[in] stride 步幅
  * @return 无返回值。空指针或非法参数使调用直接返回。
  */
 void maxpool2d_u8(const uint8_t *input, uint32_t in_row, uint32_t in_col, uint8_t *output,
                   uint32_t k_row, uint32_t k_col, uint32_t stride);
 
 /**
- * @brief uint8 最大池化统一入口（1D/2D 自动分派）
+ * @brief UINT8 最大池化统一入口（一维或二维自动分派）
  *
- * 当 in_row==1 且 k_row==1 时走 1D 优化算法，否则走 2D 通用算法。
+ * 当 in_row==1 且 k_row==1 时走一维优化算法，否则走二维通用算法。
  * 量化函数单调，max(quantize(a), quantize(b)) == quantize(max(a,b))，
- * 因此 uint8 直接取 max 与浮点池化等价。
+ * 因此可直接比较编码，结果与先池化再量化一致。
  *
- * @param[in] input 输入 uint8，单通道平面
- * @param[in] in_row 输入行数（1D 时为 1）
+ * @param[in] input 输入 UINT8，单通道平面
+ * @param[in] in_row 输入行数（一维时为 1）
  * @param[in] in_col 输入列数
- * @param[out] output 输出 uint8，单通道平面
- * @param[in] k_row 核高（1D 时为 1）
+ * @param[out] output 输出 UINT8，单通道平面
+ * @param[in] k_row 核高（一维时为 1）
  * @param[in] k_col 核宽
- * @param[in] stride 步长
+ * @param[in] stride 步幅
  * @return 无返回值。空指针或非法参数使调用直接返回。
  */
 void maxpool_u8(const uint8_t *input, uint32_t in_row, uint32_t in_col, uint8_t *output,
                 uint32_t k_row, uint32_t k_col, uint32_t stride);
 
 /**
- * @brief int8 全连接层：uint8 输入 -> fp32 输出（不做输出量化）
+ * @brief INT8 全连接层：UINT8 输入 -> FP32 输出（不做输出量化）
  *
  * 计算流程：
- *   1) 整数域累加：acc += w_q * (in_q - zp)，int32 累加
+ *   1) 整数域累加：acc += w_q * (in_q - zp)，INT32 累加
  *   2) 反量化：output = acc * (weights_scale * in_act_scale) + bias
  *
- * @param[in] input 输入 uint8，长度 in_size
+ * @param[in] input 输入 UINT8，长度 in_size
  * @param[in] in_size 输入维度，>0
- * @param[in] weights int8 权重，布局 [out_size][in_size]
- * @param[in] weights_scale per-output 权重步长，长度 out_size
+ * @param[in] weights INT8 权重，布局 [out_size][in_size]
+ * @param[in] weights_scale 各输出的权重量化步长，长度 out_size
  * @param[in] bias float 偏置，长度 out_size
  * @param[in] out_size 输出维度，>0
- * @param[in] in_act_scale 输入激活步长
+ * @param[in] in_act_scale 输入激活量化步长
  * @param[in] in_act_zp 输入激活零点
  * @param[out] output 与输入及权重分离的 FP32 数组，长度 out_size。
  * @return CNN_NORMAL / CNN_POINTER_NULL / CNN_DATA_EXCEPTION
@@ -770,7 +747,7 @@ int linear_int8(const uint8_t *input, uint32_t in_size, const int8_t *weights,
                 float in_act_scale, int in_act_zp, float *output);
 
 /**
- * @brief fp32 全连接层（线性层）
+ * @brief FP32 全连接层（线性层）
  *
  * output = weights * input + bias。内部对输出行做 4 行分块累加（多独立累加器），
  * 以打破乘加链依赖、便于编译器向量化；累加顺序与朴素实现一致。
@@ -784,14 +761,11 @@ int linear_int8(const uint8_t *input, uint32_t in_size, const int8_t *weights,
 int linear_layer(float *inp, linear_param_t *linear_config, float *output);
 
 /**
- * @brief fp32 最大池化（通用 1D/2D，任意核大小与步长）
+ * @brief FP32 最大池化（通用一维或二维，任意核大小与步幅）
  *
- * 1D：input row=1 且 param->row=1，按列滑动；
- * 2D：按行列滑动。当前仅支持 pad=0。
- *
- * 支持 in-place（input_feat->data == output_feat->data）：
- * 实现按输出升序写入，且先读完整个输入窗口再写输出位置，
- * 任意 stride>=1 均安全。
+ * 输入和池化核均为单行时沿列滑动，其他情况沿行列滑动。只支持不补零的池化。
+ * 支持原地计算（input_feat->data == output_feat->data）。每次先读完整个窗口，再按下标
+ * 递增的顺序写入结果，因此任意正步幅都不会覆盖后续窗口要读取的值。
  *
  * @param[in] input_feat 输入特征图
  * @param[in] param 池化配置（row/col/stride/pad=0）
@@ -835,9 +809,9 @@ void sigmoid(float *values, uint32_t size);
 int32_t cnn_global_avgpool1d_f32(float *values, uint32_t channels, uint32_t width, size_t capacity);
 
 /**
- * @brief 对各通道的 uint8 编码取均值，用最近偶数舍入写回原数组开头。
+ * @brief 对各通道的 UINT8 编码取均值，用就近舍入（中点取偶数）写回原数组开头。
  * @param[in,out] values 连续 [channels][width] 编码。前 channels 项接收结果，
- *                       沿用输入的 scale 和零点。
+ *                       沿用输入的量化步长和零点。
  * @param[in] channels 通道数。
  * @param[in] width 每通道的采样数。
  * @param[in] capacity values 可用的字节数。
@@ -876,11 +850,11 @@ int32_t cnn_eca1d_f32(float *data, size_t capacity, const cnn_eca1d_params_t *pa
                       cnn_eca1d_workspace_t workspace);
 
 /**
- * @brief 按真实通道均值计算 ECA 门值，在相同 scale 和零点下原地输出。
- * @param[in,out] data 连续 [通道][时间] 的 uint8 编码，须与 params、核、工作区分离。
+ * @brief 按各通道的实数均值计算 ECA 门值，在相同量化步长和零点下原地输出。
+ * @param[in,out] data 连续 [通道][时间] 的 UINT8 编码，须与 params、核、工作区分离。
  * @param[in] capacity data 可用的字节数。
  * @param[in] params 通道数、时间宽度和有限的跨通道卷积核。
- * @param[in] activation 有限正尺度和 [0,255] 零点。
+ * @param[in] activation 有限的正量化步长和 [0,255] 零点。
  * @param[in] workspace 独立的 float 工作区，至少每通道一项，调用后内容不定。
  * @return CNN_NORMAL、CNN_POINTER_NULL 或 CNN_DATA_EXCEPTION。失败时 data 保持原值。
  *         输出编码为 zp + round_even((原编码 - zp) * 门值)。

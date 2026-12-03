@@ -1,9 +1,10 @@
 /**
  * @file arm_dsp.h
- * @brief Arm DSP halfword dot products on little-endian byte vectors.
+ * @brief 在小端 Arm 平台上，将字节扩展成半字，再用 DSP 指令计算点积。
  *
- * Bytes 0 and 2 expand to one pair of halfwords. Rotating by eight bits
- * places bytes 1 and 3 in those same lanes for the second dual MAC.
+ * 每四个字节分两次处理。先将下标 0、2 的字节扩展为两个 16 位整数，
+ * 再将原数据循环右移 8 位，以同样方式提取下标 1、3 的字节。
+ * 每组用一条 SMLAD 完成两次乘法并累加。
  */
 #ifndef AI_BASEON_C_SRC_KERNELS_BACKENDS_ARM_DSP_H_
 #define AI_BASEON_C_SRC_KERNELS_BACKENDS_ARM_DSP_H_
@@ -13,7 +14,8 @@
 
 #include <arm_acle.h>
 
-/* Limit code growth to speed-oriented GNU Armv7E-M DSP builds with word loads. */
+/* 循环展开会增加代码体积。仅在 GCC 针对支持非对齐字访问的 Armv7E-M
+ * 启用优化且未要求优先缩小体积时，显式指定展开次数。 */
 #if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 8) && defined(__ARM_ARCH_7EM__)       \
     && defined(__ARM_FEATURE_UNALIGNED) && (__ARM_FEATURE_UNALIGNED != 0) && defined(__OPTIMIZE__) \
     && !defined(__OPTIMIZE_SIZE__)
@@ -30,15 +32,14 @@
 #define NN_ARM_UNROLL_4
 #endif
 
-/* Advance both filter rows past four consumed taps. In an unrolled DSP
- * loop, keeping the next cursors as separate register operands shortens
- * the lifetime of address expressions across copies of the loop body. */
+/* 两行权重各前进四项。让编译器将更新后的指针分别保存在寄存器中，
+ * 减少展开后的循环体需要同时保留的中间地址。 */
 static inline void nn_arm_advance_weight_rows(const int8_t **first_row, const int8_t **second_row)
 {
     const int8_t *first = *first_row + 4;
     const int8_t *second = *second_row + 4;
 #if NN_ARM_DSP_SPEED_LOOPS
-    /* Empty template: each input register retains its value. No flag or memory side effects. */
+    /* 空模板不生成指令。+r 将两个指针标为读写操作数，寄存器值、标志位和内存均不变。 */
     __asm__ __volatile__("" : [first] "+r"(first), [second] "+r"(second));
 #endif
     *first_row = first;
@@ -49,13 +50,12 @@ static inline uint32_t nn_read_u32(const void *address)
 {
 #if defined(__ARM_FEATURE_UNALIGNED) && (__ARM_FEATURE_UNALIGNED != 0)
     uint32_t value;
-    /* The compiler can lower this alias-safe copy to a single unaligned word load. */
+    /* memcpy 符合严格别名规则，编译器可将其优化成一条非对齐的字读取指令。 */
     (void)memcpy(&value, address, sizeof(value));
     return value;
 #else
-    /* Strict-alignment targets can otherwise emit an out-of-line memcpy per
-     * activation and per weight row on every four-element iteration. Pack bytes
-     * explicitly; backend selection guarantees little-endian lane order. */
+    /* 严格要求对齐的平台可能在每次读取四个字节时调用 memcpy。
+     * 这里直接按小端顺序拼成一个字。编译时已检查目标平台的字节序。 */
     const unsigned char *bytes = (const unsigned char *)address;
     return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) | ((uint32_t)bytes[2] << 16)
            | ((uint32_t)bytes[3] << 24);
@@ -77,14 +77,13 @@ static inline uint32_t nn_arm_uxtb16(uint32_t value)
     return (uint32_t)__uxtb16((uint8x4_t)value);
 }
 
-/* Optimized recurrent kernels fuse the rotate with the extend. The equivalent
- * ACLE expressions below apply on toolchains without GNU-style inline assembly.
- * Both instructions touch only their input and output registers, leaving flags intact. */
+/* 将循环右移和扩展合成一条指令。两种扩展都只读写操作数寄存器，不修改标志位。
+ * 不支持 GNU 风格内嵌汇编的工具链使用等价的 ACLE 实现。 */
 static inline uint32_t nn_arm_sxtb16_odd(uint32_t packed)
 {
 #if defined(__GNUC__) || defined(__clang__)
     uint32_t result;
-    /* Sign-extend signed weight bytes 1 and 3 into two halfwords. */
+    /* bytes 右旋 8 位，取原下标 1、3 的权重字节，分别符号扩展到 lanes 的两个半字。 */
     __asm__ __volatile__("sxtb16 %[lanes], %[bytes], ror #8"
                          : [lanes] "=r"(result)
                          : [bytes] "r"(packed));
@@ -98,7 +97,7 @@ static inline uint32_t nn_arm_uxtb16_odd(uint32_t packed)
 {
 #if defined(__GNUC__) || defined(__clang__)
     uint32_t result;
-    /* Zero-extend unsigned activation bytes 1 and 3 into two halfwords. */
+    /* bytes 右旋 8 位，取原下标 1、3 的激活字节，分别零扩展到 lanes 的两个半字。 */
     __asm__ __volatile__("uxtb16 %[lanes], %[bytes], ror #8"
                          : [lanes] "=r"(result)
                          : [bytes] "r"(packed));
@@ -161,15 +160,15 @@ static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights, 
     return sum;
 }
 
-/* Leave the four sums and five byte streams in registers independently of the
- * calling gate or activation function. The compiler can use one loop bound
- * for complete words even when the original row has a one-to-three-byte tail. */
+/* 将点积与调用方的门控和激活计算分开编译，便于寄存器同时容纳四个累加值、
+ * 一个输入指针和四个权重指针。 */
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
 static void nn_arm_dot4_raw(const uint8_t *input, const int8_t *const weights[4], uint32_t size,
                             int32_t sums[4])
 {
+    /* 主循环只读完整的四字节组。末尾不足四项时逐字节处理，避免读过行尾。 */
     const uint32_t word_end = size & ~UINT32_C(3);
     const int8_t *row0 = weights[0];
     const int8_t *row1 = weights[1];
@@ -211,11 +210,12 @@ static inline void nn_dot4_u8_s8_centered(const uint8_t *input, const int8_t *co
     int32_t sum1 = 0;
     int32_t sum2 = 0;
     int32_t sum3 = 0;
-    /* Most recurrent rows and ReLU outputs need no zero-point subtraction. */
+    /* 零点为 0 时直接使用原始点积，每四个输入可省去两条半字减法指令。 */
     if (zero_point == 0) {
         nn_arm_dot4_raw(input, weights, size, sums);
         return;
     }
+    /* 将同一个零点放入高低两个半字，SSUB16 就能同时校正两个激活值。 */
     const uint32_t offset = (uint32_t)zero_point * UINT32_C(0x00010001);
     for (; size - index >= 4; index += 4) {
         const uint32_t packed = nn_read_u32(input + index);

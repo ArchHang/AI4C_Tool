@@ -1,10 +1,10 @@
 /**
  * @file nn_platform.h
- * @brief Compile-time backend selection and immutable platform information.
+ * @brief 在编译时选择计算后端，并提供只读的平台信息。
  *
- * Selection uses compiler target features, never the host running the build.
- * Define NN_BACKEND or NN_FORCE_PORTABLE before including any library header.
- * All library translation units must use the same target and selection flags.
+ * 自动选择依据编译器为目标处理器启用的指令集。交叉编译时，构建主机的指令集不影响选择。
+ * 如需指定后端，在包含任何库头文件之前定义 NN_BACKEND 或 NN_FORCE_PORTABLE。
+ * 编译库中各源文件时，目标架构和后端选项必须一致。
  */
 #ifndef AI_BASEON_C_INCLUDE_NN_PLATFORM_H_
 #define AI_BASEON_C_INCLUDE_NN_PLATFORM_H_
@@ -32,7 +32,7 @@
 #error "NN_FORCE_PORTABLE must be 0 or 1"
 #endif
 
-/* A nonzero NN_USE_* requests that backend; zero excludes it from automatic selection. */
+/* 将 NN_USE_* 设为非零值可指定对应后端，设为零则将该后端排除在自动选择范围外。 */
 #if defined(NN_USE_ARM_DSP) && (NN_USE_ARM_DSP != 0)
 #define NN_REQUEST_ARM_DSP 1
 #else
@@ -156,11 +156,11 @@ typedef enum nn_backend {
 } nn_backend_t;
 
 typedef struct nn_platform_info {
-    const char *backend_name;      /**< Static name of the selected integer dot kernel. */
-    const char *architecture_name; /**< Static name of the compiler target family. */
+    const char *backend_name;      /**< 整数点积后端名称，字符串具有静态存储期。 */
+    const char *architecture_name; /**< 目标架构名称，字符串具有静态存储期。 */
     nn_backend_t backend;
-    uint32_t integer_vector_bits;       /**< Packed integer register width, or zero for scalar. */
-    uint32_t required_buffer_alignment; /**< Byte alignment required of INT8 operand arrays. */
+    uint32_t integer_vector_bits;       /**< 整数向量寄存器宽度，单位为位。标量后端为 0。 */
+    uint32_t required_buffer_alignment; /**< INT8 操作数数组的对齐要求，单位为字节。 */
 } nn_platform_info_t;
 
 #ifdef __cplusplus
@@ -168,20 +168,20 @@ extern "C" {
 #endif
 
 /**
- * @brief Identify the integer kernel compiled into this library.
- * @return A concrete backend ID, including when automatic selection was used at build time.
+ * @brief 查询本次编译实际选用的整数点积后端。
+ * @return 具体的后端编号。即使编译时启用自动选择，也会返回实际后端。
  */
 nn_backend_t nn_get_backend(void);
 
 /**
- * @brief Get the printable name corresponding to nn_get_backend().
- * @return A library-owned, null-terminated string valid for the lifetime of the program.
+ * @brief 查询 nn_get_backend() 所对应的后端名称。
+ * @return 以空字符结尾的只读字符串，由库持有，程序运行期间始终有效。
  */
 const char *nn_get_backend_name(void);
 
 /**
- * @brief Inspect the compile-time target and its byte-buffer requirements.
- * @return A non-null, read-only descriptor shared by all callers for the program lifetime.
+ * @brief 查询编译目标、计算后端和 INT8 数组的对齐要求。
+ * @return 指向共享只读描述符的非空指针，程序运行期间始终有效。
  */
 const nn_platform_info_t *nn_get_platform_info(void);
 

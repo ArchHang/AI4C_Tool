@@ -1,8 +1,7 @@
 /**
  * @file recurrent_graph_kernel.h
- * @brief Recurrent projections for generated fixed-shape PyTorch graphs.
- * The exporter bounds matrix products and reserves separate storage for each
- * direction's final state and the sequence consumed by the next layer.
+ * @brief 固定形状算子图中的循环层计算。
+ * 转换器检查矩阵尺寸乘积，并为各方向的最终状态和下一层使用的序列分别分配空间。
  */
 #ifndef AI4C_GRAPH_RECURRENT_KERNEL_H_
 #define AI4C_GRAPH_RECURRENT_KERNEL_H_
@@ -30,8 +29,8 @@ typedef struct graph_vector {
 
 typedef struct graph_state {
     float *hidden;
-    float *cell;  /* NULL for a vanilla RNN, one float per hidden unit for LSTM. */
-    float *gates; /* Followed by the two byte-code vectors in INT8 graphs. */
+    float *cell;  /* RNN 传 NULL，LSTM 每个隐藏单元占一个 float。 */
+    float *gates; /* INT8 模式下，后面紧接本帧输入和上一帧隐藏状态的量化数组。 */
 } graph_state_t;
 
 static float graph_project(const graph_projection_t *matrix, size_t row, graph_vector_t vector)
@@ -60,23 +59,22 @@ static float graph_gate_sigmoid(float value)
     return value >= 0.0f ? 1.0f / (1.0f + term) : term / (1.0f + term);
 }
 
-/* Define AI_MODEL_PORTABLE_RNN_TANH=1 when compiling the same tanh RNN for
- * different C libraries. Use binary32, round-to-nearest and compile without
- * FP contraction or fast-math. Keep the platform libm path by default. */
+/* 默认调用平台数学库。跨平台需要统一 tanh 实现时，可定义 AI_MODEL_PORTABLE_RNN_TANH=1。
+ * 此时使用 binary32 和就近舍入，编译时禁用浮点运算收缩及 fast-math。 */
 static float graph_rnn_tanh(float value)
 {
 #if defined(AI_MODEL_PORTABLE_RNN_TANH) && AI_MODEL_PORTABLE_RNN_TANH
     float x = fabsf(value);
     if (x >= 9.125f) {
-        return copysignf(1.0f, value); /* tanh rounds to 1 at this magnitude. */
+        return copysignf(1.0f, value); /* 此时单精度舍入后的绝对值为 1。 */
     }
     unsigned reductions = 0u;
     while (x > 2.0f) {
         x *= 0.5f;
         ++reductions;
     }
-    /* [7/6] Pade approximant to tanh on [0,2]; integer coefficients are
-     * exactly representable. Restore the range with the double-angle identity. */
+    /* 在 [0, 2] 上用七次分子和六次分母作帕德近似，整数系数均可精确表示。
+     * 每将输入减半一次，后面就用一次双角公式恢复原输入对应的结果。 */
     const float square = x * x;
     const float numerator = 135135.0f + square * (17325.0f + square * (378.0f + square));
     const float denominator = 135135.0f + square * (62370.0f + square * (3150.0f + 28.0f * square));
@@ -92,8 +90,8 @@ static float graph_rnn_tanh(float value)
 #endif
 }
 
-/* Compute all projections against the previous hidden state before changing
- * it. Each direction owns its state and writes only its part of each time row. */
+/* 先用上一帧隐藏状态算完所有投影，再原地更新。各方向独立保存状态，
+ * 写入输出序列时只更新当前方向对应的列。 */
 static int32_t graph_run_direction(const graph_direction_t *cfg, const float *input,
                                    float *sequence, graph_state_t state)
 {
@@ -130,7 +128,7 @@ static int32_t graph_run_direction(const graph_direction_t *cfg, const float *in
             if (cell == NULL) {
                 hidden[i] = cfg->relu ? fmaxf(gates[i], 0.0f) : graph_rnn_tanh(gates[i]);
             } else {
-                /* PyTorch stores the four gate rows in input, forget, cell, output order. */
+                /* PyTorch 按输入门、遗忘门、候选细胞值、输出门的顺序存放四组结果。 */
                 cell[i] = graph_gate_sigmoid(gates[h + i]) * cell[i]
                           + graph_gate_sigmoid(gates[i]) * tanhf(gates[2u * h + i]);
                 hidden[i] = graph_gate_sigmoid(gates[3u * h + i]) * tanhf(cell[i]);

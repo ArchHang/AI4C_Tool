@@ -164,7 +164,7 @@ def workspace_members(spec, precision, cache_policy="none", cache_budget_bytes=N
 def _write_model_source(stream, spec, prefix, precision, scale, input_zero_point, cache,
                         calibration, recurrent_block, bundled_target, arrays, tables):
     include_dir = "runtime" if bundled_target is not None else "ai_baseon_c"
-    includes = f'''/** @file model.c @brief Generated {spec.schema} parameters and graph. */
+    includes = f'''/** @file model.c @brief {spec.schema} 模型参数和推理流程。 */
 #include "model.h"
 
 #include <math.h>
@@ -288,7 +288,7 @@ def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scal
     with (output / "model.c").open("w", encoding="utf-8") as stream:
         _write_model_source(stream, spec, prefix, precision, scale, input_zero_point, cache,
                             calibration, recurrent_block, bundled_target, arrays, tables)
-    example = f'''/** @file example.c @brief Minimal hosted example; replace input with application features. */
+    example = f'''/** @file example.c @brief 推理示例。接入应用时请将示例输入替换为实际特征。 */
 #include "model.h"
 
 #include <stdio.h>

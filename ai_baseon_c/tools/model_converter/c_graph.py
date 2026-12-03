@@ -19,31 +19,33 @@ def emit_header(spec, prefix, precision, members):
     declarations = []
     def entry_doc(description):
         return (f"/**\n * @brief {description}\n"
-                " * @param[in] input Complete contiguous input, disjoint from workspace/logits.\n"
-                f" * @param[in] input_elements Exactly {upper}_INPUT_ELEMENTS.\n"
-                f" * @param[out] logits At least {upper}_OUTPUT_ELEMENTS floats.\n"
-                " * @param[in] logits_capacity Actual logits capacity in float elements.\n"
-                " * @param[in,out] workspace Complete aligned storage; separate for each caller.\n"
-                " * @return CNN_NORMAL or a CNN pointer/data error. States reset for each call.\n */\n")
+                " * 每次调用都从零状态开始。输入、输出和工作区必须互不重叠。\n"
+                " * @param[in] input 按模型清单规定的顺序连续存放的输入。\n"
+                f" * @param[in] input_elements 输入元素数，必须等于 {upper}_INPUT_ELEMENTS。\n"
+                f" * @param[out] logits 输出缓冲区，至少容纳 {upper}_OUTPUT_ELEMENTS 个 float。\n"
+                " * @param[in] logits_capacity 输出缓冲区的实际容量，以 float 元素计。\n"
+                " * @param[in,out] workspace 已对齐并初始化的工作区，并发调用时各自独立。\n"
+                " * @return 成功返回 CNN_NORMAL，失败返回 CNN_POINTER_NULL 或 CNN_DATA_EXCEPTION。\n */\n")
     if precision in ("fp32", "both"):
-        declarations.append(entry_doc("Run the FP32 graph; finite input and output are required.") +
+        declarations.append(entry_doc("执行 FP32 推理，输入和输出均须为有限值。") +
                             f"int32_t {prefix}_run_fp32(const float *input, size_t input_elements,\n"
                             f"                          float *logits, size_t logits_capacity,\n"
                             f"                          {prefix}_workspace_t *workspace);")
     if precision in ("int8", "both"):
-        declarations.extend((entry_doc("Run prequantized uint8 input using the manifest scale/zero point.") +
+        declarations.extend((entry_doc("使用已按模型清单中的步长和零点量化的 uint8_t 输入执行推理。") +
                              f"int32_t {prefix}_run_int8(const uint8_t *input, size_t input_elements,\n"
                              f"                          float *logits, size_t logits_capacity,\n"
                              f"                          {prefix}_workspace_t *workspace);",
-                             entry_doc("Run the quantized graph on a finite float tensor.") +
+                             entry_doc("使用有限的浮点输入执行量化推理。") +
                              f"int32_t {prefix}_run_quantized(const float *input, size_t input_elements,\n"
                              f"                               float *logits, size_t logits_capacity,\n"
                              f"                               {prefix}_workspace_t *workspace);"))
     fields = "\n".join(f"    {ctype} {name}[{count}];" for ctype, name, count in members)
     declarations_text = "\n".join(declarations)
+    default_doc = entry_doc("对固定形状的输入执行推理，浮点输入和输出均须为有限值。")
     return f'''/**
  * @file model.h
- * @brief Generated {spec.schema} model. Parameters are immutable; each caller owns its workspace.
+ * @brief {spec.schema} 模型的推理接口。模型参数只读，工作区由调用方提供。
  */
 #ifndef AI_GENERATED_{upper}_MODEL_H_
 #define AI_GENERATED_{upper}_MODEL_H_
@@ -62,28 +64,22 @@ typedef struct {prefix}_workspace {{
 {fields}
 }} {prefix}_workspace_t;
 
-/** @brief Query workspace bytes including padding. @return Bytes on this target ABI. */
+/** @brief 查询工作区大小。
+ *  @return 目标平台所需的字节数，包含对齐填充。
+ */
 size_t {prefix}_workspace_size(void);
-/** @brief Query workspace alignment. @return Required alignment in bytes on this target ABI. */
+/** @brief 查询工作区起始地址的对齐要求。
+ *  @return 目标平台要求的对齐字节数。
+ */
 size_t {prefix}_workspace_alignment(void);
 /**
- * @brief Validate storage, clear states and initialize optional weight caches once.
- * @param[in,out] workspace Caller storage aligned to the queried requirement.
- * @param[in] workspace_bytes Actual capacity in bytes, at least the queried size.
- * @return CNN_NORMAL or a CNN pointer/data error.
+ * @brief 首次推理前检查工作区、清零状态并初始化已启用的权重缓存。
+ * @param[in,out] workspace 调用方按上述对齐要求分配的工作区。
+ * @param[in] workspace_bytes 实际容量，单位为字节，不能小于查询到的工作区大小。
+ * @return 成功返回 CNN_NORMAL，失败返回 CNN_POINTER_NULL 或 CNN_DATA_EXCEPTION。
  */
 int32_t {prefix}_init({prefix}_workspace_t *workspace, size_t workspace_bytes);
-/**
- * @brief Infer one fixed-shape input. Recurrent states start at zero for each call.
- * @param[in] input Contiguous tensor in the input order declared in the manifest.
- * @param[in] input_elements Must equal {upper}_INPUT_ELEMENTS exactly.
- * @param[out] logits Contiguous output tensor, disjoint from input and workspace.
- * @param[in] logits_capacity At least {upper}_OUTPUT_ELEMENTS float elements.
- * @param[in,out] workspace Initialized, aligned caller-owned storage; no concurrent reuse.
- * @return CNN_NORMAL on success; CNN_POINTER_NULL/CNN_DATA_EXCEPTION on invalid input.
- * Float inputs and results must be finite. Separate workspaces support concurrent callers.
- */
-int32_t {prefix}_run(const float *input, size_t input_elements,
+{default_doc}int32_t {prefix}_run(const float *input, size_t input_elements,
                     float *logits, size_t logits_capacity, {prefix}_workspace_t *workspace);
 {declarations_text}
 
@@ -325,13 +321,13 @@ static int32_t {p}_infer_int8(const uint8_t *input, size_t input_elements,
         return CNN_DATA_EXCEPTION;
     }}
     if (maximum - minimum < 255.0f * 1e-9f) {{
-        /* Preserve a nonzero constant rather than collapsing it into the epsilon floor. */
+        /* 整行接近常数时，按绝对峰值定标，保留非零常数的幅度。 */
         const float magnitude = fmaxf(fabsf(minimum), fabsf(maximum));
         activation.scale = magnitude > 1e-9f ? magnitude / 128.0f : 1e-9f;
         activation.zp = minimum < 0.0f ? 255 : 0;
     }} else {{
-        /* A uint8 affine range must include real zero. Clamping zp alone would
-         * clip same-sign vectors, e.g. [1,2] into the representable range [0,1]. */
+        /* 量化范围必须覆盖实数零。例如输入范围为 [1, 2] 时，如果只把零点限制为 0，
+         * 而不调整步长，可表示的范围就只有 [0, 1]。 */
         minimum = fminf(minimum, 0.0f);
         maximum = fmaxf(maximum, 0.0f);
         activation.scale = fmaxf((maximum - minimum) / 255.0f, 1e-9f);
@@ -514,8 +510,8 @@ int32_t {p}_run_quantized(const float *input, size_t input_elements,
     if ((uintptr_t)input % _Alignof(float) != 0u) {{
         return CNN_DATA_EXCEPTION;
     }}
-    /* Validate and quantize in one pass. Divide in float before rounding,
-     * exactly as quantize_u8; reciprocal multiplication can change ties. */
+    /* 在一次扫描中检查并量化。与 quantize_u8 一样先做浮点除法再舍入，
+     * 改成乘倒数可能改变恰好位于中点的结果。 */
     for (size_t index = 0; index < input_elements; index++) {{
         const float value = input[index];
         if (!isfinite(value)) {{
@@ -530,7 +526,7 @@ int32_t {p}_run_quantized(const float *input, size_t input_elements,
             workspace->input_q[index] = (uint8_t)((int32_t)lrintf(normalized) + {zero_point});
         }}
     }}
-    /* input_q is owned by this wrapper, so copy-free internal dispatch bypasses its alias check. */
+    /* input_q 本来就在工作区内。直接调用内部实现，避免把这块缓冲区误判为外部输入重叠。 */
     uint8_t *quantized_input = workspace->input_q;
 ''')
         code.append(f'''    return {p}_infer_int8(quantized_input, input_elements,

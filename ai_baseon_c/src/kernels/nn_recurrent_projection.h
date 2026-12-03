@@ -1,6 +1,9 @@
 /**
  * @file nn_recurrent_projection.h
- * @brief Project two consecutive input frames with a single pass over each weight row.
+ * @brief 逐行读取一次权重，同时计算相邻两帧的输入投影。
+ *
+ * 输入点积与上一帧的隐藏状态无关，可以提前计算。循环项仍由调用方按帧更新。
+ * 工作区按帧存放两组结果，每组含 rows 个 int32_t 点积，尚未校正零点。
  */
 #ifndef AI_BASEON_C_NN_RECURRENT_PROJECTION_H_
 #define AI_BASEON_C_NN_RECURRENT_PROJECTION_H_
@@ -16,7 +19,7 @@ typedef struct nn_input_projection {
 } nn_input_projection_t;
 
 #if NN_HAS_ARM_DSP
-/* Select odd byte lanes with one rotate-and-extend where the DSP backend supports it. */
+/* 开启指令合并时，用一次旋转和扩展提取奇数位置的字节。 */
 static inline uint32_t nn_projection_odd_input(uint32_t input)
 {
 #if defined(NN_RECURRENT_DSP_FOLD) && NN_RECURRENT_DSP_FOLD
@@ -48,8 +51,8 @@ static inline uint32_t nn_project_dsp_row_pairs(const uint8_t *input,
     const uint32_t packed_width = width & ~UINT32_C(3);
     const uint8_t *packed_end = input + packed_width;
     uint32_t row = 0;
-    /* Each four-byte input load and unpack feeds both output rows, and each
-     * four-byte weight load feeds both frames. Keep four sums live. */
+    /* 一次计算两帧、两行，共四个点积。sum 后的两位依次表示帧和权重行，
+     * 例如 sum10 是第二帧输入与第一行权重的点积。 */
     for (; rows - row >= 2; row += 2) {
         const int8_t *weight0 = weights + (size_t)row * width;
         const int8_t *weight1 = weight0 + width;
@@ -61,8 +64,8 @@ static inline uint32_t nn_project_dsp_row_pairs(const uint8_t *input,
         const uint8_t *second = next;
         const int8_t *row0 = weight0;
         const int8_t *row1 = weight1;
-        /* Consume each unpacked weight in both frames before loading the next
-         * row. Only the two activation pairs stay live across the row change. */
+        /* 两帧用完第一行的权重后再读取第二行。这样可以复用展开的输入，
+         * 同时避免让两行展开后的权重占用寄存器。 */
         while (first != packed_end) {
             const uint32_t x0 = nn_read_u32(first);
             const uint32_t x1 = nn_read_u32(second);
@@ -108,8 +111,8 @@ static inline uint32_t nn_project_dsp_row_pairs(const uint8_t *input,
 }
 #endif
 
-/* Both output frames share each load from the validated matrix. The high-level
- * shape bound covers -128 * 255 and its zero-point correction in int32_t. */
+/* 两帧共用每次读取的权重。上层已按单项绝对值上限 128 * 255 限制行长，
+ * 保证 int32_t 能容纳点积，并为后续的零点校正预留范围。 */
 static inline void nn_project_input_pair(const uint8_t *input, const nn_input_projection_t *plan)
 {
     const uint8_t *next = input + plan->width;
@@ -176,8 +179,8 @@ static inline void nn_project_input_pair(const uint8_t *input, const nn_input_pr
     }
 }
 
-/* An even step fills both scratch rows. The next odd step consumes row two.
- * The unpaired final step falls back to the ordinary per-neuron kernel. */
+/* 帧号从 0 开始。偶数帧计算并保存两帧投影，下一帧直接读取后一组结果。
+ * 工作区未提供或末帧落单时返回 NULL，由调用方直接计算当前帧的点积。 */
 static inline const int32_t *nn_frame_projection(const uint8_t *input,
                                                  const nn_input_projection_t *plan, uint32_t frame,
                                                  uint32_t frames)

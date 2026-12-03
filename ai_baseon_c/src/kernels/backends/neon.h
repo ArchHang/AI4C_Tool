@@ -1,9 +1,9 @@
 /**
  * @file neon.h
- * @brief Exact baseline NEON dots for Armv7-A and Armv8-A.
+ * @brief 在 Armv7-A 和 Armv8-A 上用基础 NEON 指令计算精确点积。
  *
- * Operands widen to int16 and products accumulate in int32. No v8.2 dot-product
- * extension, saturated pair addition, extra padding, or alignment is required.
+ * 操作数扩展到 16 位后相乘，以 32 位整数累加，避免相邻乘积相加时发生饱和。
+ * 无需 Armv8.2-A 点积扩展，输入和权重也无需补齐或额外对齐。
  */
 #ifndef AI_BASEON_C_SRC_KERNELS_BACKENDS_NEON_H_
 #define AI_BASEON_C_SRC_KERNELS_BACKENDS_NEON_H_
@@ -15,7 +15,7 @@
 static inline int32_t nn_neon_sum_i32x4(int32x4_t value)
 {
 #if defined(__aarch64__)
-    /* AArch64 can reduce all four int32 lanes with a single ADDV. */
+    /* AArch64 可用一条 ADDV 对四个 32 位整数求和。 */
     return vaddvq_s32(value);
 #else
     int32x2_t sum = vadd_s32(vget_low_s32(value), vget_high_s32(value));
@@ -80,7 +80,7 @@ static inline void nn_dot4_u8_s8_centered(const uint8_t *input, const int8_t *co
     sums[3] = sum3;
 }
 
-/* One kernel tap across eight adjacent spatial positions; input has exactly eight bytes. */
+/* 八个相邻位置共用同一个卷积核系数。只读八个输入字节，分别累加到对应位置。 */
 static inline void nn_neon_mac8_u8_s8(const uint8_t *input, int8_t weight, int32_t sums[8])
 {
     const int16x8_t values = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(input)));

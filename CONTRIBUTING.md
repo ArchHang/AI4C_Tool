@@ -38,6 +38,12 @@ older APIs. Keep ISA-specific arithmetic in the backend headers. When extracting
 a hot helper, compare the target binary and latency with the same inputs.
 Changes in compiler inlining can affect MCU timings even with identical logits.
 
+Write explanatory comments in Simplified Chinese (UTF-8) throughout the C
+runtime, public headers, backend kernels and C code emitted by the converter.
+Document caller requirements at the declaration and explain algorithms, data
+flow and edge cases beside the implementation. Preserve original license
+notices, identifiers, instruction names, standard abbreviations and Doxygen tags.
+
 When reviewing the runtime, check the public headers as standalone C11 and C++
 includes. Match each declaration against its implementation and its documented
 parameters. Exercise boundary inputs at both `-O0` and `-O3`. For changes to

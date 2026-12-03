@@ -1,9 +1,6 @@
 /**
  * @file portable.h
- * @brief Scalar reference for raw and zero-point-centered integer dot products.
- *
- * Weight rows are contiguous. Keeping four independent output sums allows
- * the compiler to reuse each centered input without storing an intermediate row.
+ * @brief 整数点积的通用标量实现，支持原始输入和减去零点后的输入。
  */
 #ifndef AI_BASEON_C_SRC_KERNELS_BACKENDS_PORTABLE_H_
 #define AI_BASEON_C_SRC_KERNELS_BACKENDS_PORTABLE_H_
@@ -26,6 +23,7 @@ static inline void nn_dot4_u8_s8_centered(const uint8_t *input, const int8_t *co
     int32_t sum1 = 0;
     int32_t sum2 = 0;
     int32_t sum3 = 0;
+    /* 每行权重连续存储。四行共用一次减零点的结果，无需暂存整行校正后的输入。 */
     for (uint32_t index = 0; index < size; index++) {
         const int32_t value = (int32_t)input[index] - zero_point;
         sum0 += value * (int32_t)weights[0][index];

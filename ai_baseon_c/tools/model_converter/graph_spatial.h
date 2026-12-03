@@ -1,8 +1,7 @@
 /**
  * @file graph_spatial.h
- * @brief Scalar spatial operators embedded in the generated model translation unit.
- * Tensors are contiguous in NCHW order. The exporter bounds all signed index
- * products before emitting a configuration.
+ * @brief 随模型导出的空间算子。张量按 NCHW 顺序连续存放。
+ * 转换器在生成配置前检查有符号索引的乘积范围。
  */
 #ifndef AI4C_GRAPH_SPATIAL_H_
 #define AI4C_GRAPH_SPATIAL_H_
@@ -23,7 +22,7 @@ typedef struct graph_conv {
     int32_t batches, inputs, outputs, groups;
 } graph_conv_t;
 
-/* With a size-optimized GCC/Clang build, omit the four-lane convolution path. */
+/* GCC 或 Clang 优先优化代码体积时，逐列计算，省去四列并行的卷积代码。 */
 #ifdef __OPTIMIZE_SIZE__
 enum { GRAPH_TILE_WIDTH = 1 };
 #else
@@ -48,7 +47,7 @@ static inline float graph_rescale(int32_t sum, float weight_scale, float input_s
 {
     const float weighted = (float)sum * weight_scale;
 #if GRAPH_WIDE_RESCALE
-    /* A very large weight and small input can still give a finite result. */
+    /* 权重步长很大时，第一次乘法可能溢出。先乘较小的输入步长仍可能得到有限结果。 */
     if (!isfinite(weighted)) {
         return ((float)sum * input_scale) * weight_scale;
     }
@@ -56,9 +55,7 @@ static inline float graph_rescale(int32_t sum, float weight_scale, float input_s
     return weighted * input_scale;
 }
 
-/* The graph entry and producer both reject nonfinite values. With this contract
- * ordinary comparisons suffice for the maximum and clamp. Divide before rounding
- * so a reciprocal approximation cannot move a half-way input to the next code. */
+/* 入口和上游算子已排除非有限值，可以直接比较绝对值并限幅。 */
 static float graph_quantize(const float *input, size_t count, int8_t *codes)
 {
     float maximum = 0.0f;
@@ -69,6 +66,7 @@ static float graph_quantize(const float *input, size_t count, int8_t *codes)
         }
     }
     const float scale = fmaxf(maximum / 127.0f, 1e-12f);
+    /* 先做除法再舍入。若改为乘近似倒数，恰好位于量化中点的值可能落到另一侧。 */
     for (size_t i = 0; i < count; i++) {
         float value = input[i] / scale;
         if (value > 127.0f) {
@@ -90,8 +88,8 @@ typedef struct graph_pool {
     float divisor;
 } graph_pool_t;
 
-/* Padding contributes zeros to average pooling when requested. Ceil-mode
- * windows may extend past even the padded boundary; these cells never count. */
+/* 平均池化按配置决定是否把补零位置计入样本数。向上取整产生的末尾窗口
+ * 可能伸出补零边界，超出该边界的位置始终不计数。 */
 static void graph_pool(const graph_pool_t *cfg, const float *input, float *output)
 {
     const graph_spatial_t *s = &cfg->spatial;
@@ -125,7 +123,7 @@ static void graph_pool(const graph_pool_t *cfg, const float *input, float *outpu
 #endif
 
 #if GRAPH_ADAPTIVE
-/* PyTorch adaptive pooling regions can overlap for non-divisible axes. */
+/* 自适应池化与 PyTorch 一致，起点向下取整，终点向上取整。尺寸不能整除时窗口可重叠。 */
 static void graph_adaptive(const graph_spatial_t *s, int32_t planes, const float *input,
                            float *output)
 {

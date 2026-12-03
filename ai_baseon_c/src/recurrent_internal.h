@@ -1,6 +1,6 @@
 /**
  * @file recurrent_internal.h
- * @brief Shared shape, quantization metadata and classifier checks for recurrent models.
+ * @brief RNN 和 LSTM 共用的状态管理、参数检查、量化及分类计算。
  */
 #ifndef AI_BASEON_C_SRC_RECURRENT_INTERNAL_H_
 #define AI_BASEON_C_SRC_RECURRENT_INTERNAL_H_
@@ -14,8 +14,8 @@
 #include "kernels/nn_recurrent_projection.h"
 #include "quantization.h"
 
-/* A full sequence uses all row-index bits. Compact FP32 needs the previous and
- * current rows. Compact INT8 reads its previous row before quantizing in place. */
+/* 行号由帧号与掩码按位与得到。全序列保留全部行，浮点分类交替使用两行。
+ * INT8 分类在读完上一行后才写回量化结果，因此只需一行量化状态。 */
 #define NN_HISTORY_ALL UINT32_MAX
 #define NN_HISTORY_TWO 1u
 #define NN_HISTORY_ONE 0u
@@ -42,8 +42,8 @@ typedef struct nn_sequence_int8 {
     float *logits;
 } nn_sequence_int8_t;
 
-/* The projection is either one row per output for this frame, or NULL to
- * compute the dot from input. The first frame has an implicit zero previous state. */
+/* projection 指向本帧预先算好的输入点积，每个权重行对应一个结果。
+ * 为 NULL 时直接用 input 计算。首帧用 previous 为 NULL 表示初始状态全零。 */
 typedef struct nn_frame_int8 {
     const uint8_t *input;
     const uint8_t *previous;
@@ -59,8 +59,8 @@ typedef struct nn_hidden_range {
     float maximum;
 } nn_hidden_range_t;
 
-/* Accumulate four weight rows in parallel. Each row retains its original FP32
- * addition order. Stride is one row for RNN, one full gate matrix for LSTM. */
+/* 四行共享同一个输入值，行内仍按原顺序累加，避免改变浮点舍入。
+ * RNN 的相邻指针相隔一行，LSTM 的相邻指针相隔一个门的整块权重。 */
 static inline void nn_recurrent_accumulate4_fp32(const float *input, uint32_t width,
                                                  const float *weights, size_t stride, float sums[4])
 {
@@ -88,6 +88,7 @@ static inline nn_frame_int8_t nn_recurrent_frame(const nn_sequence_int8_t *seq,
                                                  const nn_input_projection_t *plan, uint32_t step,
                                                  uint32_t hidden_size)
 {
+    /* 首帧没有上一行。此时无符号减法虽会回绕，下面的条件表达式不会访问该行。 */
     const uint32_t previous_row = (step - 1u) & seq->row_mask;
     const uint8_t *input = seq->input + (size_t)step * plan->width;
     return (nn_frame_int8_t){
@@ -101,7 +102,7 @@ static inline nn_frame_int8_t nn_recurrent_frame(const nn_sequence_int8_t *seq,
     };
 }
 
-/* Both recurrence types must publish a complete hidden row before advancing. */
+/* 整行隐藏状态共用同一组量化参数。进入下一帧前，将数据、步长和零点按同一行号保存。 */
 static inline void nn_recurrent_store_hidden(const float *values, uint32_t size,
                                              nn_hidden_range_t range, uint32_t row,
                                              const nn_sequence_int8_t *seq)
@@ -114,18 +115,18 @@ static inline void nn_recurrent_store_hidden(const float *values, uint32_t size,
     seq->zero_points[row] = zero_point;
 }
 
-/* Widen before multiplying: two uint32_t dimensions always fit into uint64_t. */
+/* 先扩展到 64 位再乘，两个 32 位无符号维度的乘积不会溢出。 */
 static inline bool nn_recurrent_matrix_fits(uint32_t rows, uint32_t columns, uint64_t limit)
 {
     return (uint64_t)rows * columns <= limit;
 }
 
-/* RNN has one affine row per hidden unit, LSTM four. Both bounds are constants,
- * so the forward pass can validate indexing ranges without wide division. */
 static inline bool nn_recurrent_shape_is_valid(uint32_t input_size, uint32_t hidden_size,
                                                uint32_t frames, uint32_t classes,
                                                bool has_four_gates)
 {
+    /* 先把最大字节偏移换算为元素个数。每个隐藏单元在 RNN 中占一行权重，
+     * 在 LSTM 中占四行，因此检查权重矩阵时要相应缩小上限。 */
     const uint64_t limit = (uint64_t)PTRDIFF_MAX / sizeof(float);
     const uint64_t weight_limit = has_four_gates ? limit / 4u : limit;
 
@@ -137,9 +138,8 @@ static inline bool nn_recurrent_shape_is_valid(uint32_t input_size, uint32_t hid
            && nn_recurrent_matrix_fits(hidden_size, classes, limit);
 }
 
-/* width is already bounded by NN_MAX_MACS. This checks representability
- * without scanning weights. The exporter supplies the exact sum of each row.
- * The LSTM shares one bias across both matrices, so check it only once. */
+/* 转换器提供每行权重和。入口已限制 width，这里只核对可能的取值范围，避免重读权重。
+ * LSTM 的两个矩阵共用合并后的偏置，第二次检查时可以将 bias 设为 NULL。 */
 static inline bool nn_recurrent_rows_are_valid(const float *scales, const float *bias,
                                                const int32_t *sums, uint32_t rows, uint32_t width)
 {
@@ -155,10 +155,9 @@ static inline bool nn_recurrent_rows_are_valid(const float *scales, const float 
     return true;
 }
 
-/* Hidden activations are bounded by tanh. An unordered comparison rejects NaNs
- * in the same pass that collects the dynamic quantization range. */
 static inline bool nn_recurrent_track_hidden(float value, nn_hidden_range_t *range)
 {
+    /* NaN 与下界比较时，< 和 >= 都为假。借此在统计极值的同一遍扫描中拒绝 NaN。 */
     if (value < range->minimum) {
         range->minimum = value;
     } else if (!(value >= range->minimum)) {
@@ -176,7 +175,7 @@ typedef struct nn_recurrent_head {
     uint32_t classes;
 } nn_recurrent_head_t;
 
-/* Preserve the fp32 evaluation order used when training/exporting these heads. */
+/* 分类得分从偏置开始逐项累加。调整加法顺序可能改变单精度舍入结果。 */
 static inline int32_t nn_recurrent_classify_fp32(const float *hidden, uint32_t width,
                                                  const nn_recurrent_head_t *head, float *logits)
 {

@@ -411,7 +411,7 @@ def _runtime_info(target):
 
 
 def _example(prefix):
-    return f"""/* Hosted example. Replace the zero input with a contiguous tensor in manifest order. */
+    return f"""/* 推理示例。请按模型清单规定的顺序连续存放输入张量，替换这里的全零输入。 */
 #include "model.h"
 #include <stdio.h>
 
@@ -494,7 +494,7 @@ int32_t {prefix}_run(const float *input, size_t input_elements, float *logits,
     errors = {}
     with (output / "model.c").open("w", encoding="utf-8") as stream:
         stream.write('/** @file model.c\n'
-                     ' *  @brief Executes the exported operator graph with read-only parameters.\n */\n'
+                     ' *  @brief 使用只读模型参数执行导出的算子图。\n */\n'
                      '#include "model.h"\n#include <float.h>\n#include <math.h>\n#include <string.h>\n\n'
                      '_Static_assert(sizeof(float) == 4 && FLT_RADIX == 2 && FLT_MANT_DIG == 24\n'
                      '               && FLT_MAX_EXP == 128, "This model requires binary32 float");\n'
