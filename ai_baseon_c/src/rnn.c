@@ -31,16 +31,10 @@
  * @file rnn.c
  * @brief 简单循环网络（Elman RNN）推理实现（fp32 与 int8 动态量化）
  *
- * 数值约定：
- *   - 整数域累加在 int32 完成，最后反量化到 float32；
- *   - 隐藏状态逐时间步采用 uint8 非对称量化，零点向零截断；
- *     量化范围由该步隐藏状态的最小值和最大值确定；
- *     当 (max-min)/255 < 1e-9 时采用幅值兜底：若 max|h| > 1e-9，
- *     则 scale=max|h|/128、zp=0/255；否则 scale=1e-9、zp=0。
- *     该规则保留非零常数的幅值，但不保证近常数向量逐元素无损；
- *   - int8 路径的零点不逐 MAC 减，而是通过预计算的权重行和折进
- *     累加器（acc = sum(w*h) - zp*rowsum），整数运算等价且更快；
- *   - 激活采用 deterministic_float32_v1：严格 binary32、无 FMA，避免 libm 差异。
+ * 每步计算 h[t] = tanh(W_ih x[t] + b_ih + W_hh h[t-1] + b_hh)，初始状态为零。
+ * 两条路径共用 nn_tanh_f32。INT8 路径用 int32 累加点积，反量化后再做激活，
+ * 并将本帧隐藏状态量化为 uint8 供下一帧使用。常数向量等特殊情况由
+ * nn_recurrent_quant_params 统一处理。
  */
 
 #include "../include/ai_baseon_c/rnn.h"
@@ -51,15 +45,15 @@
 #include "nn_activations.h"
 #include "recurrent_internal.h"
 
-/* A block reads each activation once for four consecutive output neurons.
- * Start with both biases; summing each dot into a separate float would round differently. */
 static bool rnn_step_fp32(const rnn_fp32_param_t *p, const float *restrict xt,
                           const float *restrict hp, float *restrict ht)
 {
     const uint32_t in = p->input_size;
     const uint32_t hid = p->hidden_size;
     uint32_t i, j;
-    // 4 行分块：4 个独立累加器同时累加，编译器可向量化；保持无 FMA 的固定浮点求值顺序。
+
+    /* 一次算四个神经元，每个输入值只需读一次。每行先合并偏置，再逐项累加
+     * 输入和上一帧状态。若先分别算完两个点积再相加，浮点舍入结果可能改变。 */
     for (j = 0; hid - j >= 4u; j += 4) {
         const float *w_ih_0 = p->w_ih + (size_t)(j + 0) * in;
         const float *w_ih_1 = p->w_ih + (size_t)(j + 1) * in;
@@ -81,6 +75,8 @@ static bool rnn_step_fp32(const rnn_fp32_param_t *p, const float *restrict xt,
             a2 += w_ih_2[i] * xv;
             a3 += w_ih_3[i] * xv;
         }
+
+        /* 首帧用 NULL 表示全零初始状态，跳过循环点积，仍保留 b_hh。 */
         if (hp) {
             for (i = 0; i < hid; i++) {
                 const float hv = hp[i];
@@ -100,7 +96,8 @@ static bool rnn_step_fp32(const rnn_fp32_param_t *p, const float *restrict xt,
             return false;
         }
     }
-    // 尾部（hidden 不是 4 的倍数时）。
+
+    /* 剩余不足四行时逐行计算，保持相同的累加顺序，也无需给权重补齐。 */
     for (; j < hid; j++) {
         const float *w_ih_j = p->w_ih + (size_t)j * in;
         const float *w_hh_j = p->w_hh + (size_t)j * hid;
@@ -135,6 +132,9 @@ static int rnn_run_fp32(const rnn_fp32_param_t *p, const rnn_out_fp32_t *out,
                 || out->num_classes == 0u))) {
         return CNN_DATA_EXCEPTION;
     }
+
+    /* 每个神经元都依赖上一帧的整行状态，写入新行时必须保留旧行。
+     * 全序列模式按帧保存，分类模式只取帧号最低位，在两行之间交替写入。 */
     const float *previous = NULL;
     for (uint32_t step = 0; step < seq->frames; step++) {
         float *hidden = seq->hidden + (size_t)(step & seq->row_mask) * size;
@@ -144,6 +144,8 @@ static int rnn_run_fp32(const rnn_fp32_param_t *p, const rnn_out_fp32_t *out,
         }
         previous = hidden;
     }
+
+    /* 分类只使用最后一帧。previous 已指向实际写入的行，与存储方式无关。 */
     if (out != NULL) {
         const nn_recurrent_head_t head = {out->w, out->b, out->num_classes};
         return nn_recurrent_classify_fp32(previous, size, &head, seq->logits);
@@ -151,13 +153,16 @@ static int rnn_run_fp32(const rnn_fp32_param_t *p, const rnn_out_fp32_t *out,
     return CNN_NORMAL;
 }
 
-/* Dot kernels return raw sums. Folding the zero point into each row sum once
- * avoids subtracting it at each MAC. Keep the two bias additions in FP32 order. */
 static inline float rnn_affine_value(const rnn_int8_param_t *p, const nn_frame_int8_t *frame,
                                      uint32_t row, int32_t input_dot, int32_t hidden_dot)
 {
+    /* sum((q - zp) * w) = sum(q * w) - zp * sum(w)。
+     * 转换器已算好每行的 sum(w)，每行只需校正一次零点。 */
     input_dot -= frame->input_zero_point * p->w_ih_rowsum[row];
     hidden_dot -= frame->previous_zero_point * p->w_hh_rowsum[row];
+
+    /* 输入和隐藏状态的量化步长不同，各自乘以激活步长和本行权重步长，
+     * 恢复到浮点域后才能相加。保留两个偏置的加法顺序以避免改变舍入。 */
     const float value = (float)input_dot * (p->w_ih_scale[row] * frame->input_scale) + p->b_ih[row]
                         + (float)hidden_dot * (p->w_hh_scale[row] * frame->previous_scale)
                         + p->b_hh[row];
@@ -182,11 +187,16 @@ static bool rnn_step_int8(const rnn_int8_param_t *p, const nn_frame_int8_t *fram
         int32_t sums[4];
         const int32_t *input_dots = sums;
         int32_t hidden_dots[4] = {0};
+
+        /* 相邻两帧可以共用一次权重读取，提前算好各自的输入点积。
+         * 没有投影缓冲区，或最后一帧落单时，直接算当前帧的四行。 */
         if (frame->projection != NULL) {
             input_dots = frame->projection + row;
         } else {
             rnn_dot4(frame->input, p->w_ih + (size_t)row * width, width, sums);
         }
+
+        /* 循环项必须等上一帧完成。首帧的循环点积和对应零点均为零。 */
         if (frame->previous != NULL) {
             rnn_dot4(frame->previous, p->w_hh + (size_t)row * size, size, hidden_dots);
         }
@@ -198,6 +208,8 @@ static bool rnn_step_int8(const rnn_int8_param_t *p, const nn_frame_int8_t *fram
         hidden[row + 1u] = nn_tanh_f32(y1);
         hidden[row + 2u] = nn_tanh_f32(y2);
         hidden[row + 3u] = nn_tanh_f32(y3);
+
+        /* 写入隐藏状态时同步检查 NaN 并统计本帧极值，避免单独扫描整行。 */
         if (!nn_recurrent_track_hidden(hidden[row + 0u], range)
             || !nn_recurrent_track_hidden(hidden[row + 1u], range)
             || !nn_recurrent_track_hidden(hidden[row + 2u], range)
@@ -205,6 +217,8 @@ static bool rnn_step_int8(const rnn_int8_param_t *p, const nn_frame_int8_t *fram
             return false;
         }
     }
+
+    /* 小于四行的尾部仍可使用预先算好的输入点积。 */
     for (; row < size; row++) {
         const int32_t input_dot =
             frame->projection ? frame->projection[row]
@@ -229,6 +243,8 @@ static int rnn_run_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out,
     }
     const uint32_t width = p->input_size;
     const uint32_t size = p->hidden_size;
+
+    /* 在帧循环外检查索引范围和逐行参数。NN_MAX_MACS 限制单次 int32 点积长度。 */
     if (!nn_recurrent_shape_is_valid(width, size, seq->frames, out ? out->num_classes : 0u, false)
         || width > NN_MAX_MACS || size > NN_MAX_MACS
         || !nn_quant_metadata_is_valid(seq->input_scale, seq->input_zero_point)
@@ -247,12 +263,18 @@ static int rnn_run_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out,
     const nn_input_projection_t projection = {p->w_ih, seq->projection, width, size};
     for (uint32_t step = 0; step < seq->frames; step++) {
         const nn_frame_int8_t frame = nn_recurrent_frame(seq, &projection, step, size);
+        /* tanh 的值在 [-1, 1] 内，反向初始化上下界，让首个值同时确定两端。 */
         nn_hidden_range_t range = {1.0f, -1.0f};
         if (!rnn_step_int8(p, &frame, seq->work, &range)) {
             return CNN_DATA_EXCEPTION;
         }
+
+        /* 整行算完才知道量化范围，此时也已读完上一帧。分类模式可以原地
+         * 覆盖旧的 uint8 行，同时更新它的步长和零点。 */
         nn_recurrent_store_hidden(seq->work, size, range, step & seq->row_mask, seq);
     }
+
+    /* 分类头使用最后一行的量化参数，不能沿用输入的步长和零点。 */
     if (out != NULL) {
         const uint32_t last = (seq->frames - 1u) & seq->row_mask;
         return linear_int8(seq->hidden + (size_t)last * size, size, out->w, out->w_scale, out->b,
@@ -275,6 +297,8 @@ int rnn_classify_fp32(const rnn_fp32_param_t *p, const rnn_out_fp32_t *out, cons
     if (!p || !out || !logits) {
         return CNN_POINTER_NULL;
     }
+
+    /* 单帧只写一行。用容量除以行数，避免在 32 位平台上计算两行长度时溢出。 */
     if (p->hidden_size > hidden_capacity / (seq_len > 1u ? 2u : 1u)) {
         return CNN_DATA_EXCEPTION;
     }
@@ -303,6 +327,9 @@ int rnn_classify_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out, cons
     if (!p || !out || !logits) {
         return CNN_POINTER_NULL;
     }
+
+    /* hidden 和 work 分别保存一行量化状态和一行浮点结果。
+     * 可选的 projection 需要容纳两帧，每帧每个神经元一个 int32 点积。 */
     if (p->hidden_size > hidden_capacity || p->hidden_size > work_capacity
         || (!projection && projection_capacity != 0u)
         || (projection && p->hidden_size > projection_capacity / 2u)) {

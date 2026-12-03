@@ -1,9 +1,10 @@
 /**
  * @file platform.c
- * @brief Describe the backend and architecture selected for this compilation unit.
+ * @brief 查询本次编译选用的计算后端和目标架构。
  */
 #include "ai_baseon_c/nn_platform.h"
 
+/* 架构和后端分别记录。同一颗 Cortex-M4 既可以启用 DSP，也可以编译为通用 C。 */
 #if NN_HAS_ARM_DSP
 #define NN_PLATFORM_BACKEND_NAME "arm_dsp"
 #define NN_PLATFORM_VECTOR_BITS 32U
@@ -41,6 +42,7 @@ static const nn_platform_info_t platform_info = {
     .architecture_name = NN_PLATFORM_ARCHITECTURE_NAME,
     .backend = (nn_backend_t)NN_SELECTED_BACKEND,
     .integer_vector_bits = NN_PLATFORM_VECTOR_BITS,
+    /* 这里只描述 INT8 操作数。浮点数组和工作区仍须满足各自接口的对齐要求。 */
     .required_buffer_alignment = 1U,
 };
 
