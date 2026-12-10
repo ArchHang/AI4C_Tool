@@ -34,6 +34,7 @@
  * 返回状态码的接口以 0 表示成功。各算子可能返回的错误见对应接口说明。
  * 枚举值属于公共二进制接口（ABI），修改数值会影响已编译的调用方。
  */
+
 #ifndef AI_BASEON_C_NN_STATUS_H_
 #define AI_BASEON_C_NN_STATUS_H_
 

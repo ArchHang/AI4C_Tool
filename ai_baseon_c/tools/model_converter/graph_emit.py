@@ -10,7 +10,8 @@ from textwrap import indent
 import numpy as np
 
 from library_sources import F407_FLAGS, RUNTIME_TARGETS, bundled_build_notes
-from .c_graph import emit_common, emit_header, float_literal
+from .c_graph import emit_common, emit_header, entry_signature, float_literal
+from .c_layout import render_c
 from .quantization import quantize_rows
 from .schema import ConversionError
 
@@ -215,7 +216,7 @@ def _conv_source(quantized):
               "ACC": "int32_t" if quantized else "float",
               # A one-column INT8 filter gets no adjacent-tap reuse to offset lane setup.
               "MIN_TILE_KERNEL": "2" if quantized else "1",
-              "SCALE_MEMBER": "const float *scales;" if quantized else "",
+              "SCALE_MEMBER": "\n    const float *scales;" if quantized else "",
               "SCALE_ARG": "float input_scale, " if quantized else "",
               "VALUE": "graph_rescale(sum, params->scales[oc], input_scale)" if quantized else "sum"}
     for field, value in values.items():
@@ -238,7 +239,7 @@ def _kernel_source(ops, precision, wide_rescale):
     if ops & _RECURRENT:
         from .recurrent_graph_c import recurrent_source
         code.append(recurrent_source(ops))
-    return "\n".join(code)
+    return "\n\n".join(code)
 
 
 def _pointer(offset):
@@ -287,13 +288,20 @@ def _concat(sources, destination, shapes, axis):
             source += f" + i * {width}u"
         copies.append(f"memcpy({write}, {source}, {width}u * sizeof(float));")
         offset += width
-    block = "\n".join(copies)
-    if runs == 1:
-        return block
-    return f"for (size_t i = 0; i < {runs}u; i++) {{\n{indent(block, '    ')}\n}}"
+    # The destination is disjoint from every input. A wide concat can therefore
+    # be grouped by whole input tensors without changing their output offsets.
+    stages = []
+    copies_per_block = 24  # allow up to three lines per wrapped memcpy
+    for start in range(0, len(copies), copies_per_block):
+        block = "\n".join(copies[start:start + copies_per_block])
+        if runs > 1:
+            block = f"for (size_t i = 0; i < {runs}u; i++) {{\n{indent(block, '    ')}\n}}"
+        stages.append(block)
+    return stages
 
 
-def _statement(spec, index, node, offsets, names, quantized):
+def _stages(spec, index, node, offsets, names, quantized):
+    """Each returned block may be moved to a helper with only workspace as input."""
     op, inputs = node["op"], node["inputs"]
     sources = [_pointer(offsets[item]) for item in inputs]
     src, dst = sources[0], _pointer(offsets[index])
@@ -310,26 +318,27 @@ def _statement(spec, index, node, offsets, names, quantized):
         kernel = "graph_linear" if op == "linear" else "graph_conv"
         if quantized:
             elements = _elements(_shape(spec, inputs[0]))
-            return (f"static const graph_filter_int8_t filter_{index} = "
-                    f"{{{weight}, {bias}, {params['weight_scale']}}};\n"
-                    f"const float scale_{index} = graph_quantize({src}, {elements}u, workspace->codes);\n"
-                    f"{kernel}_int8({config}, workspace->codes, &filter_{index}, scale_{index}, {dst});")
-        return (f"static const graph_filter_fp32_t filter_{index} = {{{weight}, {bias}}};\n"
-                f"{kernel}_fp32({config}, {src}, &filter_{index}, {dst});")
+            return [f"static const graph_filter_int8_t filter_{index} = {{\n"
+                    f"    {weight}, {bias}, {params['weight_scale']}\n"
+                    "};\n\n"
+                    f"const float scale_{index} = graph_quantize({src}, {elements}u, workspace->codes);\n\n"
+                    f"{kernel}_int8({config}, workspace->codes, &filter_{index}, scale_{index}, {dst});"]
+        return [f"static const graph_filter_fp32_t filter_{index} = {{{weight}, {bias}}};\n\n"
+                f"{kernel}_fp32({config}, {src}, &filter_{index}, {dst});"]
     if op in _POOL:
-        return f"graph_pool(&graph_cfg_{index}, {src}, {dst});"
+        return [f"graph_pool(&graph_cfg_{index}, {src}, {dst});"]
     if op in _ADAPTIVE:
         planes = math.prod(node["shape"][:2])
-        return f"graph_adaptive(&graph_cfg_{index}, {planes}, {src}, {dst});"
+        return [f"graph_adaptive(&graph_cfg_{index}, {planes}, {src}, {dst});"]
     if op == "permute":
-        return _permute(src, dst, _shape(spec, inputs[0]), node["attrs"]["dims"])
+        return [_permute(src, dst, _shape(spec, inputs[0]), node["attrs"]["dims"])]
     if op == "concat":
         return _concat(sources, dst, [_shape(spec, item) for item in inputs], node["attrs"]["dim"])
     if op in _RECURRENT:
-        from .recurrent_graph_c import recurrent_scratch, recurrent_statement
+        from .recurrent_graph_c import recurrent_scratch, recurrent_stages
         required = recurrent_scratch(node, _shape(spec, inputs[0]), quantized=quantized)
         scratch = "workspace->recurrent" if required else "NULL"
-        return recurrent_statement(node, sources, dst, params, scratch)
+        return recurrent_stages(node, sources, dst, params, scratch)
     if op == "batchnorm":
         channel = f"(i / {math.prod(node['shape'][2:])}u) % {node['shape'][1]}u"
         expr = f"{src}[i] * {params['scale']}[{channel}] + {params['offset']}[{channel}]"
@@ -345,7 +354,42 @@ def _statement(spec, index, node, offsets, names, quantized):
         expr = f"1.0f / (1.0f + expf(-{src}[i]))"
     else:
         raise ConversionError(f"Unsupported graph operator at {node['name']}: {op}")
-    return f"for (size_t i = 0; i < {count}u; i++) {{\n    {dst}[i] = {expr};\n}}"
+    return [f"for (size_t i = 0; i < {count}u; i++) {{\n    {dst}[i] = {expr};\n}}"]
+
+
+def _group_stages(stages):
+    """Aim for 80 lines of operations, independent of the caller's symbol lengths."""
+    groups, current, used = [], [], 0
+    for stage in stages:
+        lines = sum(1 for line in stage.splitlines() if line and not line.lstrip().startswith("/*"))
+        if current and used + lines > 80:
+            groups.append("\n\n".join(current))
+            current, used = [], 0
+        current.append(stage)
+        used += lines
+    return [*groups, "\n\n".join(current)]
+
+
+def _execution_functions(prefix, mode, stages, result):
+    """Share the arena across helpers. Only the last successful step publishes logits."""
+    functions = []
+    groups = _group_stages(stages)
+    # Very deep graphs can also need more than one group of helper calls.
+    while len(groups) > 1:
+        calls = []
+        for group in groups:
+            name = f"{prefix}_{mode}_part_{len(functions)}"
+            functions.append(f"static inline int32_t {name}({prefix}_workspace_t *workspace)\n"
+                             "{\n" + group + "\n\n    return CNN_NORMAL;\n}")
+            calls.append(f"    if ({name}(workspace) != CNN_NORMAL) {{\n"
+                         "        return CNN_DATA_EXCEPTION;\n    }")
+        groups = _group_stages(calls)
+    body = groups[0] + "\n\n" if groups[0] else ""
+    functions.append(f"static int32_t {prefix}_execute_{mode}({prefix}_workspace_t *workspace, float *logits)\n"
+                     f"{{\n{body}"
+                     f"    memcpy(logits, {result}, {prefix.upper()}_OUTPUT_ELEMENTS * sizeof(float));\n\n"
+                     "    return CNN_NORMAL;\n}")
+    return "\n\n".join(functions)
 
 
 def _execution(spec, prefix, offsets, names, quantized):
@@ -354,16 +398,20 @@ def _execution(spec, prefix, offsets, names, quantized):
     for index, node in enumerate(spec.metadata["nodes"]):
         if node["op"] in _VIEWS:
             continue
-        body.append(_statement(spec, index, node, offsets, names, quantized))
+        stages = _stages(spec, index, node, offsets, names, quantized)
         # Check overflowing arithmetic before it feeds a quantizer or activation.
         # Pointwise bounded activations and pure data movement preserve finiteness.
         if node["op"] in _CHECK_FINITE:
-            body.append(f"if ({prefix}_finite({_pointer(offsets[index])}, {_elements(node['shape'])}u)"
-                        " != CNN_NORMAL) {\n    return CNN_DATA_EXCEPTION;\n}")
+            gap = "\n\n" if stages[-1].endswith("}") else "\n"
+            stages[-1] += (gap + f"if ({prefix}_finite({_pointer(offsets[index])}, {_elements(node['shape'])}u)"
+                           " != CNN_NORMAL) {\n    return CNN_DATA_EXCEPTION;\n}")
+        # Use the validated operator and graph index, never a user-supplied module name.
+        for part, stage in enumerate(stages, 1):
+            suffix = f"，第 {part}/{len(stages)} 段" if len(stages) > 1 else ""
+            label = f"/* 节点 {index}，{node['op']}{suffix}。 */"
+            body.append(indent(label + "\n" + stage, "    "))
     result = _pointer(offsets[spec.metadata["output"]])
-    body.append(f"memcpy(logits, {result}, {prefix.upper()}_OUTPUT_ELEMENTS * sizeof(float));\nreturn CNN_NORMAL;")
-    return (f"static int32_t {prefix}_execute_{mode}({prefix}_workspace_t *workspace, float *logits)\n{{\n"
-            + indent("\n".join(body), "    ") + "\n}\n")
+    return _execution_functions(prefix, mode, body, result)
 
 
 def _entry(prefix, suffix, mode, input_offset, input_scale, zero_point):
@@ -374,6 +422,7 @@ def _entry(prefix, suffix, mode, input_offset, input_scale, zero_point):
         prepare = f"""for (size_t i = 0; i < input_elements; i++) {{
     {dst}[i] = ((float)input[i] - {float_literal(zero_point)}) * {float_literal(input_scale)};
 }}
+
 if ({prefix}_finite({dst}, input_elements) != CNN_NORMAL) {{
     return CNN_DATA_EXCEPTION;
 }}"""
@@ -381,20 +430,23 @@ if ({prefix}_finite({dst}, input_elements) != CNN_NORMAL) {{
         prepare = f"""if ({prefix}_finite(input, input_elements) != CNN_NORMAL) {{
     return CNN_DATA_EXCEPTION;
 }}
+
 memcpy({dst}, input, input_elements * sizeof(float));"""
     return f"""
-int32_t {prefix}_{suffix}(const {input_type} *input, size_t input_elements,
-                         float *logits, size_t logits_capacity, {prefix}_workspace_t *workspace)
+{entry_signature(prefix, suffix, input_type)}
 {{
     if (input_elements != {prefix.upper()}_INPUT_ELEMENTS) {{
         return CNN_DATA_EXCEPTION;
     }}
-    const int32_t status = {prefix}_check(input, input_elements * sizeof(*input),
-                                          logits, logits_capacity, workspace);
+
+    const int32_t status = {prefix}_check(input, input_elements * sizeof(*input), logits, logits_capacity, workspace);
+
     if (status != CNN_NORMAL) {{
         return status;
     }}
+
 {indent(prepare, "    ")}
+
     return {prefix}_execute_{mode}(workspace, logits);
 }}
 """
@@ -412,7 +464,9 @@ def _runtime_info(target):
 
 def _example(prefix):
     return f"""/* 推理示例。请按模型清单规定的顺序连续存放输入张量，替换这里的全零输入。 */
+
 #include "model.h"
+
 #include <stdio.h>
 
 static {prefix}_workspace_t workspace;
@@ -422,17 +476,23 @@ static float output[{prefix.upper()}_OUTPUT_ELEMENTS];
 int main(void)
 {{
     int32_t status = {prefix}_init(&workspace, sizeof(workspace));
+
     if (status == 0) {{
         status = {prefix}_run(input, {prefix.upper()}_INPUT_ELEMENTS, output,
                               {prefix.upper()}_OUTPUT_ELEMENTS, &workspace);
     }}
+
     if (status != 0) {{
         fprintf(stderr, "inference failed (%ld)\\n", (long)status);
         return 1;
     }}
+
     for (size_t i = 0; i < {prefix.upper()}_OUTPUT_ELEMENTS; i++) {{
-        printf("%.9g%c", (double)output[i], i + 1u == {prefix.upper()}_OUTPUT_ELEMENTS ? '\\n' : ' ');
+        printf("%.9g%c", (double)output[i],
+               i + 1u == {prefix.upper()}_OUTPUT_ELEMENTS
+                   ? '\\n' : ' ');
     }}
+
     return 0;
 }}
 """
@@ -482,8 +542,7 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
             source.append(_entry(prefix, suffix, mode, offsets[-1], input_scale, input_zero_point))
     delegate = "run_quantized" if precision == "int8" else "run_fp32"
     source.append(f"""
-int32_t {prefix}_run(const float *input, size_t input_elements, float *logits,
-                    size_t logits_capacity, {prefix}_workspace_t *workspace)
+{entry_signature(prefix, "run")}
 {{
     return {prefix}_{delegate}(input, input_elements, logits, logits_capacity, workspace);
 }}
@@ -495,14 +554,14 @@ int32_t {prefix}_run(const float *input, size_t input_elements, float *logits,
     with (output / "model.c").open("w", encoding="utf-8") as stream:
         stream.write('/** @file model.c\n'
                      ' *  @brief 使用只读模型参数执行导出的算子图。\n */\n'
-                     '#include "model.h"\n#include <float.h>\n#include <math.h>\n#include <string.h>\n\n'
+                     '\n#include "model.h"\n\n#include <float.h>\n#include <math.h>\n#include <string.h>\n\n'
                      '_Static_assert(sizeof(float) == 4 && FLT_RADIX == 2 && FLT_MANT_DIG == 24\n'
-                     '               && FLT_MAX_EXP == 128, "This model requires binary32 float");\n'
-                     'enum { CNN_NORMAL = 0, CNN_DATA_EXCEPTION = 3, CNN_POINTER_NULL = 8 };\n')
+                     '               && FLT_MAX_EXP == 128, "This model requires binary32 float");\n\n'
+                     'enum { CNN_NORMAL = 0, CNN_DATA_EXCEPTION = 3, CNN_POINTER_NULL = 8 };\n\n')
         if target == "stm32f407-no-dsp":
-            stream.write("#if defined(__arm__) && (!defined(__ARM_ARCH_7M__) || defined(__ARM_FEATURE_DSP)"
-                         " || defined(__ARM_PCS_VFP) || (defined(__ARM_FP) && __ARM_FP != 0))\n"
-                         '#error "Use the Armv7-M soft-float build flags in README.txt"\n#endif\n')
+            stream.write("#if defined(__arm__) && (!defined(__ARM_ARCH_7M__) || defined(__ARM_FEATURE_DSP) \\\n"
+                         "    || defined(__ARM_PCS_VFP) || (defined(__ARM_FP) && __ARM_FP != 0))\n"
+                         '#error "Use the Armv7-M soft-float build flags in README.txt"\n#endif\n\n')
         for key, array in spec.arrays.items():
             if not np.all(np.isfinite(array)) or array.dtype != np.float32:
                 raise ConversionError(f"Expected finite FP32 parameter tensor: {key}")
@@ -515,7 +574,7 @@ int32_t {prefix}_run(const float *input, size_t input_elements, float *logits,
                     raise ConversionError(str(error)) from error
                 _write_c_array(stream, names[key] + "_q", codes)
                 _write_c_array(stream, names[key] + "_scale", scales)
-        stream.write("\n\n".join(source))
+        stream.write(render_c(*source))
     runtime = _runtime_info(target)
     manifest = {"format_version": 1, "architecture": spec.architecture, "schema": spec.schema,
                 "prefix": prefix, "precision": precision, "checkpoint_sha256": checkpoint_sha256,
@@ -543,7 +602,7 @@ int32_t {prefix}_run(const float *input, size_t input_elements, float *logits,
             manifest[field] = None
     (output / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
                                           encoding="utf-8")
-    (output / "example.c").write_text(_example(prefix), encoding="utf-8")
+    (output / "example.c").write_text(render_c(_example(prefix)), encoding="utf-8")
     rnn_note = ""
     if any(node["op"] == "rnn" and node["attrs"]["nonlinearity"] == "tanh" for node in nodes):
         rnn_note = ("The tanh RNN uses the target libm by default. For cross-platform replay, compile model.c "

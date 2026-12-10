@@ -7,6 +7,7 @@
  * 令 T 为 seq_len、I 为 input_size、H 为 hidden_size、C 为 num_classes。
  * 每次调用从零状态开始。遇到非有限中间结果时，已经写入的状态可能部分有效。
  */
+
 #ifndef AI_BASEON_C_NN_RECURRENT_H_
 #define AI_BASEON_C_NN_RECURRENT_H_
 

@@ -5,6 +5,7 @@
  * 输入点积与上一帧的隐藏状态无关，可以提前计算。循环项仍由调用方按帧更新。
  * 工作区按帧存放两组结果，每组含 rows 个 int32_t 点积，尚未校正零点。
  */
+
 #ifndef AI_BASEON_C_NN_RECURRENT_PROJECTION_H_
 #define AI_BASEON_C_NN_RECURRENT_PROJECTION_H_
 
@@ -51,6 +52,7 @@ static inline uint32_t nn_project_dsp_row_pairs(const uint8_t *input,
     const uint32_t packed_width = width & ~UINT32_C(3);
     const uint8_t *packed_end = input + packed_width;
     uint32_t row = 0;
+
     /* 一次计算两帧、两行，共四个点积。sum 后的两位依次表示帧和权重行，
      * 例如 sum10 是第二帧输入与第一行权重的点积。 */
     for (; rows - row >= 2; row += 2) {
@@ -64,6 +66,7 @@ static inline uint32_t nn_project_dsp_row_pairs(const uint8_t *input,
         const uint8_t *second = next;
         const int8_t *row0 = weight0;
         const int8_t *row1 = weight1;
+
         /* 两帧用完第一行的权重后再读取第二行。这样可以复用展开的输入，
          * 同时避免让两行展开后的权重占用寄存器。 */
         while (first != packed_end) {
@@ -76,13 +79,16 @@ static inline uint32_t nn_project_dsp_row_pairs(const uint8_t *input,
             const uint32_t w0 = nn_read_u32(row0);
             const uint32_t even_w0 = nn_arm_sxtb16(w0);
             const uint32_t odd_w0 = nn_projection_odd_weight(w0);
+
             sum00 = nn_arm_smlad(even0, even_w0, sum00);
             sum10 = nn_arm_smlad(even1, even_w0, sum10);
             sum00 = nn_arm_smlad(odd0, odd_w0, sum00);
             sum10 = nn_arm_smlad(odd1, odd_w0, sum10);
+
             const uint32_t w1 = nn_read_u32(row1);
             const uint32_t even_w1 = nn_arm_sxtb16(w1);
             const uint32_t odd_w1 = nn_projection_odd_weight(w1);
+
             sum01 = nn_arm_smlad(even0, even_w1, sum01);
             sum11 = nn_arm_smlad(even1, even_w1, sum11);
             sum01 = nn_arm_smlad(odd0, odd_w1, sum01);
@@ -92,21 +98,25 @@ static inline uint32_t nn_project_dsp_row_pairs(const uint8_t *input,
             row0 += 4;
             row1 += 4;
         }
+
         for (uint32_t index = packed_width; index < width; index++) {
             const int32_t a = input[index];
             const int32_t b = next[index];
             const int32_t c = weight0[index];
             const int32_t d = weight1[index];
+
             sum00 += a * c;
             sum01 += a * d;
             sum10 += b * c;
             sum11 += b * d;
         }
+
         scratch[row] = sum00;
         scratch[row + 1] = sum01;
         scratch[rows + row] = sum10;
         scratch[rows + row + 1] = sum11;
     }
+
     return row;
 }
 #endif
@@ -125,23 +135,28 @@ static inline void nn_project_input_pair(const uint8_t *input, const nn_input_pr
 #else
     uint32_t row = 0;
 #endif
+
     for (; row < rows; row++) {
         const int8_t *weight = weights + (size_t)row * width;
         uint32_t index = 0;
         int32_t first = 0;
         int32_t second = 0;
+
 #if NN_HAS_NEON
         int32x4_t a = vdupq_n_s32(0);
         int32x4_t b = a;
+
         for (; width - index >= 8; index += 8) {
             const int16x8_t w = vmovl_s8(vld1_s8(weight + index));
             const int16x8_t x0 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(input + index)));
             const int16x8_t x1 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(next + index)));
+
             a = vmlal_s16(a, vget_low_s16(x0), vget_low_s16(w));
             a = vmlal_s16(a, vget_high_s16(x0), vget_high_s16(w));
             b = vmlal_s16(b, vget_low_s16(x1), vget_low_s16(w));
             b = vmlal_s16(b, vget_high_s16(x1), vget_high_s16(w));
         }
+
         first = nn_neon_sum_i32x4(a);
         second = nn_neon_sum_i32x4(b);
 #elif NN_HAS_ARM_DSP
@@ -151,6 +166,7 @@ static inline void nn_project_input_pair(const uint8_t *input, const nn_input_pr
             const uint32_t odd = nn_projection_odd_weight(w);
             const uint32_t x0 = nn_read_u32(input + index);
             const uint32_t x1 = nn_read_u32(next + index);
+
             first = nn_arm_smlad(nn_arm_uxtb16(x0), even, first);
             first = nn_arm_smlad(nn_projection_odd_input(x0), odd, first);
             second = nn_arm_smlad(nn_arm_uxtb16(x1), even, second);
@@ -159,21 +175,27 @@ static inline void nn_project_input_pair(const uint8_t *input, const nn_input_pr
 #elif NN_HAS_AVX2
         __m256i a = _mm256_setzero_si256();
         __m256i b = a;
+
         for (; width - index >= 16; index += 16) {
             const __m256i w = nn_avx2_load_s8x16(weight + index);
             const __m256i x0 = nn_avx2_load_u8x16(input + index);
             const __m256i x1 = nn_avx2_load_u8x16(next + index);
+
             a = _mm256_add_epi32(a, _mm256_madd_epi16(x0, w));
             b = _mm256_add_epi32(b, _mm256_madd_epi16(x1, w));
         }
+
         first = nn_sum_i32x8(a);
         second = nn_sum_i32x8(b);
 #endif
+
         for (; index < width; index++) {
             const int32_t w = weight[index];
+
             first += w * (int32_t)input[index];
             second += w * (int32_t)next[index];
         }
+
         scratch[row] = first;
         scratch[rows + row] = second;
     }
@@ -188,13 +210,17 @@ static inline const int32_t *nn_frame_projection(const uint8_t *input,
     if (plan->scratch == NULL) {
         return NULL;
     }
+
     if ((frame & 1u) != 0u) {
         return plan->scratch + plan->rows;
     }
+
     if (frames - frame < 2u) {
         return NULL;
     }
+
     nn_project_input_pair(input, plan);
+
     return plan->scratch;
 }
 

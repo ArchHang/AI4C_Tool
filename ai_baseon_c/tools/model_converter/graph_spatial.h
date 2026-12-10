@@ -3,6 +3,7 @@
  * @brief 随模型导出的空间算子。张量按 NCHW 顺序连续存放。
  * 转换器在生成配置前检查有符号索引的乘积范围。
  */
+
 #ifndef AI4C_GRAPH_SPATIAL_H_
 #define AI4C_GRAPH_SPATIAL_H_
 
@@ -46,12 +47,14 @@ typedef struct graph_dense {
 static inline float graph_rescale(int32_t sum, float weight_scale, float input_scale)
 {
     const float weighted = (float)sum * weight_scale;
+
 #if GRAPH_WIDE_RESCALE
     /* 权重步长很大时，第一次乘法可能溢出。先乘较小的输入步长仍可能得到有限结果。 */
     if (!isfinite(weighted)) {
         return ((float)sum * input_scale) * weight_scale;
     }
 #endif
+
     return weighted * input_scale;
 }
 
@@ -59,23 +62,30 @@ static inline float graph_rescale(int32_t sum, float weight_scale, float input_s
 static float graph_quantize(const float *input, size_t count, int8_t *codes)
 {
     float maximum = 0.0f;
+
     for (size_t i = 0; i < count; i++) {
         const float magnitude = fabsf(input[i]);
+
         if (magnitude > maximum) {
             maximum = magnitude;
         }
     }
+
     const float scale = fmaxf(maximum / 127.0f, 1e-12f);
+
     /* 先做除法再舍入。若改为乘近似倒数，恰好位于量化中点的值可能落到另一侧。 */
     for (size_t i = 0; i < count; i++) {
         float value = input[i] / scale;
+
         if (value > 127.0f) {
             value = 127.0f;
         } else if (value < -127.0f) {
             value = -127.0f;
         }
+
         codes[i] = (int8_t)lrintf(value);
     }
+
     return scale;
 }
 #endif
@@ -93,19 +103,25 @@ typedef struct graph_pool {
 static void graph_pool(const graph_pool_t *cfg, const float *input, float *output)
 {
     const graph_spatial_t *s = &cfg->spatial;
+
     for (int32_t plane = 0; plane < cfg->planes; plane++) {
         const float *source = input + plane * s->height * s->width;
+
         for (int32_t oy = 0; oy < s->output_height; oy++) {
             for (int32_t ox = 0; ox < s->output_width; ox++) {
                 float value = cfg->average ? 0.0f : -INFINITY;
                 int32_t count = 0;
+
                 for (int32_t y = 0; y < s->kernel_height; y++) {
                     const int32_t iy = oy * s->stride_y - s->pad_y + y * s->dilation_y;
+
                     for (int32_t x = 0; x < s->kernel_width; x++) {
                         const int32_t ix = ox * s->stride_x - s->pad_x + x * s->dilation_x;
+
                         if ((uint32_t)iy < (uint32_t)s->height
                             && (uint32_t)ix < (uint32_t)s->width) {
                             const float sample = source[iy * s->width + ix];
+
                             value = cfg->average ? value + sample : fmaxf(value, sample);
                             count++;
                         } else if (cfg->include_pad && iy < s->height + s->pad_y
@@ -129,20 +145,24 @@ static void graph_adaptive(const graph_spatial_t *s, int32_t planes, const float
 {
     for (int32_t plane = 0; plane < planes; plane++) {
         const float *source = input + plane * s->height * s->width;
+
         for (int32_t oy = 0; oy < s->output_height; oy++) {
             const int32_t y0 = (int32_t)((int64_t)oy * s->height / s->output_height);
             const int32_t y1 =
                 1 + (int32_t)(((int64_t)(oy + 1) * s->height - 1) / s->output_height);
+
             for (int32_t ox = 0; ox < s->output_width; ox++) {
                 const int32_t x0 = (int32_t)((int64_t)ox * s->width / s->output_width);
                 const int32_t x1 =
                     1 + (int32_t)(((int64_t)(ox + 1) * s->width - 1) / s->output_width);
                 float sum = 0.0f;
+
                 for (int32_t y = y0; y < y1; y++) {
                     for (int32_t x = x0; x < x1; x++) {
                         sum += source[y * s->width + x];
                     }
                 }
+
                 *output++ = sum / (float)((x1 - x0) * (y1 - y0));
             }
         }

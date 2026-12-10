@@ -1,6 +1,7 @@
 /** @file edge_board.c
  *  @brief Publish the model suite results to reserved SRAM, independently of serial I/O.
  */
+
 #include <stdint.h>
 
 #include "suite.h"
@@ -29,9 +30,11 @@ void edge_put(uint32_t value)
 {
     if (next_word >= EDGE_MAIL_WORDS) {
         edge_finish(UINT32_C(0x4f564552)); /* OVER */
+
         for (;;) {
         }
     }
+
     mailbox[next_word++] = value;
 }
 
@@ -57,15 +60,20 @@ int run_models(void)
     edge_put(EDGE_REGISTER(UINT32_C(0x40023800))); /* RCC_CR */
     edge_put(SystemCoreClock);
 #endif
+
     for (uint32_t i = 0; i < sizeof(edge_cases) / sizeof(edge_cases[0]); i++) {
         edge_put(i);
+
         int status = edge_cases[i]();
+
         if (status != 0) {
             edge_put((uint32_t)status);
             edge_finish(UINT32_C(0x4641494c)); /* FAIL */
             return status;
         }
     }
+
     edge_finish(UINT32_C(0x444f4e45)); /* DONE */
+
     return 0;
 }

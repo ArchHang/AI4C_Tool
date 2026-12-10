@@ -101,6 +101,41 @@ def reference(model, x):
 
 
 class GeneralGraphTests(unittest.TestCase):
+    def test_deep_graph_helpers_propagate_late_failure_without_writing_output(self):
+        model = nn.Sequential(*(nn.Conv2d(1, 1, 1, bias=False) for _ in range(20))).eval()
+        with torch.no_grad(), tempfile.TemporaryDirectory() as tmp:
+            for layer in model:
+                layer.weight.fill_(1.0)
+            model[-1].weight.fill_(4.0)
+            sample = torch.ones(1, 1, 1, 1)
+            with compiled(model, sample, Path(tmp)) as binary:
+                source = (Path(tmp) / "package/model.c").read_text(encoding="utf-8")
+                for mode, entry in (("fp32", "run_fp32"), ("int8", "run_quantized")):
+                    self.assertIn(f"ai_model_{mode}_part_1(", source)
+                    bad = np.array([1e38], dtype=np.float32)
+                    output = np.array([123.0], dtype=np.float32)
+                    run = getattr(binary.library, "ai_model_" + entry)
+                    status = run(bad.ctypes.data, 1, output.ctypes.data, 1, ct.byref(binary.workspace))
+                    self.assertEqual(status, 3)
+                    self.assertEqual(output.item(), 123.0)
+                    np.testing.assert_allclose(binary.run(sample.numpy(), entry), [4.0], rtol=3e-6)
+
+    def test_wide_concat_preserves_offsets_across_outer_rows(self):
+        class Wide(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.relu = nn.ReLU()
+
+            def forward(self, x):
+                return torch.cat([x, self.relu(x)] * 13, dim=2)
+
+        sample = torch.arange(-3, 3, dtype=torch.float32).reshape(1, 2, 3)
+        model = Wide().eval()
+        with tempfile.TemporaryDirectory() as tmp:
+            with compiled(model, sample, Path(tmp), "fp32") as binary:
+                np.testing.assert_array_equal(binary.run(sample.numpy(), "run_fp32"),
+                                              model(sample).numpy().ravel())
+
     def test_spatial_tiles_and_size_build_match_at_both_padded_edges(self):
         with torch.no_grad(), tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -185,23 +220,27 @@ class GeneralGraphTests(unittest.TestCase):
                     np.testing.assert_array_equal(binary.run(sample.numpy(), "run_fp32"),
                                                   model(sample).numpy().ravel())
 
-    def test_three_layers_return_all_time_steps(self):
+    def test_stacked_layers_return_all_time_steps_across_helper_boundaries(self):
         class FullSequence(nn.Module):
-            def __init__(self):
+            def __init__(self, layers):
                 super().__init__()
-                self.stack = nn.LSTM(2, 3, num_layers=3, bidirectional=True)
+                self.stack = nn.LSTM(2, 3, num_layers=layers, bidirectional=True)
 
             def forward(self, x):
                 return self.stack(x)[0]
 
         torch.manual_seed(46)
-        model = FullSequence().eval()
-        sample = torch.randn(7, 1, 2)
-        with torch.no_grad(), tempfile.TemporaryDirectory() as tmp:
-            with compiled(model, sample, Path(tmp)) as binary:
-                expected = model(sample).numpy().reshape(-1)
-                np.testing.assert_allclose(binary.run(sample.numpy(), "run_fp32"), expected, atol=2e-6)
-                np.testing.assert_allclose(binary.run(sample.numpy(), "run_quantized"), expected, atol=.01)
+        for layers in (3, 4):
+            model = FullSequence(layers).eval()
+            sample = torch.randn(7, 1, 2)
+            with self.subTest(layers=layers), torch.no_grad(), tempfile.TemporaryDirectory() as tmp:
+                with compiled(model, sample, Path(tmp)) as binary:
+                    if layers == 4:
+                        source = (Path(tmp) / "package/model.c").read_text(encoding="utf-8")
+                        self.assertTrue("ai_model_int8_part_1(" in source, "Expected a split LSTM")
+                    expected = model(sample).numpy().reshape(-1)
+                    np.testing.assert_allclose(binary.run(sample.numpy(), "run_fp32"), expected, atol=2e-6)
+                    np.testing.assert_allclose(binary.run(sample.numpy(), "run_quantized"), expected, atol=.01)
 
     def test_recurrent_native_fp32_and_independent_int8_gates(self):
         torch.manual_seed(1237)

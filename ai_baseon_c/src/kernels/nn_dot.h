@@ -10,6 +10,7 @@
  * 对所有合法输入，限制 size <= INT32_MAX / (255 * 128) 即可满足该条件。
  * 需要在点积之后校正零点的算子可能进一步限制行长，为修正项预留范围。
  */
+
 #ifndef AI_BASEON_C_NN_DOT_H_
 #define AI_BASEON_C_NN_DOT_H_
 

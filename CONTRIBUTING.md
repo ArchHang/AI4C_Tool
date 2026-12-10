@@ -38,6 +38,22 @@ older APIs. Keep ISA-specific arithmetic in the backend headers. When extracting
 a hot helper, compare the target binary and latency with the same inputs.
 Changes in compiler inlining can affect MCU timings even with identical logits.
 
+Leave exactly one empty line after a group of local declarations, including
+initialized variables inside a loop. Separate complete outer control blocks,
+even consecutive guard clauses. Give input checks, preparation, computation,
+writeback and the final return their own paragraphs when present. Keep comments
+with the code they explain, calls with their error checks, and each `if` chain
+or `do ... while` intact. Omit empty lines just inside braces.
+
+Apply the same rules in both C emitters. Mark logical breaks in the templates.
+`model_converter/c_layout.py` handles optional sections and wraps expressions
+after symbol substitution. Stream weight arrays separately so formatting does
+not require a second copy of the model or a formatter on the user's machine.
+For deep graphs, keep each operation and its error check together. Split only
+where all live tensors are already in the caller's workspace. Check that a
+failure in a later helper leaves the output untouched. Compare optimized
+objects as well as outputs, since changing C scopes can alter register use.
+
 Write explanatory comments in Simplified Chinese (UTF-8) throughout the C
 runtime, public headers, backend kernels and C code emitted by the converter.
 Document caller requirements at the declaration and explain algorithms, data
@@ -56,11 +72,12 @@ related arguments. Keep exported signatures available to existing C and C++
 callers. Private backend headers use `static inline` so the compiler can select
 an instruction sequence and fold constant widths without an indirect call.
 
-Check runtime formatting from the repository root with clang-format 15 or newer.
-The same configuration applies to the handwritten C headers used by the emitter.
+Check handwritten C from the repository root with clang-format 15 or newer.
+Review logical grouping separately. The Python conversion tests also inspect
+the generated files, including the expanded convolution template.
 
 ```powershell
-$files = rg --files ai_baseon_c/src ai_baseon_c/include ai_baseon_c/tools/model_converter -g '*.h' -g '*.c'
+$files = git ls-files 'ai_baseon_c/src/*.[ch]' 'ai_baseon_c/include/*.h' 'ai_baseon_c/tests/*.c' 'ai_baseon_c/tools/model_converter/*.h'
 clang-format --dry-run --Werror $files
 ```
 

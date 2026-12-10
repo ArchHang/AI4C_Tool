@@ -68,6 +68,7 @@ static inline float lstm_update_cell(const float gates[LSTM_GATE_COUNT], float *
     /* c[t] = f * c[t-1] + i * g。旧值只在这里用一次，可以原地更新。
      * 输出门只影响 h[t]，下一步仍需完整的 c[t]。 */
     *cell = retain * *cell + write * candidate;
+
     return output * nn_tanh_f32(*cell);
 }
 
@@ -108,6 +109,7 @@ static inline void lstm_project_tile_fp32(const float *input, uint32_t width, co
      * 和前一次投影的贡献。 */
     for (uint32_t i = 0; i < width; i++) {
         const float x = input[i];
+
         lstm_mac4_fp32(tile->gates[LSTM_INPUT_GATE], wi, i, x);
         lstm_mac4_fp32(tile->gates[LSTM_FORGET_GATE], wf, i, x);
         lstm_mac4_fp32(tile->gates[LSTM_CANDIDATE_GATE], wg, i, x);
@@ -123,14 +125,17 @@ static inline bool lstm_update_tile_fp32(const lstm_tile_fp32_t *tile, float *c_
     const float gi1 = nn_sigmoid_f32(tile->gates[LSTM_INPUT_GATE][1]);
     const float gi2 = nn_sigmoid_f32(tile->gates[LSTM_INPUT_GATE][2]);
     const float gi3 = nn_sigmoid_f32(tile->gates[LSTM_INPUT_GATE][3]);
+
     const float gf0 = nn_sigmoid_f32(tile->gates[LSTM_FORGET_GATE][0]);
     const float gf1 = nn_sigmoid_f32(tile->gates[LSTM_FORGET_GATE][1]);
     const float gf2 = nn_sigmoid_f32(tile->gates[LSTM_FORGET_GATE][2]);
     const float gf3 = nn_sigmoid_f32(tile->gates[LSTM_FORGET_GATE][3]);
+
     const float gg0 = nn_tanh_f32(tile->gates[LSTM_CANDIDATE_GATE][0]);
     const float gg1 = nn_tanh_f32(tile->gates[LSTM_CANDIDATE_GATE][1]);
     const float gg2 = nn_tanh_f32(tile->gates[LSTM_CANDIDATE_GATE][2]);
     const float gg3 = nn_tanh_f32(tile->gates[LSTM_CANDIDATE_GATE][3]);
+
     const float go0 = nn_sigmoid_f32(tile->gates[LSTM_OUTPUT_GATE][0]);
     const float go1 = nn_sigmoid_f32(tile->gates[LSTM_OUTPUT_GATE][1]);
     const float go2 = nn_sigmoid_f32(tile->gates[LSTM_OUTPUT_GATE][2]);
@@ -141,18 +146,22 @@ static inline bool lstm_update_tile_fp32(const lstm_tile_fp32_t *tile, float *c_
     const float cn1 = gf1 * c_state[1] + gi1 * gg1;
     const float cn2 = gf2 * c_state[2] + gi2 * gg2;
     const float cn3 = gf3 * c_state[3] + gi3 * gg3;
+
     c_state[0] = cn0;
     c_state[1] = cn1;
     c_state[2] = cn2;
     c_state[3] = cn3;
+
     ht[0] = go0 * nn_tanh_f32(cn0);
     ht[1] = go1 * nn_tanh_f32(cn1);
     ht[2] = go2 * nn_tanh_f32(cn2);
     ht[3] = go3 * nn_tanh_f32(cn3);
+
     /* 不把无效隐藏状态传播到后续时间步。 */
     if (!isfinite(ht[0]) || !isfinite(ht[1]) || !isfinite(ht[2]) || !isfinite(ht[3])) {
         return false;
     }
+
     return true;
 }
 
@@ -177,13 +186,16 @@ static bool lstm_step_fp32(lstm_fp32_step_context_t *context, const float *restr
      * 与下面逐单元路径的浮点加法顺序一致。初始状态为零，首帧可省去第二次投影。 */
     for (j = 0; hid - j >= 4u; j += 4u) {
         lstm_tile_fp32_t tile;
+
         for (uint32_t gate = 0; gate < LSTM_GATE_COUNT; gate++) {
             memcpy(tile.gates[gate], p->bias + gate * hid + j, sizeof(tile.gates[gate]));
         }
+
         lstm_project_tile_fp32(xt, in, p->w_ih + (size_t)j * in, hid, &tile);
         if (hp != NULL) {
             lstm_project_tile_fp32(hp, hid, p->w_hh + (size_t)j * hid, hid, &tile);
         }
+
         if (!lstm_update_tile_fp32(&tile, c_state + j, ht + j)) {
             return false;
         }
@@ -192,14 +204,17 @@ static bool lstm_step_fp32(lstm_fp32_step_context_t *context, const float *restr
     /* 尾部不足四个单元时，改为并行计算一个单元的四个门，避免跨行越界。 */
     for (; j < hid; j++) {
         float gates[LSTM_GATE_COUNT];
+
         for (uint32_t gate = 0; gate < LSTM_GATE_COUNT; gate++) {
             gates[gate] = p->bias[gate * hid + j];
         }
+
         nn_recurrent_accumulate4_fp32(xt, in, p->w_ih + (size_t)j * in, (size_t)hid * in, gates);
         if (hp != NULL) {
             nn_recurrent_accumulate4_fp32(hp, hid, p->w_hh + (size_t)j * hid, (size_t)hid * hid,
                                           gates);
         }
+
         ht[j] = lstm_update_cell(gates, &c_state[j]);
         if (!isfinite(ht[j])) {
             return false;
@@ -208,6 +223,7 @@ static bool lstm_step_fp32(lstm_fp32_step_context_t *context, const float *restr
 
     /* 所有单元都读完旧的 h 后，下一步才能切换到新行。 */
     context->previous = ht;
+
     return true;
 }
 
@@ -217,7 +233,9 @@ static int lstm_run_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out,
     if (!p || !p->w_ih || !p->w_hh || !p->bias || !seq->input || !seq->hidden || !cell) {
         return CNN_POINTER_NULL;
     }
+
     const uint32_t size = p->hidden_size;
+
     if (size > UINT32_MAX / 6u
         || !nn_recurrent_shape_is_valid(p->input_size, size, seq->frames,
                                         out ? out->num_classes : 0u, true)
@@ -230,18 +248,24 @@ static int lstm_run_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out,
     /* 每次调用从零状态开始。c 只需一行，h 在全序列模式下按帧保存，
      * 在分类模式下按帧号奇偶交替写入，避免覆盖仍要参与点积的上一行。 */
     memset(cell, 0, size * sizeof(*cell));
+
     lstm_fp32_step_context_t context = {p, cell, NULL};
+
     for (uint32_t step = 0; step < seq->frames; step++) {
         float *hidden = seq->hidden + (size_t)(step & seq->row_mask) * size;
         const float *input = seq->input + (size_t)step * p->input_size;
+
         if (!lstm_step_fp32(&context, input, hidden)) {
             return CNN_DATA_EXCEPTION;
         }
     }
+
     if (out != NULL) {
         const nn_recurrent_head_t head = {out->w, out->b, out->num_classes};
+
         return nn_recurrent_classify_fp32(context.previous, size, &head, seq->logits);
     }
+
     return CNN_NORMAL;
 }
 
@@ -252,23 +276,28 @@ static inline void lstm_gate_dots(const uint8_t *input, const int8_t *weights, u
      * 用四个标量累加器也能让四个门共用每次读取的输入值。 */
     const int8_t *rows[LSTM_GATE_COUNT] = {weights, weights + stride, weights + 2u * stride,
                                            weights + 3u * stride};
+
 #if NN_HAS_VECTOR_DOT
     if (width >= LSTM_SIMD_MIN_SIZE) {
         nn_dot4_u8_s8(input, rows, width, sums);
         return;
     }
 #endif
+
     int32_t input_sum = 0;
     int32_t forget_sum = 0;
     int32_t candidate_sum = 0;
     int32_t output_sum = 0;
+
     for (uint32_t i = 0; i < width; i++) {
         const int32_t x = (int32_t)input[i];
+
         input_sum += (int32_t)rows[LSTM_INPUT_GATE][i] * x;
         forget_sum += (int32_t)rows[LSTM_FORGET_GATE][i] * x;
         candidate_sum += (int32_t)rows[LSTM_CANDIDATE_GATE][i] * x;
         output_sum += (int32_t)rows[LSTM_OUTPUT_GATE][i] * x;
     }
+
     sums[LSTM_INPUT_GATE] = input_sum;
     sums[LSTM_FORGET_GATE] = forget_sum;
     sums[LSTM_CANDIDATE_GATE] = candidate_sum;
@@ -307,6 +336,7 @@ static inline void lstm_gates_int8(const lstm_int8_param_t *p, const nn_frame_in
         const int32_t input = input_dots[gate] - frame->input_zero_point * p->w_ih_rowsum[index];
         const int32_t hidden =
             hidden_dots[gate] - frame->previous_zero_point * p->w_hh_rowsum[index];
+
         gates[gate] = (float)input * (p->w_ih_scale[index] * frame->input_scale)
                       + (float)hidden * (p->w_hh_scale[index] * frame->previous_scale)
                       + p->bias[index];
@@ -330,11 +360,14 @@ static bool lstm_step_int8(const lstm_int8_param_t *p, const nn_frame_int8_t *fr
     enum { TILE_SIZE = 1 };
 #endif
     const uint32_t size = p->hidden_size;
+
     for (uint32_t base = 0; base < size; base += TILE_SIZE) {
         const uint32_t count = size - base < TILE_SIZE ? size - base : TILE_SIZE;
         float gates[TILE_SIZE][LSTM_GATE_COUNT];
+
         for (uint32_t i = 0; i < count; i++) {
             const uint32_t row = base + i;
+
             lstm_gates_int8(p, frame, row, gates[i]);
 
             /* 全序列接口按门保存激活前的值。每帧覆盖同一块工作区，
@@ -349,12 +382,14 @@ static bool lstm_step_int8(const lstm_int8_param_t *p, const nn_frame_int8_t *fr
         /* 写入浮点 h 时顺便检查 NaN 并统计整帧极值，最后一个分块只处理有效单元。 */
         for (uint32_t i = 0; i < count; i++) {
             const uint32_t row = base + i;
+
             state.hidden[row] = lstm_update_cell(gates[i], &state.cell[row]);
             if (!nn_recurrent_track_hidden(state.hidden[row], range)) {
                 return false;
             }
         }
     }
+
     return true;
 }
 
@@ -366,8 +401,10 @@ static int lstm_run_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out,
         || !seq->zero_points) {
         return CNN_POINTER_NULL;
     }
+
     const uint32_t width = p->input_size;
     const uint32_t size = p->hidden_size;
+
     if (!nn_recurrent_shape_is_valid(width, size, seq->frames, out ? out->num_classes : 0u, true)
         || width > NN_MAX_MACS || size > NN_MAX_MACS
         || !nn_quant_metadata_is_valid(seq->input_scale, seq->input_zero_point)
@@ -379,6 +416,7 @@ static int lstm_run_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out,
 
     /* 两个矩阵各有 4H 行。转换器已合并输入和循环偏置，只需检查一次。 */
     const uint32_t rows = LSTM_GATE_COUNT * size;
+
     if (!nn_recurrent_rows_are_valid(p->w_ih_scale, p->bias, p->w_ih_rowsum, rows, width)
         || !nn_recurrent_rows_are_valid(p->w_hh_scale, NULL, p->w_hh_rowsum, rows, size)
         || (out
@@ -390,11 +428,15 @@ static int lstm_run_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out,
      * 分类模式只需 [h H][c H]。量化后的 h 另存到 seq->hidden。 */
     float *hidden = seq->row_mask == NN_HISTORY_ALL ? seq->work + rows : seq->work;
     const lstm_state_t state = {hidden, hidden + size, hidden == seq->work ? NULL : seq->work};
+
     memset(state.cell, 0, size * sizeof(*state.cell));
+
     const nn_input_projection_t projection = {p->w_ih, seq->projection, width, rows};
+
     for (uint32_t step = 0; step < seq->frames; step++) {
         const nn_frame_int8_t frame = nn_recurrent_frame(seq, &projection, step, size);
         nn_hidden_range_t range = {1.0f, -1.0f};
+
         if (!lstm_step_int8(p, &frame, state, &range)) {
             return CNN_DATA_EXCEPTION;
         }
@@ -407,10 +449,12 @@ static int lstm_run_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out,
     /* 分类头读取最后一帧量化后的 h 和对应参数。 */
     if (out != NULL) {
         const uint32_t last = (seq->frames - 1u) & seq->row_mask;
+
         return linear_int8(seq->hidden + (size_t)last * size, size, out->w, out->w_scale, out->b,
                            out->num_classes, seq->scales[last], seq->zero_points[last],
                            seq->logits);
     }
+
     return CNN_NORMAL;
 }
 
@@ -419,6 +463,7 @@ int lstm_forward_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out,
                       float *restrict h_seq, float *restrict logits)
 {
     const nn_sequence_fp32_t sequence = {x, seq_len, NN_HISTORY_ALL, h_seq, logits};
+
     return lstm_run_fp32(p, out, &sequence, c_state);
 }
 
@@ -435,7 +480,9 @@ int lstm_classify_fp32(const lstm_fp32_param_t *p, const lstm_out_fp32_t *out, c
         || p->hidden_size > cell_capacity) {
         return CNN_DATA_EXCEPTION;
     }
+
     const nn_sequence_fp32_t sequence = {x, seq_len, NN_HISTORY_TWO, hidden, logits};
+
     return lstm_run_fp32(p, out, &sequence, c_state);
 }
 
@@ -447,6 +494,7 @@ int lstm_forward_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out,
     const nn_sequence_int8_t sequence = {x_q,     seq_len,     x_scale,  x_zp, NN_HISTORY_ALL,
                                          h_q_seq, h_scale_seq, h_zp_seq, work, NULL,
                                          logits};
+
     return lstm_run_int8(p, out, &sequence);
 }
 
@@ -457,6 +505,7 @@ int lstm_classify_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out, c
 {
     float scale = 0.0f;
     int zero_point = 0;
+
     if (!p || !out || !logits) {
         return CNN_POINTER_NULL;
     }
@@ -468,9 +517,11 @@ int lstm_classify_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out, c
         || (projection && p->hidden_size > projection_capacity / 8u)) {
         return CNN_DATA_EXCEPTION;
     }
+
     const nn_sequence_int8_t sequence = {x_q,    seq_len, x_scale,     x_zp, NN_HISTORY_ONE,
                                          hidden, &scale,  &zero_point, work, projection,
                                          logits};
+
     return lstm_run_int8(p, out, &sequence);
 }
 
@@ -480,10 +531,12 @@ int lstm_classify_fp32_run(const lstm_fp32_param_t *p, const lstm_out_fp32_t *ou
     if (!p || !out || !io || !io->input || !io->hidden || !io->logits || !io->cell) {
         return CNN_POINTER_NULL;
     }
+
     if (!nn_recurrent_matrix_fits(io->seq_len, p->input_size, io->input_count)
         || out->num_classes > io->logits_capacity) {
         return CNN_DATA_EXCEPTION;
     }
+
     return lstm_classify_fp32(p, out, io->input, io->seq_len, io->cell, io->cell_capacity,
                               io->hidden, io->hidden_capacity, io->logits);
 }
@@ -494,11 +547,13 @@ int lstm_classify_int8_run(const lstm_int8_param_t *p, const lstm_out_int8_t *ou
     if (!p || !out || !io || !io->input || !io->hidden || !io->logits || !io->work) {
         return CNN_POINTER_NULL;
     }
+
     if (!nn_recurrent_matrix_fits(io->seq_len, p->input_size, io->input_count)
         || out->num_classes > io->logits_capacity || io->input_zero_point < 0
         || io->input_zero_point > UINT8_MAX) {
         return CNN_DATA_EXCEPTION;
     }
+
     return lstm_classify_int8(p, out, io->input, io->seq_len, io->input_scale, io->input_zero_point,
                               io->hidden, io->hidden_capacity, io->work, io->work_capacity,
                               io->projection, io->projection_capacity, io->logits);

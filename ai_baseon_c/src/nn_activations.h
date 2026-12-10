@@ -9,6 +9,7 @@
  * NaN 统一转换为固定编码的静默 NaN。tanh 保留零的符号，sigmoid 对正负零均返回 0.5。
  * 输入为正负无穷时，各函数返回对应的极限值。
  */
+
 #ifndef AI_BASEON_C_SRC_NN_ACTIVATIONS_H_
 #define AI_BASEON_C_SRC_NN_ACTIVATIONS_H_
 
@@ -38,14 +39,18 @@ typedef union nn_float_bits {
 static inline float nn_from_bits(uint32_t bits)
 {
     nn_float_bits_t item;
+
     item.bits = bits;
+
     return item.value;
 }
 
 static inline uint32_t nn_to_bits(float value)
 {
     nn_float_bits_t item;
+
     item.value = value;
+
     return item.bits;
 }
 
@@ -54,12 +59,15 @@ static inline float nn_exp_f32(float value)
     /* 先处理特殊值和必然溢出或舍入到零的输入，避免后续转整数时越界。 */
     const uint32_t bits = nn_to_bits(value);
     const uint32_t magnitude = bits & NN_F32_ABS_MASK;
+
     if (magnitude > NN_F32_INF_BITS) {
         return nn_from_bits(NN_F32_NAN_BITS);
     }
+
     if (value >= 88.72283935546875f) {
         return nn_from_bits(NN_F32_INF_BITS);
     }
+
     if (value <= -104.0f) {
         return 0.0f;
     }
@@ -73,6 +81,7 @@ static inline float nn_exp_f32(float value)
 
     /* 用七阶泰勒多项式近似 exp(r)，逐层乘加，避免单独计算各次幂。 */
     float polynomial = 0.0001984126984126984f;
+
     polynomial = 0.001388888888888889f + reduced * polynomial;
     polynomial = 0.008333333333333333f + reduced * polynomial;
     polynomial = 0.041666666666666664f + reduced * polynomial;
@@ -85,11 +94,15 @@ static inline float nn_exp_f32(float value)
     if (exponent > 127) {
         return (polynomial * nn_from_bits(UINT32_C(0x7f000000))) * 2.0f;
     }
+
     if (exponent < -126) {
         const uint32_t power = (uint32_t)(exponent + 24 + 127) << 23;
+
         return (polynomial * nn_from_bits(power)) * 0x1p-24f;
     }
+
     const uint32_t power = (uint32_t)(exponent + 127) << 23;
+
     return polynomial * nn_from_bits(power);
 }
 
@@ -97,18 +110,23 @@ static inline float nn_tanh_f32(float value)
 {
     const uint32_t bits = nn_to_bits(value);
     const uint32_t magnitude = bits & NN_F32_ABS_MASK;
+
     if (magnitude > NN_F32_INF_BITS) {
         return nn_from_bits(NN_F32_NAN_BITS);
     }
+
     if (magnitude == 0) {
         return value;
     }
+
     const float absolute = nn_from_bits(magnitude);
     float result;
+
     if (absolute <= 0.5f) {
         /* 零附近直接用十三阶奇次多项式，避免 1 - exp(-2x) 中两个接近的数相减。 */
         const float square = absolute * absolute;
         float polynomial = 0.003592128036572481f;
+
         polynomial = -0.008863235529902197f + square * polynomial;
         polynomial = 0.021869488536155203f + square * polynomial;
         polynomial = -0.05396825396825397f + square * polynomial;
@@ -121,8 +139,10 @@ static inline float nn_tanh_f32(float value)
         const float exponential = nn_exp_f32(-2.0f * absolute);
         const float numerator = 1.0f - exponential;
         const float denominator = 1.0f + exponential;
+
         result = numerator / denominator;
     }
+
     return (bits & NN_F32_SIGN_BIT) != 0 ? -result : result;
 }
 
@@ -130,12 +150,15 @@ static inline float nn_sigmoid_f32(float value)
 {
     const uint32_t bits = nn_to_bits(value);
     const uint32_t magnitude = bits & NN_F32_ABS_MASK;
+
     if (magnitude > NN_F32_INF_BITS) {
         return nn_from_bits(NN_F32_NAN_BITS);
     }
+
     /* 指数和加法结果分别按单精度舍入，再取倒数。指数溢出为正无穷时，结果为零。 */
     const float exponential = nn_exp_f32(-value);
     const float denominator = 1.0f + exponential;
+
     return 1.0f / denominator;
 }
 

@@ -198,6 +198,7 @@ def write_c_header(kind, d, path):
     c = d["num_classes"].item()
     lines = [
         "/* 自动生成：tools/train_models.py，请勿手改 */",
+        "",
         f"#ifndef AI_BASEON_C_{kind.upper()}_MODEL_H_",
         f"#define AI_BASEON_C_{kind.upper()}_MODEL_H_",
         "",

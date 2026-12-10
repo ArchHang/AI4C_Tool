@@ -2,6 +2,7 @@
  * @file platform.c
  * @brief 查询本次编译选用的计算后端和目标架构。
  */
+
 #include "ai_baseon_c/nn_platform.h"
 
 /* 架构和后端分别记录。同一颗 Cortex-M4 既可以启用 DSP，也可以编译为通用 C。 */

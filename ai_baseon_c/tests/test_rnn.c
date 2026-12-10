@@ -34,24 +34,29 @@ static double now_ms(void)
     if (frequency.QuadPart == 0) {
         QueryPerformanceFrequency(&frequency);
     }
+
     QueryPerformanceCounter(&counter);
+
     return 1000.0 * (double)counter.QuadPart / (double)frequency.QuadPart;
 #else
     struct timespec timestamp;
     if (timespec_get(&timestamp, TIME_UTC) != TIME_UTC) {
         return 0.0;
     }
+
     return 1000.0 * (double)timestamp.tv_sec + (double)timestamp.tv_nsec / 1000000.0;
 #endif
 }
 
-int main(int argc, char** argv) {
+int main(int argc, char **argv)
+{
     FILE *fu8, *ff32, *fo_fp32, *fo_int8;
-    uint8_t* x_q = NULL;
-    float* x_f = NULL;
-    uint8_t* h_q = NULL;
+
+    uint8_t *x_q = NULL;
+    float *x_f = NULL;
+    uint8_t *h_q = NULL;
     float *h_seq = NULL, *h_scale = NULL, *h_work = NULL, *logits = NULL;
-    int32_t* h_zp = NULL;
+    int32_t *h_zp = NULL;
     const uint32_t in = RNN_INPUT_SIZE;
     const uint32_t hid = RNN_HIDDEN_SIZE;
     const uint32_t cls = RNN_NUM_CLASSES;
@@ -63,6 +68,7 @@ int main(int argc, char** argv) {
         printf("用法: test_rnn.exe <x_u8.bin> <x_f32.bin> <N> <out_fp32.bin> <out_int8.bin>\n");
         return 1;
     }
+
     n = (uint32_t)atoi(argv[3]);
 
     fu8 = fopen(argv[1], "rb");
@@ -76,51 +82,58 @@ int main(int argc, char** argv) {
 
     total_u8 = (size_t)n * SEQ_LEN * in;
     total_f32 = total_u8 * sizeof(float);
-    x_q = (uint8_t*)malloc(total_u8);
-    x_f = (float*)malloc(total_f32);
-    h_q = (uint8_t*)malloc((size_t)n * SEQ_LEN * hid);
-    h_seq = (float*)malloc((size_t)n * SEQ_LEN * hid * sizeof(float));
-    h_scale = (float*)malloc((size_t)n * SEQ_LEN * sizeof(float));
-    h_zp = (int32_t*)malloc((size_t)n * SEQ_LEN * sizeof(int32_t));
-    h_work = (float*)malloc(hid * sizeof(float));
-    logits = (float*)malloc(cls * sizeof(float));
+    x_q = (uint8_t *)malloc(total_u8);
+    x_f = (float *)malloc(total_f32);
+    h_q = (uint8_t *)malloc((size_t)n * SEQ_LEN * hid);
+    h_seq = (float *)malloc((size_t)n * SEQ_LEN * hid * sizeof(float));
+    h_scale = (float *)malloc((size_t)n * SEQ_LEN * sizeof(float));
+    h_zp = (int32_t *)malloc((size_t)n * SEQ_LEN * sizeof(int32_t));
+    h_work = (float *)malloc(hid * sizeof(float));
+    logits = (float *)malloc(cls * sizeof(float));
     if (!x_q || !x_f || !h_q || !h_seq || !h_scale || !h_zp || !h_work || !logits) {
         printf("内存不足\n");
         return 1;
     }
-    if (fread(x_q, 1, total_u8, fu8) != total_u8 ||
-        fread(x_f, sizeof(float), total_u8, ff32) != total_u8) {
+
+    if (fread(x_q, 1, total_u8, fu8) != total_u8
+        || fread(x_f, sizeof(float), total_u8, ff32) != total_u8) {
         printf("输入长度不足\n");
         return 1;
     }
 
     {
         static const rnn_fp32_param_t p_fp32 = {RNN_INPUT_SIZE, RNN_HIDDEN_SIZE, rnn_w_ih,
-                                            rnn_b_ih,       rnn_w_hh,        rnn_b_hh};
-        static const rnn_out_fp32_t out_fp32 = {RNN_HIDDEN_SIZE, RNN_NUM_CLASSES, rnn_out_w, rnn_out_b};
+                                                rnn_b_ih,       rnn_w_hh,        rnn_b_hh};
+        static const rnn_out_fp32_t out_fp32 = {RNN_HIDDEN_SIZE, RNN_NUM_CLASSES, rnn_out_w,
+                                                rnn_out_b};
         static const rnn_int8_param_t p_int8 = {
             RNN_INPUT_SIZE, RNN_HIDDEN_SIZE, rnn_w_ih_q,     rnn_w_ih_scale,  rnn_w_ih_rowsum,
             rnn_b_ih,       rnn_w_hh_q,      rnn_w_hh_scale, rnn_w_hh_rowsum, rnn_b_hh};
         static const rnn_out_int8_t out_int8 = {RNN_HIDDEN_SIZE, RNN_NUM_CLASSES, rnn_out_w_q,
-                                            rnn_out_w_scale, rnn_out_b};
+                                                rnn_out_w_scale, rnn_out_b};
 
         t0 = now_ms();
+
         for (s = 0; s < n; s++) {
-            const float* xs = x_f + (size_t)s * SEQ_LEN * in;
-            float* hs = h_seq + (size_t)s * SEQ_LEN * hid;
+            const float *xs = x_f + (size_t)s * SEQ_LEN * in;
+            float *hs = h_seq + (size_t)s * SEQ_LEN * hid;
+
             rnn_forward_fp32(&p_fp32, &out_fp32, xs, SEQ_LEN, hs, logits);
             fwrite(hs, sizeof(float), SEQ_LEN * hid, fo_fp32);
             fwrite(logits, sizeof(float), cls, fo_fp32);
         }
+
         t1 = now_ms();
         printf("RNN fp32: %u samples, %.3f ms total, %.4f ms/sample\n", n, t1 - t0, (t1 - t0) / n);
 
         t0 = now_ms();
+
         for (s = 0; s < n; s++) {
-            const uint8_t* xs = x_q + (size_t)s * SEQ_LEN * in;
-            uint8_t* hs = h_q + (size_t)s * SEQ_LEN * hid;
-            float* ss = h_scale + (size_t)s * SEQ_LEN;
-            int32_t* zs = h_zp + (size_t)s * SEQ_LEN;
+            const uint8_t *xs = x_q + (size_t)s * SEQ_LEN * in;
+            uint8_t *hs = h_q + (size_t)s * SEQ_LEN * hid;
+            float *ss = h_scale + (size_t)s * SEQ_LEN;
+            int32_t *zs = h_zp + (size_t)s * SEQ_LEN;
+
             rnn_forward_int8(&p_int8, &out_int8, xs, SEQ_LEN, 1.0f / 255.0f, 0, hs, ss, zs, h_work,
                              logits);
             fwrite(hs, 1, SEQ_LEN * hid, fo_int8);
@@ -128,6 +141,7 @@ int main(int argc, char** argv) {
             fwrite(zs, sizeof(int32_t), SEQ_LEN, fo_int8);
             fwrite(logits, sizeof(float), cls, fo_int8);
         }
+
         t1 = now_ms();
         printf("RNN int8: %u samples, %.3f ms total, %.4f ms/sample\n", n, t1 - t0, (t1 - t0) / n);
     }
@@ -144,5 +158,6 @@ int main(int argc, char** argv) {
     fclose(ff32);
     fclose(fo_fp32);
     fclose(fo_int8);
+
     return 0;
 }

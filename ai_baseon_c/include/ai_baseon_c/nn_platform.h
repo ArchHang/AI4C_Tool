@@ -6,6 +6,7 @@
  * 如需指定后端，在包含任何库头文件之前定义 NN_BACKEND 或 NN_FORCE_PORTABLE。
  * 编译库中各源文件时，目标架构和后端选项必须一致。
  */
+
 #ifndef AI_BASEON_C_INCLUDE_NN_PLATFORM_H_
 #define AI_BASEON_C_INCLUDE_NN_PLATFORM_H_
 

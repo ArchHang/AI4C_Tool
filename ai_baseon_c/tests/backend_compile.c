@@ -10,8 +10,8 @@ int32_t nn_backend_compile_probe(const uint8_t *input, const int8_t *weights, ui
     return nn_dot_u8_s8(input, weights, size);
 }
 
-void nn_backend_compile_probe4(const uint8_t *input, const int8_t *const weights[4],
-                               uint32_t size, int32_t zero_point, int32_t sums[4])
+void nn_backend_compile_probe4(const uint8_t *input, const int8_t *const weights[4], uint32_t size,
+                               int32_t zero_point, int32_t sums[4])
 {
     nn_dot4_u8_s8_centered(input, weights, size, zero_point, sums);
 }

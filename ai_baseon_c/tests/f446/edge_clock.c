@@ -1,6 +1,7 @@
 /** @file edge_clock.c
  *  @brief Apply the speaker RTOS board's clock recipe to the isolated numerical test.
  */
+
 #include <stdint.h>
 
 #include "stm32f4xx_hal.h"
@@ -15,14 +16,17 @@ uint32_t HAL_GetTick(void)
 HAL_StatusTypeDef HAL_InitTick(uint32_t priority)
 {
     (void)priority;
+
     return HAL_OK;
 }
 
 void Error_Handler(void)
 {
     volatile uint32_t *const status = (volatile uint32_t *)(uintptr_t)UINT32_C(0x20000004);
+
     *status = UINT32_C(0x434c4b45); /* CLKE */
     __DSB();
+
     for (;;) {
     }
 }
@@ -47,6 +51,7 @@ static void system_clock_config(void)
     if (HAL_RCC_OscConfig(&oscillator) != HAL_OK) {
         Error_Handler();
     }
+
     clock.ClockType =
         RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
     clock.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
@@ -63,6 +68,7 @@ void edge_clock_configure(void)
     if (HAL_Init() != HAL_OK) {
         Error_Handler();
     }
+
     system_clock_config();
     SystemCoreClockUpdate();
     if (SystemCoreClock != UINT32_C(168000000)) {

@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import unittest
 from unittest.mock import patch
 
@@ -26,8 +27,8 @@ TEST_BUILD_DIR = Path(os.environ.get("AI4C_TEST_BUILD_DIR") or tempfile.gettempd
 REPOSITORY = LIBRARY.parent
 sys.path.insert(0, str(LIBRARY / "tools"))
 
-from model_converter import ConversionError, convert_checkpoint
-from model_converter.emitter import quantize_parameters, workspace_members
+from model_converter import ConversionError, convert_checkpoint, save_graph_checkpoint
+from model_converter.emitter import c_array, quantize_parameters, workspace_members
 from model_converter.loaders import CNNVoiceClassifier, load_checkpoint
 from model_converter.publication import staged_export
 from model_converter.schema import ModelSpec, parse_spec, validate_portable_storage
@@ -83,6 +84,65 @@ def rebuild_cnn(state, metadata):
     model.fc1, model.fc2 = nn.Linear(flattened, hidden), nn.Linear(hidden, classes)
     model.load_state_dict(state)
     return model.eval()
+
+
+class CLayoutTests(unittest.TestCase):
+    def check_layout(self, path):
+        """Catch common template regressions without requiring clang-format at export time."""
+        source = path.read_text(encoding="utf-8")
+        self.assertFalse(source.startswith("\n"), path)
+        self.assertTrue(source.endswith("\n") and not source.endswith("\n\n"), path)
+        previous = ""
+        for number, line in enumerate(source.splitlines(), 1):
+            where = f"{path}:{number}"
+            width = sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in line)
+            self.assertLessEqual(width, 100, where)
+            self.assertEqual(line, line.rstrip(), where)
+            self.assertNotIn("\t", line, where)
+            if not line:
+                self.assertTrue(previous and not previous.endswith("{"), where)
+            elif line.lstrip().startswith("}"):
+                self.assertTrue(previous, where)
+            elif previous == "    }" and line.startswith("    "):
+                self.fail(f"{where} needs a paragraph after the outer block")
+            elif line.startswith("    return ") and previous and not previous.startswith(("{", "#", "    /*")):
+                self.fail(f"{where} needs a paragraph before the final return")
+            previous = line
+
+    def test_runtime_layout(self):
+        for folder in ("include", "src", "examples/models", "tools/model_converter"):
+            for path in (LIBRARY / folder).rglob("*.[ch]"):
+                with self.subTest(path=path):
+                    self.check_layout(path)
+
+    def test_both_export_paths_preserve_paragraphs(self):
+        TEST_BUILD_DIR.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=TEST_BUILD_DIR) as tmp:
+            root = Path(tmp)
+            torch.save({"state_dict": make_cnn().state_dict(), "metadata": {"input_length": 64}},
+                       root / "cnn.pth")
+            save_graph_checkpoint(nn.Conv2d(1, 2, 3).eval(), torch.zeros(1, 1, 5, 5),
+                                  root / "image.pth")
+            for name, options in (("cnn", {"cache_policy": "packed"}), ("image", {})):
+                dest = root / name
+                convert_checkpoint(root / f"{name}.pth", dest, precision="both",
+                                   prefix="acoustic_event_recognition_microcontroller_model", **options)
+                for filename in ("model.c", "model.h", "example.c"):
+                    with self.subTest(model=name, filename=filename):
+                        self.check_layout(dest / filename)
+                source = (dest / "model.c").read_text(encoding="utf-8")
+                self.assertIn("const uintptr_t second_address = (uintptr_t)second;\n\n    if", source)
+                self.assertIn("return CNN_POINTER_NULL;\n    }\n\n    if (workspace_bytes", source)
+                self.assertNotRegex(source, r"\n\};\nstatic const (?:float|int8_t) \w+\[")
+
+    def test_streamed_arrays_preserve_values_across_chunks(self):
+        for dtype, value in ((np.int8, -128), (np.int32, -2147483648),
+                             (np.float32, -np.finfo(np.float32).max)):
+            data = np.resize(np.array([value, 0, 1], dtype=dtype), 2051)
+            lines = c_array("weights", data).splitlines()[1:-1]
+            self.assertLessEqual(max(map(len, lines)), 100)
+            tokens = (item.strip().removesuffix("f") for item in "".join(lines).split(",") if item.strip())
+            np.testing.assert_array_equal(np.fromiter(tokens, dtype=dtype), data)
 
 
 class ExportedModel:

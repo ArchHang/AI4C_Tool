@@ -6,6 +6,7 @@
  * Default: functional tests. --bench: median timing CSV. --robust-case NAME: one invalid case.
  * tools/test_robustness.py runs each invalid input in a separate process and enforces a timeout.
  */
+
 #include "../include/ai_baseon_c/cnn.h"
 
 #include <float.h>
@@ -62,6 +63,7 @@ static volatile double test_benchmark_checksum;
 static uint32_t next_random(void)
 {
     test_rng_state = test_rng_state * UINT32_C(1664525) + UINT32_C(1013904223);
+
     return test_rng_state >> 8;
 }
 
@@ -85,29 +87,34 @@ static void check_float_array(const float *actual, const float *expected, uint32
                               const char *name)
 {
     uint32_t index;
+
     for (index = 0; index < size; index++) {
         const float error = fabsf(actual[index] - expected[index]);
         const float tolerance = 1e-6f + 2e-6f * fabsf(expected[index]);
+
         if (!isfinite(actual[index]) || error > tolerance) {
-            printf("DIFF %s index=%" PRIu32 " actual=%.9g expected=%.9g\n",
-                   name, index, (double)actual[index], (double)expected[index]);
+            printf("DIFF %s index=%" PRIu32 " actual=%.9g expected=%.9g\n", name, index,
+                   (double)actual[index], (double)expected[index]);
             break;
         }
     }
+
     check_condition(index == size, name);
 }
 
 static void check_u8_array(const uint8_t *actual, const uint8_t *expected, uint32_t size,
-                          const char *name)
+                           const char *name)
 {
     uint32_t index;
+
     for (index = 0; index < size; index++) {
         if (actual[index] != expected[index]) {
-            printf("DIFF %s index=%" PRIu32 " actual=%u expected=%u\n",
-                   name, index, (unsigned)actual[index], (unsigned)expected[index]);
+            printf("DIFF %s index=%" PRIu32 " actual=%u expected=%u\n", name, index,
+                   (unsigned)actual[index], (unsigned)expected[index]);
             break;
         }
     }
+
     check_condition(index == size, name);
 }
 
@@ -116,6 +123,7 @@ static uint32_t output_rows(const test_shape_t *shape)
     if (shape->row == 1u && shape->kernel_row == 1u) {
         return 1u;
     }
+
     return (shape->row + 2u * shape->pad - shape->kernel_row) / shape->stride + 1u;
 }
 
@@ -128,58 +136,70 @@ static uint8_t quantize_reference(float value, float scale, int zero_point)
 {
     const float normalized = value / scale;
     double rounded;
+
     if (normalized >= (float)(255 - zero_point)) {
         return 255u;
     }
+
     if (normalized <= (float)(-zero_point)) {
         return 0u;
     }
+
     rounded = nearbyint((double)normalized) + (double)zero_point;
+
     return (uint8_t)rounded;
 }
 
 /* Division and remainder provide a reference independent of the library's bit-shift helper. */
 static uint8_t requantize_fixed_reference(int32_t accumulator, float multiplier, float bias,
-                                        float scale)
+                                          float scale)
 {
-    const int64_t coefficient = (int64_t)nearbyint((double)multiplier / (double)scale *
-                                                  (double)TEST_FIXED_UNIT);
-    const int64_t offset = (int64_t)nearbyint((double)bias / (double)scale *
-                                             (double)TEST_FIXED_UNIT);
+    const int64_t coefficient =
+        (int64_t)nearbyint((double)multiplier / (double)scale * (double)TEST_FIXED_UNIT);
+    const int64_t offset =
+        (int64_t)nearbyint((double)bias / (double)scale * (double)TEST_FIXED_UNIT);
     const int64_t value = (int64_t)accumulator * coefficient + offset;
     int64_t quotient;
     int64_t remainder;
+
     if (value <= 0) {
         return 0u;
     }
+
     if (value >= INT64_C(255) * TEST_FIXED_UNIT) {
         return 255u;
     }
+
     quotient = value / TEST_FIXED_UNIT;
     remainder = value % TEST_FIXED_UNIT;
     if (remainder > TEST_FIXED_UNIT / 2
         || (remainder == TEST_FIXED_UNIT / 2 && (quotient % 2) != 0)) {
         quotient++;
     }
+
     return (uint8_t)quotient;
 }
 
-static int input_index_for_tap(const test_shape_t *shape, uint32_t output_index,
-                               uint32_t tap, uint32_t *input_index)
+static int input_index_for_tap(const test_shape_t *shape, uint32_t output_index, uint32_t tap,
+                               uint32_t *input_index)
 {
     const uint32_t out_col = output_columns(shape);
     const uint32_t kernel_size = shape->kernel_row * shape->kernel_col;
     const uint32_t channel = tap / kernel_size;
     const uint32_t kernel_row = (tap % kernel_size) / shape->kernel_col;
     const uint32_t kernel_col = tap % shape->kernel_col;
-    const int64_t row = shape->row == 1u && shape->kernel_row == 1u ? 0 :
-        (int64_t)(output_index / out_col) * shape->stride - shape->pad + kernel_row;
-    const int64_t col = (int64_t)(output_index % out_col) * shape->stride - shape->pad +
-                        kernel_col;
+    const int64_t row =
+        shape->row == 1u && shape->kernel_row == 1u
+            ? 0
+            : (int64_t)(output_index / out_col) * shape->stride - shape->pad + kernel_row;
+    const int64_t col = (int64_t)(output_index % out_col) * shape->stride - shape->pad + kernel_col;
+
     if (row < 0 || col < 0 || row >= shape->row || col >= shape->col) {
         return 0;
     }
+
     *input_index = (channel * shape->row + (uint32_t)row) * shape->col + (uint32_t)col;
+
     return 1;
 }
 
@@ -187,19 +207,24 @@ static void reference_conv_fp32(const test_shape_t *shape)
 {
     const uint32_t out_plane = output_rows(shape) * output_columns(shape);
     const uint32_t taps = shape->channels * shape->kernel_row * shape->kernel_col;
+
     for (uint32_t channel = 0; channel < shape->outputs; channel++) {
-        const float scale = test_buffers.gamma[channel] /
-                            sqrtf(test_buffers.variance[channel] + 1e-5f);
+        const float scale =
+            test_buffers.gamma[channel] / sqrtf(test_buffers.variance[channel] + 1e-5f);
         const float shift = test_buffers.bias[channel] - test_buffers.mean[channel] * scale;
+
         for (uint32_t index = 0; index < out_plane; index++) {
             float accumulator = 0.0f;
+
             for (uint32_t tap = 0; tap < taps; tap++) {
                 uint32_t input_index;
+
                 if (input_index_for_tap(shape, index, tap, &input_index)) {
-                    accumulator += test_buffers.input[input_index] *
-                                   test_buffers.weights[channel * taps + tap];
+                    accumulator += test_buffers.input[input_index]
+                                   * test_buffers.weights[channel * taps + tap];
                 }
             }
+
             test_buffers.reference[channel * out_plane + index] = accumulator * scale + shift;
         }
     }
@@ -209,16 +234,20 @@ static void reference_conv_accumulators(const test_shape_t *shape, int zero_poin
 {
     const uint32_t out_plane = output_rows(shape) * output_columns(shape);
     const uint32_t taps = shape->channels * shape->kernel_row * shape->kernel_col;
+
     for (uint32_t channel = 0; channel < shape->outputs; channel++) {
         for (uint32_t index = 0; index < out_plane; index++) {
             int64_t accumulator = 0;
+
             for (uint32_t tap = 0; tap < taps; tap++) {
                 uint32_t input_index;
+
                 if (input_index_for_tap(shape, index, tap, &input_index)) {
-                    accumulator += (int64_t)test_buffers.weights_i8[channel * taps + tap] *
-                                   ((int64_t)test_buffers.input_u8[input_index] - zero_point);
+                    accumulator += (int64_t)test_buffers.weights_i8[channel * taps + tap]
+                                   * ((int64_t)test_buffers.input_u8[input_index] - zero_point);
                 }
             }
+
             test_buffers.accumulators[channel * out_plane + index] = (int32_t)accumulator;
         }
     }
@@ -231,55 +260,66 @@ static float reference_conv_u8(const test_shape_t *shape, int zero_point, int dy
     const uint32_t size = shape->outputs * out_plane;
     float maximum = 0.0f;
     float scale = out_quant->scale;
+
     reference_conv_accumulators(shape, zero_point);
+
     for (uint32_t index = 0; index < size; index++) {
         const uint32_t channel = index / out_plane;
         const float multiplier = test_buffers.scale[channel] * 0.01f;
-        float value = (float)test_buffers.accumulators[index] * multiplier +
-                      test_buffers.bias[channel];
+        float value =
+            (float)test_buffers.accumulators[index] * multiplier + test_buffers.bias[channel];
+
         if (value < 0.0f) {
             value = 0.0f;
         }
+
         test_buffers.reference[index] = value;
         if (value > maximum) {
             maximum = value;
         }
     }
+
     if (dynamic) {
         scale = fmaxf(maximum / 255.0f, 1e-9f);
     }
+
     for (uint32_t index = 0; index < size; index++) {
         const uint32_t channel = index / out_plane;
         const float multiplier = test_buffers.scale[channel] * 0.01f;
-        test_buffers.float_reference_u8[index] = quantize_reference(test_buffers.reference[index],
-                                                                    scale, dynamic ? 0 :
-                                                                    out_quant->zp);
-        test_buffers.reference_u8[index] = dynamic ?
-            requantize_fixed_reference(test_buffers.accumulators[index], multiplier,
-                                       test_buffers.bias[channel], scale) :
-            test_buffers.float_reference_u8[index];
+
+        test_buffers.float_reference_u8[index] =
+            quantize_reference(test_buffers.reference[index], scale, dynamic ? 0 : out_quant->zp);
+        test_buffers.reference_u8[index] =
+            dynamic ? requantize_fixed_reference(test_buffers.accumulators[index], multiplier,
+                                                 test_buffers.bias[channel], scale)
+                    : test_buffers.float_reference_u8[index];
     }
+
     return scale;
 }
 
 static void fill_shape(const test_shape_t *shape)
 {
     const uint32_t input_size = shape->row * shape->col * shape->channels;
-    const uint32_t weight_size = shape->kernel_row * shape->kernel_col * shape->channels *
-                                 shape->outputs;
+    const uint32_t weight_size =
+        shape->kernel_row * shape->kernel_col * shape->channels * shape->outputs;
+
     if (input_size > TEST_CAPACITY || weight_size > TEST_CAPACITY
         || shape->outputs > TEST_CHANNELS) {
         fprintf(stderr, "Test fixture exceeds capacity\n");
         exit(2);
     }
+
     for (uint32_t index = 0; index < input_size; index++) {
         test_buffers.input[index] = next_float();
         test_buffers.input_u8[index] = (uint8_t)(next_random() % 256u);
     }
+
     for (uint32_t index = 0; index < weight_size; index++) {
         test_buffers.weights[index] = next_float();
         test_buffers.weights_i8[index] = (int8_t)((int32_t)(next_random() % 256u) - 128);
     }
+
     for (uint32_t index = 0; index < shape->outputs; index++) {
         test_buffers.mean[index] = next_float();
         test_buffers.variance[index] = fabsf(next_float()) + 0.1f;
@@ -294,19 +334,20 @@ static void test_conv_shape(const test_shape_t *shape, int zero_point)
     const uint32_t size = output_rows(shape) * output_columns(shape) * shape->outputs;
     conv2d_data_t input = {shape->row, shape->col, shape->channels, test_buffers.input};
     conv2d_data_t output = {0, 0, 0, test_buffers.output + 1};
-    conv2d_filter_t filter = {shape->kernel_row, shape->kernel_col, shape->channels,
-                             shape->outputs, test_buffers.weights};
+    conv2d_filter_t filter = {shape->kernel_row, shape->kernel_col, shape->channels, shape->outputs,
+                              test_buffers.weights};
     batch_norm2d_t bn = {shape->outputs, test_buffers.mean, test_buffers.variance,
                          test_buffers.gamma, test_buffers.bias};
     conv2d_config_t config = {shape->stride, shape->pad, &filter, &bn};
     conv2d_data_i8_t input_u8 = {shape->row, shape->col, shape->channels, test_buffers.input_u8};
     conv2d_data_i8_t output_u8 = {0, 0, 0, test_buffers.output_u8 + 1};
-    conv2d_filter_i8_t filter_i8 = {shape->kernel_row, shape->kernel_col, shape->channels,
-                                   shape->outputs, test_buffers.weights_i8, test_buffers.scale,
-                                   test_buffers.bias};
+    conv2d_filter_i8_t filter_i8 = {shape->kernel_row, shape->kernel_col,       shape->channels,
+                                    shape->outputs,    test_buffers.weights_i8, test_buffers.scale,
+                                    test_buffers.bias};
     quant_param_t out_quant = {0.03f, zero_point};
-    conv2d_config_i8_t config_i8 = {shape->stride, shape->pad, &filter_i8, {0.01f, zero_point},
-                                   0, &out_quant};
+    conv2d_config_i8_t config_i8 = {shape->stride,       shape->pad, &filter_i8,
+                                    {0.01f, zero_point}, 0,          &out_quant};
+
     fill_shape(shape);
     reference_conv_fp32(shape);
     test_buffers.output[0] = 9876.0f;
@@ -316,11 +357,14 @@ static void test_conv_shape(const test_shape_t *shape, int zero_point)
     check_condition(memcmp(output.data, test_buffers.reference, size * sizeof(float)) == 0,
                     "conv fp32 MAC order");
     check_condition(output.row == output_rows(shape) && output.col == output_columns(shape)
-                    && output.channel == shape->outputs, "conv fp32 shape");
-    check_condition(test_buffers.output[0] == 9876.0f &&
-                    test_buffers.output[size + 1u] == 9876.0f, "conv fp32 guards");
+                        && output.channel == shape->outputs,
+                    "conv fp32 shape");
+    check_condition(test_buffers.output[0] == 9876.0f && test_buffers.output[size + 1u] == 9876.0f,
+                    "conv fp32 guards");
+
     for (int dynamic = 0; dynamic <= 1; dynamic++) {
         const float reference_scale = reference_conv_u8(shape, zero_point, dynamic, &out_quant);
+
         config_i8.dynamic = dynamic;
         test_buffers.output_u8[0] = TEST_GUARD;
         test_buffers.output_u8[size + 1u] = TEST_GUARD;
@@ -328,32 +372,39 @@ static void test_conv_shape(const test_shape_t *shape, int zero_point)
                         "conv int8 return");
         check_u8_array(output_u8.data, test_buffers.reference_u8, size,
                        dynamic ? "conv dynamic fixed reference" : "conv static reference");
-        check_condition(output_u8.row == output_rows(shape) && output_u8.col ==
-                        output_columns(shape) && output_u8.channel == shape->outputs,
+        check_condition(output_u8.row == output_rows(shape)
+                            && output_u8.col == output_columns(shape)
+                            && output_u8.channel == shape->outputs,
                         "conv int8 shape");
-        check_condition(test_buffers.output_u8[0] == TEST_GUARD &&
-                        test_buffers.output_u8[size + 1u] == TEST_GUARD, "conv int8 guards");
-        check_condition(out_quant.scale == reference_scale && out_quant.zp ==
-                        (dynamic ? 0 : zero_point), "conv output quantization");
+        check_condition(test_buffers.output_u8[0] == TEST_GUARD
+                            && test_buffers.output_u8[size + 1u] == TEST_GUARD,
+                        "conv int8 guards");
+        check_condition(out_quant.scale == reference_scale
+                            && out_quant.zp == (dynamic ? 0 : zero_point),
+                        "conv output quantization");
 #ifdef TEST_HAS_SCRATCH
         {
             const size_t scratch_size = conv2d_int8_get_scratch_size(&input_u8, &config_i8);
             const float saved_scale = out_quant.scale;
+
             memset(output_u8.data, TEST_GUARD, size);
             check_condition(scratch_size == (dynamic ? (size_t)size * sizeof(int32_t) : 0u),
                             "conv scratch size");
             check_condition(conv2d_int8_run_with_scratch(&input_u8, &config_i8, &output_u8,
-                                                        dynamic ? test_buffers.accumulators : NULL,
-                                                        scratch_size)
-                            == CNN_NORMAL, "conv scratch return");
+                                                         dynamic ? test_buffers.accumulators : NULL,
+                                                         scratch_size)
+                                == CNN_NORMAL,
+                            "conv scratch return");
             check_u8_array(output_u8.data, test_buffers.reference_u8, size,
                            "conv scratch independent reference");
             check_condition(saved_scale == out_quant.scale, "conv scratch scale");
         }
 #endif
+
         for (uint32_t index = 0; index < size && dynamic; index++) {
-            const int difference = abs((int)output_u8.data[index] -
-                                       (int)test_buffers.float_reference_u8[index]);
+            const int difference =
+                abs((int)output_u8.data[index] - (int)test_buffers.float_reference_u8[index]);
+
             test_dynamic_float_differences += difference != 0;
             if (difference > 1) {
                 check_condition(0, "dynamic float reference exceeds one code");
@@ -376,6 +427,7 @@ static void test_dynamic_ties(void)
     conv2d_filter_i8_t filter = {1, 1, 1, 2, weights, scales, bias};
     quant_param_t out_quant = {0.0f, 0};
     conv2d_config_i8_t config = {1, 0, &filter, {1.0f, 0}, 1, &out_quant};
+
     check_condition(conv2d_int8_run(&input, &config, &output) == CNN_NORMAL,
                     "dynamic half-even return");
     check_condition(out_quant.scale == 1.0f, "dynamic half-even scale");
@@ -388,6 +440,7 @@ static void test_dynamic_ties(void)
                     "dynamic all-negative return");
     check_condition(out_quant.scale == 1e-9f && out_quant.zp == 0,
                     "dynamic zero-range scale floor");
+
     for (uint32_t index = 0; index < 8u; index++) {
         check_condition(output_data[index] == 0u, "dynamic all-negative output");
     }
@@ -395,16 +448,19 @@ static void test_dynamic_ties(void)
 
 static void test_quantization(void)
 {
-    float input[] = {-10000.0f, -128.5f, -2.5f, -1.5f, -0.5f, 0.0f, 0.5f,
-                     1.5f, 2.5f, 127.5f, 254.5f, 255.5f, 10000.0f};
+    float input[] = {-10000.0f, -128.5f, -2.5f,  -1.5f,  -0.5f,  0.0f,    0.5f,
+                     1.5f,      2.5f,    127.5f, 254.5f, 255.5f, 10000.0f};
     const uint32_t size = (uint32_t)(sizeof(input) / sizeof(input[0]));
     const int zero_points[] = {0, 128, 255};
+
     for (uint32_t index = 0; index < 3u; index++) {
         quant_param_t quant = {1.0f, zero_points[index]};
+
         for (uint32_t point = 0; point < size; point++) {
-            test_buffers.reference_u8[point] = quantize_reference(input[point], quant.scale,
-                                                                 quant.zp);
+            test_buffers.reference_u8[point] =
+                quantize_reference(input[point], quant.scale, quant.zp);
         }
+
         quantize_u8_run(input, size, &quant, test_buffers.output_u8 + 1);
         check_u8_array(test_buffers.output_u8 + 1, test_buffers.reference_u8, size,
                        "quantize half-even/saturation");
@@ -425,6 +481,7 @@ static void test_quantization_alias(void)
     quant_param_t out_quant = {0.0f, 0};
     conv2d_config_i8_t config = {1, 1, &filter, {0.01f, 128}, 1, &out_quant};
     const int zero_points[] = {0, 128, 255};
+
     for (uint32_t zero = 0; zero < 3u; zero++) {
         config.in_act = (quant_param_t){0.01f, zero_points[zero]};
         config.out_act = &out_quant;
@@ -441,10 +498,12 @@ static void test_quantization_alias(void)
 #ifdef TEST_HAS_SCRATCH
         {
             int32_t scratch[8];
+
             config.in_act = (quant_param_t){0.01f, zero_points[zero]};
-            check_condition(conv2d_int8_run_with_scratch(&input, &config, &output, scratch,
-                                                        sizeof(scratch)) == CNN_NORMAL,
-                            "dynamic scratch alias return");
+            check_condition(
+                conv2d_int8_run_with_scratch(&input, &config, &output, scratch, sizeof(scratch))
+                    == CNN_NORMAL,
+                "dynamic scratch alias return");
             check_u8_array(actual, reference, 8, "dynamic scratch alias bytes");
             check_condition(config.in_act.scale == out_quant.scale && config.in_act.zp == 0,
                             "dynamic scratch alias scale");
@@ -466,6 +525,7 @@ static void test_dynamic_coefficient_fallback(void)
     conv2d_filter_i8_t filter = {1, 1, 1, 2, weights, weight_scale, bias};
     quant_param_t out_quant = {0.0f, 0};
     conv2d_config_i8_t config = {1, 0, &filter, {1.0f, 0}, 1, &out_quant};
+
     // Channel 1 cancels at its maximum; its fixed bias and products exceed int64 range.
     check_condition(conv2d_int8_run(&input, &config, &output) == CNN_NORMAL,
                     "dynamic coefficient fallback return");
@@ -474,9 +534,11 @@ static void test_dynamic_coefficient_fallback(void)
 #ifdef TEST_HAS_SCRATCH
     {
         int32_t scratch[10];
-        check_condition(conv2d_int8_run_with_scratch(&input, &config, &output, scratch,
-                                                    sizeof(scratch)) == CNN_NORMAL,
-                        "dynamic coefficient fallback scratch return");
+
+        check_condition(
+            conv2d_int8_run_with_scratch(&input, &config, &output, scratch, sizeof(scratch))
+                == CNN_NORMAL,
+            "dynamic coefficient fallback scratch return");
         check_u8_array(actual, reference, 10, "dynamic coefficient fallback scratch output");
         check_condition(out_quant.scale == 1.0f / 255.0f,
                         "dynamic coefficient fallback scratch scale");
@@ -487,41 +549,54 @@ static void test_dynamic_coefficient_fallback(void)
 static void test_linear_shape(uint32_t inputs, uint32_t outputs, int zero_point)
 {
     linear_param_t config = {inputs, outputs, test_buffers.weights, test_buffers.bias};
-    linear_param_i8_t config_i8 = {inputs, outputs, test_buffers.weights_i8,
-                                   test_buffers.scale, test_buffers.bias};
+    linear_param_i8_t config_i8 = {inputs, outputs, test_buffers.weights_i8, test_buffers.scale,
+                                   test_buffers.bias};
     quant_param_t quant = {0.01f, zero_point};
     const test_shape_t shape = {1, inputs, 1, 1, inputs, 1, 0, outputs};
+
     fill_shape(&shape);
+
     for (uint32_t output = 0; output < outputs; output++) {
         float accumulator = test_buffers.bias[output];
+
         for (uint32_t input = 0; input < inputs; input++) {
-            accumulator += test_buffers.input[input] *
-                           test_buffers.weights[output * inputs + input];
+            accumulator +=
+                test_buffers.input[input] * test_buffers.weights[output * inputs + input];
         }
+
         test_buffers.reference[output] = accumulator;
     }
+
     test_buffers.output[0] = 9876.0f;
     test_buffers.output[outputs + 1u] = 9876.0f;
-    check_condition(linear_layer(test_buffers.input, &config, test_buffers.output + 1) == CNN_NORMAL,
+    check_condition(linear_layer(test_buffers.input, &config, test_buffers.output + 1)
+                        == CNN_NORMAL,
                     "linear fp32 return");
     check_float_array(test_buffers.output + 1, test_buffers.reference, outputs,
-                       "linear fp32 reference");
+                      "linear fp32 reference");
+
     for (uint32_t output = 0; output < outputs; output++) {
         int64_t accumulator = 0;
+
         for (uint32_t input = 0; input < inputs; input++) {
-            accumulator += (int64_t)test_buffers.weights_i8[output * inputs + input] *
-                           ((int64_t)test_buffers.input_u8[input] - zero_point);
+            accumulator += (int64_t)test_buffers.weights_i8[output * inputs + input]
+                           * ((int64_t)test_buffers.input_u8[input] - zero_point);
         }
-        test_buffers.reference[output] = (float)accumulator *
-                                         (test_buffers.scale[output] * quant.scale) +
-                                         test_buffers.bias[output];
+
+        test_buffers.reference[output] =
+            (float)accumulator * (test_buffers.scale[output] * quant.scale)
+            + test_buffers.bias[output];
     }
-    check_condition(linear_int8_run(test_buffers.input_u8, &config_i8, &quant,
-                                    test_buffers.output + 1) == CNN_NORMAL, "linear int8 return");
+
+    check_condition(
+        linear_int8_run(test_buffers.input_u8, &config_i8, &quant, test_buffers.output + 1)
+            == CNN_NORMAL,
+        "linear int8 return");
     check_float_array(test_buffers.output + 1, test_buffers.reference, outputs,
-                       "linear int8 reference");
-    check_condition(test_buffers.output[0] == 9876.0f &&
-                    test_buffers.output[outputs + 1u] == 9876.0f, "linear guards");
+                      "linear int8 reference");
+    check_condition(test_buffers.output[0] == 9876.0f
+                        && test_buffers.output[outputs + 1u] == 9876.0f,
+                    "linear guards");
 }
 
 static void test_pool_shape(const test_shape_t *shape)
@@ -534,13 +609,17 @@ static void test_pool_shape(const test_shape_t *shape)
     conv2d_data_i8_t input_u8 = {shape->row, shape->col, shape->channels, test_buffers.input_u8};
     conv2d_data_i8_t output_u8 = {0, 0, 0, test_buffers.output_u8 + 1};
     max_pool_config_t config = {shape->kernel_row, shape->kernel_col, shape->stride, 0};
+
     fill_shape(shape);
+
     for (uint32_t index = 0; index < output_size; index++) {
         float maximum = -FLT_MAX;
         uint8_t maximum_u8 = 0;
         const uint32_t channel = index / out_plane;
+
         for (uint32_t tap = 0; tap < shape->kernel_row * shape->kernel_col; tap++) {
             uint32_t input_index;
+
             input_index = 0;
             (void)input_index_for_tap(shape, index % out_plane, tap, &input_index);
             input_index += channel * shape->row * shape->col;
@@ -549,9 +628,11 @@ static void test_pool_shape(const test_shape_t *shape)
                 maximum_u8 = test_buffers.input_u8[input_index];
             }
         }
+
         test_buffers.reference[index] = maximum;
         test_buffers.reference_u8[index] = maximum_u8;
     }
+
     check_condition(maxpool(&input, &config, &output) == CNN_NORMAL, "pool fp32 return");
     check_float_array(output.data, test_buffers.reference, output_size, "pool fp32 reference");
     check_condition(maxpool_u8_run(&input_u8, &config, &output_u8) == CNN_NORMAL, "pool u8 return");
@@ -559,8 +640,8 @@ static void test_pool_shape(const test_shape_t *shape)
     memcpy(test_buffers.output + 1, test_buffers.input, (size_t)input_size * sizeof(float));
     memcpy(test_buffers.output_u8 + 1, test_buffers.input_u8, input_size);
     output = (conv2d_data_t){shape->row, shape->col, shape->channels, test_buffers.output + 1};
-    output_u8 = (conv2d_data_i8_t){shape->row, shape->col, shape->channels,
-                                  test_buffers.output_u8 + 1};
+    output_u8 =
+        (conv2d_data_i8_t){shape->row, shape->col, shape->channels, test_buffers.output_u8 + 1};
     check_condition(maxpool(&output, &config, &output) == CNN_NORMAL, "pool fp32 in-place return");
     check_float_array(output.data, test_buffers.reference, output_size, "pool fp32 in-place");
     check_condition(maxpool_u8_run(&output_u8, &config, &output_u8) == CNN_NORMAL,
@@ -571,28 +652,29 @@ static void test_pool_shape(const test_shape_t *shape)
 static void test_pool2x2_comparison_order(void)
 {
     /* Two odd-sized planes exercise compacted in-place stores and discarded edges. */
-    const float samples[2][3][7] = {
-        {{NAN, 1.0f, -0.0f, 0.0f, 1.0f, NAN, 99.0f},
-         {8.0f, 2.0f, 0.0f, -0.0f, 3.0f, 2.0f, 99.0f},
-         {99.0f}},
-        {{1.0f, 2.0f, 4.0f, 2.0f, 0.0f, -0.0f, 99.0f},
-         {8.0f, 3.0f, NAN, 5.0f, -0.0f, 0.0f, 99.0f},
-         {99.0f}}
-    };
+    const float samples[2][3][7] = {{{NAN, 1.0f, -0.0f, 0.0f, 1.0f, NAN, 99.0f},
+                                     {8.0f, 2.0f, 0.0f, -0.0f, 3.0f, 2.0f, 99.0f},
+                                     {99.0f}},
+                                    {{1.0f, 2.0f, 4.0f, 2.0f, 0.0f, -0.0f, 99.0f},
+                                     {8.0f, 3.0f, NAN, 5.0f, -0.0f, 0.0f, 99.0f},
+                                     {99.0f}}};
     const float expected[6] = {NAN, -0.0f, 3.0f, 8.0f, 5.0f, 0.0f};
     max_pool_config_t config = {2u, 2u, 2u, 0u};
     float values[42];
     float output[6];
+
     for (uint32_t in_place = 0; in_place < 2u; in_place++) {
         memcpy(values, samples, sizeof(values));
+
         conv2d_data_t input = {3u, 7u, 2u, values};
         conv2d_data_t separate = {0u, 0u, 0u, output};
         conv2d_data_t *result = in_place ? &input : &separate;
-        check_condition(maxpool(&input, &config, result) == CNN_NORMAL
-                        && result->row == 1u && result->col == 3u && result->channel == 2u,
+
+        check_condition(maxpool(&input, &config, result) == CNN_NORMAL && result->row == 1u
+                            && result->col == 3u && result->channel == 2u,
                         "2x2 pool compacts odd CHW dimensions");
         check_condition(isnan(result->data[0])
-                        && memcmp(result->data + 1, expected + 1, 5u * sizeof(float)) == 0,
+                            && memcmp(result->data + 1, expected + 1, 5u * sizeof(float)) == 0,
                         "2x2 pool preserves leading NaN, first signed zero and row-major order");
     }
 }
@@ -601,43 +683,50 @@ static void test_maximum_dot(void)
 {
     const uint32_t width = 32896u;
     const uint32_t outputs = 4u;
-    linear_param_i8_t linear = {width, outputs, test_buffers.weights_i8,
-                                test_buffers.scale, test_buffers.bias};
+    linear_param_i8_t linear = {width, outputs, test_buffers.weights_i8, test_buffers.scale,
+                                test_buffers.bias};
     conv2d_data_i8_t input = {1, width, 1, test_buffers.input_u8};
     conv2d_data_i8_t output = {0, 0, 0, test_buffers.output_u8};
-    conv2d_filter_i8_t filter = {1, width, 1, outputs, test_buffers.weights_i8,
-                                test_buffers.scale, test_buffers.bias};
+    conv2d_filter_i8_t filter = {
+        1, width, 1, outputs, test_buffers.weights_i8, test_buffers.scale, test_buffers.bias};
     quant_param_t quant = {0.0001f, 0};
     quant_param_t out_quant = {0.1f, 0};
     conv2d_config_i8_t config = {1, 0, &filter, quant, 0, &out_quant};
+
     for (uint32_t row = 0; row < outputs; row++) {
         memset(test_buffers.weights_i8 + (size_t)row * width, row & 1u ? 127 : -128, width);
         test_buffers.scale[row] = 0.0001f;
         test_buffers.bias[row] = 0.25f;
     }
+
     for (uint32_t zero_point = 0; zero_point <= 255; zero_point += 255) {
         quant.zp = (int)zero_point;
         config.in_act = quant;
+
         for (uint32_t value = 0; value <= 255; value += 255) {
             memset(test_buffers.input_u8, (int)value, width);
+
             for (uint32_t row = 0; row < outputs; row++) {
                 const int64_t weight = row & 1u ? 127 : -128;
-                const int64_t sum = (int64_t)width * weight
-                    * ((int64_t)value - (int64_t)zero_point);
-                const float result = (float)sum * (quant.scale * test_buffers.scale[row])
-                    + test_buffers.bias[row];
+                const int64_t sum =
+                    (int64_t)width * weight * ((int64_t)value - (int64_t)zero_point);
+                const float result =
+                    (float)sum * (quant.scale * test_buffers.scale[row]) + test_buffers.bias[row];
+
                 test_buffers.reference[row] = result;
-                test_buffers.reference_u8[row] = quantize_reference(
-                    result > 0.0f ? result : 0.0f, out_quant.scale, 0);
+                test_buffers.reference_u8[row] =
+                    quantize_reference(result > 0.0f ? result : 0.0f, out_quant.scale, 0);
             }
+
             check_condition(linear_int8_run(input.data, &linear, &quant, test_buffers.output)
-                            == CNN_NORMAL, "maximum legal dot return");
+                                == CNN_NORMAL,
+                            "maximum legal dot return");
             check_float_array(test_buffers.output, test_buffers.reference, outputs,
-                               "maximum legal dot int64 oracle");
+                              "maximum legal dot int64 oracle");
             check_condition(conv2d_int8_run(&input, &config, &output) == CNN_NORMAL,
                             "maximum legal convolution return");
             check_u8_array(output.data, test_buffers.reference_u8, outputs,
-                            "maximum legal convolution int64 oracle");
+                           "maximum legal convolution int64 oracle");
         }
     }
 }
@@ -646,10 +735,13 @@ static void test_cnn_boundary_contracts(void)
 {
     uint8_t bytes[2] = {7u, 7u};
     uint8_t pooled[2] = {23u, 23u};
+
     maxpool2d_u8(bytes, 65537u, 65536u, pooled, 1u, 1u, 65536u);
     check_condition(pooled[0] == 23u && pooled[1] == 23u, "pool plane exceeds uint32 indices");
     sigmoid(NULL, 1u);
+
     float logit = 0.0f;
+
     sigmoid(&logit, 1u);
     check_condition(logit == 0.5f, "sigmoid zero");
 
@@ -660,12 +752,15 @@ static void test_cnn_boundary_contracts(void)
     conv2d_filter_t filter = {1u, 1u, 1u, 1u, &weight};
     batch_norm2d_t bn = {1u, &mean, &variance, &gamma, &bias};
     conv2d_config_t config = {1u, 0u, &filter, &bn};
+
     check_condition(conv2d_bn_no_bias(&input, &config, &output) == CNN_DATA_EXCEPTION
-                    && values[1] == 5.0f && output.row == 0u, "rejected overlapping FP32 output");
+                        && values[1] == 5.0f && output.row == 0u,
+                    "rejected overlapping FP32 output");
     output.data = values + 2;
     gamma = FLT_MAX;
     check_condition(conv2d_bn_no_bias(&input, &config, &output) == CNN_DATA_EXCEPTION
-                    && values[2] == 1.0f && output.row == 0u, "rejected overflowing BN scale");
+                        && values[2] == 1.0f && output.row == 0u,
+                    "rejected overflowing BN scale");
 }
 
 /* This harness also builds against archived runtime headers for paired benchmarks. */
@@ -677,16 +772,19 @@ static void test_channel_attention(void)
     const cnn_eca1d_params_t params = {kernel, CHANNELS, WIDTH, 9u};
     float data[COUNT], expected[COUNT], scratch[CHANNELS];
     const cnn_eca1d_workspace_t workspace = {scratch, CHANNELS};
+
     for (uint32_t channel = 0; channel < CHANNELS; channel++) {
         const float mean = (float)channel - 5.0f;
         const float left = channel >= 4u ? mean - 4.0f : 0.0f;
         const float right = channel + 4u < CHANNELS ? mean + 4.0f : 0.0f;
         const float gate = 1.0f / (1.0f + expf(-(left - 0.5f * right)));
+
         data[channel * WIDTH] = mean - 0.25f;
         data[channel * WIDTH + 1u] = mean + 0.25f;
         expected[channel * WIDTH] = (mean - 0.25f) * gate;
         expected[channel * WIDTH + 1u] = (mean + 0.25f) * gate;
     }
+
     check_condition(cnn_eca1d_f32(data, COUNT, &params, workspace) == CNN_NORMAL,
                     "ECA padded asymmetric channel convolution");
     check_float_array(data, expected, COUNT, "ECA rolling-window dependencies");
@@ -697,6 +795,7 @@ static void test_channel_attention(void)
     uint8_t codes[] = {0, 1, 2, 3, 4, 5, 6, 255};
     const uint8_t rounded[] = {1, 1, 1, 2, 3, 3, 3, 128};
     const quant_param_t quant = {0.25f, 1};
+
     check_condition(cnn_eca1d_u8(codes, 8u, &one_channel, quant, workspace) == CNN_NORMAL,
                     "ECA short channel axis");
     check_u8_array(codes, rounded, 8u, "ECA centered ties to even");
@@ -710,6 +809,7 @@ static void test_channel_attention_errors(void)
     cnn_eca1d_params_t params = {&kernel, 2u, 2u, 1u};
     const cnn_eca1d_workspace_t workspace = {scratch, 2u};
     const cnn_eca1d_workspace_t overlap = {data + 1, 2u};
+
     check_condition(cnn_eca1d_f32(data, 3u, &params, workspace) == CNN_DATA_EXCEPTION,
                     "ECA short input capacity");
     check_condition(cnn_eca1d_f32(data, 4u, &params, overlap) == CNN_DATA_EXCEPTION,
@@ -720,12 +820,12 @@ static void test_channel_attention_errors(void)
     params.kernel_size = 1u;
     data[3] = NAN;
     check_condition(cnn_eca1d_f32(data, 4u, &params, workspace) == CNN_DATA_EXCEPTION
-                    && data[0] == 1.0f && data[1] == 2.0f && data[2] == 3.0f && isnan(data[3]),
+                        && data[0] == 1.0f && data[1] == 2.0f && data[2] == 3.0f && isnan(data[3]),
                     "ECA late nonfinite input preserves data");
     data[3] = 4.0f;
     kernel = FLT_MAX / 2.0f;
     check_condition(cnn_eca1d_f32(data, 4u, &params, workspace) == CNN_DATA_EXCEPTION
-                    && data[0] == 1.0f && data[1] == 2.0f && data[3] == 4.0f,
+                        && data[0] == 1.0f && data[1] == 2.0f && data[3] == 4.0f,
                     "ECA late logit overflow preserves earlier channels");
 }
 #endif
@@ -733,20 +833,18 @@ static void test_channel_attention_errors(void)
 static int run_functional_tests(void)
 {
     const test_shape_t shapes[] = {
-        {1, 33, 3, 1, 3, 1, 0, 5}, {1, 35, 3, 1, 5, 2, 2, 7},
-        {1, 19, 5, 1, 1, 3, 1, 3}, {1, 1, 1, 1, 1, 1, 0, 1},
-        {7, 11, 3, 3, 3, 1, 1, 5}, {9, 13, 5, 2, 3, 2, 0, 7},
-        {5, 7, 2, 3, 2, 3, 2, 3}, {1, 9, 3, 3, 3, 1, 1, 3},
-        {3, 1, 3, 1, 1, 1, 0, 5}, {2, 3, 1, 5, 5, 2, 3, 1},
-        {1, 9, 3, 3, 3, 1, 2, 3}, {2, 3, 2, 1, 1, 3, 7, 2}
-    };
-    const test_shape_t pools[] = {
-        {1, 35, 3, 1, 3, 1, 0, 3}, {1, 35, 5, 1, 3, 3, 0, 5},
-        {9, 13, 3, 3, 2, 2, 0, 3}, {7, 11, 5, 2, 3, 3, 0, 5},
-        {7, 11, 3, 2, 2, 2, 0, 3}
-    };
+        {1, 33, 3, 1, 3, 1, 0, 5}, {1, 35, 3, 1, 5, 2, 2, 7}, {1, 19, 5, 1, 1, 3, 1, 3},
+        {1, 1, 1, 1, 1, 1, 0, 1},  {7, 11, 3, 3, 3, 1, 1, 5}, {9, 13, 5, 2, 3, 2, 0, 7},
+        {5, 7, 2, 3, 2, 3, 2, 3},  {1, 9, 3, 3, 3, 1, 1, 3},  {3, 1, 3, 1, 1, 1, 0, 5},
+        {2, 3, 1, 5, 5, 2, 3, 1},  {1, 9, 3, 3, 3, 1, 2, 3},  {2, 3, 2, 1, 1, 3, 7, 2}};
+    const test_shape_t pools[] = {{1, 35, 3, 1, 3, 1, 0, 3},
+                                  {1, 35, 5, 1, 3, 3, 0, 5},
+                                  {9, 13, 3, 3, 2, 2, 0, 3},
+                                  {7, 11, 5, 2, 3, 3, 0, 5},
+                                  {7, 11, 3, 2, 2, 2, 0, 3}};
     const uint32_t linear_inputs[] = {1, 3, 7, 15, 16, 17, 31, 32, 33, 129, 4032};
     const int zero_points[] = {0, 128, 255};
+
     test_quantization();
 #ifdef CNN_HAS_ECA1D
     test_channel_attention();
@@ -758,26 +856,39 @@ static int run_functional_tests(void)
     test_dynamic_coefficient_fallback();
     test_maximum_dot();
     test_pool2x2_comparison_order();
+
     for (uint32_t zero = 0; zero < 3u; zero++) {
         for (uint32_t index = 0; index < sizeof(shapes) / sizeof(shapes[0]); index++) {
             test_conv_shape(&shapes[index], zero_points[zero]);
         }
-        for (uint32_t index = 0; index < sizeof(linear_inputs) / sizeof(linear_inputs[0]); index++) {
+
+        for (uint32_t index = 0; index < sizeof(linear_inputs) / sizeof(linear_inputs[0]);
+             index++) {
             test_linear_shape(linear_inputs[index], 1u + 2u * (index % 4u), zero_points[zero]);
         }
     }
+
     for (uint32_t index = 0; index < sizeof(pools) / sizeof(pools[0]); index++) {
         test_pool_shape(&pools[index]);
     }
+
     for (uint32_t repeat = 0; repeat < 64u; repeat++) {
-        test_shape_t shape = {1, 3u + next_random() % 40u, 1u + next_random() % 5u,
-                              1, 1u + next_random() % 3u, 1u + next_random() % 3u,
-                              next_random() % 3u, 1u + next_random() % 7u};
+        test_shape_t shape = {1,
+                              3u + next_random() % 40u,
+                              1u + next_random() % 5u,
+                              1,
+                              1u + next_random() % 3u,
+                              1u + next_random() % 3u,
+                              next_random() % 3u,
+                              1u + next_random() % 7u};
+
         test_conv_shape(&shape, zero_points[repeat % 3u]);
     }
+
     printf("RESULT checks=%" PRIu32 " failures=%" PRIu32
            " dynamic_float_one_code_differences=%" PRIu32 " seed=0x761c02ab\n",
            test_checks, test_failures, test_dynamic_float_differences);
+
     return test_failures == 0u ? 0 : 1;
 }
 
@@ -788,6 +899,7 @@ static double monotonic_seconds(void)
     LARGE_INTEGER counter;
     (void)QueryPerformanceFrequency(&frequency);
     (void)QueryPerformanceCounter(&counter);
+
     return (double)counter.QuadPart / (double)frequency.QuadPart;
 #else
     return (double)clock() / (double)CLOCKS_PER_SEC;
@@ -798,6 +910,7 @@ static int compare_double(const void *left, const void *right)
 {
     const double a = *(const double *)left;
     const double b = *(const double *)right;
+
     return (a > b) - (a < b);
 }
 
@@ -830,7 +943,7 @@ static int benchmark_call(benchmark_context_t *context)
             return linear_layer(context->input.data, &context->linear, context->output.data);
         case 4:
             return linear_int8_run(context->input_u8.data, &context->linear_i8,
-                                    &context->conv_i8.in_act, context->output.data);
+                                   &context->conv_i8.in_act, context->output.data);
         case 5:
             return maxpool(&context->input, &context->pool, &context->output);
         case 6:
@@ -838,53 +951,61 @@ static int benchmark_call(benchmark_context_t *context)
 #ifdef TEST_HAS_SCRATCH
         case 7:
             return conv2d_int8_run_with_scratch(&context->input_u8, &context->conv_i8,
-                                               &context->output_u8, test_buffers.accumulators,
-                                               sizeof(test_buffers.accumulators));
+                                                &context->output_u8, test_buffers.accumulators,
+                                                sizeof(test_buffers.accumulators));
 #endif
         default:
             return CNN_DATA_EXCEPTION;
     }
 }
 
-static void benchmark_one(const char *name, const test_shape_t *shape, int operation, int zero_point)
+static void benchmark_one(const char *name, const test_shape_t *shape, int operation,
+                          int zero_point)
 {
     benchmark_context_t context;
     double samples[9];
     uint32_t iterations = 1;
     double elapsed;
+
     fill_shape(shape);
     context.operation = operation;
     context.input = (conv2d_data_t){shape->row, shape->col, shape->channels, test_buffers.input};
     context.output = (conv2d_data_t){0, 0, 0, test_buffers.output + 1};
     context.filter = (conv2d_filter_t){shape->kernel_row, shape->kernel_col, shape->channels,
-                                      shape->outputs, test_buffers.weights};
+                                       shape->outputs, test_buffers.weights};
     context.bn = (batch_norm2d_t){shape->outputs, test_buffers.mean, test_buffers.variance,
-                                 test_buffers.gamma, test_buffers.bias};
+                                  test_buffers.gamma, test_buffers.bias};
     context.conv = (conv2d_config_t){shape->stride, shape->pad, &context.filter, &context.bn};
-    context.input_u8 = (conv2d_data_i8_t){shape->row, shape->col, shape->channels,
-                                         test_buffers.input_u8};
+    context.input_u8 =
+        (conv2d_data_i8_t){shape->row, shape->col, shape->channels, test_buffers.input_u8};
     context.output_u8 = (conv2d_data_i8_t){0, 0, 0, test_buffers.output_u8 + 1};
-    context.filter_i8 = (conv2d_filter_i8_t){shape->kernel_row, shape->kernel_col, shape->channels,
-                                           shape->outputs, test_buffers.weights_i8,
-                                           test_buffers.scale, test_buffers.bias};
+    context.filter_i8 = (conv2d_filter_i8_t){
+        shape->kernel_row,       shape->kernel_col,  shape->channels,  shape->outputs,
+        test_buffers.weights_i8, test_buffers.scale, test_buffers.bias};
     context.out_quant = (quant_param_t){0.03f, 0};
-    context.conv_i8 = (conv2d_config_i8_t){shape->stride, shape->pad, &context.filter_i8,
-                                          {0.01f, zero_point}, operation == 2 || operation == 7,
-                                          &context.out_quant};
-    context.linear = (linear_param_t){shape->col, shape->outputs, test_buffers.weights,
-                                      test_buffers.bias};
+    context.conv_i8 = (conv2d_config_i8_t){shape->stride,
+                                           shape->pad,
+                                           &context.filter_i8,
+                                           {0.01f, zero_point},
+                                           operation == 2 || operation == 7,
+                                           &context.out_quant};
+    context.linear =
+        (linear_param_t){shape->col, shape->outputs, test_buffers.weights, test_buffers.bias};
     context.linear_i8 = (linear_param_i8_t){shape->col, shape->outputs, test_buffers.weights_i8,
-                                           test_buffers.scale, test_buffers.bias};
+                                            test_buffers.scale, test_buffers.bias};
     context.pool = (max_pool_config_t){shape->kernel_row, shape->kernel_col, shape->stride, 0};
     if (benchmark_call(&context) != CNN_NORMAL) {
         fprintf(stderr, "Benchmark case failed: %s\n", name);
         exit(2);
     }
+
     do {
         const double start = monotonic_seconds();
+
         for (uint32_t iteration = 0; iteration < iterations; iteration++) {
             (void)benchmark_call(&context);
         }
+
         elapsed = monotonic_seconds() - start;
         if (elapsed < 0.008) {
             iterations *= 2u;
@@ -892,14 +1013,18 @@ static void benchmark_one(const char *name, const test_shape_t *shape, int opera
     } while (elapsed < 0.008);
     for (uint32_t sample = 0; sample < 9u; sample++) {
         const double start = monotonic_seconds();
+
         for (uint32_t iteration = 0; iteration < iterations; iteration++) {
             (void)benchmark_call(&context);
         }
+
         samples[sample] = (monotonic_seconds() - start) * 1e6 / (double)iterations;
     }
+
     qsort(samples, 9u, sizeof(samples[0]), compare_double);
-    test_benchmark_checksum += operation == 1 || operation == 2 || operation == 6 || operation == 7 ?
-        (double)context.output_u8.data[0] : (double)context.output.data[0];
+    test_benchmark_checksum += operation == 1 || operation == 2 || operation == 6 || operation == 7
+                                   ? (double)context.output_u8.data[0]
+                                   : (double)context.output.data[0];
     printf("%s,%.6f,%.6f,%.6f,%" PRIu32 ",9\n", name, samples[4], samples[0], samples[8],
            iterations);
 }
@@ -911,6 +1036,7 @@ static int run_benchmarks(void)
     const test_shape_t conv_2d = {32, 32, 8, 3, 3, 1, 1, 16};
     const test_shape_t linear = {1, 4032, 1, 1, 4032, 1, 0, 32};
     const test_shape_t pool = {32, 32, 16, 2, 2, 2, 0, 16};
+
     puts("case,median_us,min_us,max_us,iterations,samples");
     benchmark_one("conv1d_fp32_2048x1x16", &conv1, 0, 0);
     benchmark_one("conv1d_static_zp0_2048x1x16", &conv1, 1, 0);
@@ -929,6 +1055,7 @@ static int run_benchmarks(void)
     benchmark_one("maxpool_fp32_32x32x16", &pool, 5, 0);
     benchmark_one("maxpool_u8_32x32x16", &pool, 6, 0);
     fprintf(stderr, "checksum=%.9g seed=0x761c02ab\n", test_benchmark_checksum);
+
     return 0;
 }
 
@@ -955,6 +1082,7 @@ static int run_robust_case(const char *name)
     linear_param_i8_t linear_i8 = {1, 1, weights, scales, bias};
     max_pool_config_t pool = {1, 1, 1, 0};
     int status = CNN_NORMAL;
+
     if (strcmp(name, "conv_int8_null_input") == 0) {
         status = conv2d_int8_run(NULL, &config_i8, &result_u8);
     } else if (strcmp(name, "conv_int8_zero_stride") == 0) {
@@ -1018,8 +1146,8 @@ static int run_robust_case(const char *name)
         config_i8.dynamic = 2;
         status = conv2d_int8_run(&input_u8, &config_i8, &result_u8);
     } else if (strcmp(name, "conv_dynamic_null_scale") == 0) {
-        status = conv1d_int8_dynamic(bytes, 1, 1, weights, 1, 1, 0, 1, scales, bias,
-                                     1.0f, 0, NULL, output_u8);
+        status = conv1d_int8_dynamic(bytes, 1, 1, weights, 1, 1, 0, 1, scales, bias, 1.0f, 0, NULL,
+                                     output_u8);
     } else if (strcmp(name, "linear_fp32_zero_inputs") == 0) {
         linear.inp_size = 0;
         status = linear_layer(floats, &linear, output);
@@ -1069,8 +1197,9 @@ static int run_robust_case(const char *name)
         status = maxpool_u8_run(&input_u8, &pool, &result_u8);
     } else if (strcmp(name, "quant_nan_scale") == 0 || strcmp(name, "quant_inf_scale") == 0
                || strcmp(name, "quant_large_zp") == 0) {
-        quant.scale = strcmp(name, "quant_nan_scale") == 0 ? NAN :
-                      (strcmp(name, "quant_inf_scale") == 0 ? INFINITY : 1.0f);
+        quant.scale = strcmp(name, "quant_nan_scale") == 0
+                          ? NAN
+                          : (strcmp(name, "quant_inf_scale") == 0 ? INFINITY : 1.0f);
         quant.zp = strcmp(name, "quant_large_zp") == 0 ? 256 : 0;
         quantize_u8_run(floats, 1, &quant, output_u8);
         return output_u8[0] == TEST_GUARD ? 0 : 1;
@@ -1086,13 +1215,13 @@ static int run_robust_case(const char *name)
     } else if (strcmp(name, "scratch_small") == 0) {
         int32_t scratch[1];
         config_i8.dynamic = 1;
-        status = conv2d_int8_run_with_scratch(&input_u8, &config_i8, &result_u8,
-                                             scratch, sizeof(scratch) - 1u);
+        status = conv2d_int8_run_with_scratch(&input_u8, &config_i8, &result_u8, scratch,
+                                              sizeof(scratch) - 1u);
     } else if (strcmp(name, "scratch_unaligned") == 0) {
         _Alignas(int32_t) uint8_t scratch[8];
         config_i8.dynamic = 1;
         status = conv2d_int8_run_with_scratch(&input_u8, &config_i8, &result_u8,
-                                             (int32_t *)(scratch + 1), 4u);
+                                              (int32_t *)(scratch + 1), 4u);
     } else if (strcmp(name, "scratch_null_nonzero") == 0) {
         config_i8.dynamic = 1;
         status = conv2d_int8_run_with_scratch(&input_u8, &config_i8, &result_u8, NULL, 4u);
@@ -1105,7 +1234,9 @@ static int run_robust_case(const char *name)
         fprintf(stderr, "Unknown robustness case: %s\n", name);
         return 2;
     }
+
     printf("%s status=%d\n", name, status);
+
     return status == CNN_NORMAL ? 1 : 0;
 }
 
@@ -1115,12 +1246,15 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--bench") == 0) {
         return run_benchmarks();
     }
+
     if (argc == 3 && strcmp(argv[1], "--robust-case") == 0) {
         return run_robust_case(argv[2]);
     }
+
     if (argc != 1) {
         fprintf(stderr, "Usage: %s [--bench | --robust-case NAME]\n", argv[0]);
         return 2;
     }
+
     return run_functional_tests();
 }

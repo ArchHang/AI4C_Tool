@@ -1,6 +1,7 @@
 /** @file mb_uart.c
  *  @brief Polled UARTLite console for the PetaLogix Spartan-3A DSP reference design.
  */
+
 #include <stdint.h>
 
 /* Hardware access is confined to this guest port. TX data/status are at +4/+8. */
@@ -10,10 +11,12 @@
 void qemu_write(const char *text)
 {
     volatile uint32_t *const uart = (volatile uint32_t *)(uintptr_t)UARTLITE_BASE;
+
     while (*text != '\0') {
         while ((uart[2] & UARTLITE_TX_FULL) != 0u) {
             /* The console consumes each character through the emulated UART. */
         }
+
         uart[1] = (uint8_t)*text;
         text++;
     }

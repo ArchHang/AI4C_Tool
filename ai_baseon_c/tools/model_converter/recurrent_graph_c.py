@@ -52,12 +52,13 @@ def _matrix(params, part, suffix):
     return f"{{{params[name]}, NULL, NULL, {bias}}}"
 
 
-def recurrent_statement(node, inputs, out, params, scratch):
+def recurrent_stages(node, inputs, out, params, scratch):
+    """Keep both directions of a layer together. Only workspace data crosses layers."""
     op, a, source = node["op"], node["attrs"], inputs[0]
     if op == "tensor_slice":
-        return _select(a, source, out)
+        return [_select(a, source, out)]
     if op == "recurrent_view":
-        return f"memmove({out}, {source} + {a['start']}u, {prod(a['shape'])}u * sizeof(float));"
+        return [f"memmove({out}, {source} + {a['start']}u, {prod(a['shape'])}u * sizeof(float));"]
 
     steps, hidden, layers = a["steps"], a["hidden_size"], a["num_layers"]
     directions = 2 if a["bidirectional"] else 1
@@ -65,10 +66,15 @@ def recurrent_statement(node, inputs, out, params, scratch):
     seq_size = steps * hidden * directions
     all_hidden = hidden * directions * layers
     gate_ptr = f"({scratch} + {seq_size if layers > 1 else 0}u)"
-    body = ["{"]
+    stages = []
+    # Four direction descriptors fit in one helper. Keep their common scope
+    # so the compiler can reuse addresses across consecutive layer calls.
+    layers_per_block = 4 // directions
     # Finish both directions before passing that layer's sequence to the next.
     # Choose parity so the final layer writes straight into the result.
     for layer in range(layers):
+        if layer % layers_per_block == 0:
+            body = ["{"]
         dest = out if (layers - 1 - layer) % 2 == 0 else scratch
         width = a["input_size"] if layer == 0 else directions * hidden
         for d in range(directions):
@@ -77,17 +83,23 @@ def recurrent_statement(node, inputs, out, params, scratch):
             h_start = seq_size + (layer * directions + d) * hidden
             cell = f"{out} + {h_start + all_hidden}u" if op == "lstm" else "NULL"
             relu = int(a.get("nonlinearity") == "relu")
+            if layer % layers_per_block or d:
+                body.append("")
             body.extend([
                 f"    static const graph_direction_t {name} = {{",
-                f"        {_matrix(params, 'ih', suffix)}, {_matrix(params, 'hh', suffix)},",
+                f"        {_matrix(params, 'ih', suffix)},",
+                f"        {_matrix(params, 'hh', suffix)},",
                 f"        {steps}u, {width}u, {hidden}u, {directions}u, {d}u, {gates}u, {relu}",
                 "    };",
                 f"    const graph_state_t state_{layer}_{d} = {{",
                 f"        {out} + {h_start}u, {cell}, {gate_ptr}",
                 "    };",
+                "",
                 f"    if (graph_run_direction(&{name}, {source}, {dest}, state_{layer}_{d}) != CNN_NORMAL) {{",
                 "        return CNN_DATA_EXCEPTION;",
                 "    }",
             ])
+        if (layer + 1) % layers_per_block == 0 or layer + 1 == layers:
+            stages.append("\n".join([*body, "}"]))
         source = dest
-    return "\n".join([*body, "}"])
+    return stages

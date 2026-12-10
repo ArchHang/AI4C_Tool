@@ -75,8 +75,8 @@ def _target_preamble(target, components, recurrent_block):
               '#error "This model bundle requires the portable backend"\n#endif\n'
               '#ifndef NN_FORCE_PORTABLE\n#define NN_FORCE_PORTABLE 1\n#endif\n')
     if target == "stm32f407-no-dsp":
-        policy += ('#if defined(__arm__) && (!defined(__ARM_ARCH_7M__) || defined(__ARM_FEATURE_DSP) || '
-                   'defined(__ARM_PCS_VFP) || (defined(__ARM_FP) && __ARM_FP != 0))\n'
+        policy += ('#if defined(__arm__) && (!defined(__ARM_ARCH_7M__) || defined(__ARM_FEATURE_DSP) \\\n'
+                   '    || defined(__ARM_PCS_VFP) || (defined(__ARM_FP) && __ARM_FP != 0))\n'
                    '#error "Use the Armv7-M soft-float compiler flags in README.txt for this bundle"\n'
                    '#endif\n')
     return policy
@@ -126,7 +126,7 @@ def export_runtime(destination, components=COMPONENTS, library=LIBRARY, *, recur
         text = text.replace('"../include/ai_baseon_c/nn_platform.h"', '"nn_platform.h"')
         text = text.replace('"ai_baseon_c/nn_platform.h"', '"nn_platform.h"')
         if relative.name == "nn_platform.h":
-            text = preamble + text
+            text = (preamble + "\n" if preamble else "") + text
         exported = text.encode("utf-8")
         output_path.write_bytes(exported)
         hashes[relative.as_posix()] = {

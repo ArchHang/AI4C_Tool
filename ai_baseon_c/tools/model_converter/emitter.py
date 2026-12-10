@@ -10,6 +10,7 @@ import numpy as np
 from library_sources import RUNTIME_TARGETS, bundled_build_notes, export_runtime
 from .c_graph import (eca_workspace_member, emit_cnn, emit_common, emit_entry_points, emit_header, emit_int8_entry,
                       emit_recurrent, float_literal, format_float_literal)
+from .c_layout import render_c
 from .quantization import quantize_rows
 from .schema import CNN_FEATURE_SCHEMAS, CNN_REP_SCHEMAS, ConversionError, validate_portable_storage
 
@@ -22,23 +23,28 @@ def _write_c_array(stream, name, array):
     else:
         ctype = "int8_t" if array.dtype == np.int8 else "int32_t"
     stream.write(f"static const {ctype} {name}[{array.size}] = {{\n")
+    # Bound the line width even for the longest signed literal of each type.
+    # Keep fixed groups so export never needs a second pass over the weights.
+    columns = {"float": 5, "int8_t": 16, "int32_t": 7}[ctype]
     flat = array.reshape(-1)
-    for begin in range(0, flat.size, 1024):
-        chunk = flat[begin:begin + 1024].tolist()
+    chunk_size = columns * (1024 // columns)
+    for begin in range(0, flat.size, chunk_size):
+        chunk = flat[begin:begin + chunk_size].tolist()
         if ctype == "float":
             values = list(map(format_float_literal, chunk))
         else:
             values = list(map(str, chunk)) if array.dtype.kind in "iu" else [str(int(v)) for v in chunk]
-        lines = ["    " + ", ".join(values[i:i + 8]) + ",\n" for i in range(0, len(values), 8)]
+        lines = ["    " + ", ".join(values[i:i + columns]) + ",\n"
+                 for i in range(0, len(values), columns)]
         stream.writelines(lines)
-    stream.write("};\n")
+    stream.write("};\n\n")
 
 
 def c_array(name, array):
     """Render one declaration for callers that need to manipulate the C text."""
     stream = io.StringIO()
     _write_c_array(stream, name, array)
-    return stream.getvalue()
+    return stream.getvalue().rstrip("\n") + "\n"
 
 
 def quantized_weight(name):
@@ -164,7 +170,9 @@ def workspace_members(spec, precision, cache_policy="none", cache_budget_bytes=N
 def _write_model_source(stream, spec, prefix, precision, scale, input_zero_point, cache,
                         calibration, recurrent_block, bundled_target, arrays, tables):
     include_dir = "runtime" if bundled_target is not None else "ai_baseon_c"
+    runtime_headers = sorted({"cnn", "nn_platform", spec.architecture})
     includes = f'''/** @file model.c @brief {spec.schema} 模型参数和推理流程。 */
+
 #include "model.h"
 
 #include <math.h>
@@ -172,26 +180,21 @@ def _write_model_source(stream, spec, prefix, precision, scale, input_zero_point
 #include <stdint.h>
 #include <string.h>
 
-#include "{include_dir}/cnn.h"
-#include "{include_dir}/nn_platform.h"
-''' + (f'#include "{include_dir}/{spec.architecture}.h"\n' if spec.architecture != "cnn" else "")
-    stream.write(includes + "\n")
+''' + "\n".join(f'#include "{include_dir}/{name}.h"' for name in runtime_headers)
+    stream.write(includes + "\n\n")
     for name, array in arrays.items():
         _write_c_array(stream, prefix + "_" + name, array)
-        stream.write("\n")
     for layer, table in tables.items():
         stream.write(f"static const cnn_requant_q28_t {prefix}_{layer}_q28[{len(table)}] = {{\n")
         for multiplier, bias in table:
             stream.write(f"    {{{int(multiplier)}LL, {int(bias)}LL}},\n")
-        stream.write("};\n")
-    stream.write(emit_common(prefix, cache) + "\n")
+        stream.write("};\n\n")
     graph = (emit_cnn(spec, prefix, precision, scale, input_zero_point, cache, calibration)
              if spec.architecture == "cnn"
              else emit_recurrent(spec, prefix, precision, scale, input_zero_point, recurrent_block=recurrent_block))
-    stream.write(graph)
-    if precision in ("int8", "both"):
-        stream.write(emit_int8_entry(prefix))
-    stream.write("\n" + emit_entry_points(prefix, precision, scale, input_zero_point))
+    int8_entry = emit_int8_entry(prefix) if precision in ("int8", "both") else ""
+    stream.write(render_c(emit_common(prefix, cache), graph, int8_entry,
+                          emit_entry_points(prefix, precision, scale, input_zero_point)))
 
 
 def validate_graph_options(cache_policy, cache_budget_bytes, recurrent_block, activation_policy,
@@ -289,6 +292,7 @@ def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scal
         _write_model_source(stream, spec, prefix, precision, scale, input_zero_point, cache,
                             calibration, recurrent_block, bundled_target, arrays, tables)
     example = f'''/** @file example.c @brief 推理示例。接入应用时请将示例输入替换为实际特征。 */
+
 #include "model.h"
 
 #include <stdio.h>
@@ -300,22 +304,27 @@ int main(void)
 {{
     float logits[{prefix.upper()}_OUTPUT_ELEMENTS];
     int32_t status = {prefix}_init(&workspace, sizeof(workspace));
+
     if (status == 0) {{
         status = {prefix}_run(input, {prefix.upper()}_INPUT_ELEMENTS,
                               logits, {prefix.upper()}_OUTPUT_ELEMENTS, &workspace);
     }}
+
     if (status != 0) {{
         fprintf(stderr, "inference error %ld\\n", (long)status);
         return 1;
     }}
+
     for (size_t index = 0; index < {prefix.upper()}_OUTPUT_ELEMENTS; index++) {{
         printf("%.9g%c", (double)logits[index],
-               index + 1u == {prefix.upper()}_OUTPUT_ELEMENTS ? '\\n' : ' ');
+               index + 1u == {prefix.upper()}_OUTPUT_ELEMENTS
+                   ? '\\n' : ' ');
     }}
+
     return 0;
 }}
 '''
-    (output / "example.c").write_text(example, encoding="utf-8")
+    (output / "example.c").write_text(render_c(example), encoding="utf-8")
     parameter_bytes = sum(value.nbytes for value in arrays.values()) + sum(t.nbytes for t in tables.values())
     manifest = {"format_version": 1, "architecture": spec.architecture, "schema": spec.schema,
                 "prefix": prefix, "precision": precision, "checkpoint_sha256": checkpoint_sha256,
