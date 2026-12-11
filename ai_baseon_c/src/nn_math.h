@@ -67,6 +67,26 @@ static inline float nn_math_sigmoid(float value)
 #endif
 }
 
+/* PyTorch 的 FP32 SiLU 直接除以分母，保留负零。快速模式复用已验证的稳定 Sigmoid。 */
+static inline float nn_math_silu(float value)
+{
+#if NN_FAST_ACTIVATIONS
+    return value * nn_math_sigmoid_stable(value);
+#else
+    return value / (1.0f + expf(-value));
+#endif
+}
+
+/* -128 的绝对值超出有符号字节，量化结果饱和到 127。 */
+static inline int8_t nn_abs_s8_code(int8_t code)
+{
+    if (code == INT8_MIN) {
+        return INT8_MAX;
+    }
+
+    return (int8_t)(code < 0 ? -code : code);
+}
+
 static inline float nn_math_tanh(float value)
 {
 #if NN_FAST_ACTIVATIONS

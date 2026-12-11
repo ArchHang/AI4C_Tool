@@ -59,7 +59,7 @@ static inline float graph_rescale(int32_t sum, float weight_scale, float input_s
 }
 
 /* 入口和上游算子已排除非有限值，可以直接比较绝对值并限幅。 */
-static float graph_quantize(const float *input, size_t count, int8_t *codes)
+static inline float graph_symmetric_scale(const float *input, size_t count)
 {
     float maximum = 0.0f;
 
@@ -71,19 +71,29 @@ static float graph_quantize(const float *input, size_t count, int8_t *codes)
         }
     }
 
-    const float scale = fmaxf(maximum / 127.0f, 1e-12f);
+    return fmaxf(maximum / 127.0f, 1e-12f);
+}
 
-    /* 先做除法再舍入。若改为乘近似倒数，恰好位于量化中点的值可能落到另一侧。 */
+/* 中点按最近偶数舍入。乘近似倒数可能把中点错分到相邻编码。 */
+static inline int8_t graph_symmetric_code(float input, float scale)
+{
+    float value = input / scale;
+
+    if (value > 127.0f) {
+        value = 127.0f;
+    } else if (value < -127.0f) {
+        value = -127.0f;
+    }
+
+    return (int8_t)lrintf(value);
+}
+
+static inline float graph_quantize(const float *input, size_t count, int8_t *codes)
+{
+    const float scale = graph_symmetric_scale(input, count);
+
     for (size_t i = 0; i < count; i++) {
-        float value = input[i] / scale;
-
-        if (value > 127.0f) {
-            value = 127.0f;
-        } else if (value < -127.0f) {
-            value = -127.0f;
-        }
-
-        codes[i] = (int8_t)lrintf(value);
+        codes[i] = graph_symmetric_code(input[i], scale);
     }
 
     return scale;

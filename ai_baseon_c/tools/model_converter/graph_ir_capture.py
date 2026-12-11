@@ -133,11 +133,13 @@ _POOL_TYPES = {nn.MaxPool1d: "maxpool1d", nn.MaxPool2d: "maxpool2d",
 _POOL_FUNCTIONS = {F.max_pool1d: "maxpool1d", F.max_pool2d: "maxpool2d",
                    F.avg_pool1d: "avgpool1d", F.avg_pool2d: "avgpool2d",
                    F.adaptive_avg_pool1d: "adaptiveavgpool1d", F.adaptive_avg_pool2d: "adaptiveavgpool2d"}
-_UNARY_TYPES = {nn.ReLU: "relu", nn.ReLU6: "relu6", nn.Sigmoid: "sigmoid", nn.Tanh: "tanh",
+_UNARY_TYPES = {nn.ReLU: "relu", nn.ReLU6: "relu6", nn.Sigmoid: "sigmoid", nn.Tanh: "tanh", nn.SiLU: "silu",
                 nn.Dropout: "identity", nn.Dropout1d: "identity", nn.Dropout2d: "identity",
                 nn.Identity: "identity"}
 _UNARY_FUNCTIONS = {torch.relu: "relu", torch.sigmoid: "sigmoid", torch.tanh: "tanh",
-                    F.relu: "relu", F.relu6: "relu6", F.sigmoid: "sigmoid", F.tanh: "tanh"}
+                    F.relu: "relu", F.relu6: "relu6", F.sigmoid: "sigmoid", F.tanh: "tanh", F.silu: "silu",
+                    builtins.abs: "abs", operator.abs: "abs", torch.abs: "abs", torch.absolute: "abs",
+                    torch.abs_: "abs"}
 
 
 def _pool_signature(op):
@@ -171,7 +173,7 @@ def _module(ctx, node, module):
     elif kind in (nn.BatchNorm1d, nn.BatchNorm2d):
         _bn(ctx, node, module, source)
     elif kind in _UNARY_TYPES:
-        if kind in (nn.ReLU, nn.ReLU6) and module.inplace:
+        if kind in (nn.ReLU, nn.ReLU6, nn.SiLU) and module.inplace:
             _inplace(ctx, source, node)
         ctx.add(node, _UNARY_TYPES[kind], [ctx.tensor(source)], {}, {})
     elif kind in _POOL_TYPES:
@@ -298,16 +300,23 @@ def _function(ctx, node):
         if a["memory_format"] != torch.contiguous_format:
             raise ConversionError("Only standard contiguous tensor layout is supported")
         ctx.add(node, "identity", [ctx.tensor(a["input"])], {}, {})
-    elif target in _UNARY_FUNCTIONS or target in ("relu", "relu_", "sigmoid", "tanh"):
-        if target in (F.relu, F.relu6):
+    elif target in _UNARY_FUNCTIONS or target in ("relu", "relu_", "sigmoid", "tanh",
+                                                   "abs", "abs_", "absolute", "absolute_"):
+        if target in (F.relu, F.relu6, F.silu):
             a = _bind(node, ("input", "inplace"), dict(inplace=False))
             if type(a["inplace"]) is not bool:
                 raise ConversionError("Activation inplace must be boolean")
+        elif target in (torch.abs, torch.absolute):
+            a = _bind(node, ("input", "out"), dict(out=None))
+            if a["out"] is not None:
+                raise ConversionError("abs with an explicit output tensor is unsupported")
         else:
             a = _bind(node, ("input",))
-        if target == "relu_" or a.get("inplace"):
+        if target in ("relu_", "abs_", "absolute_", torch.abs_) or a.get("inplace"):
             _inplace(ctx, a["input"], node)
         op = target.rstrip("_") if isinstance(target, str) else _UNARY_FUNCTIONS[target]
+        if op == "absolute":
+            op = "abs"
         ctx.add(node, op, [ctx.tensor(a["input"])], {}, {})
     elif target in (F.dropout, F.dropout1d, F.dropout2d):
         a = _bind(node, ("input", "p", "training", "inplace"), dict(p=0.5, training=True, inplace=False))

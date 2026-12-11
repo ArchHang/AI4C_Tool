@@ -169,7 +169,7 @@ def infer_shape(op, inputs, attrs, params):
             raise ConversionError("Permute requires one distinct axis per input dimension")
         return [x[i] for i in dims]
     _fields(attrs, ())
-    if op in ("identity", "relu", "relu6", "sigmoid", "tanh"):
+    if op in ("identity", "relu", "relu6", "sigmoid", "tanh", "abs", "silu"):
         return x
     if op == "add" and x == inputs[1]:
         return x

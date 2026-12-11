@@ -87,6 +87,32 @@ class StridedImage(nn.Module):
         return F.linear(x, w).float() * sw.flatten() * sx + self.head.bias
 
 
+class PointwiseHead(nn.Module):
+    """Exercise both SiLU integer paths, a residual input and a three-score head."""
+
+    def __init__(self):
+        super().__init__()
+        self.activation = nn.SiLU()
+        self.pool = nn.AdaptiveAvgPool1d(1)
+        self.head = nn.Linear(4, 3)
+
+    def forward(self, x):
+        features = self.activation(x) + x.abs()
+        return F.silu(self.head(self.pool(features).flatten(1)))
+
+    def integer_reference(self, x):
+        def silu(values):
+            q, scale = _codes(values)
+            return (q * torch.sigmoid(q * scale.double())).round().float() * scale
+
+        q, scale = _codes(x)
+        pooled = self.pool(silu(x) + q.abs().float() * scale).flatten(1)
+        q, scale = _codes(pooled)
+        weights, steps = _codes(self.head.weight, per_row=True)
+        affine = F.linear(q, weights).float() * steps.flatten() * scale + self.head.bias
+        return silu(affine)
+
+
 def fixtures():
     def recurrent(kind, length, width, hidden):
         state, module, head = make_recurrent(kind, width=width, hidden=hidden)
@@ -118,12 +144,13 @@ def fixtures():
         ("image_stride", StridedImage(), (4, 7, 9)),
         ("rnn_bidir", SequenceHead("relu", True, bias=False), (9, 3)),
         ("lstm_bidir", SequenceHead("lstm", True), (11, 3)),
+        ("abs_silu", PointwiseHead(), (4, 67)),
     ]:
         if name == "image_residual":
             oracle = lambda model, x: _quantized_reference(
                 model, torch.from_numpy(x)[None]
             ).numpy()[0]
-        elif name == "image_stride":
+        elif name in ("image_stride", "abs_silu"):
             oracle = lambda model, x: model.integer_reference(torch.from_numpy(x)[None]).numpy()[0]
         else:
             oracle = reference
@@ -361,7 +388,11 @@ def build(args):
     torch.set_num_threads(1)
     flags = ("-DNN_FAST_ACTIVATIONS=1",) if getattr(args, "fast_activations", False) else ()
     with torch.inference_mode():
-        cases = [make_case(work, shared, args.library.resolve(), f, args.cc, flags) for f in fixtures()]
+        selected = [f for f in fixtures() if not args.case or f[0] in args.case]
+        missing = set(args.case or ()) - {f[0] for f in selected}
+        if missing:
+            raise ValueError(f"Unknown test cases: {sorted(missing)}")
+        cases = [make_case(work, shared, args.library.resolve(), f, args.cc, flags) for f in selected]
     tag, elf_hash = compile_image(work, out, cases, args.gcc.resolve(), args.clock_project, flags)
     dump(
         out / "models.json",
@@ -492,6 +523,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
     cmd = actions.add_parser("build")
+    cmd.add_argument("--case", action="append", help="Only build this named fixture. Repeat to select several.")
     cmd.add_argument("--fast-activations", action="store_true",
                      help="Use NN_FAST_ACTIVATIONS=1 on the host and the F446.")
     cmd.add_argument(

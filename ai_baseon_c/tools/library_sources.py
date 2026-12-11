@@ -94,6 +94,7 @@ def _bundle_files(library, components):
               (library / "include/ai_baseon_c/nn_status.h", Path("nn_status.h")),
               (library / "src/quantization.h", Path("quantization.h")),
               (library / "src/nn_math.h", Path("nn_math.h")),
+              (library / "src/kernels/nn_silu_s8.h", Path("kernels/nn_silu_s8.h")),
               (library / "src/kernels/nn_dot.h", Path("kernels/nn_dot.h"))]
     if "rnn" in components or "lstm" in components:
         paths.append((library / "include/ai_baseon_c/nn_recurrent.h", Path("nn_recurrent.h")))

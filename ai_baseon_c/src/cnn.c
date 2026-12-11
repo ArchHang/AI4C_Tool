@@ -45,6 +45,7 @@
 #include <string.h>
 
 #include "kernels/nn_dot.h"
+#include "kernels/nn_silu_s8.h"
 #include "nn_math.h"
 #include "quantization.h"
 
@@ -3013,6 +3014,74 @@ void sigmoid(float *values, uint32_t size)
     for (uint32_t index = 0; index < size; index++) {
         values[index] = nn_math_sigmoid(values[index]);
     }
+}
+
+void cnn_abs_f32(float *values, uint32_t size)
+{
+    if (values == NULL) {
+        return;
+    }
+
+    for (uint32_t i = 0; i < size; i++) {
+        values[i] = fabsf(values[i]);
+    }
+}
+
+void cnn_silu_f32(float *values, uint32_t size)
+{
+    if (values == NULL) {
+        return;
+    }
+
+    for (uint32_t i = 0; i < size; i++) {
+        values[i] = nn_math_silu(values[i]);
+    }
+}
+
+void cnn_abs_s8(int8_t *codes, uint32_t size)
+{
+    if (codes == NULL) {
+        return;
+    }
+
+    for (uint32_t i = 0; i < size; i++) {
+        codes[i] = nn_abs_s8_code(codes[i]);
+    }
+}
+
+int32_t cnn_prepare_silu_s8(float scale, cnn_silu_s8_table_t *table)
+{
+    if (table == NULL) {
+        return CNN_POINTER_NULL;
+    }
+
+    if (!isfinite(scale) || scale <= 0.0f) {
+        return CNN_DATA_EXCEPTION;
+    }
+
+    nn_build_silu_s8_table(nn_silu_scale_q48(scale), table->codes);
+
+    return CNN_NORMAL;
+}
+
+int32_t cnn_silu_s8(int8_t *codes, uint32_t size, const cnn_silu_s8_table_t *table)
+{
+    if (codes == NULL || table == NULL) {
+        return CNN_POINTER_NULL;
+    }
+
+    const nn_memory_span_t spans[] = {{codes, size}, {table, sizeof(*table)}};
+
+    if (size != 0u && !nn_output_spans_valid(spans, 2u)) {
+        return CNN_DATA_EXCEPTION;
+    }
+
+    /* 有符号输入映射到连续下标，推理循环只读一个输出编码。 */
+    for (uint32_t i = 0; i < size; i++) {
+        codes[i] = table->codes[(int32_t)codes[i] + 128];
+    }
+
+    return CNN_NORMAL;
 }
 
 static float nn_finite_row_mean(const float *row, uint32_t width)

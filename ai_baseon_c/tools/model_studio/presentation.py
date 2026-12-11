@@ -10,7 +10,7 @@ METHODS = {
     "非结构化置零（实验）": "unstructured",
 }
 
-PRECISIONS = {"INT8 · 量化权重": "int8", "FP32 · 浮点参考": "fp32", "INT8 + FP32 · 双版本": "both"}
+PRECISIONS = {"INT8 · 量化推理": "int8", "FP32 · 浮点参考": "fp32", "INT8 + FP32 · 双版本": "both"}
 SCALINGS = {"最大绝对值 · MaxAbs": "maxabs", "最小重建误差 · MSE": "mse"}
 CACHE_POLICIES = {"常量直读": "none", "复制到工作区 RAM · 跨平台": "copy", "SRAM 预打包 · Cortex-M DSP": "packed"}
 GRAPH_CANDIDATE_HINT = ("此算子图可直接量化并导出 C。要剪枝，请在训练环境缩减网络后重新保存计算图，"
@@ -30,7 +30,7 @@ HELP = {
     "target": "通用算子图导出自包含的标量 C。使用 C 运行库的模型在自动模式下由目标编译器选择内核。"
               "F407 严格模式给出 Armv7-M 软浮点编译参数，请在整个固件工程使用相同 ABI。",
     "calibration_method": "MinMax 按观测范围定标。均衡校准用带标签的训练数据逐层选择量程并拟合分类偏置。指定保护类别时，还会参考动态 INT8 的分数差补偿漏检，这可能增加误报。",
-    "precision": "INT8：逐输出通道量化权重，沿用本库混合整数推理；通常缩小常量数组。\n"
+    "precision": "INT8 对矩阵权重逐输出通道量化。通用图的绝对值和 SiLU 直接处理有符号整数码，也可独立导出。\n"
                  "FP32：保留浮点参数，适合作为数值参考。\nboth：同时导出两套，便于对拍，但体积更大。\n"
                  "改变精度不会改变稠密图的理论 MAC。",
     "maxabs": "maxabs · 最大绝对值\n每个输出通道 s=max(|w|)/127，q=clip(round(w/s),-127,127)。\n"

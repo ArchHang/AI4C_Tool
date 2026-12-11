@@ -18,9 +18,12 @@ from .schema import ConversionError
 
 _TEMPLATES = Path(__file__).parent
 _SPATIAL_AFFINE = {"conv1d", "conv2d", "linear"}
+_INT8_POINTWISE = {"abs", "silu"}
+# F446 measurements cross over at 31–42 elements. Small tensors also save 256 bytes of RAM.
+_SILU_TABLE_MIN_ELEMENTS = 64
 _RECURRENT = {"rnn", "lstm", "recurrent_view", "tensor_slice"}
 _VIEWS = {"identity", "flatten", "reshape"}
-_IN_PLACE = {"relu", "relu6", "sigmoid", "tanh", "add", "batchnorm"}
+_IN_PLACE = {"relu", "relu6", "sigmoid", "tanh", "add", "batchnorm"} | _INT8_POINTWISE
 _POOL = {"avgpool1d", "avgpool2d", "maxpool1d", "maxpool2d"}
 _ADAPTIVE = {"adaptiveavgpool1d", "adaptiveavgpool2d"}
 _CHECK_FINITE = _SPATIAL_AFFINE | _POOL | _ADAPTIVE | {"rnn", "lstm", "add", "batchnorm"}
@@ -59,8 +62,9 @@ def _parameter_kinds(spec, precision):
                 floating.add(key)
             if precision != "fp32" and role in weights:
                 quantized.add(key)
-    if precision != "fp32" and not quantized:
-        raise ConversionError("This graph has no Conv, Linear, RNN or LSTM weights to quantize; select fp32")
+    if precision != "fp32" and not quantized and not any(
+            node["op"] in _INT8_POINTWISE for node in spec.metadata["nodes"]):
+        raise ConversionError("This graph has no INT8 operators; select fp32")
     for name in floating | quantized:
         array = spec.arrays[name]
         _elements(array.shape)
@@ -75,6 +79,7 @@ def _workspace(spec, precision):
     source_count = _elements(_shape(spec, -1))
     roots, ends, counts = {-1: -1}, {-1: -1}, {-1: source_count}
     quant_scratch = recurrent_scratch_size = 0
+    silu_table = False
     for index, node in enumerate(nodes):
         op, sources = node["op"], node["inputs"]
         if not sources or any(source not in roots for source in sources):
@@ -88,6 +93,8 @@ def _workspace(spec, precision):
             ends[roots[source]] = index
         if precision != "fp32" and op in _SPATIAL_AFFINE:
             quant_scratch = max(quant_scratch, counts[sources[0]])
+        if precision != "fp32" and op == "silu" and counts[index] >= _SILU_TABLE_MIN_ELEMENTS:
+            silu_table = True
         if op in _RECURRENT:
             from .recurrent_graph_c import recurrent_scratch
             required = recurrent_scratch(node, _shape(spec, sources[0]), quantized=precision != "fp32")
@@ -125,6 +132,8 @@ def _workspace(spec, precision):
         members.append(("float", "recurrent", recurrent_scratch_size))
     if quant_scratch:
         members.append(("int8_t", "codes", quant_scratch))
+    if silu_table:
+        members.append(("int8_t", "silu_table", 256))
     if _workspace_bytes(members) > 0x7fffff00:
         raise ConversionError("Combined graph workspace exceeds the portable 32-bit object limit")
     return offsets, members
@@ -227,12 +236,14 @@ def _conv_source(quantized):
 def _kernel_source(ops, precision, wide_rescale):
     has_conv = bool(ops & _SPATIAL_AFFINE)
     flags = {"CONV": bool(ops & {"conv1d", "conv2d"}), "LINEAR": "linear" in ops,
-             "QUANTIZE": bool(has_conv or ops & {"rnn", "lstm"}) and precision != "fp32",
+             "QUANTIZE": bool(has_conv or ops & (_INT8_POINTWISE | {"rnn", "lstm"})) and precision != "fp32",
              "WIDE_RESCALE": wide_rescale, "POOL": bool(ops & _POOL), "ADAPTIVE": bool(ops & _ADAPTIVE)}
     code = ["\n".join(f"#define GRAPH_{name} {int(value)}" for name, value in flags.items()),
             (_TEMPLATES / "graph_spatial.h").read_text(encoding="utf-8")]
-    if ops & {"rnn", "lstm", "sigmoid", "tanh"}:
+    if ops & {"rnn", "lstm", "sigmoid", "tanh", "silu"} or ("abs" in ops and precision != "fp32"):
         code.append((LIBRARY / "src/nn_math.h").read_text(encoding="utf-8"))
+    if "silu" in ops and precision != "fp32":
+        code.append((LIBRARY / "src/kernels/nn_silu_s8.h").read_text(encoding="utf-8"))
     if has_conv:
         if precision != "int8":
             code.append(_conv_source(False))
@@ -302,6 +313,26 @@ def _concat(sources, destination, shapes, axis):
     return stages
 
 
+def _pointwise_int8(op, index, src, dst, count):
+    scale = f"scale_{index}"
+    setup = f"const float {scale} = graph_symmetric_scale({src}, {count}u);"
+    if op == "abs":
+        expression = "nn_abs_s8_code(input_code)"
+    else:
+        key = f"silu_scale_{index}"
+        setup += f"\nconst uint64_t {key} = nn_silu_scale_q48({scale});"
+        if count >= _SILU_TABLE_MIN_ELEMENTS:
+            setup += f"\n\nnn_build_silu_s8_table({key}, workspace->silu_table);"
+            expression = "workspace->silu_table[(int32_t)input_code + 128]"
+        else:
+            expression = f"nn_silu_s8_code(input_code, {key})"
+    # The largest finite FP32 input can round its scale upward. Saturate the reconstruction.
+    return [f"{setup}\n\nfor (size_t i = 0; i < {count}u; i++) {{\n"
+            f"    const int8_t input_code = graph_symmetric_code({src}[i], {scale});\n"
+            f"    const int8_t code = {expression};\n    const float value = (float)code * {scale};\n\n"
+            f"    {dst}[i] = value > FLT_MAX ? FLT_MAX : value;\n}}"]
+
+
 def _stages(spec, index, node, offsets, names, quantized):
     """Each returned block may be moved to a helper with only workspace as input."""
     op, inputs = node["op"], node["inputs"]
@@ -314,6 +345,8 @@ def _stages(spec, index, node, offsets, names, quantized):
         else:
             params[role] = names[key]
     count = _elements(node["shape"])
+    if quantized and op in _INT8_POINTWISE:
+        return _pointwise_int8(op, index, src, dst, count)
     if op in _SPATIAL_AFFINE:
         weight, bias = params["weight"], params.get("bias", "NULL")
         config = f"&graph_cfg_{index}"
@@ -350,6 +383,10 @@ def _stages(spec, index, node, offsets, names, quantized):
         expr = f"fmaxf(0.0f, {src}[i])"
     elif op == "relu6":
         expr = f"fminf(6.0f, fmaxf(0.0f, {src}[i]))"
+    elif op == "abs":
+        expr = f"fabsf({src}[i])"
+    elif op == "silu":
+        expr = f"nn_math_silu({src}[i])"
     elif op == "tanh":
         expr = f"nn_math_tanh({src}[i])"
     elif op == "sigmoid":
@@ -599,6 +636,12 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
                 "workspace_alignment": "query <prefix>_workspace_alignment() on target ABI",
                 "weight_cache": memory["weight_cache"], "parameter_bytes": memory["parameter_array_bytes"],
                 "bundled_runtime": runtime}
+    if precision != "fp32" and ops & _INT8_POINTWISE:
+        manifest["activation_quantization"] = (
+            "Conv/Linear inputs and recurrent products use dynamic INT8. Abs/SiLU quantize each input "
+            "tensor symmetrically (zero point 0, scale=max(max(abs(x))/127,1e-12)), compute signed "
+            "INT8 output codes at the same scale, then decode to the FP32 graph arena. "
+            "Other nonlinearities and recurrent states use FP32.")
     if precision == "fp32":
         for field in ("weight_quantization", "activation_quantization", "input_quantization"):
             manifest[field] = None
@@ -618,7 +661,7 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
         f"{prefix}_run accepts contiguous finite floats. The 'both' package defaults to FP32.\n"
         "INT8 packages accept float tensors through _run_quantized, including negative values.\n"
         "Only _run_int8 interprets input as uint8 codes using manifest input_quantization.\n"
-        "INT8 projections use per-row weight scales and dynamic symmetric input codes; other ops are FP32.\n"
+        f"{manifest['activation_quantization'] or 'All graph stages use FP32.'}\n"
         "Output is committed only after successful inference. States start from zero on every call.\n\n"
         + rnn_note + bundled_build_notes(runtime) + "\n", encoding="utf-8")
     return manifest

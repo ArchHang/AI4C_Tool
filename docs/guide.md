@@ -108,6 +108,7 @@ python -c "import sys, torch, numpy, tkinter; print(sys.executable); print(torch
 | `nn.Conv1d`、`nn.Conv2d` | 自选层数、核宽、步长、数值填充、膨胀率与分组数，可做深度卷积和逐点卷积 | 一维使用 `[1,C,L]`，二维使用 `[1,C,H,W]`，卷积填充模式为零填充 |
 | 最大池化、平均池化、自适应平均池化 | 一维或二维，输出尺寸随算子配置推导。自适应输出为 1 时可作全局平均池化 | 池化返回一个张量，索引输出需在模型侧另行处理 |
 | `nn.Linear`、`nn.Flatten`、BN、常见激活 | 线性层作用于最后一个维度。BN 使用冻结统计量。支持 ReLU、ReLU6、sigmoid、tanh | 模型在 `eval()` 模式捕获。普通 Dropout 在推理中为恒等映射 |
+| 绝对值、SiLU | 支持 `abs(x)`、`torch.abs(x)`、`torch.absolute(x)`、对应张量方法，以及 `nn.SiLU()`、`F.silu(x)`。也可单独导出只有这些算子的模型 | FP32 和 INT8 都可导出。原地写法仅用于独占的中间张量。对模型输入、共享分支或视图使用非原地写法 |
 | 残差和分支 | 同一张量可供多个后继节点读取；同形张量可逐元素相加。`torch.cat`、`torch.concat`、`torch.concatenate` 可沿固定轴拼接一个或多个张量，例如将两路卷积输出沿通道轴 1 拼接 | 拼接要求输入秩相同、除拼接轴外的各维相等，支持负轴。生成的 C 将连续数据块复制到输出，工作区会同时保留尚待复制的分支。不支持空维度或写入指定的 `out` 张量 |
 | 固定形状与轴顺序 | `reshape/view`、`squeeze/unsqueeze` 改变维度，`permute/transpose` 调整轴顺序。例如把卷积特征 `[1,C,T]` 转为循环层需要的 `[1,T,C]` | 节点记录固定形状或轴排列。转置可能需要搬运张量，即使理论 MAC 为 0 也会消耗时间 |
 | `nn.RNN`、`nn.LSTM` | 可修改层数和隐藏宽度，支持双向、可选偏置、RNN 的 tanh 或 ReLU。可接分类头，也可返回一个序列张量 | 输入 `[1,T,F]` 或 `[T,1,F]`，每次从零状态开始。LSTM 采用标准未投影结构。多返回值需在 `forward` 中选定一个张量 |
@@ -375,6 +376,18 @@ $$
 
 乘积在 int32 中累加，按尺度恢复为 FP32 后再加偏置。输入每次变化都可重新定标，包括负值。循环层在各时间步量化投影的输入和隐藏态，门与状态保留 FP32。只有矩阵权重缩成一个字节，BN、偏置、尺度以及算子间浮点缓冲需要另计。MaxAbs 和 MSE 权重定标的取舍见下文。对于任意图，应在独立样本上比较各输出分量及任务指标。
 
+**绝对值和 SiLU 如何量化？** 两者都是逐元素运算，输出与输入形状相同。FP32 绝对值直接取 $|x|$，SiLU 计算 $x/(1+e^{-x})$，能保留部分负响应。原来使用这两个运算的模型可以保留训练时的前向表达式。[PyTorch 绝对值](https://docs.pytorch.org/docs/2.12/generated/torch.abs.html) · [PyTorch SiLU](https://docs.pytorch.org/docs/2.12/generated/torch.nn.SiLU.html)
+
+INT8 导出对每个算子的输入采用上面的动态步长 $s_x$ 和零点 0。输入码 $q$ 与输出码使用同一步长。绝对值的输出码为 $|q|$，SiLU 的输出码为
+
+$$
+q_y=\operatorname{round}\!\left(\frac{q}{1+e^{-s_x q}}\right), \qquad y_{\mathrm C}=s_x q_y .
+$$
+
+算子从整型输入码直接得到整型输出码，随后将 $y_{\mathrm C}$ 写回通用图的浮点工作区，供后继节点读取。例如 $s_x=0.1$、$q=-10$ 时，输入代表 $-1.0$，SiLU 的实数结果约为 $-0.269$，输出码为 $-3$，下一层接收 $-0.3$。验收时可分别检查输出码是否正确，以及最终任务能否接受这一步舍入。零点附近的浮点结果可能显示为恰好半码；在这种边界上，用高精度公式求最近整数可避免浮点二次舍入。
+
+导出器按张量大小选择 SiLU 内核。少于 64 个元素时直接判断输出编码；从 64 个元素起，每次取得新步长后建立一张 256 B 的表，整张量查表，各层复用同一块工作区。这两条路径都使用 1024 B 的只读对数常量，逐元素计算无需调用指数函数。仅导出绝对值时用不到这组常量。直接调用 C 库时，`cnn_abs_f32`、`cnn_silu_f32` 和 `cnn_abs_s8` 原地处理数组；固定步长的 INT8 SiLU 可用 `cnn_prepare_silu_s8` 初始化一张表，随后调用 `cnn_silu_s8` 重复使用。底层绝对值接受整个有符号字节范围，$-128$ 的结果饱和到 $127$。[F446 周期、内存与误差](benchmark_report.md#abs-silu)
+
 以下小节介绍时域分类器使用的非对称 uint8 激活、Q28 重定标和 CNN 静态校准。用清单的 `schema` 确认应采用哪一种数值契约。
 
 ### 5.1 基本表示
@@ -622,9 +635,9 @@ python ai_baseon_c/tools/convert_model.py lstm.pth --output-dir build/lstm_pair 
 <a id="platforms"></a>
 ## 7. 平台选择与编译
 
-### 在 MCU 上加速 Sigmoid、Tanh 和 Softmax
+### 在 MCU 上加速 Sigmoid、Tanh、Softmax 和 SiLU
 
-默认构建沿用模型的原始激活计算，适合复现原有分数。需要降低推理延迟时，可以在同一份导出包上切换到快速模式。该模式使用 16 项只读系数计算 Softmax 的非正指数，并加速 Sigmoid、ECA 通道门控以及 RNN 和 LSTM 的状态更新。模型权重、输入编码、工作区大小和调用接口均可沿用。极负指数的回退和其他算子仍会用到平台数学库，使用 GCC 时保留链接参数 `-lm`。推理使用近似浮点值，INT8 循环状态在舍入边界处可能选中相邻编码。
+默认构建沿用模型的原始激活计算，适合复现原有分数。需要降低推理延迟时，可以在同一份导出包上切换到快速模式。该模式使用 16 项只读系数计算 Softmax 的非正指数，并加速 FP32 SiLU、Sigmoid、ECA 通道门控以及 RNN 和 LSTM 的状态更新。模型权重、输入编码、工作区大小和调用接口均可沿用。极负指数的回退和其他算子仍会用到平台数学库，使用 GCC 时保留链接参数 `-lm`。推理使用近似浮点值，INT8 循环状态在舍入边界处可能选中相邻编码。
 
 - 从模型工具导出 C 后，在主机和板级工程中给 `model.c` 及其所有 `runtime/*.c` 一起添加编译定义 `NN_FAST_ACTIVATIONS=1`。独立通用图只需编译 `model.c`。保留 `-ffp-contract=off -fno-fast-math`，以便逐帧比较。将开关设为 0 或移除定义可恢复默认计算。
 - 直接使用本仓库的 CMake 静态库时，可运行 `cmake -S ai_baseon_c -B build/fast -DNN_FAST_ACTIVATIONS=ON`。已显式使用 `AI_MODEL_PORTABLE_RNN_TANH=1` 的通用图继续使用指定的 RNN 隐状态公式，LSTM 的门和候选状态仍受快速模式控制。
@@ -703,6 +716,8 @@ python ai_baseon_c/tests/verify_operator_boundaries.py --output build/operator-b
 
 出现误差时先定位第一层/第一时间步的分歧，区分浮点归约/非线性、量化参数与状态传播。
 不为让测试通过而单独放宽容差或静默替换参考。没有标签时，只能报告数值差异和预测一致性。
+
+<a id="f446-edge-suite"></a>
 
 ### 在 NUCLEO-F446RE 上验证转换边界
 

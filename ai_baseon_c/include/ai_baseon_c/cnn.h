@@ -798,6 +798,44 @@ int linear_layer_dsp(float *inp, linear_param_t *linear_config, float *output);
  */
 void sigmoid(float *values, uint32_t size);
 
+/** @brief 原地计算 FP32 绝对值，负零变为正零。
+ * @param[in,out] values 连续元素数组，NULL 时直接返回。
+ * @param[in] size 元素数。
+ */
+void cnn_abs_f32(float *values, uint32_t size);
+
+/** @brief 原地计算 FP32 SiLU，即 x × sigmoid(x)。
+ * @param[in,out] values 连续元素数组，NULL 时直接返回。
+ * @param[in] size 元素数。
+ */
+void cnn_silu_f32(float *values, uint32_t size);
+
+/** @brief 原地计算对称 INT8 绝对值，-128 饱和到 127，输入和输出步长相同。
+ * @param[in,out] codes 零点为 0 的有符号编码，NULL 时直接返回。
+ * @param[in] size 元素数。
+ */
+void cnn_abs_s8(int8_t *codes, uint32_t size);
+
+/** @brief 固定步长的 SiLU 输出编码表，下标为输入编码加 128。 */
+typedef struct cnn_silu_s8_table {
+    int8_t codes[256];
+} cnn_silu_s8_table_t;
+
+/** @brief 为固定步长准备 SiLU 表，可在推理前一次生成并供多个缓冲区共享。
+ * @param[in] scale 输入和输出共用的有限正 FP32 步长，零点均为 0。
+ * @param[out] table 保存每个 q 对应的最近整数 round(q × sigmoid(scale × q))。
+ * @return CNN_NORMAL 表示成功；空指针或无效步长分别返回 CNN_POINTER_NULL、CNN_DATA_EXCEPTION。
+ */
+int32_t cnn_prepare_silu_s8(float scale, cnn_silu_s8_table_t *table);
+
+/** @brief 使用已准备好的表原地计算 INT8 SiLU。
+ * @param[in,out] codes 连续有符号编码数组，必须与 table 的存储区分离。
+ * @param[in] size 元素数，非空缓冲区允许长度为零。
+ * @param[in] table 与输入步长匹配的只读表。
+ * @return CNN_NORMAL 表示成功；空指针或重叠缓冲区分别返回 CNN_POINTER_NULL、CNN_DATA_EXCEPTION。
+ */
+int32_t cnn_silu_s8(int8_t *codes, uint32_t size, const cnn_silu_s8_table_t *table);
+
 /**
  * @brief 将每个通道的时间均值紧凑写回原数组的前 channels 项。
  * @param[in,out] values 连续 [channels][width] 浮点特征；所有元素须有限。
