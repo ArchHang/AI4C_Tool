@@ -154,7 +154,7 @@ def inputs(shape):
     )
 
 
-def make_case(work, shared, library, fixture, cc):
+def make_case(work, shared, library, fixture, cc, extra_cflags=()):
     name, shape, state, meta, model, graph_oracle, opts = fixture
     case = work / name
     case.mkdir(parents=True, exist_ok=True)
@@ -196,7 +196,7 @@ def make_case(work, shared, library, fixture, cc):
     )
     manifest = json.loads((package / "manifest.json").read_bytes())
     write_inputs(package, frames)
-    expected = host_reference(package, cc)
+    expected = host_reference(package, cc, extra_cflags=extra_cflags)
     probed = {
         mode: np.asarray(expected[mode], dtype=np.uint32).view(np.float32)
         for mode in ("fp32", "int8")
@@ -263,7 +263,7 @@ def clock_build_flags(project):
     ]
 
 
-def compile_image(work, out, models, gcc, clock_project=None):
+def compile_image(work, out, models, gcc, clock_project=None, extra_cflags=()):
     objects = []
     nm = gcc.with_name(gcc.name.replace("gcc", "nm"))
     objcopy = gcc.with_name(gcc.name.replace("gcc", "objcopy"))
@@ -277,6 +277,7 @@ def compile_image(work, out, models, gcc, clock_project=None):
         run(
             gcc,
             *FLAGS,
+            *extra_cflags,
             "-nostdlib",
             "-r",
             "-I",
@@ -308,6 +309,8 @@ def compile_image(work, out, models, gcc, clock_project=None):
     )
     if clock_project is not None:
         h.update(b"speaker-rtos-168MHz")
+    if extra_cflags:
+        h.update(json.dumps(extra_cflags).encode("ascii"))
     tag = int(h.hexdigest()[:8], 16)
     entries = [f"edge_case_{i}" for i in range(len(models))]
     (work / "suite.h").write_text(
@@ -322,6 +325,7 @@ def compile_image(work, out, models, gcc, clock_project=None):
     run(
         gcc,
         *FLAGS,
+        *extra_cflags,
         "-I",
         work,
         HERE / "edge_start.S",
@@ -355,15 +359,17 @@ def build(args):
             raise FileExistsError(f"Use a new or empty output directory: {target}")
     out.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(1)
+    flags = ("-DNN_FAST_ACTIVATIONS=1",) if getattr(args, "fast_activations", False) else ()
     with torch.inference_mode():
-        cases = [make_case(work, shared, args.library.resolve(), f, args.cc) for f in fixtures()]
-    tag, elf_hash = compile_image(work, out, cases, args.gcc.resolve(), args.clock_project)
+        cases = [make_case(work, shared, args.library.resolve(), f, args.cc, flags) for f in fixtures()]
+    tag, elf_hash = compile_image(work, out, cases, args.gcc.resolve(), args.clock_project, flags)
     dump(
         out / "models.json",
         dict(
             suite_id=tag,
             clock_hz=168000000 if args.clock_project is not None else 16000000,
             elf_sha256=elf_hash,
+            extra_cflags=flags,
             repetitions=16,
             rejected_calls_per_pass=9,
             board_compiler=subprocess.check_output([args.gcc, "--version"], text=True).splitlines()[
@@ -486,6 +492,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
     cmd = actions.add_parser("build")
+    cmd.add_argument("--fast-activations", action="store_true",
+                     help="Use NN_FAST_ACTIVATIONS=1 on the host and the F446.")
     cmd.add_argument(
         "--clock-project",
         type=Path,

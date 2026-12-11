@@ -9,7 +9,7 @@ from textwrap import indent
 
 import numpy as np
 
-from library_sources import F407_FLAGS, RUNTIME_TARGETS, bundled_build_notes
+from library_sources import F407_FLAGS, LIBRARY, RUNTIME_TARGETS, bundled_build_notes
 from .c_graph import emit_common, emit_header, entry_signature, float_literal
 from .c_layout import render_c
 from .quantization import quantize_rows
@@ -231,6 +231,8 @@ def _kernel_source(ops, precision, wide_rescale):
              "WIDE_RESCALE": wide_rescale, "POOL": bool(ops & _POOL), "ADAPTIVE": bool(ops & _ADAPTIVE)}
     code = ["\n".join(f"#define GRAPH_{name} {int(value)}" for name, value in flags.items()),
             (_TEMPLATES / "graph_spatial.h").read_text(encoding="utf-8")]
+    if ops & {"rnn", "lstm", "sigmoid", "tanh"}:
+        code.append((LIBRARY / "src/nn_math.h").read_text(encoding="utf-8"))
     if has_conv:
         if precision != "int8":
             code.append(_conv_source(False))
@@ -349,9 +351,9 @@ def _stages(spec, index, node, offsets, names, quantized):
     elif op == "relu6":
         expr = f"fminf(6.0f, fmaxf(0.0f, {src}[i]))"
     elif op == "tanh":
-        expr = f"tanhf({src}[i])"
+        expr = f"nn_math_tanh({src}[i])"
     elif op == "sigmoid":
-        expr = f"1.0f / (1.0f + expf(-{src}[i]))"
+        expr = f"nn_math_sigmoid({src}[i])"
     else:
         raise ConversionError(f"Unsupported graph operator at {node['name']}: {op}")
     return [f"for (size_t i = 0; i < {count}u; i++) {{\n    {dst}[i] = {expr};\n}}"]

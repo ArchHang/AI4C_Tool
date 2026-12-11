@@ -622,6 +622,14 @@ python ai_baseon_c/tools/convert_model.py lstm.pth --output-dir build/lstm_pair 
 <a id="platforms"></a>
 ## 7. 平台选择与编译
 
+### 在 MCU 上加速 Sigmoid、Tanh 和 Softmax
+
+默认构建沿用模型的原始激活计算，适合复现原有分数。需要降低推理延迟时，可以在同一份导出包上切换到快速模式。该模式使用 16 项只读系数计算 Softmax 的非正指数，并加速 Sigmoid、ECA 通道门控以及 RNN 和 LSTM 的状态更新。模型权重、输入编码、工作区大小和调用接口均可沿用。极负指数的回退和其他算子仍会用到平台数学库，使用 GCC 时保留链接参数 `-lm`。推理使用近似浮点值，INT8 循环状态在舍入边界处可能选中相邻编码。
+
+- 从模型工具导出 C 后，在主机和板级工程中给 `model.c` 及其所有 `runtime/*.c` 一起添加编译定义 `NN_FAST_ACTIVATIONS=1`。独立通用图只需编译 `model.c`。保留 `-ffp-contract=off -fno-fast-math`，以便逐帧比较。将开关设为 0 或移除定义可恢复默认计算。
+- 直接使用本仓库的 CMake 静态库时，可运行 `cmake -S ai_baseon_c -B build/fast -DNN_FAST_ACTIVATIONS=ON`。已显式使用 `AI_MODEL_PORTABLE_RNN_TANH=1` 的通用图继续使用指定的 RNN 隐状态公式，LSTM 的门和候选状态仍受快速模式控制。
+- 在同一批输入上比较最终分数、分类或回归误差，再在目标芯片上测量整网耗时。对分数排序特别敏感、需要严格单调或逐位重放的应用可选默认模式。F446 的实测和采样误差见[数学函数基准](benchmark_report.md#activation-math)。
+
 ### STM32F407 使用普通 Thumb-2 指令
 
 ```sh

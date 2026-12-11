@@ -1,0 +1,1551 @@
+{
+  "reference_commit": "be204ef",
+  "inventory_before": {
+    "functions": 31,
+    "callsites": 67,
+    "ordinary_function_callers": 11,
+    "ordinary_callsites": 19,
+    "by_symbol": {
+      "expf": {
+        "sites": 3,
+        "callers": 3
+      },
+      "fabs": {
+        "sites": 2,
+        "callers": 1
+      },
+      "fabsf": {
+        "sites": 4,
+        "callers": 3
+      },
+      "fmax": {
+        "sites": 1,
+        "callers": 1
+      },
+      "fmaxf": {
+        "sites": 4,
+        "callers": 4
+      },
+      "fmin": {
+        "sites": 1,
+        "callers": 1
+      },
+      "isfinite": {
+        "sites": 47,
+        "callers": 23
+      },
+      "isnan": {
+        "sites": 1,
+        "callers": 1
+      },
+      "llrint": {
+        "sites": 2,
+        "callers": 1
+      },
+      "lrintf": {
+        "sites": 1,
+        "callers": 1
+      },
+      "sqrtf": {
+        "sites": 1,
+        "callers": 1
+      }
+    },
+    "callers_by_file": {
+      "cnn.c": 22,
+      "lstm.c": 2,
+      "quantization.h": 4,
+      "recurrent_internal.h": 2,
+      "rnn.c": 1
+    },
+    "direct_callers": {
+      "cnn.c:conv1d_fp32_relu_maxpool2": "isfinite",
+      "cnn.c:nn_conv_f32_validate": "isfinite(4)",
+      "cnn.c:conv2d_bn_no_bias": "sqrtf, isfinite(2)",
+      "cnn.c:softmax": "isfinite(2), expf",
+      "cnn.c:nn_conv_validate_params": "isfinite(3)",
+      "cnn.c:nn_prepare_requant": "fabs(2), isfinite, llrint(2)",
+      "cnn.c:nn_conv_patch_compute": "isfinite",
+      "cnn.c:nn_conv_collect": "isfinite",
+      "cnn.c:conv2d_int8_run_with_scratch": "fmaxf",
+      "cnn.c:nn_conv_pool2_collect": "isfinite",
+      "cnn.c:conv2d_int8_maxpool2_run_with_scratch": "fmaxf",
+      "cnn.c:nn_packed_patch_collect": "isfinite",
+      "cnn.c:conv2d_int8_maxpool2_run_packed": "fmaxf",
+      "cnn.c:linear_int8_run": "isfinite(5)",
+      "cnn.c:linear_layer": "isfinite(5)",
+      "cnn.c:sigmoid": "expf",
+      "cnn.c:nn_finite_row_mean": "fmaxf, fabsf, fmax, fmin",
+      "cnn.c:cnn_global_avgpool1d_f32": "isfinite",
+      "cnn.c:nn_eca_validate": "isfinite",
+      "cnn.c:nn_eca_prepare_gates": "isfinite, expf, fabsf",
+      "cnn.c:cnn_eca1d_f32": "isfinite(2)",
+      "cnn.c:cnn_eca1d_u8": "isfinite",
+      "lstm.c:lstm_update_tile_fp32": "isfinite(4)",
+      "lstm.c:lstm_step_fp32": "isfinite",
+      "quantization.h:nn_quant_metadata_is_valid": "isfinite",
+      "quantization.h:nn_round_bounded_i32": "lrintf",
+      "quantization.h:nn_quantize_u8_scalar": "isnan",
+      "quantization.h:nn_recurrent_quant_params": "fabsf(2)",
+      "recurrent_internal.h:nn_recurrent_rows_are_valid": "isfinite(2)",
+      "recurrent_internal.h:nn_recurrent_classify_fp32": "isfinite",
+      "rnn.c:rnn_step_fp32": "isfinite(5)"
+    }
+  },
+  "inventory_after": {
+    "functions": 34,
+    "callsites": 70,
+    "ordinary_function_callers": 12,
+    "ordinary_callsites": 22,
+    "by_symbol": {
+      "copysignf": {
+        "sites": 2,
+        "callers": 1
+      },
+      "expf": {
+        "sites": 2,
+        "callers": 2
+      },
+      "fabs": {
+        "sites": 2,
+        "callers": 1
+      },
+      "fabsf": {
+        "sites": 5,
+        "callers": 4
+      },
+      "fmax": {
+        "sites": 1,
+        "callers": 1
+      },
+      "fmaxf": {
+        "sites": 4,
+        "callers": 4
+      },
+      "fmin": {
+        "sites": 1,
+        "callers": 1
+      },
+      "isfinite": {
+        "sites": 47,
+        "callers": 23
+      },
+      "isnan": {
+        "sites": 1,
+        "callers": 1
+      },
+      "llrint": {
+        "sites": 2,
+        "callers": 1
+      },
+      "lrintf": {
+        "sites": 1,
+        "callers": 1
+      },
+      "sqrtf": {
+        "sites": 1,
+        "callers": 1
+      },
+      "tanhf": {
+        "sites": 1,
+        "callers": 1
+      }
+    },
+    "callers_by_file": {
+      "cnn.c": 21,
+      "lstm.c": 2,
+      "nn_math.h": 4,
+      "quantization.h": 4,
+      "recurrent_internal.h": 2,
+      "rnn.c": 1
+    },
+    "direct_callers": {
+      "cnn.c:conv1d_fp32_relu_maxpool2": "isfinite",
+      "cnn.c:nn_conv_f32_validate": "isfinite(4)",
+      "cnn.c:conv2d_bn_no_bias": "sqrtf, isfinite(2)",
+      "cnn.c:softmax": "isfinite(2)",
+      "cnn.c:nn_conv_validate_params": "isfinite(3)",
+      "cnn.c:nn_prepare_requant": "fabs(2), isfinite, llrint(2)",
+      "cnn.c:nn_conv_patch_compute": "isfinite",
+      "cnn.c:nn_conv_collect": "isfinite",
+      "cnn.c:conv2d_int8_run_with_scratch": "fmaxf",
+      "cnn.c:nn_conv_pool2_collect": "isfinite",
+      "cnn.c:conv2d_int8_maxpool2_run_with_scratch": "fmaxf",
+      "cnn.c:nn_packed_patch_collect": "isfinite",
+      "cnn.c:conv2d_int8_maxpool2_run_packed": "fmaxf",
+      "cnn.c:linear_int8_run": "isfinite(5)",
+      "cnn.c:linear_layer": "isfinite(5)",
+      "cnn.c:nn_finite_row_mean": "fmaxf, fabsf, fmax, fmin",
+      "cnn.c:cnn_global_avgpool1d_f32": "isfinite",
+      "cnn.c:nn_eca_validate": "isfinite",
+      "cnn.c:nn_eca_prepare_gates": "isfinite",
+      "cnn.c:cnn_eca1d_f32": "isfinite(2)",
+      "cnn.c:cnn_eca1d_u8": "isfinite",
+      "lstm.c:lstm_update_tile_fp32": "isfinite(4)",
+      "lstm.c:lstm_step_fp32": "isfinite",
+      "nn_math.h:nn_math_exp_nonpositive": "expf",
+      "nn_math.h:nn_math_sigmoid_stable": "fabsf",
+      "nn_math.h:nn_math_sigmoid": "expf",
+      "nn_math.h:nn_math_tanh": "fabsf, copysignf(2), tanhf",
+      "quantization.h:nn_quant_metadata_is_valid": "isfinite",
+      "quantization.h:nn_round_bounded_i32": "lrintf",
+      "quantization.h:nn_quantize_u8_scalar": "isnan",
+      "quantization.h:nn_recurrent_quant_params": "fabsf(2)",
+      "recurrent_internal.h:nn_recurrent_rows_are_valid": "isfinite(2)",
+      "recurrent_internal.h:nn_recurrent_classify_fp32": "isfinite",
+      "rnn.c:rnn_step_fp32": "isfinite(5)"
+    }
+  },
+  "accuracy": {
+    "compiler": "15.2.0",
+    "samples": 3146730,
+    "seed": 446,
+    "special_values_pass": true,
+    "grid": "[-104,104] spacing 1/10240, 1M random binary32 encodings, exponent bin centers/boundaries plus adjacent binary32, min subnormal/normal and max float; unique finite x",
+    "comparison": "binary64 references; exp input -abs(x)",
+    "functions": {
+      "exp_nonpositive": {
+        "max_abs": 9.851118443204854e-08,
+        "worst_input": 0.021823016926646233,
+        "max_relative_normal": 1.6771770209019805e-07,
+        "negative_steps": 5,
+        "largest_negative_step": -5.960464477539063e-08
+      },
+      "sigmoid": {
+        "max_abs": 8.951117735911396e-08,
+        "worst_input": 2.630859375,
+        "max_relative_normal": 2.414130770616293e-07,
+        "negative_steps": 8,
+        "largest_negative_step": -5.960464477539063e-08
+      },
+      "tanh": {
+        "max_abs": 1.7757941217499962e-07,
+        "worst_input": -0.9947271943092346,
+        "max_relative_normal": 2.338507235068218e-07,
+        "negative_steps": 8,
+        "largest_negative_step": -5.960464477539063e-08
+      }
+    }
+  },
+  "test_input_sha256": "545e2dc42799868eff246b64cb2eb3c80a7d18ab797104017c3c8594201c192e",
+  "models": {
+    "cnn": {
+      "checkpoint_sha256": "9d82cb896a77ea5aeb0f703639742e5585c3e6c07e44300a50489f23cfa93a67",
+      "firmware": {
+        "base": {
+          "elf_sha256": "71b2d12c1da446407153b4484bbeb209f177780e7c086e64fbdd8489b850bb65",
+          "flash_bytes": 167200,
+          "static_ram_bytes": 68652,
+          "buffers_bytes": {
+            "float_input": 8192,
+            "static_workspace": 3584,
+            "ai_workspace": 13056
+          }
+        },
+        "fast": {
+          "elf_sha256": "90fa092fd877cdd9c021c106632a2705a6eda7a1bbc04276b3cfa70ae397c2c9",
+          "flash_bytes": 167432,
+          "static_ram_bytes": 68652,
+          "buffers_bytes": {
+            "float_input": 8192,
+            "static_workspace": 3584,
+            "ai_workspace": 13056
+          }
+        }
+      },
+      "dynamic": {
+        "host_default_bit_equal": true,
+        "host_changed_predictions": 0,
+        "host_correct_base_fast": [
+          1603,
+          1603
+        ],
+        "host_changed_scores": 0,
+        "host_max_score_delta": 0.0,
+        "board": {
+          "frames": 1769,
+          "median_ms": [
+            8.716470238095239,
+            8.667482142857143
+          ],
+          "p95_ms": [
+            8.722384523809524,
+            8.673404761904761
+          ],
+          "speedup": 1.0056519407171167,
+          "latency_reduction_pct": 0.5620175816581585,
+          "median_paired_cycle_saving": 8221.0,
+          "correct": [
+            1603,
+            1603
+          ],
+          "changed_predictions": 0,
+          "changed_scores": 0,
+          "max_score_delta": 0.0,
+          "board_vs_own_host_exact": [
+            7076,
+            7076
+          ],
+          "board_vs_own_host_class_matches": [
+            1769,
+            1769
+          ],
+          "minimum_free_stack": [
+            1272,
+            1272
+          ]
+        }
+      },
+      "fp32": {
+        "host_default_bit_equal": true,
+        "host_changed_predictions": 0,
+        "host_correct_base_fast": [
+          1591,
+          1591
+        ],
+        "host_changed_scores": 2849,
+        "host_max_score_delta": 1.9073486328125e-06,
+        "board": {
+          "frames": 1769,
+          "median_ms": [
+            27.258238095238095,
+            27.22304761904762
+          ],
+          "p95_ms": [
+            27.261208333333332,
+            27.22554880952381
+          ],
+          "speedup": 1.0012926721755375,
+          "latency_reduction_pct": 0.12910033314523783,
+          "median_paired_cycle_saving": 5905.0,
+          "correct": [
+            1591,
+            1591
+          ],
+          "changed_predictions": 0,
+          "changed_scores": 2926,
+          "max_score_delta": 2.86102294921875e-06,
+          "board_vs_own_host_exact": [
+            5846,
+            7076
+          ],
+          "board_vs_own_host_class_matches": [
+            1769,
+            1769
+          ],
+          "minimum_free_stack": [
+            1272,
+            1272
+          ]
+        }
+      },
+      "static": {
+        "host_default_bit_equal": true,
+        "host_changed_predictions": 0,
+        "host_correct_base_fast": [
+          1622,
+          1622
+        ],
+        "host_changed_scores": 0,
+        "host_max_score_delta": 0.0,
+        "board": {
+          "frames": 1769,
+          "median_ms": [
+            6.9427321428571425,
+            6.943654761904762
+          ],
+          "p95_ms": [
+            6.950414285714286,
+            6.951344047619048
+          ],
+          "speedup": 0.9998671277476695,
+          "latency_reduction_pct": -0.013288990971216386,
+          "median_paired_cycle_saving": -165.0,
+          "correct": [
+            1622,
+            1622
+          ],
+          "changed_predictions": 0,
+          "changed_scores": 0,
+          "max_score_delta": 0.0,
+          "board_vs_own_host_exact": [
+            7076,
+            7076
+          ],
+          "board_vs_own_host_class_matches": [
+            1769,
+            1769
+          ],
+          "minimum_free_stack": [
+            1272,
+            1272
+          ]
+        }
+      }
+    },
+    "rnn": {
+      "checkpoint_sha256": "c79181dad8b5b10cb6580ea2275bdf5ef5ba23a0747b86c71c1807273959e72a",
+      "firmware": {
+        "base": {
+          "elf_sha256": "2ad6892c3f4c799aa7c51a9ca56f814badfe79ab43f97236040b7eeb18ff1907",
+          "flash_bytes": 160520,
+          "static_ram_bytes": 56076,
+          "buffers_bytes": {
+            "float_input": 8192,
+            "ai_workspace": 4064
+          }
+        },
+        "fast": {
+          "elf_sha256": "236832ca7a754bd960229cb979d02df18cfd41ac1fe68020903c47bf17822f14",
+          "flash_bytes": 159880,
+          "static_ram_bytes": 56076,
+          "buffers_bytes": {
+            "float_input": 8192,
+            "ai_workspace": 4064
+          }
+        }
+      },
+      "dynamic": {
+        "host_default_bit_equal": true,
+        "host_changed_predictions": 0,
+        "host_correct_base_fast": [
+          1588,
+          1588
+        ],
+        "host_changed_scores": 4,
+        "host_max_score_delta": 0.0038829445838928223,
+        "board": {
+          "frames": 1769,
+          "median_ms": [
+            7.267511904761904,
+            7.033994047619047
+          ],
+          "p95_ms": [
+            7.296234523809523,
+            7.059164285714286
+          ],
+          "speedup": 1.033198472384534,
+          "latency_reduction_pct": 3.2131747454015036,
+          "median_paired_cycle_saving": 39241.0,
+          "correct": [
+            1588,
+            1588
+          ],
+          "changed_predictions": 0,
+          "changed_scores": 4,
+          "max_score_delta": 0.0038829445838928223,
+          "board_vs_own_host_exact": [
+            7076,
+            7076
+          ],
+          "board_vs_own_host_class_matches": [
+            1769,
+            1769
+          ],
+          "minimum_free_stack": [
+            2040,
+            1992
+          ]
+        }
+      },
+      "fp32": {
+        "host_default_bit_equal": true,
+        "host_changed_predictions": 0,
+        "host_correct_base_fast": [
+          1585,
+          1585
+        ],
+        "host_changed_scores": 4807,
+        "host_max_score_delta": 1.0013580322265625e-05,
+        "board": {
+          "frames": 1769,
+          "median_ms": [
+            15.247315476190476,
+            15.099291666666666
+          ],
+          "p95_ms": [
+            15.297741666666667,
+            15.160359523809523
+          ],
+          "speedup": 1.0098033611636623,
+          "latency_reduction_pct": 0.9708188287633757,
+          "median_paired_cycle_saving": 24873.0,
+          "correct": [
+            1585,
+            1585
+          ],
+          "changed_predictions": 0,
+          "changed_scores": 4807,
+          "max_score_delta": 1.0013580322265625e-05,
+          "board_vs_own_host_exact": [
+            7076,
+            7076
+          ],
+          "board_vs_own_host_class_matches": [
+            1769,
+            1769
+          ],
+          "minimum_free_stack": [
+            2040,
+            1992
+          ]
+        }
+      }
+    },
+    "lstm": {
+      "checkpoint_sha256": "b6f92fc773a6efb6315c3997974e52a39ee03d1f6d63e2c6c8be0c2b4b7bf0d2",
+      "firmware": {
+        "base": {
+          "elf_sha256": "1fbac0f01edcf50166afc4ef7faa745d655d8d380c2138ecac7f18d686ea120e",
+          "flash_bytes": 227008,
+          "static_ram_bytes": 57452,
+          "buffers_bytes": {
+            "float_input": 8192,
+            "ai_workspace": 5440
+          }
+        },
+        "fast": {
+          "elf_sha256": "07437e75d1489cb42dc03d45b8b720b16deab8b7898f95913e0cb3f9abd3f8b9",
+          "flash_bytes": 223224,
+          "static_ram_bytes": 57452,
+          "buffers_bytes": {
+            "float_input": 8192,
+            "ai_workspace": 5440
+          }
+        }
+      },
+      "dynamic": {
+        "host_default_bit_equal": true,
+        "host_changed_predictions": 0,
+        "host_correct_base_fast": [
+          1628,
+          1628
+        ],
+        "host_changed_scores": 173,
+        "host_max_score_delta": 0.007064342498779297,
+        "board": {
+          "frames": 1769,
+          "median_ms": [
+            27.082267857142856,
+            26.008869047619047
+          ],
+          "p95_ms": [
+            27.176707142857143,
+            26.088461904761903
+          ],
+          "speedup": 1.0412704915218938,
+          "latency_reduction_pct": 3.9634746070229987,
+          "median_paired_cycle_saving": 179866.0,
+          "correct": [
+            1628,
+            1628
+          ],
+          "changed_predictions": 0,
+          "changed_scores": 173,
+          "max_score_delta": 0.007064342498779297,
+          "board_vs_own_host_exact": [
+            7076,
+            7076
+          ],
+          "board_vs_own_host_class_matches": [
+            1769,
+            1769
+          ],
+          "minimum_free_stack": [
+            1920,
+            1888
+          ]
+        }
+      },
+      "fp32": {
+        "host_default_bit_equal": true,
+        "host_changed_predictions": 0,
+        "host_correct_base_fast": [
+          1623,
+          1623
+        ],
+        "host_changed_scores": 4263,
+        "host_max_score_delta": 5.245208740234375e-06,
+        "board": {
+          "frames": 1769,
+          "median_ms": [
+            73.13001785714286,
+            69.86118452380953
+          ],
+          "p95_ms": [
+            73.2296869047619,
+            69.96920238095238
+          ],
+          "speedup": 1.0467904080873303,
+          "latency_reduction_pct": 4.469892704961309,
+          "median_paired_cycle_saving": 548950.0,
+          "correct": [
+            1623,
+            1623
+          ],
+          "changed_predictions": 0,
+          "changed_scores": 4263,
+          "max_score_delta": 5.245208740234375e-06,
+          "board_vs_own_host_exact": [
+            7076,
+            7076
+          ],
+          "board_vs_own_host_class_matches": [
+            1769,
+            1769
+          ],
+          "minimum_free_stack": [
+            1920,
+            1888
+          ]
+        }
+      }
+    }
+  },
+  "schema": 1,
+  "date": "2026-12-11",
+  "measurement": {
+    "hardware": "NUCLEO-F446RE, Cortex-M4F",
+    "clock_hz": 168000000,
+    "rtos_tick_hz": 1000,
+    "flash_acr": "0x705",
+    "compiler": "GNU Tools for STM32 14.3.1",
+    "c_flags": [
+      "-O3",
+      "-mthumb",
+      "-mcpu=cortex-m4",
+      "-mfpu=fpv4-sp-d16",
+      "-mfloat-abi=hard",
+      "-ffp-contract=off",
+      "-fno-fast-math"
+    ],
+    "record_order": [
+      "baseline",
+      "fast"
+    ],
+    "speedup_definition": "median_cycles_baseline / median_cycles_fast",
+    "corpus": "1769 labeled frames of 2048 uint8 values in identical order; input preparation and UART outside DWT interval",
+    "scalar_method": "256 evenly spaced permuted values per range, 12 loops per batch, median of 9 batches with alternating order; raw includes loop/load/store; identity is control",
+    "scalar_cycles_per_value": {
+      "identity": {
+        "central": 7.070963541666667,
+        "broad": 7.070963541666667,
+        "tails": 7.070963541666667
+      },
+      "expf": {
+        "central": 159.19596354166666,
+        "broad": 175.03190104166666,
+        "tails": 176.91471354166666
+      },
+      "exp_portable": {
+        "central": 78.10221354166667,
+        "broad": 78.10221354166667,
+        "tails": 78.10221354166667
+      },
+      "exp_compact": {
+        "central": 49.204427083333336,
+        "broad": 49.204427083333336,
+        "tails": 49.204427083333336
+      },
+      "sigmoid_lib": {
+        "central": 254.27799479166666,
+        "broad": 278.0709635416667,
+        "tails": 280.9537760416667
+      },
+      "sigmoid_lib_direct": {
+        "central": 170.23111979166666,
+        "broad": 187.02408854166666,
+        "tails": 188.26236979166666
+      },
+      "sigmoid_v1": {
+        "central": 103.13736979166667,
+        "broad": 103.13736979166667,
+        "tails": 103.13736979166667
+      },
+      "sigmoid_compact": {
+        "central": 67.70377604166667,
+        "broad": 67.70377604166667,
+        "tails": 67.70377604166667
+      },
+      "sigmoid_table": {
+        "central": 58.020182291666664,
+        "broad": 60.817057291666664,
+        "tails": 65.62174479166667
+      },
+      "tanhf": {
+        "central": 206.55924479166666,
+        "broad": 234.56705729166666,
+        "tails": 235.78580729166666
+      },
+      "tanh_v1": {
+        "central": 87.64518229166667,
+        "broad": 112.07486979166667,
+        "tails": 81.64518229166667
+      },
+      "tanh_compact": {
+        "central": 52.228190104166664,
+        "broad": 76.46940104166667,
+        "tails": 55.352213541666664
+      },
+      "tanh_table": {
+        "central": 47.887369791666664,
+        "broad": 60.043619791666664,
+        "tails": 48.254557291666664
+      },
+      "exp_final": {
+        "central": 49.203776041666664,
+        "broad": 49.203776041666664,
+        "tails": 49.203776041666664
+      },
+      "sigmoid_final": {
+        "central": 69.20377604166667,
+        "broad": 69.20377604166667,
+        "tails": 69.20377604166667
+      },
+      "tanh_final": {
+        "central": 48.227213541666664,
+        "broad": 75.81315104166667,
+        "tails": 55.102213541666664
+      }
+    }
+  },
+  "boundary_firmware": {
+    "base": {
+      "elf_sha256": "e8769724dee437caeae1dc56feb7d8158beb240c4fed2d7e31b8bce5c48aa7a8",
+      "suite_id": "0x9303bc94",
+      "runs": 2,
+      "clock_hz": 168000000,
+      "flash_acr": "0x705",
+      "mailbox_sha256": [
+        "e5ed70cf3778eda7ac595122dc1ed1efc7e373c264791af6a080170659be920d",
+        "e5ed70cf3778eda7ac595122dc1ed1efc7e373c264791af6a080170659be920d"
+      ],
+      "cases": {
+        "cnn_dynamic": {
+          "workspace_bytes": 2224,
+          "successful_forwards_per_run": 384,
+          "invalid_call_checks_per_run": 144,
+          "numerical": {
+            "fp32": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 2.9802322387695312e-08,
+              "matching_predictions": 8
+            },
+            "int8": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 0.0,
+              "matching_predictions": 8
+            }
+          },
+          "mean_cycles_repeats": {
+            "fp32": [
+              103673.4375,
+              103673.4375
+            ],
+            "int8": [
+              144528.125,
+              144528.125
+            ],
+            "quantized_float_input": [
+              150259.5625,
+              150259.5625
+            ]
+          }
+        },
+        "cnn_static": {
+          "workspace_bytes": 1500,
+          "successful_forwards_per_run": 384,
+          "invalid_call_checks_per_run": 144,
+          "numerical": {
+            "fp32": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 2.9802322387695312e-08,
+              "matching_predictions": 8
+            },
+            "int8": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 0.0,
+              "matching_predictions": 8
+            }
+          },
+          "mean_cycles_repeats": {
+            "fp32": [
+              103653.6171875,
+              103653.6171875
+            ],
+            "int8": [
+              89193.9375,
+              89193.9375
+            ],
+            "quantized_float_input": [
+              94494.25,
+              94494.25
+            ]
+          }
+        },
+        "rnn_min": {
+          "workspace_bytes": 12,
+          "successful_forwards_per_run": 384,
+          "invalid_call_checks_per_run": 144,
+          "numerical": {
+            "fp32": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 5.960464477539063e-08,
+              "matching_predictions": 8
+            },
+            "int8": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 0.0,
+              "matching_predictions": 8
+            }
+          },
+          "mean_cycles_repeats": {
+            "fp32": [
+              977.9921875,
+              977.9921875
+            ],
+            "int8": [
+              2344.75,
+              2344.75
+            ],
+            "quantized_float_input": [
+              2485.921875,
+              2485.921875
+            ]
+          }
+        },
+        "rnn_odd": {
+          "workspace_bytes": 308,
+          "successful_forwards_per_run": 384,
+          "invalid_call_checks_per_run": 144,
+          "numerical": {
+            "fp32": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 8.940696716308594e-08,
+              "matching_predictions": 8
+            },
+            "int8": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 0.0,
+              "matching_predictions": 8
+            }
+          },
+          "mean_cycles_repeats": {
+            "fp32": [
+              41229.9375,
+              41229.9375
+            ],
+            "int8": [
+              62632.125,
+              62632.125
+            ],
+            "quantized_float_input": [
+              71837.1875,
+              71837.1875
+            ]
+          }
+        },
+        "lstm_min": {
+          "workspace_bytes": 88,
+          "successful_forwards_per_run": 384,
+          "invalid_call_checks_per_run": 144,
+          "numerical": {
+            "fp32": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 2.9802322387695312e-08,
+              "matching_predictions": 8
+            },
+            "int8": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 0.0,
+              "matching_predictions": 8
+            }
+          },
+          "mean_cycles_repeats": {
+            "fp32": [
+              4569.4375,
+              4569.4375
+            ],
+            "int8": [
+              8838.5625,
+              8838.5625
+            ],
+            "quantized_float_input": [
+              9162.546875,
+              9162.546875
+            ]
+          }
+        },
+        "lstm_long": {
+          "workspace_bytes": 536,
+          "successful_forwards_per_run": 384,
+          "invalid_call_checks_per_run": 144,
+          "numerical": {
+            "fp32": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 4.470348358154297e-08,
+              "matching_predictions": 8
+            },
+            "int8": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 0.0,
+              "matching_predictions": 8
+            }
+          },
+          "mean_cycles_repeats": {
+            "fp32": [
+              249768.7734375,
+              249768.7734375
+            ],
+            "int8": [
+              296119.0,
+              296119.0
+            ],
+            "quantized_float_input": [
+              309250.0625,
+              309250.0625
+            ]
+          }
+        },
+        "image_residual": {
+          "workspace_bytes": 632,
+          "successful_forwards_per_run": 384,
+          "invalid_call_checks_per_run": 144,
+          "numerical": {
+            "fp32": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 5.960464477539063e-08,
+              "matching_predictions": 8
+            },
+            "int8": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 0.0,
+              "matching_predictions": 8
+            }
+          },
+          "mean_cycles_repeats": {
+            "fp32": [
+              12288.7578125,
+              12288.7578125
+            ],
+            "int8": [
+              19683.8125,
+              19683.8125
+            ],
+            "quantized_float_input": [
+              18805.6875,
+              18805.6875
+            ]
+          }
+        },
+        "image_stride": {
+          "workspace_bytes": 2220,
+          "successful_forwards_per_run": 384,
+          "invalid_call_checks_per_run": 144,
+          "numerical": {
+            "fp32": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 3.166496753692627e-07,
+              "matching_predictions": 8
+            },
+            "int8": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 7.152557373046875e-07,
+              "matching_predictions": 8
+            }
+          },
+          "mean_cycles_repeats": {
+            "fp32": [
+              43788.6875,
+              43788.6875
+            ],
+            "int8": [
+              81625.6875,
+              81625.6875
+            ],
+            "quantized_float_input": [
+              78321.0,
+              78321.0
+            ]
+          }
+        },
+        "rnn_bidir": {
+          "workspace_bytes": 1068,
+          "successful_forwards_per_run": 384,
+          "invalid_call_checks_per_run": 144,
+          "numerical": {
+            "fp32": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 5.960464477539063e-08,
+              "matching_predictions": 8
+            },
+            "int8": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 0.0,
+              "matching_predictions": 8
+            }
+          },
+          "mean_cycles_repeats": {
+            "fp32": [
+              55401.0,
+              55401.0
+            ],
+            "int8": [
+              102851.6875,
+              102851.6875
+            ],
+            "quantized_float_input": [
+              102559.125,
+              102559.125
+            ]
+          }
+        },
+        "lstm_bidir": {
+          "workspace_bytes": 1396,
+          "successful_forwards_per_run": 384,
+          "invalid_call_checks_per_run": 144,
+          "numerical": {
+            "fp32": {
+              "scores": 24,
+              "host_exact": 6,
+              "max_abs_host": 5.960464477539063e-08,
+              "max_abs_oracle": 8.940696716308594e-08,
+              "matching_predictions": 8
+            },
+            "int8": {
+              "scores": 24,
+              "host_exact": 17,
+              "max_abs_host": 2.9802322387695312e-08,
+              "max_abs_oracle": 2.9802322387695312e-08,
+              "matching_predictions": 8
+            }
+          },
+          "mean_cycles_repeats": {
+            "fp32": [
+              417725.125,
+              417725.125
+            ],
+            "int8": [
+              480276.75,
+              480276.75
+            ],
+            "quantized_float_input": [
+              479938.0625,
+              479938.0625
+            ]
+          }
+        }
+      }
+    },
+    "fast": {
+      "elf_sha256": "40d34a44e22f0787abbf3fdb83bcd50687c98e35eb174bcd1f239eed8e0e9f4c",
+      "suite_id": "0xa47e9120",
+      "runs": 2,
+      "clock_hz": 168000000,
+      "flash_acr": "0x705",
+      "mailbox_sha256": [
+        "01b6f3c8aab654ae45c140f053b3d4a3a9cf19312aa1507e273009e5d34c92e1",
+        "01b6f3c8aab654ae45c140f053b3d4a3a9cf19312aa1507e273009e5d34c92e1"
+      ],
+      "cases": {
+        "cnn_dynamic": {
+          "workspace_bytes": 2224,
+          "successful_forwards_per_run": 384,
+          "invalid_call_checks_per_run": 144,
+          "numerical": {
+            "fp32": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 2.9802322387695312e-08,
+              "matching_predictions": 8
+            },
+            "int8": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 0.0,
+              "matching_predictions": 8
+            }
+          },
+          "mean_cycles_repeats": {
+            "fp32": [
+              103673.4375,
+              103673.4375
+            ],
+            "int8": [
+              144386.0,
+              144386.0
+            ],
+            "quantized_float_input": [
+              150117.4375,
+              150117.4375
+            ]
+          }
+        },
+        "cnn_static": {
+          "workspace_bytes": 1500,
+          "successful_forwards_per_run": 384,
+          "invalid_call_checks_per_run": 144,
+          "numerical": {
+            "fp32": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 2.9802322387695312e-08,
+              "matching_predictions": 8
+            },
+            "int8": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 0.0,
+              "matching_predictions": 8
+            }
+          },
+          "mean_cycles_repeats": {
+            "fp32": [
+              103653.6171875,
+              103653.6171875
+            ],
+            "int8": [
+              89193.9375,
+              89193.9375
+            ],
+            "quantized_float_input": [
+              94494.25,
+              94494.25
+            ]
+          }
+        },
+        "rnn_min": {
+          "workspace_bytes": 12,
+          "successful_forwards_per_run": 384,
+          "invalid_call_checks_per_run": 144,
+          "numerical": {
+            "fp32": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 5.960464477539063e-08,
+              "matching_predictions": 8
+            },
+            "int8": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 0.0,
+              "matching_predictions": 8
+            }
+          },
+          "mean_cycles_repeats": {
+            "fp32": [
+              907.5625,
+              907.5625
+            ],
+            "int8": [
+              2326.984375,
+              2326.984375
+            ],
+            "quantized_float_input": [
+              2481.171875,
+              2481.171875
+            ]
+          }
+        },
+        "rnn_odd": {
+          "workspace_bytes": 308,
+          "successful_forwards_per_run": 384,
+          "invalid_call_checks_per_run": 144,
+          "numerical": {
+            "fp32": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 5.960464477539063e-08,
+              "matching_predictions": 8
+            },
+            "int8": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 5.960464477539063e-08,
+              "matching_predictions": 8
+            }
+          },
+          "mean_cycles_repeats": {
+            "fp32": [
+              32468.3125,
+              32468.3125
+            ],
+            "int8": [
+              55114.25,
+              55114.25
+            ],
+            "quantized_float_input": [
+              64162.296875,
+              64162.296875
+            ]
+          }
+        },
+        "lstm_min": {
+          "workspace_bytes": 88,
+          "successful_forwards_per_run": 384,
+          "invalid_call_checks_per_run": 144,
+          "numerical": {
+            "fp32": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 2.9802322387695312e-08,
+              "matching_predictions": 8
+            },
+            "int8": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 2.2351741790771484e-08,
+              "matching_predictions": 8
+            }
+          },
+          "mean_cycles_repeats": {
+            "fp32": [
+              3839.6875,
+              3839.6875
+            ],
+            "int8": [
+              8090.0625,
+              8090.0625
+            ],
+            "quantized_float_input": [
+              8432.140625,
+              8432.140625
+            ]
+          }
+        },
+        "lstm_long": {
+          "workspace_bytes": 536,
+          "successful_forwards_per_run": 384,
+          "invalid_call_checks_per_run": 144,
+          "numerical": {
+            "fp32": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 2.9802322387695312e-08,
+              "matching_predictions": 8
+            },
+            "int8": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 1.4901161193847656e-08,
+              "matching_predictions": 8
+            }
+          },
+          "mean_cycles_repeats": {
+            "fp32": [
+              215366.078125,
+              215366.078125
+            ],
+            "int8": [
+              265693.0625,
+              265693.0625
+            ],
+            "quantized_float_input": [
+              278848.75,
+              278848.75
+            ]
+          }
+        },
+        "image_residual": {
+          "workspace_bytes": 632,
+          "successful_forwards_per_run": 384,
+          "invalid_call_checks_per_run": 144,
+          "numerical": {
+            "fp32": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 5.960464477539063e-08,
+              "matching_predictions": 8
+            },
+            "int8": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 0.0,
+              "matching_predictions": 8
+            }
+          },
+          "mean_cycles_repeats": {
+            "fp32": [
+              12288.7578125,
+              12288.7578125
+            ],
+            "int8": [
+              19683.8125,
+              19683.8125
+            ],
+            "quantized_float_input": [
+              18805.6875,
+              18805.6875
+            ]
+          }
+        },
+        "image_stride": {
+          "workspace_bytes": 2220,
+          "successful_forwards_per_run": 384,
+          "invalid_call_checks_per_run": 144,
+          "numerical": {
+            "fp32": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 3.166496753692627e-07,
+              "matching_predictions": 8
+            },
+            "int8": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 7.152557373046875e-07,
+              "matching_predictions": 8
+            }
+          },
+          "mean_cycles_repeats": {
+            "fp32": [
+              43788.6875,
+              43788.6875
+            ],
+            "int8": [
+              81625.6875,
+              81625.6875
+            ],
+            "quantized_float_input": [
+              78321.0,
+              78321.0
+            ]
+          }
+        },
+        "rnn_bidir": {
+          "workspace_bytes": 1068,
+          "successful_forwards_per_run": 384,
+          "invalid_call_checks_per_run": 144,
+          "numerical": {
+            "fp32": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 5.960464477539063e-08,
+              "matching_predictions": 8
+            },
+            "int8": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 0.0,
+              "matching_predictions": 8
+            }
+          },
+          "mean_cycles_repeats": {
+            "fp32": [
+              55016.8125,
+              55016.8125
+            ],
+            "int8": [
+              102003.5,
+              102003.5
+            ],
+            "quantized_float_input": [
+              101727.3125,
+              101727.3125
+            ]
+          }
+        },
+        "lstm_bidir": {
+          "workspace_bytes": 1396,
+          "successful_forwards_per_run": 384,
+          "invalid_call_checks_per_run": 144,
+          "numerical": {
+            "fp32": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 8.940696716308594e-08,
+              "matching_predictions": 8
+            },
+            "int8": {
+              "scores": 24,
+              "host_exact": 24,
+              "max_abs_host": 0.0,
+              "max_abs_oracle": 5.960464477539063e-08,
+              "matching_predictions": 8
+            }
+          },
+          "mean_cycles_repeats": {
+            "fp32": [
+              269577.625,
+              269577.625
+            ],
+            "int8": [
+              332904.4375,
+              332904.4375
+            ],
+            "quantized_float_input": [
+              332552.625,
+              332552.625
+            ]
+          }
+        }
+      }
+    }
+  },
+  "f407_softfloat_qemu": {
+    "cnn": {
+      "frames": 4,
+      "machine": "netduinoplus2",
+      "qemu": "QEMU emulator version 6.1.0 (v2.6.0-46350-g63e8a6dade-dirty)",
+      "input_shape": [
+        1,
+        2,
+        5,
+        7
+      ],
+      "max_abs_errors": {
+        "fp32_vs_pytorch_fp32": 2.9802322387695312e-08,
+        "int8_vs_pytorch_int8": 0.0,
+        "quantization_vs_pytorch_fp32": 0.0023355185985565186
+      },
+      "target_vs_host_c": {
+        "fp32": {
+          "exact_scores": 12,
+          "scores": 12,
+          "max_abs_error": 0.0
+        },
+        "int8": {
+          "exact_scores": 12,
+          "scores": 12,
+          "max_abs_error": 0.0
+        }
+      }
+    },
+    "rnn": {
+      "frames": 4,
+      "machine": "netduinoplus2",
+      "qemu": "QEMU emulator version 6.1.0 (v2.6.0-46350-g63e8a6dade-dirty)",
+      "input_shape": [
+        1,
+        5,
+        3
+      ],
+      "max_abs_errors": {
+        "fp32_vs_pytorch_fp32": 5.960464477539063e-08,
+        "quantization_vs_pytorch_fp32": 0.002702385187149048
+      },
+      "target_vs_host_c": {
+        "fp32": {
+          "exact_scores": 12,
+          "scores": 12,
+          "max_abs_error": 0.0
+        },
+        "int8": {
+          "exact_scores": 12,
+          "scores": 12,
+          "max_abs_error": 0.0
+        }
+      }
+    },
+    "lstm": {
+      "frames": 4,
+      "machine": "netduinoplus2",
+      "qemu": "QEMU emulator version 6.1.0 (v2.6.0-46350-g63e8a6dade-dirty)",
+      "input_shape": [
+        1,
+        5,
+        3
+      ],
+      "max_abs_errors": {
+        "fp32_vs_pytorch_fp32": 2.9802322387695312e-08,
+        "quantization_vs_pytorch_fp32": 0.0007530897855758667
+      },
+      "target_vs_host_c": {
+        "fp32": {
+          "exact_scores": 12,
+          "scores": 12,
+          "max_abs_error": 0.0
+        },
+        "int8": {
+          "exact_scores": 12,
+          "scores": 12,
+          "max_abs_error": 0.0
+        }
+      }
+    }
+  },
+  "pointwise_pytorch": {
+    "0": {
+      "elements": 24,
+      "max_abs": 0.0
+    },
+    "1": {
+      "elements": 24,
+      "max_abs": 5.960464477539063e-08
+    }
+  },
+  "verification": {
+    "python_tests": 249,
+    "native_ctest_default": 8,
+    "native_ctest_fast": 8,
+    "exe": {
+      "exe_sha256": "d2b761a32be03cfd177da519116ba60a0485f35a0fcf257e8b9e0635618bf2ab",
+      "checkpoint_sha256": "8ff4002237c3c80cb8a0465f5c12477f1f715b21b89cfb9e7e51b0659952a6fe",
+      "model_c_sha256": "f164957f1b0a09aea0125a0d2a368697a75a448f44b6b33aa2df6a034856ce81",
+      "source_export_identical": true,
+      "frames": 6,
+      "max_score_difference": {
+        "fp32": 5.960464477539063e-08,
+        "int8": 5.960464477539063e-08
+      }
+    },
+    "restored_flash_bytes": 524288,
+    "restored_matches_two_pretest_reads": true,
+    "restored_score_words": 36
+  }
+}

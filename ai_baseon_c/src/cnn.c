@@ -45,6 +45,7 @@
 #include <string.h>
 
 #include "kernels/nn_dot.h"
+#include "nn_math.h"
 #include "quantization.h"
 
 #define BN_EPS (1e-5f)
@@ -558,7 +559,7 @@ int softmax(const float *inp, uint32_t size, float *output)
     float sum = 0.0f;
 
     for (uint32_t index = 0; index < size; index++) {
-        output[index] = expf(inp[index] - maximum);
+        output[index] = nn_math_exp_nonpositive(inp[index] - maximum);
         sum += output[index];
     }
 
@@ -3010,7 +3011,7 @@ void sigmoid(float *values, uint32_t size)
     }
 
     for (uint32_t index = 0; index < size; index++) {
-        values[index] = 1.0f / (1.0f + expf(-values[index]));
+        values[index] = nn_math_sigmoid(values[index]);
     }
 }
 
@@ -3205,10 +3206,7 @@ static int32_t nn_eca_prepare_gates(float *means, const cnn_eca1d_params_t *para
             return CNN_DATA_EXCEPTION;
         }
 
-        /* 分正负计算 sigmoid，保证送给 expf 的指数非正，避免大幅值输入造成溢出。 */
-        const float exponential = expf(-fabsf(logit));
-
-        pending[channel & mask] = (logit < 0.0f ? exponential : 1.0f) / (1.0f + exponential);
+        pending[channel & mask] = nn_math_sigmoid_stable(logit);
         if (channel >= radius) {
             means[channel - radius] = pending[(channel - radius) & mask];
         }

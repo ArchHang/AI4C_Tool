@@ -60,13 +60,6 @@ static float graph_project(const graph_projection_t *matrix, size_t row, graph_v
     return sum + bias;
 }
 
-static float graph_gate_sigmoid(float value)
-{
-    const float term = expf(-fabsf(value));
-
-    return value >= 0.0f ? 1.0f / (1.0f + term) : term / (1.0f + term);
-}
-
 /* 默认调用平台数学库。跨平台需要统一 tanh 实现时，可定义 AI_MODEL_PORTABLE_RNN_TANH=1。
  * 此时使用 binary32 和就近舍入，编译时禁用浮点运算收缩及 fast-math。 */
 static float graph_rnn_tanh(float value)
@@ -101,7 +94,7 @@ static float graph_rnn_tanh(float value)
 
     return copysignf(result, value);
 #else
-    return tanhf(value);
+    return nn_math_tanh(value);
 #endif
 }
 
@@ -150,9 +143,9 @@ static int32_t graph_run_direction(const graph_direction_t *cfg, const float *in
                 hidden[i] = cfg->relu ? fmaxf(gates[i], 0.0f) : graph_rnn_tanh(gates[i]);
             } else {
                 /* PyTorch 按输入门、遗忘门、候选细胞值、输出门的顺序存放四组结果。 */
-                cell[i] = graph_gate_sigmoid(gates[h + i]) * cell[i]
-                          + graph_gate_sigmoid(gates[i]) * tanhf(gates[2u * h + i]);
-                hidden[i] = graph_gate_sigmoid(gates[3u * h + i]) * tanhf(cell[i]);
+                cell[i] = nn_math_sigmoid_stable(gates[h + i]) * cell[i]
+                          + nn_math_sigmoid_stable(gates[i]) * nn_math_tanh(gates[2u * h + i]);
+                hidden[i] = nn_math_sigmoid_stable(gates[3u * h + i]) * nn_math_tanh(cell[i]);
             }
         }
 

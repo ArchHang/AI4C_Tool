@@ -29,7 +29,7 @@ NN_CPPFLAGS += -DNN_BACKEND=$(BACKEND_DEFINE)
 
 SOURCES = src/cnn.c src/rnn.c src/lstm.c src/platform.c
 OBJECTS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
-TEST_NAMES = kernels fused rnn lstm backend weight_cache folded_pool recurrent_compact
+TEST_NAMES = kernels fused rnn lstm backend weight_cache folded_pool recurrent_compact fast_math
 TEST_EXES = $(addprefix $(BUILD_DIR)/test_,$(addsuffix .exe,$(TEST_NAMES)))
 TEST_OBJECTS = $(addprefix $(BUILD_DIR)/test_,$(addsuffix .o,$(TEST_NAMES)))
 LIBRARY = $(BUILD_DIR)/libai_baseon_c.a
@@ -50,6 +50,7 @@ $(BUILD_DIR)/test_%.o: tests/test_%.c $(CONFIG)
 	"$(CC)" $(CPPFLAGS) $(NN_CPPFLAGS) $(CFLAGS) $(FP_FLAGS) $(ARCH_FLAGS) $(NN_ARCH_FLAGS) $(TEST_FLAGS) -MMD -MP -c $< -o "$@"
 
 $(BUILD_DIR)/test_kernels.o: TEST_FLAGS = -DTEST_HAS_SCRATCH=1
+$(BUILD_DIR)/test_fast_math.o: TEST_FLAGS = -DNN_FAST_ACTIVATIONS=1
 
 $(LIBRARY): $(OBJECTS)
 	"$(AR)" rcs "$@" $(OBJECTS)
@@ -64,6 +65,7 @@ check: tests
 	"$(BUILD_DIR)/test_weight_cache.exe"
 	"$(BUILD_DIR)/test_folded_pool.exe"
 	"$(BUILD_DIR)/test_recurrent_compact.exe"
+	"$(BUILD_DIR)/test_fast_math.exe"
 	$(PYTHON) tools/test_robustness.py --exe "$(BUILD_DIR)/test_kernels.exe" --scratch
 
 check-models: tests

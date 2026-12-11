@@ -34,7 +34,9 @@ def bundled_build_notes(runtime):
                   f"  arm-none-eabi-gcc {flags} -print-libgcc-file-name\n"
                   "Check the linked firmware with arm-none-eabi-readelf -A and -sW: "
                   "Cortex-M executes Thumb, so A32 code ($a mapping symbols) is incompatible.\n")
-    return notes + f"\nHosted example:\n  cc {common} model.c example.c{sources} -lm -o model_example"
+    return (notes + f"\nHosted example:\n  cc {common} model.c example.c{sources} -lm -o model_example\n"
+            "Optional activation approximation: compile all model and runtime C files with "
+            "-DNN_FAST_ACTIVATIONS=1. Compare output scores and timing on your target before deployment.")
 
 
 def source_files(library=LIBRARY, include_tests=False):
@@ -91,6 +93,7 @@ def _bundle_files(library, components):
               (library / "include/ai_baseon_c/nn_platform.h", Path("nn_platform.h")),
               (library / "include/ai_baseon_c/nn_status.h", Path("nn_status.h")),
               (library / "src/quantization.h", Path("quantization.h")),
+              (library / "src/nn_math.h", Path("nn_math.h")),
               (library / "src/kernels/nn_dot.h", Path("kernels/nn_dot.h"))]
     if "rnn" in components or "lstm" in components:
         paths.append((library / "include/ai_baseon_c/nn_recurrent.h", Path("nn_recurrent.h")))
@@ -140,6 +143,8 @@ def export_runtime(destination, components=COMPONENTS, library=LIBRARY, *, recur
         result["arm_gcc_target_flags"] = list(F407_FLAGS)
     if "rnn" in components or "lstm" in components:
         result["activation_math_contract"] = "deterministic_float32_v1"
+        result["activation_math_override"] = {
+            "compile_definition": "NN_FAST_ACTIVATIONS=1", "contract": "approximate_float32"}
         result["required_compile_flags"] = ["-ffp-contract=off", "-fno-fast-math"]
         result["required_fp_environment"] = "binary32_nearest_even_gradual_underflow"
     return result

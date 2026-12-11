@@ -1,6 +1,6 @@
 /**
  * @file nn_activations.h
- * @brief 可复现的单精度激活函数（deterministic_float32_v1）。
+ * @brief 循环网络的单精度激活函数，默认使用 deterministic_float32_v1。
  *
  * 使用固定多项式近似指数和双曲正切函数。为使不同平台的舍入结果一致，
  * 要求采用 IEEE binary32、中点取偶的就近舍入和渐进下溢，保留次正规数。
@@ -8,6 +8,7 @@
  *
  * NaN 统一转换为固定编码的静默 NaN。tanh 保留零的符号，sigmoid 对正负零均返回 0.5。
  * 输入为正负无穷时，各函数返回对应的极限值。
+ * 定义 NN_FAST_ACTIVATIONS=1 后，tanh 和 sigmoid 改用 nn_math.h 中的近似，需重新验证模型。
  */
 
 #ifndef AI_BASEON_C_SRC_NN_ACTIVATIONS_H_
@@ -15,6 +16,8 @@
 
 #include <float.h>
 #include <stdint.h>
+
+#include "nn_math.h"
 
 #if defined(__FAST_MATH__)
 #error "Deterministic activations require strict floating-point evaluation"
@@ -108,6 +111,9 @@ static inline float nn_exp_f32(float value)
 
 static inline float nn_tanh_f32(float value)
 {
+#if NN_FAST_ACTIVATIONS
+    return nn_math_tanh(value);
+#else
     const uint32_t bits = nn_to_bits(value);
     const uint32_t magnitude = bits & NN_F32_ABS_MASK;
 
@@ -144,10 +150,14 @@ static inline float nn_tanh_f32(float value)
     }
 
     return (bits & NN_F32_SIGN_BIT) != 0 ? -result : result;
+#endif
 }
 
 static inline float nn_sigmoid_f32(float value)
 {
+#if NN_FAST_ACTIVATIONS
+    return nn_math_sigmoid_stable(value);
+#else
     const uint32_t bits = nn_to_bits(value);
     const uint32_t magnitude = bits & NN_F32_ABS_MASK;
 
@@ -160,6 +170,7 @@ static inline float nn_sigmoid_f32(float value)
     const float denominator = 1.0f + exponential;
 
     return 1.0f / denominator;
+#endif
 }
 
 #endif
