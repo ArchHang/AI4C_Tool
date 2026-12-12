@@ -1182,5 +1182,341 @@
         }
       }
     }
+  },
+  "h743": {
+    "baseline": "b58a0c9",
+    "mcu": "STM32H743 Rev V",
+    "clock_hz": 480000000,
+    "compiler": "GNU Tools for STM32 14.3.1, Cortex-M7 fpv5-d16 hard float, -O3 -ffp-contract=off -fno-fast-math",
+    "memory": "AXI SRAM code, DTCM stack and mailbox, FMC Bank 2 SDRAM constants and scratch. I/D cache enabled.",
+    "exe_sha256": "59baeaef198aa51840e794735a6e05c574c54277042e5ed6da86015e4e5677e5",
+    "windows_bytes": 115882339,
+    "unit_tests": 284,
+    "flash_equal": true,
+    "vision_input": "Imagenette ILSVRC2012_val_00009111.JPEG, target 0, batch 1, 224x224",
+    "exe_matches": {
+      "avgpool2d": {
+        "model.c": "a1bb2e650e01348901e218d52296755046e7575cd7a709dbd2ecca52e2d146aa",
+        "model.h": "78165bef7c2f59b0f3ad34c52f9048dad0bc9d2fd75d245b213c40c4c262901b"
+      },
+      "mv3_full": {
+        "model.c": "562879d772bdb2eb470fdaba9cb03fc8636c608aacc72555508b9d373efb3b3b",
+        "model.h": "dcbef46671c4b985b267256f0d8a4a9f9d9ba49e4f4759cffbda3c6d37aa0c55"
+      },
+      "mv3_full_pc": {
+        "model.c": "e2b092679f913ad01413589157adf887c5cf2e62bb4dc2f13c18ec19c2e1f15d",
+        "model.h": "6df853a11ff857d4a0bec177017960d2ac54e3f7f3f34f545528d60ecc42d450"
+      },
+      "mv3_full_mix": {
+        "model.c": "1b061955ceaf5e142b96d9bd6a8ce549724bf20efd598f4fce160f7140417978",
+        "model.h": "6df853a11ff857d4a0bec177017960d2ac54e3f7f3f34f545528d60ecc42d450"
+      }
+    },
+    "op_types": [
+      "abs",
+      "adaptiveavgpool1d",
+      "adaptiveavgpool2d",
+      "add",
+      "avgpool1d",
+      "avgpool2d",
+      "batchnorm",
+      "concat",
+      "conv1d",
+      "conv2d",
+      "flatten",
+      "gelu",
+      "hardsigmoid",
+      "hardswish",
+      "identity",
+      "leaky_relu",
+      "linear",
+      "lstm",
+      "maxpool1d",
+      "maxpool2d",
+      "mul",
+      "permute",
+      "recurrent_view",
+      "relu",
+      "relu6",
+      "reshape",
+      "rnn",
+      "sigmoid",
+      "silu",
+      "softplus",
+      "tanh",
+      "tensor_slice"
+    ],
+    "operators": {
+      "graphs": 53,
+      "measured_forwards": 2449,
+      "scores": 31142,
+      "bitwise_equal": 30564,
+      "max_abs_host": 2.384185791015625e-07,
+      "cycles": [
+        ["conv1d", [1, 8, 64], 512, 2560, 45449.0, 45804.0, 85601.0, 85601.0],
+        ["conv2d", [1, 8, 8, 8], 512, 2560, 148236.0, 148810.5, 131384.0, 131511.5],
+        ["group2d", [1, 8, 8, 8], 512, 2560, 89643.0, 90228.5, 94926.0, 95162.5],
+        ["dilated_stride2", [1, 8, 8, 8], 160, 1152, 35852.0, 35989.5, 62760.0, 62783.5],
+        ["pointwise", [1, 8, 8, 8], 512, 2560, 23909.0, 24579.0, 52810.0, 52812.0],
+        ["pointwise_tail", [1, 7, 5, 9], 405, 1936, 17016.0, 17432.0, 34714.0, 34764.5],
+        ["pointwise_se", [1, 64, 1, 1], 16, 128, 7393.0, 7406.0, 5841.0, 5862.0],
+        ["batch_norm", [1, 8, 8, 8], 512, 2048, 19425.0, 19920.5, null, null],
+        ["pointwise_bn_relu6", [1, 8, 8, 8], 512, 2560, 39906.0, 40580.5, 68634.0, 68838.5],
+        ["wide_bn_hswish", [1, 16, 8, 8], 512, 3072, 67540.0, 68614.0, 121572.0, 122033.5],
+        ["depth1d_x2", [1, 8, 64], 1024, 4608, 33710.0, 35844.0, 65585.0, 66483.5],
+        ["depth1d_x2_pc", [1, 8, 64], 1024, 6208, 39300.0, 44350.0, 69840.0, 70693.0],
+        ["depthwise", [1, 8, 8, 8], 512, 2560, 40577.0, 40835.0, 61710.0, 61750.5],
+        ["depthwise_pc", [1, 8, 8, 8], 512, 4160, 41457.0, 42863.5, 70642.0, 70651.0],
+        ["depth_point", [1, 8, 8, 8], 512, 4612, 56352.0, 57348.0, 107855.0, 108228.0],
+        ["depth_point_pc", [1, 8, 8, 8], 512, 4612, 56867.0, 58460.5, 120000.0, 120504.5],
+        ["depth_point_mixed", [1, 8, 8, 8], 512, 4612, 56206.0, 57509.5, 85890.0, 86188.0],
+        ["maxpool1d", [1, 8, 64], 256, 3072, 12897.0, 13116.0, null, null],
+        ["avgpool1d", [1, 8, 64], 256, 3072, 13970.0, 14276.5, null, null],
+        ["adaptive1d", [1, 8, 64], 56, 2272, 13918.0, 13934.0, null, null],
+        ["maxpool2d", [1, 8, 8, 8], 128, 2560, 10835.0, 10835.0, null, null],
+        ["avgpool2d", [1, 8, 8, 8], 128, 2560, 11059.0, 11110.5, null, null],
+        ["adaptive2d", [1, 8, 8, 8], 72, 2336, 16856.0, 16963.0, null, null],
+        ["global_avg", [1, 8, 8, 8], 8, 2080, 8963.0, 8971.5, null, null],
+        ["identity", [1, 8, 8, 8], 512, 2048, 8148.0, 9626.0, null, null],
+        ["flatten", [1, 8, 8, 8], 512, 2048, 8169.0, 10115.0, null, null],
+        ["reshape", [1, 8, 8, 8], 512, 2048, 8149.0, 9918.0, null, null],
+        ["permute", [1, 8, 8, 8], 512, 4096, 12756.0, 13250.5, null, null],
+        ["concat", [1, 8, 8, 8], 1024, 6144, 12282.0, 22492.5, null, null],
+        ["add", [1, 8, 8, 8], 512, 2048, 16350.0, 16663.5, null, null],
+        ["mul", [1, 8, 8, 8], 512, 2048, 16349.0, 16501.0, null, null],
+        ["broadcast_add", [1, 8, 8, 8], 512, 2048, 15567.0, 15744.0, null, null],
+        ["broadcast_mul", [1, 8, 8, 8], 512, 2048, 15550.0, 15934.5, null, null],
+        ["relu", [1, 8, 8, 8], 512, 2048, 13810.0, 14188.0, null, null],
+        ["relu6", [1, 8, 8, 8], 512, 2048, 16133.0, 16445.5, null, null],
+        ["leaky_relu", [1, 8, 8, 8], 512, 2048, 19452.0, 19881.5, null, null],
+        ["abs", [1, 8, 8, 8], 512, 2048, 10180.0, 10381.5, 49391.0, 49431.0],
+        ["sigmoid", [1, 8, 8, 8], 512, 2048, 67831.0, 68230.5, null, null],
+        ["tanh", [1, 8, 8, 8], 512, 2048, 111864.0, 112123.0, null, null],
+        ["hardsigmoid", [1, 8, 8, 8], 512, 2048, 23511.0, 23622.5, null, null],
+        ["hardswish", [1, 8, 8, 8], 512, 2048, 24118.0, 24200.5, null, null],
+        ["silu", [1, 8, 8, 8], 512, 2304, 67806.0, 68426.5, 49026.0, 49052.0],
+        ["gelu", [1, 8, 8, 8], 512, 2048, 131303.0, 132129.0, null, null],
+        ["gelu_tanh", [1, 8, 8, 8], 512, 2048, 124715.0, 125305.0, null, null],
+        ["softplus", [1, 8, 8, 8], 512, 2048, 129842.0, 130060.0, null, null],
+        ["silu_short", [1, 63], 63, 252, 8500.0, 8503.0, 10447.0, 10486.0],
+        ["linear", [1, 128], 16, 192, 14318.0, 14461.5, 11463.0, 11468.0],
+        ["linear_pair_add", [1, 128], 8, 708, 15011.0, 15540.5, 13654.0, 13673.0],
+        ["rnn_tanh", [1, 13, 7], 117, 1024, 33103.0, 33182.0, 47428.0, 47428.5],
+        ["rnn_relu", [1, 13, 7], 117, 1024, 11085.0, 11096.0, 25013.0, 25017.5],
+        ["lstm", [1, 13, 7], 117, 1168, 118313.0, 118527.5, 143849.0, 143888.5],
+        ["rnn_bidir2_last", [1, 13, 7], 10, 1676, 106497.0, 106504.0, 147844.0, 147855.0],
+        ["lstm_bidir2_last", [1, 13, 7], 10, 1816, 388400.0, 388563.0, 423960.0, 423965.5]
+      ]
+    },
+    "official_model": {
+      "graphs": 3,
+      "measured_forwards": 42,
+      "scores": 6000,
+      "bitwise_equal": 6000,
+      "max_abs_host": 0.0
+    },
+    "edge": {
+      "graphs": 16,
+      "measured_forwards": 6144,
+      "scores": 768,
+      "bitwise_equal": 741,
+      "max_abs_host": 4.76837158203125e-07,
+      "invalid_calls": 2304,
+      "max_abs_oracle": 4.76837158203125e-06,
+      "cycle_fields": [
+        "case",
+        "workspace_bytes",
+        "fp32_mean",
+        "byte_input_mean",
+        "quantized_float_input_mean"
+      ],
+      "cycles": [
+        ["cnn_dynamic", 2224, 65444.6172, 55910.9531, 58845.3984],
+        ["cnn_static", 1500, 65243.4844, 44865.1406, 47906.7734],
+        ["rnn_min", 12, 683.4766, 1602.1875, 1649.9922],
+        ["rnn_odd", 308, 29890.4453, 44384.3359, 49213.1328],
+        ["lstm_min", 88, 3780.8359, 6548.4844, 6584.3672],
+        ["lstm_long", 536, 168266.2891, 205583.5156, 212128.0469],
+        ["image_residual", 636, 7199.7891, 12574.9375, 11815.4375],
+        ["image_stride", 1240, 25464.6875, 37922.6328, 38407.6797],
+        ["rnn_bidir", 1028, 21540.1953, 38689.875, 38395.7891],
+        ["lstm_bidir", 1396, 218228.3047, 243659.8047, 243285.75],
+        ["abs_silu", 2408, 41366.5859, 57525.25, 54517.7578],
+        ["channel_gate", 2168, 32741.6641, 35856.8594, 32890.2031],
+        ["project_1x1", 9652, 190279.3125, 236839.6016, 242038.3516],
+        ["branch_1x1", 5540, 76563.9609, 110936.9609, 107444.2344],
+        ["depthwise_x2", 2336, 34870.5156, 50955.9219, 48865.9531],
+        ["mobile_block", 8452, 153995.8516, 260190.25, 256588.0156]
+      ]
+    },
+    "mobile_blocks": {
+      "graphs": 5,
+      "measured_forwards": 310,
+      "scores": 56708,
+      "bitwise_equal": 56708,
+      "max_abs_host": 0.0,
+      "cycles": [
+        ["mv3_block", [1, 40, 14, 14], 9408, 211684, 18040519.0, 18083563.0, 17663415.0, 17707332.0],
+        ["mv3_block_pc", [1, 40, 14, 14], 9408, 211684, 18033625.0, 18064211.5, 18349853.0, 18383404.0],
+        ["mv3_block_mix", [1, 40, 14, 14], 9408, 211684, 18339717.0, 18378922.0, 17564223.0, 17578328.0],
+        ["mv3_se", [1, 120, 14, 14], 120, 94684, 1449135.0, 1457647.0, 1388107.0, 1394134.5],
+        ["mv3_tiny", [1, 3, 64, 64], 10, 53252, 10738122.0, 10756610.0, 10093392.0, 10109210.0]
+      ]
+    },
+    "stress": {
+      "graphs": 8,
+      "measured_forwards": 7168,
+      "scores": 3784,
+      "bitwise_equal": 3664,
+      "max_abs_host": 2.384185791015625e-07,
+      "cycles": [
+        ["pointwise_bn_relu6", [1, 8, 8, 8], 512, 2560, 39825.0, 39825.0, 68550.0, 68550.0],
+        ["depth_point_pc", [1, 8, 8, 8], 512, 4612, 56647.0, 56771.0, 120079.0, 120088.0],
+        ["avgpool2d", [1, 8, 8, 8], 128, 2560, 10984.0, 10995.0, null, null],
+        ["silu", [1, 8, 8, 8], 512, 2304, 67804.0, 67804.0, 49070.0, 49084.0],
+        ["gelu", [1, 8, 8, 8], 512, 2048, 131362.0, 131362.0, null, null],
+        ["linear", [1, 128], 16, 192, 14296.0, 14310.0, 11808.0, 11820.0],
+        ["rnn_bidir2_last", [1, 13, 7], 10, 1676, 106495.0, 106495.0, 147921.0, 147932.0],
+        ["lstm_bidir2_last", [1, 13, 7], 10, 1816, 385830.0, 385830.0, 421935.0, 421935.0]
+      ]
+    },
+    "no_dsp_dot": {
+      "graphs": 6,
+      "measured_forwards": 372,
+      "scores": 568,
+      "bitwise_equal": 290,
+      "max_abs_host": 1.1920928955078125e-07,
+      "cycles": [
+        ["pointwise_se", [1, 64, 1, 1], 16, 128, 7393.0, 7407.0, 7586.0, 7586.0],
+        ["linear", [1, 128], 16, 192, 14320.0, 14543.5, 14418.0, 14419.0],
+        ["linear_pair_add", [1, 128], 8, 708, 14737.0, 15599.0, 17621.0, 17634.0],
+        ["rnn_tanh", [1, 13, 7], 117, 1024, 33206.0, 33214.0, 46586.0, 46596.0],
+        ["lstm", [1, 13, 7], 117, 1168, 146269.0, 146544.5, 159202.0, 159202.5],
+        ["lstm_bidir2_last", [1, 13, 7], 10, 1816, 373902.0, 374151.0, 409148.0, 409183.0]
+      ]
+    },
+    "fast_activations": {
+      "graphs": 8,
+      "measured_forwards": 372,
+      "scores": 3560,
+      "bitwise_equal": 3560,
+      "max_abs_host": 0.0,
+      "cycles": [
+        ["sigmoid", [1, 8, 8, 8], 512, 2048, 48555.0, 49414.0, null, null],
+        ["tanh", [1, 8, 8, 8], 512, 2048, 52057.0, 53168.0, null, null],
+        ["silu", [1, 8, 8, 8], 512, 2304, 50294.0, 50871.0, 49100.0, 49279.0],
+        ["gelu_tanh", [1, 8, 8, 8], 512, 2048, 64128.0, 64678.0, null, null],
+        ["softplus", [1, 8, 8, 8], 512, 2048, 86569.0, 86843.5, null, null],
+        ["rnn_tanh", [1, 13, 7], 117, 1024, 17322.0, 17414.5, 31561.0, 31561.0],
+        ["lstm", [1, 13, 7], 117, 1168, 70286.0, 70385.0, 95262.0, 95262.0],
+        ["lstm_bidir2_last", [1, 13, 7], 10, 1816, 285378.0, 285816.0, 317828.0, 317896.0]
+      ]
+    },
+    "baseline_and_final_ms": {
+      "mv3_full": {
+        "fp32": {
+          "baseline_p50": 2528.736,
+          "final_p50": 1673.061,
+          "baseline_p95": 2530.734,
+          "final_p95": 1673.641,
+          "reduction_pct": 33.84,
+          "top5": [
+            0,
+            379,
+            370,
+            375,
+            634
+          ]
+        },
+        "quantized": {
+          "baseline_p50": 1439.645,
+          "final_p50": 1256.566,
+          "baseline_p95": 1441.463,
+          "final_p95": 1257.813,
+          "reduction_pct": 12.72,
+          "top5": [
+            815,
+            409,
+            885,
+            892,
+            685
+          ]
+        }
+      },
+      "mv3_full_pc": {
+        "fp32": {
+          "baseline_p50": 2527.877,
+          "final_p50": 1673.436,
+          "baseline_p95": 2530.167,
+          "final_p95": 1673.959,
+          "reduction_pct": 33.8,
+          "top5": [
+            0,
+            379,
+            370,
+            375,
+            634
+          ]
+        },
+        "quantized": {
+          "baseline_p50": 1419.094,
+          "final_p50": 1249.869,
+          "baseline_p95": 1419.746,
+          "final_p95": 1250.028,
+          "reduction_pct": 11.92,
+          "top5": [
+            0,
+            379,
+            370,
+            310,
+            382
+          ]
+        }
+      },
+      "mv3_full_mix": {
+        "fp32": {
+          "baseline_p50": 2524.837,
+          "final_p50": 1674.939,
+          "baseline_p95": 2530.163,
+          "final_p95": 1676.093,
+          "reduction_pct": 33.66,
+          "top5": [
+            0,
+            379,
+            370,
+            375,
+            634
+          ]
+        },
+        "quantized": {
+          "baseline_p50": 1371.415,
+          "final_p50": 1188.256,
+          "baseline_p95": 1371.854,
+          "final_p95": 1189.522,
+          "reduction_pct": 13.36,
+          "top5": [
+            0,
+            370,
+            379,
+            375,
+            382
+          ]
+        }
+      }
+    },
+    "cycle_fields": [
+      "case",
+      "shape",
+      "outputs",
+      "workspace_bytes",
+      "fp32_p50",
+      "fp32_p95",
+      "quantized_p50",
+      "quantized_p95"
+    ],
+    "experiment_notes": [
+      "One initial full-network run returned FAIL; individual error code unavailable. Full-image readback and repeated runs passed. Final suites check SDRAM Adler-32 before and after inference.",
+      "Only one validation image ran on the board. Board scores use matching host C references, not a population accuracy estimate."
+    ]
   }
 }

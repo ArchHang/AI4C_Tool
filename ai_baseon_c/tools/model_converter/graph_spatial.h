@@ -229,9 +229,29 @@ typedef struct graph_pool {
     float divisor;
 } graph_pool_t;
 
-/* 平均池化按配置决定是否把补零位置计入样本数。向上取整产生的末尾窗口
- * 可能伸出补零边界，超出该边界的位置始终不计数。 */
-static void graph_pool(const graph_pool_t *cfg, const float *input, float *output)
+typedef struct graph_pool_span {
+    int32_t first, last;
+    int32_t count;
+} graph_pool_span_t;
+
+/* 只累加真实输入。计入补零时也要裁掉向上取整产生的越界部分。
+ * 末端采用闭区间，避免把已校验的最大坐标再加一。 */
+static inline graph_pool_span_t graph_average_span(int32_t start, int32_t kernel, int32_t size,
+                                                   int32_t padding, int32_t include_pad)
+{
+    const int32_t end = start + (kernel - 1);
+    const int32_t first = start < 0 ? 0 : start;
+    const int32_t last = end < size ? end : size - 1;
+    const int32_t padded_last = end < size + padding ? end : size + padding - 1;
+    const int32_t count = include_pad ? padded_last - start + 1 : last - first + 1;
+    const graph_pool_span_t span = {first, last, count};
+
+    return span;
+}
+
+/* 平均池化的核内步长恒为 1。先确定有效行列再顺序求和，使连续窗口内
+ * 不再逐元素判断边界，同时保留 PyTorch 的逐行累加次序。 */
+static void graph_average_pool(const graph_pool_t *cfg, const float *input, float *output)
 {
     const graph_spatial_t *s = &cfg->spatial;
 
@@ -239,30 +259,67 @@ static void graph_pool(const graph_pool_t *cfg, const float *input, float *outpu
         const float *source = input + plane * s->height * s->width;
 
         for (int32_t oy = 0; oy < s->output_height; oy++) {
+            const int32_t top = oy * s->stride_y - s->pad_y;
+            const graph_pool_span_t rows =
+                graph_average_span(top, s->kernel_height, s->height, s->pad_y, cfg->include_pad);
+
             for (int32_t ox = 0; ox < s->output_width; ox++) {
-                float value = cfg->average ? 0.0f : -INFINITY;
-                int32_t count = 0;
+                const int32_t left = ox * s->stride_x - s->pad_x;
+                const graph_pool_span_t cols =
+                    graph_average_span(left, s->kernel_width, s->width, s->pad_x, cfg->include_pad);
+                float sum = 0.0f;
+
+                for (int32_t y = rows.first; y <= rows.last; y++) {
+                    const float *row = source + y * s->width;
+
+                    for (int32_t x = cols.first; x <= cols.last; x++) {
+                        sum += row[x];
+                    }
+                }
+
+                const float divisor =
+                    cfg->divisor != 0.0f ? cfg->divisor : (float)(rows.count * cols.count);
+
+                *output++ = sum / divisor;
+            }
+        }
+    }
+}
+
+/* 最大池化支持膨胀窗口，仅在有效采样点之间比较。 */
+static void graph_pool(const graph_pool_t *cfg, const float *input, float *output)
+{
+    const graph_spatial_t *s = &cfg->spatial;
+
+    if (cfg->average) {
+        graph_average_pool(cfg, input, output);
+        return;
+    }
+
+    for (int32_t plane = 0; plane < cfg->planes; plane++) {
+        const float *source = input + plane * s->height * s->width;
+
+        for (int32_t oy = 0; oy < s->output_height; oy++) {
+            for (int32_t ox = 0; ox < s->output_width; ox++) {
+                float value = -INFINITY;
 
                 for (int32_t y = 0; y < s->kernel_height; y++) {
                     const int32_t iy = oy * s->stride_y - s->pad_y + y * s->dilation_y;
 
+                    if ((uint32_t)iy >= (uint32_t)s->height) {
+                        continue;
+                    }
+
                     for (int32_t x = 0; x < s->kernel_width; x++) {
                         const int32_t ix = ox * s->stride_x - s->pad_x + x * s->dilation_x;
 
-                        if ((uint32_t)iy < (uint32_t)s->height
-                            && (uint32_t)ix < (uint32_t)s->width) {
-                            const float sample = source[iy * s->width + ix];
-
-                            value = cfg->average ? value + sample : fmaxf(value, sample);
-                            count++;
-                        } else if (cfg->include_pad && iy < s->height + s->pad_y
-                                   && ix < s->width + s->pad_x) {
-                            count++;
+                        if ((uint32_t)ix < (uint32_t)s->width) {
+                            value = fmaxf(value, source[iy * s->width + ix]);
                         }
                     }
                 }
-                const float divisor = cfg->divisor != 0.0f ? cfg->divisor : (float)count;
-                *output++ = cfg->average ? value / divisor : value;
+
+                *output++ = value;
             }
         }
     }

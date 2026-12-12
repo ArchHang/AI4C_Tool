@@ -689,6 +689,7 @@ python ai_baseon_c/tools/convert_model.py build/example_models/image.pth --outpu
 **其他目标的通用图优化。** 选择 `auto` 后，编译器的目标宏决定能否使用 Arm 扩展。兼容的 M4/M7 可使用 DSP 点积，适用于全连接、循环层投影和仅有一个空间位置的 INT8 逐点卷积。启用 NEON 且满足 ABI 条件的 Cortex-A 可使用向量点积和八位置 INT8 逐点卷积。无扩展时使用可移植实现。没有运行时探测或额外动态分配。
 
 - 对步长 1、无填充的 1×1 卷积，可移植快路径同时处理四个连续位置，尾部逐个计算。定义 `NN_GRAPH_USE_POINTWISE=0` 可做对照。编译器定义 `__OPTIMIZE_SIZE__` 时跳过专用路径。
+- 在带双精度 FPU 的 Armv7E‑M 编译目标上，`auto` 默认启用宽块读取。每组输入至少 16 通道、空间平面至少 32 个位置时，每次处理 16 个 FP32 或 8 个 INT8 位置，先复用同一段输入来计算各输出通道。尾部仍走四列和单列路径。定义 `NN_GRAPH_WIDE_POINTWISE=0` 可关闭宽块，定义为 1 可在其他目标上测试。FPU 能力只用于选择编译路径，计算精度仍是 FP32 或 INT8。
 - 定义 `NN_GRAPH_USE_ARM_DSP=0` 或 `NN_GRAPH_USE_NEON=0` 仅关闭对应的手写内核。编译器自身仍可能自动向量化。
 - 清单中的 `graph_optimizations` 记录首层直读、融合写回、连续后处理、共享输入编码和复用峰值扫描的具体节点。导出器自动按图选择，无需改 PyTorch 模型。
 
@@ -775,6 +776,42 @@ python ai_baseon_c/tests/f446/check_models.py audit --cases build/f446-results/m
 ```
 
 `audit` 会核对测试固件标记、完成状态、时钟寄存器、各模型的分数及参考值。结果包括工作区字节数和每次前向的平均 DWT 周期数。裸机模型测试完成后可写回原固件，读回核对备份。带 RTOS 的真实语音模型使用串口回放，报告单帧 P50 和 P95，两种实验各有独立的计时边界。[板上模型、数据与实测结果](benchmark_report.md#f446-retained-features)
+
+<a id="h743-ram"></a>
+### 在 STM32H743 上从 RAM 运行测试
+
+测试程序针对 H743 Rev V 相机板，使用 25 MHz HSE、LDO 供电、480 MHz 内核和 FMC Bank 2 的 64 MiB SDRAM。板级初始化会改变时钟和 FMC 引脚，复位会中断原程序。只有硬件匹配时才能直接使用。换板请先检查 `board_init.c`、`board_build.py` 和 `ram.ld`。普通模型部署无需这些测试文件。
+
+**准备。** 使用带 PyTorch 和 NumPy 的 Python、主机 GCC、CubeIDE 的 Arm GNU 工具链，以及与所测硬件对应的 Cube 工程。工程应包含 `Core/Src/fmc.c`、`system_stm32h7xx.c`、CMSIS 和 STM32H7 HAL，`MX_FMC_Init()` 必须完成 SDRAM 命令序列和刷新配置。将下面的变量替换为本机路径。每轮用新目录，保留导出的主机参考到验收结束。
+
+```powershell
+$test = "ai_baseon_c/tests/h743"
+$gcc = "<arm-none-eabi-gcc.exe>"
+$project = "<含 Core 和 Drivers 的 Cube 工程根目录>"
+$oc = "<openocd.exe>"
+$scripts = "<含 target/stm32h7x.cfg 的 st_scripts 目录>"
+$serial = "<目标 V3MINIE 的 24 位十六进制序列号>"
+$uid = "<按地址从低到高拼接 0x1FF1E800 起三个 32 位十六进制字>"
+python "$test/export_cases.py" operators --out build/graphs
+python "$test/build.py" --gcc $gcc --project $project --exports build/graphs --work build/h7-work --out build/h7-results
+```
+
+**运行。** 先独立确认探针序列号和芯片 UID，确认原程序可安全中断并备份 Flash。下面以第 0 组为例。构建日志每行首列是组号，对每组各执行一次 `run_ram.py`。脚本限定探针 USB PID、序列号、芯片 UID 和修订版。目标通过核对后才会复位，执行 AXI SRAM 中的测试程序，最后复位回 Flash 中的应用。不要把测试 ELF 当作上电固件烧录。传输中断或电缆脱落时需重新检查目标状态。
+
+```powershell
+$n = 0
+python "$test/run_ram.py" --openocd $oc --scripts $scripts --serial $serial --uid $uid --part "build/h7-work/part_$n" --out "build/h7-results/$n" --inspect
+```
+
+**核对。** 各组完成后运行 `python "$test/audit.py" --exports build/graphs --out build/h7-results`。每组保留 `models.elf`、`models.json`、`capture.bin` 和传输日志。总表 `summary.json` 的 P50、P95 以周期为单位，除以 480 得到微秒。设备在推理前后校验 SDRAM 中的只读载荷，`--inspect` 还会把写入的数据完整读回核对 SHA‑256。
+
+**离线复核。** 保留各模型的 `reference.npz` 和上述文件，断开开发板后也可以重复执行同一条核对命令。脚本会从原始读数重新计算结果。若与已存报告不同，脚本会报错并保留原报告。重新测量请使用新的输出目录。
+
+**换用其他用例。**
+
+- 将 `operators` 换为 `mobile` 可测真实子图及窄通道小网，换为 `full` 可测完整的官方 MobileNetV3‑Small。两者都需增加 `--weights "<mobilenet_v3_small-047dcff4.pth>" --image "<RGB 图片>"` 并安装 torchvision 和 Pillow。可加 `--exe "<AI4C-Model-Studio.exe>"` 直接调用打包版导出。整网构建时使用 `--repeats 7`，避免误将完整模型和小图的测试次数混用。
+- 快速激活需在导出主机参考时加 `--fast-activations`，构建时加 `--define=-DNN_FAST_ACTIVATIONS=1`。对照实验可用 `--define=-DNN_GRAPH_USE_ARM_DSP=0` 关闭手写 DSP 点积。用 `--case` 选择指定图，可重复使用。
+- 对前一节 F446 `build` 命令生成的 16 个边界模型，在 H743 构建时指定 `--exports build/f446-work --edge build/f446-results/models.json`。构建工具重新交叉编译每个部署包，H743 的工作和结果目录要与 F446 分开。运行与核对方式相同。[实板结果与限制](benchmark_report.md#h743-physical)
 
 <a id="qemu-validation"></a>
 ### 用 Vitis QEMU 验证导出的 C 部署包

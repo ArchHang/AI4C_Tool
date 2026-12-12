@@ -556,11 +556,16 @@ def compare_scores(case, mode, words):
 
 
 def audit(args):
-    src = json.loads(args.cases.read_bytes())
-    elf = args.cases.parent / "models.elf"
+    dump(args.out, audit_capture(args.cases, args.capture))
+
+
+def audit_capture(cases: Path, capture: Path) -> dict:
+    """Verify the original mailbox independently of any previous reports."""
+    src = json.loads(cases.read_bytes())
+    elf = cases.parent / "models.elf"
     if not elf.is_file() or digest(elf) != src["elf_sha256"]:
         raise ValueError("Keep models.json beside its matching models.elf before auditing")
-    raw = args.capture.read_bytes()
+    raw = capture.read_bytes()
     if len(raw) < 24 or len(raw) > 16384 or len(raw) % 4:
         raise ValueError("SWD record must contain a complete word-aligned mailbox header")
     words = np.frombuffer(raw, dtype="<u4")
@@ -587,6 +592,12 @@ def audit(args):
                 f"Unexpected production clock or ART configuration: {cfgr:x}/{pll:x}/{cr:x}"
             )
         clock.update(rcc_pllcfgr=pll, rcc_cr=cr, system_core_clock=system_hz)
+        header = 9
+    elif hz == 480000000 and src.get("edge"):
+        if (len(words) < 9 or cfgr & 0x38 != 0x18 or int(words[6]) & 0x30000 != 0x30000
+                or int(words[7]) & 0xffff != 0x2bf or int(words[8]) != 0x474f2121):
+            raise ValueError("Expected H743 PLL1 and both caches enabled")
+        clock.update(ccr=int(words[6]), pll1divr=int(words[7]))
         header = 9
     elif hz != 16000000 or ((cfgr >> 2) & 3) or ((cfgr >> 4) & 15):
         raise ValueError("Expected reset HSI and AHB divide-by-one for the physical F446 test")
@@ -631,18 +642,15 @@ def audit(args):
         )
     if idx != count:
         raise ValueError("Unexpected trailing data within the published record")
-    dump(
-        args.out,
-        dict(
-            magic=hex(magic),
-            suite_id=hex(tag),
-            elf_sha256=src["elf_sha256"],
-            swd_sha256=digest(args.capture),
-            prescaler_cfgr=hex(int(words[4])),
-            flash_acr=hex(int(words[5])),
-            clock=clock,
-            cases=results,
-        ),
+    return dict(
+        magic=hex(magic),
+        suite_id=hex(tag),
+        elf_sha256=src["elf_sha256"],
+        swd_sha256=digest(capture),
+        prescaler_cfgr=hex(int(words[4])),
+        flash_acr=hex(int(words[5])),
+        clock=clock,
+        cases=results,
     )
 
 
