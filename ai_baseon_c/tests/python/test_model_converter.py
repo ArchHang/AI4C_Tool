@@ -760,6 +760,32 @@ class ConverterTests(unittest.TestCase):
                 values = np.zeros(spec.dimensions["input_elements"], np.float32)
                 self.assertTrue(np.all(np.isfinite(native.run(values, "run"))))
                 self.assertEqual(manifest["precision"], precision)
+                source = (self.directory / f"export{len(self.native_models)-1}" / "model.c").read_text(
+                    encoding="utf-8")
+                self.assertEqual("nn_round_bounded_i32(" in source, precision == "int8")
+
+    def test_fp32_skips_weight_search_and_preserves_byte_input_contract(self):
+        paths = self._cli_checkpoints()
+        with patch("model_converter.emitter.quantize_rows", side_effect=AssertionError("unexpected INT8 search")):
+            for name, checkpoint in paths.items():
+                reference = self.directory / (name + "_default")
+                optimized = self.directory / (name + "_mse")
+                convert_checkpoint(checkpoint, reference, precision="fp32")
+                manifest = convert_checkpoint(checkpoint, optimized, precision="fp32", weight_scaling="mse",
+                                              mse_steps=10001, input_scale=1/64, input_zero_point=128)
+                for file in ("model.c", "model.h"):
+                    self.assertEqual((reference / file).read_bytes(), (optimized / file).read_bytes())
+                self.assertEqual(manifest["input_quantization"], {"scale": 1/64, "zero_point": 128})
+                self.assertIsNone(manifest["weight_quantization"])
+                self.assertIsNone(manifest["activation_quantization"])
+                self.assertEqual(manifest["weight_quantization_error"], {})
+
+        output = self.directory / "rejected"
+        for option in ({"weight_scaling": "invalid"}, {"mse_min_ratio": float("nan")},
+                       {"mse_min_ratio": 0}, {"mse_steps": 1}, {"mse_steps": 10002}):
+            with self.subTest(option=option), self.assertRaises(ConversionError):
+                convert_checkpoint(paths["cnn"], output, precision="fp32", **option)
+            self.assertFalse(output.exists())
 
     def test_export_scopes_dsp_kernels_to_recurrent_int8(self):
         models = {

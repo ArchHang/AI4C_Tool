@@ -150,6 +150,63 @@ static int test_gate_layout_and_optional_head(void)
     return 0;
 }
 
+/* Check the reconstructed state against the bias-only output. A comparison between
+ * two entry points cannot detect saturation if both share the same faulty scale. */
+static int32_t test_one_sided_hidden_state(void)
+{
+    enum { CELLS = 2, GATE_ROWS = 4 * CELLS };
+    const uint8_t input = 0u;
+    const int8_t weights[GATE_ROWS * CELLS] = {0};
+    const int32_t sums[GATE_ROWS] = {0};
+    const float scales[GATE_ROWS] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    const float zero_bias[CELLS] = {0};
+    float gates[GATE_ROWS] = {0};
+    float *candidate = gates + 2 * CELLS;
+    const rnn_int8_param_t rnn = {1u,        CELLS,   weights, scales, sums,
+                                  candidate, weights, scales,  sums,   zero_bias};
+    const lstm_int8_param_t lstm = {1u, CELLS, weights, scales, sums, weights, scales, sums, gates};
+    uint8_t codes[CELLS];
+    float work[LSTM_INT8_WORK_SIZE(CELLS)];
+    float step;
+    int32_t zero;
+
+    for (uint32_t run = 0u; run < 4u; run++) {
+        const float sign = (run & 1u) == 0u ? 1.0f : -1.0f;
+        const float *hidden = work;
+
+        candidate[0] = sign * 0.5f;
+        candidate[1] = sign * 0.75f;
+
+        if (run < 2u) {
+            CHECK(rnn_forward_int8(&rnn, NULL, &input, 1u, 1.0f, 0, codes, &step, &zero, work, NULL)
+                  == CNN_NORMAL);
+        } else {
+            CHECK(
+                lstm_forward_int8(&lstm, NULL, &input, 1u, 1.0f, 0, work, codes, &step, &zero, NULL)
+                == CNN_NORMAL);
+            hidden = work + GATE_ROWS;
+        }
+
+        CHECK(hidden[0] * sign > 0.0f && hidden[1] * sign > hidden[0] * sign);
+        CHECK(zero == (sign > 0.0f ? 0 : 255));
+#if defined(NN_RECURRENT_INCLUDE_ZERO) && !NN_RECURRENT_INCLUDE_ZERO
+        CHECK(step == fabsf(hidden[1] - hidden[0]) / 255.0f);
+        CHECK(codes[0] == codes[1] && codes[1] == (sign > 0.0f ? 255u : 0u));
+#else
+        CHECK(step == fabsf(hidden[1]) / 255.0f);
+        CHECK(codes[0] != codes[1]);
+
+        for (uint32_t cell = 0u; cell < CELLS; cell++) {
+            const float decoded = (float)((int32_t)codes[cell] - zero) * step;
+
+            CHECK(fabsf(decoded - hidden[cell]) <= 0.501f * step);
+        }
+#endif
+    }
+
+    return 0;
+}
+
 int main(void)
 {
     const rnn_fp32_param_t rf = {INPUT, HIDDEN, fih, bias, fhh, bias};
@@ -169,6 +226,7 @@ int main(void)
 
     CHECK(test_signed_row_sum_limits() == 0);
     CHECK(test_gate_layout_and_optional_head() == 0);
+    CHECK(test_one_sided_hidden_state() == 0);
     initialize();
 
     for (uint32_t t = 1; t <= FRAMES; t++) {

@@ -55,8 +55,8 @@ def file_hash(path):
     return digest.hexdigest()
 
 
-def load_model(name, weight_dir, download):
-    weights, digest = WEIGHTS[name]
+def load_model(name, weight_dir, download, *, registry=WEIGHTS):
+    weights, digest = registry[name]
     filename = weights.url.rsplit("/", 1)[1]
     cache = Path(torch.hub.get_dir()) / "checkpoints"
     candidates = [weight_dir / filename, cache / filename]

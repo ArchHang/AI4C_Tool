@@ -31,7 +31,7 @@ def export_session(session, output_dir, prefix="ai_model", precision="int8",
                    bundle_runtime=True, validation=None, cache_policy="none", cache_budget_bytes=None,
                    recurrent_block=1, activation_policy="dynamic", calibration_data=None,
                    calibration_samples=256, calibration_method="minmax", runtime_target="auto",
-                   calibration_protected_classes=None, static_head_profile=None):
+                   calibration_protected_classes=None, static_head_profile=None, fp32_depthwise=False):
     """Publish a complete new directory; never reload the original checkpoint."""
     if session.spec is None:
         raise ConversionError("当前仅能查看张量；缺少受支持的计算图，不能生成 C。")
@@ -46,7 +46,7 @@ def export_session(session, output_dir, prefix="ai_model", precision="int8",
     destination = Path(output_dir).expanduser().absolute()
     deployment = dict(precision=precision, weight_scaling=weight_scaling, cache_policy=cache_policy,
                       cache_budget_bytes=cache_budget_bytes, recurrent_block=recurrent_block,
-                      activation_policy=activation_policy)
+                      activation_policy=activation_policy, fp32_depthwise=fp32_depthwise)
     with staged_export(destination) as staging:
         analysis = analyze_session(session, calibration_method=calibration_method, **deployment)
         manifest = emit_model(session.spec, staging, prefix=prefix,

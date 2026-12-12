@@ -10,12 +10,12 @@
 | 组件 | 提供的能力 |
 |---|---|
 | 通用模型转换 | 在训练环境以模型和样例输入捕获计算图。CLI 与 GUI 均能读取同一个 `.pth` 并导出独立的 `model.c`、`model.h` |
-| 图像与时序算子 | 一维与二维卷积、分组和深度卷积、池化、全连接、绝对值、SiLU 等激活、同形残差相加、多分支张量拼接，以及堆叠或双向 RNN/LSTM。输入、输出和状态使用固定形状 |
+| 图像与时序算子 | 一维与二维卷积、分组和深度卷积、池化、全连接、绝对值、SiLU、GELU、Softplus、Hardswish 等激活，广播加乘、分支拼接，以及堆叠或双向 RNN/LSTM。输入、输出和状态使用固定形状 |
 | 内存与平台 | 通用算子图复用生命周期不相交的临时缓冲区，生成可移植标量 C。调用 C 算子库的模型还可按目标启用 Arm DSP、NEON 或 AVX2 |
 | 桌面 GUI | 打开文件后自动识别结构，显示各节点的输入、尺寸、参数、乘加次数和工作区。支持 MaxAbs/MSE 权重量化。内置时序分类器支持剪枝和蒸馏，其中三段 Conv1d 分类器还支持静态校准。[压缩后的准确率与存储实测](docs/benchmark_report.md#studio-compression-compatibility) |
 | 验证 | 官方预训练视觉网络、手写数字分类和时序回归的 PyTorch/C 数值对照，独立整数参考，异常输入检查，以及多种 CPU 上的 QEMU 回放。见[兼容性实测](docs/benchmark_report.md#compatibility-matrix) |
 
-含计算图的检查点可直接打开。自定义网络如果只保存了 `state_dict`，可从“工具 → 从训练权重准备计算图”提供原模型构造函数和输入形状。这样即使参数名称恰好与某个内置结构相同，也能按训练时的实际连接关系导出。[支持的算子与文件格式](docs/guide.md#supported-models)
+含计算图的检查点可直接打开。若文件只保存了 `state_dict`，在首页选择“只有训练权重”，提供原模型构造函数和输入形状即可准备计算图。量化带深度卷积的模型时，可以勾选“深度卷积保留 FP32”，用验证集比较精度和存储开销。[支持的算子与文件格式](docs/guide.md#supported-models) · [MobileNetV3 和 F446 实测](docs/benchmark_report.md#studio-ops)
 
 ## 快速开始：只使用 C 库
 
@@ -71,7 +71,9 @@ python ai_baseon_c/tools/check_repository.py --build-system cmake
 
 **图像分类。** 在 360 张留出的手写数字图上，PyTorch 和生成的 FP32 C 均答对 353 张，动态混合 INT8 C 答对 354 张。将同一二维 CNN 编译给 F407 无 DSP 的 QEMU 模拟设备后，两种精度各自的 3,600 个分数均与主机 C 逐位一致。报告也给出了双层双向 RNN、LSTM 和卷积接循环层的验证结果。[图像与时序模型的转换验证](docs/benchmark_report.md#operator-graph-validation)
 
-**F446 实板。** 在 168 MHz NUCLEO-F446RE 上，当前发布配置的静态 INT8 CNN 单帧中位耗时为 **6.943 ms**，工作区为 **3,584 B**，答对 **1,622/1,769 帧（91.69%）**。同一批输入上，动态 INT8 CNN、两步 INT8 RNN、两步 INT8 LSTM 的中位耗时分别为 8.717、7.267、27.082 ms。七种模式共 49,532 个分数与两个基线固件分别逐位相同。两个目标说话人的测试片段各来自一段录音。[当前配置的板测与多模型边界验证](docs/benchmark_report.md#f446-retained-features) · [静态校准与目标召回](docs/benchmark_report.md#f446-static-target-a)
+**F446 计算图对照。** 在五个能放入片上存储的测试网络上，与 `c8c2229` 相比，字节输入 INT8 耗时下降 **7.65%～42.06%**。两版在相同输入上的 FP32 与 INT8 输出分别相同。[板测条件与逐模型周期](docs/benchmark_report.md#studio-ops)
+
+**F446 说话人测试。** 在 168 MHz NUCLEO-F446RE 上，第 13 节记录的静态 INT8 CNN 单帧中位耗时为 **6.943 ms**，工作区为 **3,584 B**，答对 **1,622/1,769 帧（91.69%）**。同一批输入上，动态 INT8 CNN、两步 INT8 RNN、两步 INT8 LSTM 的中位耗时分别为 8.717、7.267、27.082 ms。七种模式共 49,532 个分数与两个基线固件分别逐位相同。两个目标说话人的测试片段各来自一段录音。[说话人板测与多模型边界验证](docs/benchmark_report.md#f446-retained-features) · [静态校准与目标召回](docs/benchmark_report.md#f446-static-target-a)
 
 公开仓库只包含脱敏的聚合结果和必要图片。真实语音、已训练说话人权重、原始串口记录、
 板卡 SDK/RTOS 工程、工具链和本机环境快照不随源码分发；公开聚合结果不能代替完整原始审计。

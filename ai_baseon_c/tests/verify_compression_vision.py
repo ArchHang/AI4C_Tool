@@ -39,6 +39,11 @@ CLASSES = {"n01440764": "tench", "n02102040": "English springer", "n02979186": "
            "n03888257": "parachute"}
 PER_CLASS = 10
 PRUNING = ("structured", "unstructured", "fpgm", "taylor", "svd", "reconstruction", "distillation")
+VISION_WEIGHTS = {
+    **WEIGHTS,
+    "mobilenet_v3_small": (torchvision.models.MobileNet_V3_Small_Weights.IMAGENET1K_V1,
+                           "047dcff4addef86ea5bc2eff13c9614dc11f47ab1160d0a71a25e7db994f4e1f"),
+}
 
 
 def prepare_images(archive, directory):
@@ -153,7 +158,7 @@ def errors(actual, expected):
 
 @torch.no_grad()
 def evaluate(name, args, rows):
-    model, weights = load_model(name, args.weight_dir, args.download_weights)
+    model, weights = load_model(name, args.weight_dir, args.download_weights, registry=VISION_WEIGHTS)
     classifier = name != "resnet50_stage1"
     category_names = weights.meta["categories"]
     labels = np.array([category_names.index(CLASSES[row["synset"]]) for row in rows])
@@ -167,7 +172,7 @@ def evaluate(name, args, rows):
         eager_rows.append(model(tensor).numpy().ravel())
         inputs.append(tensor.numpy())
     eager = np.stack(eager_rows)
-    result = {"weight_enum": str(weights), "weight_sha256": WEIGHTS[name][1], "weight_url": weights.url,
+    result = {"weight_enum": str(weights), "weight_sha256": VISION_WEIGHTS[name][1], "weight_url": weights.url,
               "scope": "complete 1000-class network" if classifier else "stem and complete layer1 feature extractor",
               "label_indices": {s: category_names.index(c) for s, c in CLASSES.items()},
               "input_shape": list(inputs[0].shape), "parameter_count": sum(p.numel() for p in model.parameters()),
@@ -191,18 +196,28 @@ def evaluate(name, args, rows):
         if classifier:
             result["torch"] = classification(eager, eager, labels, rows)
         baseline = None
-        for mode in ("fp32", "maxabs", "mse"):
+        modes = ["fp32", "maxabs", "mse"]
+        if name == "mobilenet_v3_small":
+            modes.extend(("maxabs_depthwise", "mse_depthwise"))
+        for mode in modes:
             print(f"{name} {mode}: exporting, compiling and running {len(rows)} images", flush=True)
             precision = "fp32" if mode == "fp32" else "int8"
             dest = work / mode
-            report = export_session(session, dest, precision=precision, weight_scaling="maxabs" if mode == "fp32" else mode)
+            protect = mode.endswith("_depthwise")
+            scaling = "maxabs" if mode == "fp32" else mode.removesuffix("_depthwise")
+            report = export_session(session, dest, precision=precision, weight_scaling=scaling,
+                                    fp32_depthwise=protect)
             native = ExportedModel(dest, session.spec, precision=precision, extra_flags=("-std=c11", "-fno-fast-math"))
             try:
                 scores = run_native(native, inputs, "run_fp32" if mode == "fp32" else "run_quantized", args.jobs)
                 manifest = report["manifest"]
+                if bool(manifest.get("fp32_depthwise_nodes")) != protect:
+                    raise AssertionError("Unexpected depthwise precision in exported package")
                 measured = {"parameter_bytes": manifest["parameter_bytes"],
                             "workspace_bytes": native.library.ai_model_workspace_size(),
                             "macs": report["analysis"]["summary"]["macs"]}
+                if protect:
+                    measured["fp32_depthwise_nodes"] = manifest["fp32_depthwise_nodes"]
                 if mode != "fp32":
                     measured["weight_scaling"] = manifest["weight_quantization"]
                     measured["improved_weight_rows"] = sum(item["improved_rows"] for item in
@@ -226,6 +241,8 @@ def main():
     parser.add_argument("--archive", type=Path, help=f"Official 160px archive, {URL}")
     parser.add_argument("--image-dir", type=Path, required=True, help="Directory for selected images and label manifest")
     parser.add_argument("--weight-dir", type=Path, required=True)
+    parser.add_argument("--models", nargs="+", choices=tuple(VISION_WEIGHTS), default=list(WEIGHTS),
+                        help="Use mobilenet_v3_small to compare INT8 and FP32 depthwise convolutions")
     parser.add_argument("--download-weights", action="store_true")
     parser.add_argument("--work-parent", type=Path, help="Existing parent for temporary C packages")
     parser.add_argument("--jobs", type=int, default=4, help="Independent native workspaces for image inference")
@@ -242,7 +259,7 @@ def main():
               "gcc": subprocess.check_output(["gcc", "--version"], text=True).splitlines()[0],
               "comparison": "Every native output uses the same normalized float input as eager PyTorch; "
                             "dynamic INT8 weights are MaxAbs or MSE per row. Classification ranks all 1000 outputs.",
-              "models": {name: evaluate(name, args, rows) for name in WEIGHTS}}
+              "models": {name: evaluate(name, args, rows) for name in args.models}}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, ensure_ascii=False, allow_nan=False, indent=2)

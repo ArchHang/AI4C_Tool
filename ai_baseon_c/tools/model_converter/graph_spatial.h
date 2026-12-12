@@ -71,7 +71,9 @@ static inline float graph_symmetric_scale(const float *input, size_t count)
         }
     }
 
-    return fmaxf(maximum / 127.0f, 1e-12f);
+    const float scale = maximum / 127.0f;
+
+    return scale > 1e-12f ? scale : 1e-12f;
 }
 
 /* 中点按最近偶数舍入。乘近似倒数可能把中点错分到相邻编码。 */
@@ -85,7 +87,7 @@ static inline int8_t graph_symmetric_code(float input, float scale)
         value = -127.0f;
     }
 
-    return (int8_t)lrintf(value);
+    return (int8_t)nn_round_bounded_i32(value);
 }
 
 static inline float graph_quantize(const float *input, size_t count, int8_t *codes)

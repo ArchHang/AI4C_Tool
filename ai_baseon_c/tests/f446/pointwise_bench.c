@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #define NN_FAST_ACTIVATIONS 1
+#include "../../src/kernels/nn_round.h"
 #include "../../src/kernels/nn_silu_s8.h"
 #include "../../src/nn_math.h"
 
@@ -54,6 +55,56 @@ static NOINLINE void silu_fast(void)
     }
 }
 
+static NOINLINE void softplus_libm(void)
+{
+    for (unsigned i = 0; i < COUNT; i++) {
+        const float value = values[i];
+        const float correction = log1pf(expf(-fabsf(value)));
+
+        output[i] = value > 0.0f ? value + correction : correction;
+    }
+}
+
+static NOINLINE void softplus_fast(void)
+{
+    for (unsigned i = 0; i < COUNT; i++) {
+        output[i] = nn_math_softplus(values[i], 1.0f, 20.0f);
+    }
+}
+
+static NOINLINE void round_libm(void)
+{
+    for (unsigned i = 0; i < COUNT; i++) {
+        output_s8[i] = (int8_t)lrintf(values[i]);
+    }
+}
+
+static NOINLINE void round_bounded(void)
+{
+    for (unsigned i = 0; i < COUNT; i++) {
+        output_s8[i] = (int8_t)nn_round_bounded_i32(values[i]);
+    }
+}
+
+/* 覆盖全部有符号对称量化半码和两侧相邻浮点值，避免改变中点归属。 */
+static uint32_t check_rounding(void)
+{
+    uint32_t differences = 0u;
+
+    for (int32_t code = -127; code < 127; code++) {
+        const float midpoint = (float)code + 0.5f;
+        const float below = nextafterf(midpoint, -INFINITY);
+        const float above = nextafterf(midpoint, INFINITY);
+        const int32_t even = (code % 2 == 0) ? code : code + 1;
+
+        differences += (uint32_t)(nn_round_bounded_i32(below) != code);
+        differences += (uint32_t)(nn_round_bounded_i32(midpoint) != even);
+        differences += (uint32_t)(nn_round_bounded_i32(above) != code + 1);
+    }
+
+    return differences;
+}
+
 static NOINLINE void abs_s8(void)
 {
     for (unsigned i = 0; i < COUNT; i++) {
@@ -91,9 +142,10 @@ static NOINLINE void silu_lookup(void)
 
 int run_models(void)
 {
-    static void (*const kernels[])(void) = {copy_f32,       abs_f32,      silu_libm,
-                                            silu_fast,      abs_s8,       silu_s8_libm,
-                                            silu_s8_direct, silu_prepare, silu_lookup};
+    static void (*const kernels[])(void) = {
+        copy_f32,      abs_f32,        silu_libm,    silu_fast,   abs_s8,
+        silu_s8_libm,  silu_s8_direct, silu_prepare, silu_lookup, softplus_libm,
+        softplus_fast, round_libm,     round_bounded};
     static const float steps[] = {1.0f / 128.0f, 6.0f / 128.0f, 16.0f / 128.0f};
     volatile uint32_t *const box = (volatile uint32_t *)0x20000000u;
     const unsigned count = sizeof(kernels) / sizeof(kernels[0]);
@@ -157,8 +209,20 @@ int run_models(void)
         error.value = max_error;
         box[pos++] = mismatches;
         box[pos++] = error.bits;
+
+        softplus_fast();
+        max_error = 0.0f;
+        for (unsigned i = 0; i < COUNT; i++) {
+            const float reference = log1pf(expf(values[i]));
+
+            max_error = fmaxf(max_error, fabsf(output[i] - reference));
+        }
+
+        error.value = max_error;
+        box[pos++] = error.bits;
     }
 
+    box[pos++] = check_rounding();
     __asm__ volatile("dsb" ::: "memory");
     box[1] = 0x444f4e45u;
 

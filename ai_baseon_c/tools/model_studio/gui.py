@@ -17,10 +17,12 @@ from .presentation import (CACHE_POLICIES, GRAPH_CANDIDATE_HINT, HELP, METHODS, 
                            PRECISIONS, SCALINGS, change_description, reduction, validation_view)
 
 
-BACKGROUND = "#f3f6f7"
-INK = "#173438"
-ACCENT = "#087c71"
-SIDEBAR = "#17373b"
+BACKGROUND = "#f2f5fa"
+INK = "#16263f"
+MUTED = "#536782"
+ACCENT = "#225dcc"
+SIDEBAR = "#172941"
+DIVIDER = "#dce4ef"
 TARGETS = {"自动选择后端": "auto", "通用 C · 标量内核": "portable",
            "STM32F407 · 严格无 DSP": "stm32f407-no-dsp"}
 
@@ -79,6 +81,7 @@ class ModelStudio:
         self._dimension_path = None
         self.model_path.trace_add("write", self._reset_dimensions_on_file_change)
         self.precision = tk.StringVar(root, "int8")
+        self.fp32_depthwise = tk.BooleanVar(root, False)
         self.scaling = tk.StringVar(root, "maxabs")
         self.cache_policy = tk.StringVar(root, "none")
         self.cache_budget = tk.StringVar(root)
@@ -102,24 +105,30 @@ class ModelStudio:
         self.calibration_samples = tk.StringVar(root, "128")
         self.status = tk.StringVar(root, "就绪 · 导入模型开始分析")
         self.quality = tk.StringVar(root, "质量尚未评估")
+        self.layer_query = tk.StringVar(root)
+        self.visible_layers = []
+        self.selected_layer = None
+        self.diagnostic_window = None
         self._build()
         for variable in (self.model_path, self.input_length, self.seq_length):
             variable.trace_add("write", self._sync_import_actions)
         for variable in (self.scale, self.zero_point, self.dataset, self.samples):
             variable.trace_add("write", self._invalidate_validation)
-        for variable in (self.precision, self.scaling, self.cache_policy, self.cache_budget,
+        for variable in (self.precision, self.fp32_depthwise, self.scaling, self.cache_policy, self.cache_budget,
                          self.recurrent_block, self.activation_policy, self.calibration_method):
             variable.trace_add("write", self._mark_estimate_pending)
         self.pruning.trace_add("write", self._sync_method_options)
         self.amount.trace_add("write", self._sync_method_options)
         self.activation_policy.trace_add("write", self._sync_ptq_options)
         self.calibration_method.trace_add("write", self._sync_ptq_options)
-        for variable in (self.runtime_target, self.precision, self.prefix, self.activation_policy, self.cache_policy,
-                         self.calibration_method, self.recurrent_block, self.ptq_data):
+        for variable in (self.runtime_target, self.precision, self.fp32_depthwise, self.prefix,
+                         self.activation_policy, self.cache_policy,
+                         self.calibration_method, self.recurrent_block, self.ptq_data, self.scale, self.zero_point):
             variable.trace_add("write", self._refresh_deployment)
         for variable in (self.runtime_target, self.precision):
             variable.trace_add("write", self._sync_graph_controls)
         self.root.bind("<Control-o>", lambda event: self._open_checkpoint())
+        self.root.bind("<Control-f>", self._find_layer)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.poll_id = None
 
@@ -132,10 +141,12 @@ class ModelStudio:
         menu.add_cascade(label="文件", menu=files_menu)
         tools_menu = tk.Menu(menu, tearoff=False)
         tools_menu.add_command(label="从训练权重准备计算图…", command=self.open_preparation)
+        tools_menu.add_command(label="查找算子", accelerator="Ctrl+F", command=self._find_layer)
+        tools_menu.add_command(label="操作记录与诊断…", command=self._open_diagnostics)
         menu.add_cascade(label="工具", menu=tools_menu)
         self.root.configure(menu=menu)
-        width = min(1420, max(880, self.root.winfo_screenwidth() - 60))
-        height = min(900, max(600, self.root.winfo_screenheight() - 95))
+        width = min(1260, max(880, self.root.winfo_screenwidth() - 60))
+        height = min(800, max(600, self.root.winfo_screenheight() - 95))
         self.root.geometry(f"{width}x{height}")
         self.root.minsize(880, 600)
         self.root.configure(background=BACKGROUND)
@@ -145,56 +156,72 @@ class ModelStudio:
         style.theme_use("clam")
         style.configure("TFrame", background=BACKGROUND)
         style.configure("TLabel", background=BACKGROUND, foreground=INK)
-        style.configure("TButton", padding=(10, 7), background="white", foreground=INK,
-                        bordercolor="#d9e2ee", lightcolor="white", darkcolor="white")
-        style.map("TButton", background=[("active", "#e9f2f6"), ("disabled", "#e6ebf1")],
-                  foreground=[("disabled", "#8491a3")])
-        style.configure("Accent.TButton", background=ACCENT, foreground="white")
-        style.map("Accent.TButton", background=[("active", "#096572"), ("disabled", "#88a8ac")])
+        style.configure("TButton", padding=(10, 6), background="white", foreground=INK,
+                        bordercolor=DIVIDER, lightcolor="white", darkcolor="white", relief="flat")
+        style.map("TButton", background=[("disabled", "#e6ebf1"), ("active", "#e9f1ff")],
+                  foreground=[("disabled", "#75869c")], bordercolor=[("active", "#85aaff")])
+        style.configure("Accent.TButton", background=ACCENT, foreground="white", bordercolor=ACCENT,
+                        lightcolor=ACCENT, darkcolor=ACCENT, font=("Microsoft YaHei UI", 10, "bold"))
+        style.map("Accent.TButton", background=[("disabled", "#7085a5"), ("active", "#1648a7")],
+                  foreground=[("disabled", "#e1eaf8")])
+        style.configure("Side.TButton", background="#253d5e", foreground="white", bordercolor="#425878",
+                        lightcolor="#253d5e", darkcolor="#253d5e")
+        style.map("Side.TButton", background=[("disabled", SIDEBAR), ("active", "#314c73")])
+        for kind in ("TEntry", "TCombobox"):
+            style.configure(kind, padding=(7, 5), bordercolor=DIVIDER, lightcolor="white",
+                            darkcolor="white", foreground=INK, fieldbackground="white")
+            style.map(kind, bordercolor=[("focus", ACCENT)], fieldbackground=[("readonly", "white")])
         style.configure("Treeview", rowheight=31, background="white", fieldbackground="white", foreground=INK,
                         borderwidth=0)
         style.configure("Treeview.Heading", background="#eaf0f7", foreground=INK,
                         font=("Microsoft YaHei UI", 10, "bold"), padding=7, relief="flat")
-        style.map("Treeview", background=[("selected", "#daeeef")], foreground=[("selected", INK)])
-        style.configure("TNotebook", background=BACKGROUND, borderwidth=0)
-        style.configure("TNotebook.Tab", padding=(16, 9))
-        style.map("TNotebook.Tab", background=[("selected", "white"), ("!selected", "#e5ebf3")],
+        style.map("Treeview", background=[("selected", "#dfeaff")], foreground=[("selected", INK)])
+        style.configure("TNotebook", background=BACKGROUND, borderwidth=0, bordercolor=DIVIDER,
+                        darkcolor=DIVIDER, lightcolor=DIVIDER)
+        style.configure("Vertical.TScrollbar", arrowsize=10, background="#ccdaee", bordercolor="white",
+                        lightcolor="#ccdaee", darkcolor="#ccdaee", troughcolor="#f1f5fb", arrowcolor=MUTED)
+        style.map("Vertical.TScrollbar", background=[("active", "#a8bddb")])
+        style.configure("TNotebook.Tab", padding=(16, 7), font=("Microsoft YaHei UI", 10, "bold"),
+                        bordercolor=DIVIDER, darkcolor=DIVIDER, lightcolor=DIVIDER)
+        style.map("TNotebook.Tab", padding=[("selected", (16, 7))],
+                  background=[("selected", "white"), ("!selected", "#e5ebf3")],
                   foreground=[("selected", ACCENT), ("!selected", "#586b83")])
         outer = ttk.Frame(self.root)
         outer.pack(fill="both", expand=True)
         self._build_sidebar(outer)
 
-        main = self.workspace = ttk.Frame(outer, padding=(18, 14))
+        main = self.workspace = ttk.Frame(outer, padding=(18, 12))
         main.pack(side="left", fill="both", expand=True)
         head = ttk.Frame(main)
         head.pack(fill="x")
         self.workspace_heading = tk.StringVar(self.root, "模型工作台")
-        ttk.Label(head, textvariable=self.workspace_heading, font=("Microsoft YaHei UI", 20, "bold")).pack(side="left")
+        ttk.Label(head, textvariable=self.workspace_heading, font=("Microsoft YaHei UI", 16, "bold")).pack(side="left")
         self.quality_tag = ttk.Label(head, textvariable=self.quality, foreground=ACCENT,
                                      wraplength=260, justify="right")
         self.subtitle = ttk.Label(main, text="导入模型，查看结构和资源，再比较优化候选。", wraplength=950)
-        self.subtitle.pack(fill="x", pady=(5, 15))
+        self.subtitle.configure(foreground=MUTED)
+        self.subtitle.pack(fill="x", pady=(3, 10))
         cards = self.metric_cards = ttk.Frame(main)
         self.card_values = {}
-        for index, (key, title, hint) in enumerate((
-            ("total_parameters", "模型参数", "通用图统计部署图中的浮点参数"),
-            ("macs", "理论乘加 / 次", "MAC · batch=1，非实测耗时"),
-            ("deployed_parameter_bytes", "导出常量负载", "不含程序代码与链接器布局"),
-            ("workspace_bytes_lower_bound", "工作区下界", "精确大小依赖目标 ABI"),
+        self.metric_font = font.Font(root=self.root, family="Segoe UI", size=16, weight="bold")
+        for index, (key, title) in enumerate((
+            ("total_parameters", "模型参数"),
+            ("macs", "理论 MAC"),
+            ("deployed_parameter_bytes", "参数占用"),
+            ("workspace_bytes_lower_bound", "工作区下界"),
         )):
             cards.columnconfigure(index, weight=1, uniform="metrics")
-            card = tk.Frame(cards, bg="white", highlightbackground="#dce4ef", highlightthickness=1,
-                            padx=13, pady=12)
+            card = tk.Frame(cards, bg="white", highlightbackground=DIVIDER, highlightcolor=DIVIDER, highlightthickness=1,
+                            padx=11, pady=7)
             card.grid(row=0, column=index, sticky="nsew", padx=(0, 8 if index < 3 else 0))
-            tk.Label(card, text=title, bg="white", fg="#52657d", anchor="w").pack(fill="x")
+            header = tk.Frame(card, bg="white")
+            header.pack(fill="x")
+            tk.Label(header, text=title, bg="white", fg=MUTED, anchor="w").pack(side="left")
+            if index == 3:
+                self._help(header, HELP["metrics"])
             value = tk.StringVar(self.root, "—")
             self.card_values[key] = value
-            tk.Label(card, textvariable=value, bg="white", fg=INK, font=("Segoe UI", 21, "bold"),
-                     anchor="w").pack(fill="x", pady=5)
-            caption = tk.Label(card, text=hint, bg="white", fg="#596e75", anchor="w", justify="left",
-                               font=("Microsoft YaHei UI", 8), wraplength=160)
-            caption.pack(fill="x")
-            card.bind("<Configure>", lambda event, item=caption: item.configure(wraplength=max(60, event.width - 28)))
+            tk.Label(card, textvariable=value, bg="white", fg=INK, font=self.metric_font, anchor="w").pack(fill="x")
         self.tabs = ttk.Notebook(main)
         self.tabs.pack(fill="both", expand=True)
         graph_tab, layers_tab, tensors_tab, compare_tab, verify_tab, deploy_tab = [ttk.Frame(self.tabs) for _ in range(6)]
@@ -210,20 +237,34 @@ class ModelStudio:
         verify_tab = self._scroll_body(verify_tab)
         split = ttk.Panedwindow(graph_tab, orient="horizontal")
         split.pack(fill="both", expand=True)
-        flow, inspector = ttk.Frame(split), ttk.Frame(split)
+        flow, inspector = tk.Frame(split, bg="white"), tk.Frame(split, bg="white")
         split.add(flow, weight=3)
         split.add(inspector, weight=2)
+        self._build_layer_search(flow)
         self.graph = tk.Canvas(flow, bg="white", highlightthickness=0, width=300, takefocus=True)
-        graph_scroll = ttk.Scrollbar(flow, orient="vertical", command=self.graph.yview)
-        self.graph.configure(yscrollcommand=graph_scroll.set)
+        self.graph_scroll = ttk.Scrollbar(flow, orient="vertical", command=self.graph.yview)
+        self.graph.configure(yscrollcommand=self._scroll_graph, yscrollincrement=24)
         self.graph.pack(side="left", fill="both", expand=True)
-        graph_scroll.pack(side="left", fill="y")
+        self.graph_scroll.pack(side="left", fill="y")
+        self.inspector_title = tk.StringVar(self.root, "模型概览")
+        inspector_header = tk.Frame(inspector, bg="white", padx=13, pady=8)
+        inspector_header.pack(fill="x")
+        self.overview_button = ttk.Button(inspector_header, text="返回概览", command=self._show_overview)
+        tk.Label(inspector_header, textvariable=self.inspector_title, fg=INK, bg="white",
+                 font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
+        ttk.Separator(inspector).pack(fill="x")
         self.prepare_button = ttk.Button(inspector, text="补充训练模型结构…",
                                          command=self.open_preparation, style="Accent.TButton")
         self.controls.append((self.prepare_button, "normal"))
-        self.details = self._text(inspector, width=20)
+        self.details = self._text(inspector, width=20, wrap="char")
+        details_scroll = ttk.Scrollbar(inspector, orient="vertical", command=self.details.yview)
+        self.details.configure(yscrollcommand=details_scroll.set)
+        details_scroll.pack(side="right", fill="y")
         self.details.pack(fill="both", expand=True)
         self.graph.bind("<Configure>", lambda _: self._draw_graph() if self.analysis else None)
+        self.graph.bind("<Button-1>", self._select_graph_row)
+        self.graph.bind("<Up>", lambda _: self._move_graph_selection(-1))
+        self.graph.bind("<Down>", lambda _: self._move_graph_selection(1))
         self.graph.bind("<MouseWheel>", lambda event: self.graph.yview_scroll(int(-event.delta / 120), "units"))
         self._build_welcome(outer)
         self.layers = self._tree(layers_tab, (
@@ -320,8 +361,6 @@ class ModelStudio:
         self.validation_errors = tk.StringVar(self.root)
         ttk.Label(verify_tab, textvariable=self.validation_scope, padding=(10, 8), wraplength=900).pack(fill="x")
         ttk.Label(verify_tab, textvariable=self.validation_errors, padding=(10, 0), foreground="#65778c").pack(fill="x")
-        ttk.Label(verify_tab, text=f"PyTorch FP32 候选验证使用 CPU，无需 CUDA。当前解释器为 {sys.executable}",
-                  padding=10, foreground="#65778c").pack(fill="x")
         history_head = ttk.Frame(verify_tab, padding=(10, 3))
         history_head.pack(fill="x")
         ttk.Checkbutton(history_head, textvariable=self.activity_title, variable=self.show_activity,
@@ -355,40 +394,43 @@ class ModelStudio:
 
     def _build_welcome(self, outer):
         self.welcome = tk.Frame(outer, bg=BACKGROUND)
-        brand = tk.Frame(self.welcome, bg=SIDEBAR, padx=26, pady=11)
+        brand = tk.Frame(self.welcome, bg="white", padx=26, pady=12)
         brand.pack(fill="x")
-        tk.Label(brand, text="AI4C  /  Model Studio", bg=SIDEBAR, fg="white",
-                 font=("Segoe UI", 14, "bold")).pack(side="left")
+        tk.Label(brand, text="AI4C", bg="white", fg=ACCENT,
+                 font=("Segoe UI", 15, "bold")).pack(side="left")
+        tk.Label(brand, text="Model Studio", bg="white", fg=INK,
+                 font=("Segoe UI", 15, "bold")).pack(side="left", padx=7)
+        tk.Frame(self.welcome, bg=DIVIDER, height=1).pack(fill="x")
         body = tk.Frame(self.welcome, bg=BACKGROUND)
-        body.pack(fill="both", expand=True, padx=24, pady=20)
-        card = tk.Frame(body, bg="white", highlightthickness=1, highlightbackground="#d1dfdf")
-        card.place(relx=.5, rely=.46, anchor="center")
-        form = tk.Frame(card, bg="white", padx=30, pady=24)
-        form.pack(side="left", fill="both")
-        tk.Label(form, text="将 PyTorch 模型导出为 C", bg="white", fg=INK,
-                 font=("Microsoft YaHei UI", 20, "bold")).pack(anchor="w")
-        tk.Label(form, text="打开 .pth 或 .pt 文件，\n查看模型结构、计算量和部署所需的内存。",
-                 bg="white", fg="#52696b", justify="left", wraplength=320).pack(anchor="w", pady=(8, 20))
-        launch = tk.Frame(form, bg="white")
-        launch.pack(fill="x")
-        self.welcome_open = ttk.Button(launch, text="打开模型文件…", style="Accent.TButton",
-                                       command=self._open_checkpoint)
-        self.welcome_open.pack(side="left")
-        self.controls.append((self.welcome_open, "normal"))
-        tk.Label(launch, text="Ctrl + O", bg="white", fg="#667a79",
-                 font=("Segoe UI", 10)).pack(side="left", padx=12)
-        ttk.Separator(form, orient="horizontal").pack(fill="x", pady=(22, 10))
-        ttk.Button(form, text="从训练权重准备计算图…", command=self.open_preparation).pack(anchor="w")
-        outputs = tk.Frame(card, bg="#e1f1ec", padx=24, pady=27)
-        outputs.pack(side="right", fill="both")
-        tk.Label(outputs, text="部署文件", bg="#e1f1ec", fg="#315a54",
-                 font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w", pady=(0, 10))
-        for filename, purpose in (("model.c", "参数与推理实现"), ("model.h", "C 调用接口"),
-                                  ("README.txt", "编译说明")):
-            tk.Label(outputs, text=filename, bg="#e1f1ec", fg=INK,
-                     font=("Consolas", 12, "bold")).pack(anchor="w")
-            tk.Label(outputs, text=purpose, bg="#e1f1ec", fg="#49665e",
-                     font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(0, 8))
+        body.pack(fill="both", expand=True)
+        form = tk.Frame(body, bg=BACKGROUND)
+        form.place(relx=.5, rely=.45, anchor="center")
+        tk.Label(form, text="将 PyTorch 模型导出为 C", bg=BACKGROUND, fg=INK,
+                 font=("Microsoft YaHei UI", 22, "bold")).pack()
+        tk.Label(form, text="查看模型结构与资源占用，选择精度和部署平台。", bg=BACKGROUND,
+                 fg=MUTED, font=("Microsoft YaHei UI", 11)).pack(pady=(6, 24))
+        choices = tk.Frame(form, bg=BACKGROUND)
+        choices.pack()
+        for index, (title, detail, action, command) in enumerate((
+            ("打开已有模型", "打开 .pth 或 .pt 文件，自动识别模型结构。", "打开模型文件…   Ctrl+O",
+             self._open_checkpoint),
+            ("只有训练权重", "提供模型构造函数和输入形状，\n生成可导出的计算图。", "从训练权重准备计算图…",
+             self.open_preparation),
+        )):
+            choices.columnconfigure(index, weight=1, uniform="choices")
+            card = tk.Frame(choices, bg="white", highlightbackground=DIVIDER, highlightcolor=DIVIDER, highlightthickness=1,
+                            padx=21, pady=20)
+            card.grid(row=0, column=index, padx=7, sticky="nsew")
+            tk.Label(card, text=title, bg="white", fg=INK,
+                     font=("Microsoft YaHei UI", 13, "bold")).pack(anchor="w")
+            tk.Label(card, text=detail, bg="white", fg=MUTED, justify="left",
+                     anchor="nw").pack(fill="x", pady=(7, 20))
+            style = "Accent.TButton" if index == 0 else "Side.TButton"
+            button = ttk.Button(card, text=action, style=style, command=command)
+            button.pack(side="bottom", fill="x")
+            self.controls.append((button, "normal"))
+            if index == 0:
+                self.welcome_open = button
 
     def _show_welcome(self):
         self.side_host.pack_forget()
@@ -410,10 +452,13 @@ class ModelStudio:
 
     def _responsive_sidebar(self, event):
         if event.widget is self.root:
-            width = 242 if event.width < 1050 else 286
+            narrow = event.width < 1050
+            width = 236 if narrow else 272
             if int(self.side_host.cget("width")) != width:
                 self.side_host.configure(width=width)
-                self.brand_label.configure(font=("Segoe UI", 14 if width == 242 else 16, "bold"))
+                self.brand_label.configure(font=("Segoe UI", 13 if narrow else 15, "bold"))
+                self.metric_font.configure(size=13 if narrow else 16)
+                self.workspace.configure(padding=(10, 9) if narrow else (18, 12))
 
     def _build_sidebar(self, outer):
         """Only the current step scrolls; its primary actions stay visible."""
@@ -437,10 +482,10 @@ class ModelStudio:
             self.step_buttons[key] = button
             self.controls.append((button, "normal"))
 
-        actions = tk.Frame(self.side_host, bg="#112c2e", padx=16, pady=12)
+        actions = tk.Frame(self.side_host, bg="#102139", padx=16, pady=12)
         actions.pack(side="bottom", fill="x")
         self.step_action_hint = tk.StringVar(self.root)
-        hint = tk.Label(actions, textvariable=self.step_action_hint, bg="#112c2e", fg="#bad3d0",
+        hint = tk.Label(actions, textvariable=self.step_action_hint, bg="#102139", fg="#c2d4f6",
                         font=("Microsoft YaHei UI", 9), anchor="w", justify="left")
         hint.pack(fill="x", pady=(0, 5))
         actions.bind("<Configure>", lambda event: hint.configure(wraplength=max(100, event.width - 36)))
@@ -451,8 +496,14 @@ class ModelStudio:
         canvas_host.pack(fill="both", expand=True)
         self.side_canvas = tk.Canvas(canvas_host, bg=SIDEBAR, highlightthickness=0, width=285)
         side_scroll = ttk.Scrollbar(canvas_host, orient="vertical", command=self.side_canvas.yview)
-        self.side_canvas.configure(yscrollcommand=side_scroll.set)
-        side_scroll.pack(side="right", fill="y")
+        def show_scrollbar(first, last):
+            if float(first) > 0 or float(last) < 1:
+                if not side_scroll.winfo_manager():
+                    side_scroll.pack(side="right", fill="y", before=self.side_canvas)
+                side_scroll.set(first, last)
+            elif side_scroll.winfo_manager():
+                side_scroll.pack_forget()
+        self.side_canvas.configure(yscrollcommand=show_scrollbar)
         self.side_canvas.pack(side="left", fill="both", expand=True)
         side = tk.Frame(self.side_canvas, bg=SIDEBAR, padx=16, pady=4)
         side_window = self.side_canvas.create_window((0, 0), window=side, anchor="nw")
@@ -461,10 +512,10 @@ class ModelStudio:
         self.side_pages = {key: tk.Frame(side, bg=SIDEBAR) for key in self.step_buttons}
         self.advanced_sections = {}
         source = self.side_pages["import"]
-        self._label(source, "当前模型文件")
-        path_entry = self._entry(source, self.model_path)
-        path_entry.bind("<Return>", lambda event: self.import_model())
         self._button(source, "打开其他模型…", self._open_checkpoint)
+        source_path = self._foldout(source, "path", "模型路径")
+        path_entry = self._entry(source_path, self.model_path)
+        path_entry.bind("<Return>", lambda event: self.import_model())
         import_options = self._foldout(source, "import", "补充权重文件的输入尺寸")
         self.import_dimensions = import_options.master
         self._field(import_options, "一维 CNN 输入宽度（可选）", self.input_length)
@@ -473,8 +524,10 @@ class ModelStudio:
         optimize = self.side_pages["optimize"]
         self.pruning_box = self._field(optimize, "压缩 / 剪枝方法", self.pruning, tuple(METHODS), help_text=HELP["pruning"])
         self.method_hint = tk.StringVar(self.root)
-        tk.Label(optimize, textvariable=self.method_hint, bg=SIDEBAR, fg="#a5bdce", justify="left",
-                 anchor="w", wraplength=253, font=("Microsoft YaHei UI", 9)).pack(fill="x", pady=(5, 9))
+        method_label = tk.Label(optimize, textvariable=self.method_hint, bg=SIDEBAR, fg="#bacfe9", justify="left",
+                                anchor="w", font=("Microsoft YaHei UI", 9))
+        method_label.pack(fill="x", pady=(5, 9))
+        optimize.bind("<Configure>", lambda e: method_label.configure(wraplength=max(100, e.width - 4)))
         self.calibration_anchor = self._field(optimize, "请求压缩比例 (%)", self.amount, help_text=HELP["amount"])
         self.calibration_panel = tk.Frame(optimize, bg=SIDEBAR)
         self._field(self.calibration_panel, "独立校准输入", self.calibration, help_text=HELP["calibration"])
@@ -486,7 +539,24 @@ class ModelStudio:
         deploy = self.side_pages["export"]
         self._field(deploy, "部署平台", self.runtime_target, TARGETS, help_text=HELP["target"])
         self.precision_box = self._field(deploy, "导出精度", self.precision, PRECISIONS, help_text=HELP["precision"])
-        self.scaling_box = self._field(deploy, "权重量化方法", self.scaling, SCALINGS, help_text=lambda: HELP[self.scaling.get()])
+        self.scaling_host = tk.Frame(deploy, bg=SIDEBAR)
+        self.scaling_host.pack(fill="x")
+        self.scaling_box = self._field(self.scaling_host, "权重量化方法", self.scaling, SCALINGS,
+                                      help_text=lambda: HELP[self.scaling.get()])
+        self.depthwise_host = tk.Frame(deploy, bg=SIDEBAR)
+        self.depthwise_checkbox = tk.Checkbutton(
+            self.depthwise_host, text="深度卷积保留 FP32", variable=self.fp32_depthwise,
+            anchor="w", bg=SIDEBAR, fg="white", activebackground=SIDEBAR, activeforeground="white",
+            selectcolor=SIDEBAR, disabledforeground="#98acbf", borderwidth=0, highlightthickness=0,
+            font=("Microsoft YaHei UI", 10))
+        self.depthwise_checkbox.pack(fill="x", pady=(7, 2))
+        self.controls.append((self.depthwise_checkbox, "normal"))
+        depthwise_hint = tk.Label(
+            self.depthwise_host, bg=SIDEBAR, fg="#bacfe9", justify="left", anchor="w",
+            font=("Microsoft YaHei UI", 9), wraplength=220,
+            text="可减小量化误差，可能增加 Flash 和耗时。请用同一批输入验证。")
+        depthwise_hint.pack(fill="x", pady=(0, 4))
+        self.depthwise_host.bind("<Configure>", lambda e: depthwise_hint.configure(wraplength=max(100, e.width - 4)))
         self.cnn_options = tk.Frame(deploy, bg=SIDEBAR)
         self.ptq_anchor = self._field(self.cnn_options, "激活量化", self.activation_policy,
             {"动态 · 逐样本": "dynamic", "静态 · 校准 INT8 CNN": "static"}, help_text=HELP["activations"])
@@ -546,7 +616,7 @@ class ModelStudio:
         self.current_step = step
         for key, page in self.side_pages.items():
             page.pack_forget()
-            self.step_buttons[key].configure(bg="#2d5554" if key == step else SIDEBAR,
+            self.step_buttons[key].configure(bg="#2c5187" if key == step else SIDEBAR,
                                              fg="white" if key == step else "#b7c9da")
         self.side_pages[step].pack(fill="x")
         self.side_secondary.pack(fill="x", pady=3)
@@ -583,7 +653,7 @@ class ModelStudio:
         if ready:
             if self.current.spec:
                 text, command = "量化与导出 →", lambda: self._select_step("export")
-                hint = ("已从计算图读取输入形状，可直接导出。" if self.current.spec.architecture == "graph"
+                hint = ("Ctrl+E 直接导出 C 模型" if self.current.spec.architecture == "graph"
                         else "可直接部署，或先进入「压缩与验证」。")
             else:
                 text, command, hint = "补充训练模型结构…", self.open_preparation, "已读取参数，补充模型结构后即可部署。"
@@ -643,17 +713,18 @@ class ModelStudio:
                                        font=("Microsoft YaHei UI", 15, "bold"))
         self.export_heading.pack(fill="x", pady=(0, 8))
         self.deploy_values = {}
-        for key, title in (("model", "当前模型"), ("target", "目标平台"), ("precision", "数值格式"),
-                           ("kernel", "算子设置"), ("files", "生成文件")):
+        for key, title in (("target", "目标平台"), ("precision", "数值格式"), ("kernel", "算子设置"),
+                           ("interface", "C 入口"), ("input", "输入编码"), ("files", "生成文件")):
             line = tk.Frame(panel, bg="white")
             line.pack(fill="x", pady=4)
             tk.Label(line, text=title, bg="white", fg="#536b70", width=9, anchor="w").pack(side="left")
             var = tk.StringVar(self.root)
             self.deploy_values[key] = var
-            tk.Label(line, textvariable=var, anchor="w", bg="white", fg=INK, justify="left",
-                     wraplength=460).pack(side="left", fill="x", expand=True)
+            content = tk.Label(line, textvariable=var, anchor="w", bg="white", fg=INK, justify="left")
+            content.pack(side="left", fill="x", expand=True)
+            line.bind("<Configure>", lambda e, label=content: label.configure(wraplength=max(150, e.width - 112)))
         self.deploy_guidance = tk.StringVar(self.root)
-        tk.Label(panel, textvariable=self.deploy_guidance, bg="#e6f1ed", fg="#205747", justify="left",
+        tk.Label(panel, textvariable=self.deploy_guidance, bg="#edf4ff", fg="#244f8e", justify="left",
                  padx=12, pady=8, anchor="w", wraplength=470).pack(fill="x", pady=(10, 4))
 
     def _open_export_folder(self):
@@ -682,22 +753,29 @@ class ModelStudio:
         static = self.activation_policy.get() == "static" and precision != "fp32"
         arch = self.current.spec.architecture if self.current and self.current.spec else None
         cache = self.cache_policy.get()
-        info = {"model": Path(self.current.source).name if self.current and self.current.source else "待导入",
+        prefix = self.prefix.get()
+        byte_input = f"{prefix}_run_int8 接收 uint8，步长 {self.scale.get()}，零点 {self.zero_point.get()}"
+        files = "model.c、model.h、example.c"
+        if arch != "graph":
+            files += "、runtime/"
+        info = {"interface": f"{prefix}_init  /  {prefix}_run",
+                "input": "FP32" if precision == "fp32" else f"{prefix}_run 接收 FP32\n{byte_input}",
                 "target": display(TARGETS, target), "precision": display(PRECISIONS, precision),
                 "kernel": "FP32" if precision == "fp32" else
                           (("静态 " + self.calibration_method.get() if static else "动态定标") + " · " +
                            display(CACHE_POLICIES, cache) if arch == "cnn" else
                            (self.recurrent_block.get() + " 步输入投影" if arch else "按模型结构选择")),
-                "files": "model.c、model.h、runtime/、README.txt、manifest.json"}
+                "files": files + "\nREADME.txt、manifest.json、analysis.json"}
         if arch == "graph":
             info["kernel"] = "可移植标量 FP32" if precision == "fp32" else "可移植标量 · 动态 INT8 / FP32 混合算子"
-            info["files"] = "model.c、model.h、example.c、README.txt、manifest.json"
+            if self.fp32_depthwise.get():
+                info["kernel"] = "可移植标量 · 动态 INT8 · 深度卷积 FP32"
         for key, value in info.items():
             self.deploy_values[key].set(value)
         if not arch:
             note = "先导入具有已知计算图的模型，再选择目标平台和导出精度。"
-        elif arch == "graph":
-            note = "model.c 和 model.h 已含算子实现。按导出 README 编译，并使用训练时的输入布局和预处理核对输出。"
+        elif arch == "graph" and target != "stm32f407-no-dsp":
+            note = "按 README.txt 编译 model.c，并用训练时的输入布局和预处理核对输出。"
         elif target != "auto" and cache == "packed":
             note = "当前目标使用标量内核。请在内核设置中选择常量直读或复制到 RAM。"
         elif static and not self.ptq_data.get().strip():
@@ -730,10 +808,6 @@ class ModelStudio:
         self.side_canvas.yview_scroll(int(-event.delta / 120), "units")
         return "break"
 
-    def _label(self, parent, text, small=False, pady=(3, 2)):
-        tk.Label(parent, text=text, anchor="w", bg=SIDEBAR, fg="#b8ccd9" if small else "white",
-                 font=("Microsoft YaHei UI", 9 if small else 10)).pack(fill="x", pady=pady)
-
     def _entry(self, parent, variable, width=None):
         entry = ttk.Entry(parent, textvariable=variable, width=width)
         entry.pack(fill="x", pady=2)
@@ -741,8 +815,8 @@ class ModelStudio:
         return entry
 
     def _help(self, parent, text, sidebar=False):
-        icon, tip = help_icon(parent, text, SIDEBAR if sidebar else BACKGROUND,
-                              "#a9d6d9" if sidebar else ACCENT)
+        background = parent.cget("background") if isinstance(parent, tk.Frame) else BACKGROUND
+        icon, tip = help_icon(parent, text, background, "#a9d6d9" if sidebar else ACCENT)
         icon.pack(side="right", padx=(5, 0))
         self.help_tips.append(tip)
         return icon
@@ -771,15 +845,16 @@ class ModelStudio:
         return widget
 
     def _button(self, parent, text, command, accent=False):
-        button = ttk.Button(parent, text=text, command=command, style="Accent.TButton" if accent else "TButton")
+        button = ttk.Button(parent, text=text, command=command, style="Accent.TButton" if accent else "Side.TButton")
         button.pack(fill="x", pady=3)
         self.controls.append((button, "normal"))
         return button
 
     @staticmethod
     def _text(parent, **options):
+        options.setdefault("wrap", "word")
         return tk.Text(parent, bg="white", fg=INK, relief="flat", padx=14, pady=12,
-                       font=("Microsoft YaHei UI", 10), wrap="word", state="disabled", **options)
+                       font=("Microsoft YaHei UI", 10), state="disabled", **options)
 
     @staticmethod
     def _set_text(widget, text):
@@ -852,6 +927,8 @@ class ModelStudio:
         }
         if options["activation_policy"] == "static":
             options["calibration_method"] = self.calibration_method.get()
+        if self.fp32_depthwise.get():
+            options["fp32_depthwise"] = True
         return options
 
     def _sync_ptq_options(self, *args):
@@ -882,12 +959,40 @@ class ModelStudio:
 
     def _sync_graph_controls(self, *args):
         arch = self.current.spec.architecture if self.current and self.current.spec else None
+        export = self.step_buttons["export"]
+        if not arch:
+            export.pack_forget()
+        elif not export.winfo_manager():
+            export.pack(fill="x", pady=2)
+        optimize = self.step_buttons["optimize"]
+        if arch == "graph" or not arch:
+            optimize.pack_forget()
+        elif not optimize.winfo_manager():
+            optimize.pack(fill="x", pady=2, before=self.step_buttons["export"])
+        choices = [label for label, method in METHODS.items()
+                   if not (arch in ("rnn", "lstm") and method in ("svd", "reconstruction"))]
+        self.pruning_box.configure(values=choices)
         fp32_only = _fp32_only_graph(self.current.spec if self.current else None)
         self.precision_box.configure(values=tuple(label for label, value in PRECISIONS.items()
                                                   if not fp32_only or value == "fp32"))
         if fp32_only and self.precision.get() != "fp32":
             self.precision.set("fp32")
         quantized = self.precision.get() != "fp32"
+        weighted = arch != "graph" or self.analysis["summary"].get("weight_sparsity") is not None
+        if quantized and weighted:
+            self.scaling_host.pack(fill="x", after=self.precision_box)
+        else:
+            self.scaling_host.pack_forget()
+        depthwise = False
+        if quantized and arch == "graph":
+            from model_converter.schema import has_depthwise
+            depthwise = has_depthwise(self.current.spec)
+        if depthwise:
+            self.depthwise_host.pack(fill="x", after=self.scaling_host)
+        else:
+            self.depthwise_host.pack_forget()
+            if self.fp32_depthwise.get():
+                self.fp32_depthwise.set(False)
         convolution = quantized and arch in (None, "cnn")
         recurrent = quantized and arch in (None, "rnn", "lstm")
         if not convolution:
@@ -902,7 +1007,7 @@ class ModelStudio:
             self.recurrent_block.set("1")
         self.cache_box.configure(values=tuple(label for label, value in CACHE_POLICIES.items()
                                              if self.runtime_target.get() == "auto" or value != "packed"))
-        for widget, enabled, state in ((self.scaling_box, quantized, "readonly"),
+        for widget, enabled, state in ((self.scaling_box, quantized and weighted, "readonly"),
                                        (self.ptq_anchor, convolution, "readonly"),
                                        (self.cache_box, convolution, "readonly"),
                                        (self.cache_budget_box, convolution, "normal"),
@@ -916,6 +1021,8 @@ class ModelStudio:
             self.step_action_hint.set(GRAPH_CANDIDATE_HINT if arch == "graph" else "保留导入基线，可随时恢复。")
         self.side_primary.configure(state="disabled" if self.busy or (candidate_step and arch == "graph") else "normal")
         self.side_secondary.configure(state="disabled" if self.busy or (arch == "graph" and self.current_step != "import") else "normal")
+        if arch == "graph" and self.current_step == "export":
+            self.side_secondary.pack_forget()
         self._sync_method_options()
         self._sync_ptq_options()
         self._sync_import_actions()
@@ -1022,6 +1129,7 @@ class ModelStudio:
         from .analysis import analyze_session, load_session
         session = load_session(path, **options)
         settings = dict(report_options)
+        settings.pop("fp32_depthwise", None)
         if _fp32_only_graph(session.spec):
             settings["precision"] = "fp32"
         if session.spec and (session.spec.architecture != "cnn" or settings["precision"] == "fp32"):
@@ -1035,13 +1143,13 @@ class ModelStudio:
     def _accept_import(self, result, identity):
         session, analysis, settings = result
         self.original = self.current = session
+        self.analysis = self.baseline = analysis
         self.precision.set(settings["precision"])
         self.activation_policy.set(settings["activation_policy"])
         self.recurrent_block.set(str(settings["recurrent_block"]))
         self.cache_policy.set(settings["cache_policy"])
         if settings["cache_budget_bytes"] is None:
             self.cache_budget.set("")
-        self.analysis = self.baseline = analysis
         self.import_identity = identity
         self.loaded_input_fields = self._import_fields()
         method = METHODS.get(self.pruning.get(), self.pruning.get())
@@ -1092,6 +1200,12 @@ class ModelStudio:
 
     def _clear(self):
         self.loaded_input_fields = None
+        self.fp32_depthwise.set(False)
+        self.visible_layers.clear()
+        self.selected_layer = None
+        self.layer_query.set("")
+        self.overview_button.pack_forget()
+        self.inspector_title.set("模型概览")
         self.quality_tag.pack_forget()
         self.prepare_button.pack_forget()
         self.metric_cards.pack_forget()
@@ -1141,7 +1255,7 @@ class ModelStudio:
 
     def _mark_estimate_pending(self, *args):
         if self.analysis and not self.busy:
-            self._render()
+            self._update_estimate_label()
 
     def reanalyze(self):
         def begin():
@@ -1346,8 +1460,32 @@ class ModelStudio:
 
     def _draw_empty(self, message):
         self.graph.delete("all")
-        self.graph.create_text(220, 150, text=message, fill="#75859a", font=("Microsoft YaHei UI", 13), width=360)
-        self.graph.configure(scrollregion=(0, 0, 440, 450))
+        width = max(220, self.graph.winfo_width())
+        self.graph.create_text(width // 2, 95, text=message, fill=MUTED, justify="center",
+                               font=("Microsoft YaHei UI", 11), width=width - 20)
+        self.graph.configure(scrollregion=(0, 0, width, 180))
+
+    def _update_estimate_label(self):
+        """Reflect edits without repopulating the tensor tables and graph on every keystroke."""
+        report = self.analysis
+        report_precision = report.get("deployment", {}).get("precision", "未标明")
+        deployment = report.get("deployment", {})
+        changed = report_precision != self.precision.get() or deployment.get("cache_policy", "none") != self.cache_policy.get()
+        changed = changed or deployment.get("weight_scaling", self.scaling.get()) != self.scaling.get()
+        changed |= deployment.get("fp32_depthwise", False) != self.fp32_depthwise.get()
+        budget = self.cache_budget.get().strip()
+        changed |= budget != ("" if deployment.get("cache_budget_bytes") is None else str(deployment["cache_budget_bytes"]))
+        changed |= str(deployment.get("recurrent_block", 1)) != self.recurrent_block.get()
+        changed |= deployment.get("activation_policy", "dynamic") != self.activation_policy.get()
+        if self.activation_policy.get() == "static":
+            changed |= deployment.get("calibration_method") != self.calibration_method.get()
+        pending = "（部署设置已改，请更新估算）" if changed else ""
+        subtitle = (f"{report.get('schema') or '仅张量查看'}   ·   报告 {report_precision}{pending}"
+                    f"   ·   {len(report['layers'])} 个计算节点")
+        if self.current.changes:
+            subtitle += f"   ·   {len(self.current.changes)} 次优化"
+        self.subtitle.configure(text=subtitle)
+        self.estimate_button.configure(style="Accent.TButton" if changed else "Side.TButton")
 
     def _render(self):
         report = self.analysis
@@ -1363,22 +1501,8 @@ class ModelStudio:
         summary = report["summary"]
         for key, variable in self.card_values.items():
             variable.set(size_text(summary[key]) if "bytes" in key else number(summary[key]))
-        report_precision = report.get("deployment", {}).get("precision", "未标明")
+        self._update_estimate_label()
         deployment = report.get("deployment", {})
-        changed = report_precision != self.precision.get() or deployment.get("cache_policy", "none") != self.cache_policy.get()
-        changed = changed or deployment.get("weight_scaling", self.scaling.get()) != self.scaling.get()
-        budget = self.cache_budget.get().strip()
-        changed |= budget != ("" if deployment.get("cache_budget_bytes") is None else str(deployment["cache_budget_bytes"]))
-        changed |= str(deployment.get("recurrent_block", 1)) != self.recurrent_block.get()
-        changed |= deployment.get("activation_policy", "dynamic") != self.activation_policy.get()
-        if self.activation_policy.get() == "static":
-            changed |= deployment.get("calibration_method") != self.calibration_method.get()
-        pending = "（部署设置已改，请更新估算）" if changed else ""
-        subtitle = (f"{report.get('schema') or '仅张量查看'}   ·   报告 {report_precision}{pending}"
-                    f"   ·   {len(report['layers'])} 个计算节点")
-        if self.current.changes:
-            subtitle += f"   ·   {len(self.current.changes)} 次优化"
-        self.subtitle.configure(text=subtitle)
         self._set_text(self.layer_details, "")
         self._set_text(self.tensor_details, "")
         self.layers.delete(*self.layers.get_children())
@@ -1394,33 +1518,39 @@ class ModelStudio:
             self.tensors.insert("", "end", iid=str(index), values=(tensor["name"], shape_text(tensor["shape"]),
                 tensor["dtype"], number(tensor["elements"]), size_text(tensor["bytes"]),
                 f"{100 * tensor['zero_fraction']:.1f}%", number(tensor["min"]), number(tensor["max"])))
-        self._draw_graph()
+        self.selected_layer = None
+        self._filter_layers()
         heavy = sorted((layer for layer in report["layers"] if layer.get("macs")),
                        key=lambda layer: layer["macs"], reverse=True)[:3]
         graph = self.current.spec is not None and self.current.spec.architecture == "graph"
-        explanations = ("结构总览\n\n点击左侧节点查看这一层的输入、输出与参数。\n\n"
-                        "理论计算量最大的层\n" + "\n".join(
-                            f"• {layer['name']}：{100 * layer['macs'] / total:.1f}%"
-                            for layer in heavy) +
-                        "\n\n逻辑层的输出大小与实际分配的工作区请分开查看。\n"
-                        "实际速度还受内核、缓存与芯片影响。") if report["supported"] else (
+        layers = report["layers"]
+        dimensions = report.get("dimensions", {})
+        input_shape = dimensions.get("input_shape") or (layers[0]["input_shape"] if layers else None)
+        output_shape = dimensions.get("output_shape") or (layers[-1]["output_shape"] if layers else None)
+        explanations = (f"输入    {shape_text(input_shape)}\n输出    {shape_text(output_shape)}"
+                        "\n\n选择左侧节点查看参数和连接。" if report["supported"] else (
                             "当前为张量查看模式\n\n计算图语义尚未确认，暂不估算连接关系、计算量与部署内存。\n"
-                            "点击“补充训练模型结构”，指定原模型构造函数和输入样例。生成的新图可直接分析与导出。")
-        if graph:
-            explanations += "\n\n节点按执行次序排列。点击节点可查看实际输入来自哪些节点。"
-        elif report["supported"] and hasattr(self.current, "metadata") and not self.current.metadata.get("schema"):
+                            "点击“补充训练模型结构”，指定原模型构造函数和输入样例。生成的新图可直接分析与导出。"))
+        if heavy:
+            explanations += "\n\n理论计算量最大的层"
+            for layer in heavy:
+                share = 100 * layer["macs"] / total
+                percent = f"{share:.1f}%" if share >= .1 else "<0.1%"
+                explanations += f"\n{percent}    {layer['name']}"
+        if not graph and report["supported"] and hasattr(self.current, "metadata") and not self.current.metadata.get("schema"):
             explanations += (f"\n\n权重与 {report['schema']} 的参数布局匹配。"
                              "请确认训练模型的 forward 与上图一致。")
         if (not report["supported"] and getattr(self.current, "metadata", {}).get("schema") == "torch_graph_v1"
                 and self.current.warnings):
             explanations = "计算图无法导出。请根据诊断修改模型或导入设置。\n\n" + self.current.warnings[-1]
         if self.current.warnings:
-            explanations += f"\n\n存在 {len(self.current.warnings)} 条导入提示，详见验证页的技术诊断。"
+            explanations += f"\n\n{len(self.current.warnings)} 条导入提示，可在工具菜单查看诊断。"
         if not report["supported"]:
             self.prepare_button.pack(fill="x", pady=(2, 6), before=self.details)
         else:
             self.prepare_button.pack_forget()
-        self._set_text(self.details, explanations)
+        self.overview = explanations
+        self._show_overview()
         self.compare_table.delete(*self.compare_table.get_children())
         for key, label in (("total_parameters", "部署图参数" if graph else "可训练参数"), ("macs", "理论 MAC"),
                            ("deployed_parameter_bytes", "导出常量负载"),
@@ -1483,39 +1613,139 @@ class ModelStudio:
             self.validation_scope.set(GRAPH_CANDIDATE_HINT)
         self.validation_errors.set(view["errors"])
 
+    def _build_layer_search(self, parent):
+        bar = tk.Frame(parent, bg="white", padx=12, pady=9)
+        bar.pack(fill="x")
+        tk.Label(bar, text="查找", fg=MUTED, bg="white").pack(side="left", padx=(0, 6))
+        self.search_count = tk.StringVar(self.root)
+        tk.Label(bar, textvariable=self.search_count, fg=MUTED, bg="white",
+                 font=("Segoe UI", 9)).pack(side="right", padx=(7, 0))
+        self.layer_search = ttk.Entry(bar, textvariable=self.layer_query, width=12)
+        self.layer_search.pack(side="left", fill="x", expand=True)
+        self.layer_search.bind("<Escape>", lambda _: self.layer_query.set(""))
+        self.layer_search.bind("<Return>", lambda _: self._move_graph_selection(1))
+        self.layer_search.bind("<Down>", lambda _: self._move_graph_selection(1))
+        self.layer_search.bind("<Up>", lambda _: self._move_graph_selection(-1))
+        self.layer_query.trace_add("write", self._filter_layers)
+        self.graph_font = font.Font(root=self.root, family="Microsoft YaHei UI", size=10, weight="bold")
+        self.shape_font = font.Font(root=self.root, family="Segoe UI", size=10)
+        self.row_height = max(80, 3 * self.graph_font.metrics("linespace") + 24)
+
+    def _find_layer(self, event=None):
+        if self.analysis and self.analysis["layers"] and not self.busy:
+            self._select_step("import")
+            self.layer_search.focus_set()
+            self.layer_search.selection_range(0, "end")
+        return "break"
+
+    def _filter_layers(self, *_):
+        query = self.layer_query.get().strip().casefold()
+        rows = self.analysis["layers"] if self.analysis else []
+        self.visible_layers = [i for i, layer in enumerate(rows)
+                               if not query or query in layer["name"].casefold() or query in layer["op"].casefold()]
+        self.search_count.set(f"{len(self.visible_layers)} / {len(rows)}" if query else "Ctrl+F")
+        if self.selected_layer is not None and self.selected_layer not in self.visible_layers:
+            self._show_overview()
+        self.graph.yview_moveto(0)
+        self._draw_graph()
+
+    def _move_graph_selection(self, direction):
+        if self.visible_layers:
+            if self.selected_layer in self.visible_layers:
+                row = self.visible_layers.index(self.selected_layer) + direction
+            else:
+                row = 0 if direction > 0 else -1
+            row %= len(self.visible_layers)
+            self.graph.yview_moveto(row / len(self.visible_layers))
+            self.show_layer(self.visible_layers[row])
+        return "break"
+
+    def _select_graph_row(self, event):
+        self.graph.focus_set()
+        row = int(self.graph.canvasy(event.y) // self.row_height)
+        if 0 <= row < len(self.visible_layers):
+            self.show_layer(self.visible_layers[row])
+
+    def _scroll_graph(self, first, last):
+        self.graph_scroll.set(first, last)
+        if self.visible_layers:
+            self._paint_rows()
+
     def _draw_graph(self):
-        layers = self.analysis["layers"]
-        if not layers:
-            if self.analysis.get("architecture") == "graph":
+        if not self.analysis:
+            return
+        if not self.visible_layers:
+            if self.analysis["layers"]:
+                self._draw_empty("没有匹配的节点\n按 Esc 清除搜索条件")
+            elif self.analysis.get("architecture") == "graph":
                 self._draw_empty("输出直接引用输入，此图没有中间算子")
             else:
-                self._draw_empty("无法从此权重文件还原计算图\n可在“张量参数”中查看已加载数据")
+                self._draw_empty("暂时无法还原计算图\n可在“张量参数”中查看权重")
             return
-        self.graph.delete("all")
+        self.graph.configure(scrollregion=(0, 0, self.graph.winfo_width(), self.row_height * len(self.visible_layers)))
+        self._paint_rows()
+
+    @staticmethod
+    def _fit_label(label, face, width):
+        if face.measure(label) <= width:
+            return label
+        left, right = 0, len(label)
+        while right - left > 1:
+            pivot = (left + right) // 2
+            if face.measure(label[:pivot] + "…") <= width:
+                left = pivot
+            else:
+                right = pivot
+        return label[:left] + "…"
+
+    def _paint_rows(self):
+        """Only draw viewport rows. A single canvas binding handles clicks, including after a resize."""
+        graph = self.graph
+        graph.delete("all")
+        right = max(140, graph.winfo_width() - 12)
+        row_height = self.row_height
+        first = max(0, int(graph.canvasy(0) // row_height))
+        end = min(len(self.visible_layers), first + graph.winfo_height() // row_height + 2)
         total = self.analysis["summary"]["macs"] or 1
-        right = max(200, self.graph.winfo_width() - 16)
-        for index, layer in enumerate(layers):
-            y = 14 + 83 * index
-            tag = f"layer_{index}"
-            if index and "input_nodes" not in layer:
-                self.graph.create_line(26, y - 11, 26, y, fill="#b0ccc5", width=2)
-            color = "#e8f6f4" if layer["macs"] else "#f5f7fb"
-            self.graph.create_rectangle(14, y, right, y + 72, fill=color, outline="#d3e2e9", tags=tag)
-            self.graph.create_text(26, y + 14, text=f"{layer['name']}  ·  {layer['op']}",
-                                   anchor="w", fill=INK, font=("Microsoft YaHei UI", 10, "bold"), tags=tag)
-            self.graph.create_text(26, y + 35, text=f"{shape_text(layer['input_shape'])}  →  {shape_text(layer['output_shape'])}",
-                                   anchor="w", fill="#52657d", font=("Segoe UI", 10), tags=tag)
-            self.graph.create_text(26, y + 54, text=f"MAC  {number(layer['macs'])}     参数  {number(layer['parameters'])}",
-                                   anchor="w", fill=ACCENT, font=("Segoe UI", 10), tags=tag)
-            width = (right - 14) * (layer["macs"] or 0) / total
-            if width:
-                self.graph.create_rectangle(14, y + 69, 14 + width, y + 72, fill=ACCENT, outline="", tags=tag)
-            self.graph.tag_bind(tag, "<Button-1>", lambda event, i=index: self.show_layer(i))
-        self.graph.configure(scrollregion=(0, 0, right + 16, 83 * len(layers) + 18))
+        for row in range(first, end):
+            index = self.visible_layers[row]
+            layer = self.analysis["layers"][index]
+            y = row * row_height
+            selected = self.selected_layer == index
+            fill = "#eaf2ff" if selected else "white"
+            graph.create_rectangle(12, y, right, y + row_height - 3, fill=fill,
+                                   outline=ACCENT if selected else DIVIDER)
+            share = (layer["macs"] or 0) / total
+            if share:
+                graph.create_rectangle(12, y + row_height - 6, 12 + (right - 12) * share, y + row_height - 3,
+                                       fill=ACCENT, outline="")
+            name = layer["name"]
+            op = layer["op"]
+            title = op if name.casefold() == op.casefold() else f"{op}    {name}"
+            shapes = f"{shape_text(layer['input_shape'])}  →  {shape_text(layer['output_shape'])}"
+            metrics = f"MAC  {number(layer['macs'])}      参数  {number(layer['parameters'])}"
+            for line, (label, face, color) in enumerate(((title, self.graph_font, INK),
+                                                        (shapes, self.shape_font, MUTED),
+                                                        (metrics, self.shape_font, ACCENT))):
+                graph.create_text(24, y + (line + 0.5) * (row_height - 12) / 3 + 4, anchor="w", font=face,
+                                  text=self._fit_label(label, face, right - 35), fill=color)
+
+    def _show_overview(self):
+        self.inspector_title.set("模型概览")
+        self.overview_button.pack_forget()
+        self._set_text(self.details, self.overview)
+        if self.selected_layer is not None:
+            self.selected_layer = None
+            self._draw_graph()
 
     def show_layer(self, index):
-        if self.analysis:
+        if self.analysis and 0 <= index < len(self.analysis["layers"]):
             layer = self.analysis["layers"][index]
+            self.selected_layer = index
+            self.inspector_title.set("节点详情")
+            self.overview_button.pack(side="right")
+            if self.visible_layers:
+                self._paint_rows()
             text = (f"{layer['name']} · {layer['op']}\n\n"
                     f"输入  {shape_text(layer['input_shape'])}\n输出  {shape_text(layer['output_shape'])}\n\n"
                     f"参数  {number(layer['parameters'])}\n理论 MAC  {number(layer['macs'])}\n"
@@ -1563,6 +1793,23 @@ class ModelStudio:
             self.diagnostic_events.append(timestamp + text + "\n" + detail)
             self.diagnostic_events = self.diagnostic_events[-20:]
             self._set_text(self.diagnostics, "\n\n".join(self.diagnostic_events)[-100000:])
+
+    def _open_diagnostics(self):
+        if self.diagnostic_window and self.diagnostic_window.winfo_exists():
+            self.diagnostic_window.destroy()
+        window = self.diagnostic_window = tk.Toplevel(self.root)
+        window.title("操作记录与诊断")
+        window.transient(self.root)
+        window.geometry("680x420")
+        body = self._text(window, wrap="char")
+        scroll = ttk.Scrollbar(window, orient="vertical", command=body.yview)
+        body.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        body.pack(fill="both", expand=True)
+        history = "\n".join(self.log_events) if self.log_events else "暂无操作记录"
+        self._set_text(body, f"运行环境    {sys.executable}\n\n{history}\n\n" +
+                       "\n\n".join(self.diagnostic_events)[-100000:])
+        window.bind("<Escape>", lambda event: window.destroy())
 
     def _toggle_diagnostics(self):
         if self.show_diagnostics.get():

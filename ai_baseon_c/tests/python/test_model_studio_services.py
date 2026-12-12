@@ -157,6 +157,33 @@ class ServicesTests(unittest.TestCase):
         self.assertEqual((destination / "runtime" / "app.c").read_text(encoding="utf-8"), "/* application owned */")
         self.assertFalse(list(self.directory.glob(".studio-export-*")))
 
+    def test_depthwise_mixed_precision_charges_shared_arrays_once_and_matches_export(self):
+        from model_converter import save_graph_checkpoint
+        depthwise = nn.Conv1d(4, 4, 3, padding=1, groups=4)
+        model = nn.Sequential(depthwise, depthwise, nn.Conv1d(4, 4, 1, groups=2)).eval()
+        source = self.directory / "depthwise.pth"
+        save_graph_checkpoint(model, torch.rand(1, 4, 10), source)
+        session = load_session(source)
+        for precision in ("int8", "both"):
+            destination = self.directory / precision
+            result = export_session(session, destination, precision=precision, fp32_depthwise=True)
+            analysis, manifest = result["analysis"], result["manifest"]
+            self.assertEqual(analysis["deployment"]["fp32_depthwise_nodes"], manifest["fp32_depthwise_nodes"])
+            self.assertEqual(len(manifest["fp32_depthwise_nodes"]), 2)
+            self.assertEqual(analysis["layers"][0]["weight_bytes"], (4 * 3 + 4) * 4)
+            self.assertEqual(analysis["layers"][1]["weight_bytes"], 0)
+            self.assertEqual(analysis["summary"]["deployed_parameter_bytes"], manifest["parameter_bytes"])
+            self.assertEqual(analysis["summary"]["workspace_bytes_lower_bound"], manifest["workspace_bytes_lower_bound"])
+        for candidate, options in ((self.session, {"fp32_depthwise": True}),
+                                   (session, {"precision": "fp32", "fp32_depthwise": True}),
+                                   (session, {"fp32_depthwise": "false"})):
+            with self.assertRaises(ConversionError):
+                analyze_session(candidate, **options)
+            destination = self.directory / "invalid"
+            with self.assertRaises(ConversionError):
+                export_session(candidate, destination, **options)
+            self.assertFalse(destination.exists())
+
     def test_unknown_image_state_dict_explains_how_to_supply_graph(self):
         source = self.directory / "weights.pth"
         torch.save(nn.Conv2d(3, 8, 3).state_dict(), source)

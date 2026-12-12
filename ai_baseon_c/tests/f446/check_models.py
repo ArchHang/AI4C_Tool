@@ -113,6 +113,33 @@ class PointwiseHead(nn.Module):
         return silu(affine)
 
 
+class ChannelGate(nn.Module):
+    """A small gated classifier with channel broadcasting and both GELU formulas."""
+
+    def __init__(self):
+        super().__init__()
+        self.pool = nn.AdaptiveAvgPool1d(1)
+        self.offset = nn.Parameter(torch.tensor([-.25, .25, .5, -.5]).reshape(4, 1))
+        self.head = nn.Linear(4, 3)
+
+    def features(self, x):
+        gate = F.hardsigmoid(self.pool(x) + self.offset)
+        return self.pool(F.hardswish(x) * gate + F.leaky_relu(x, .125)).flatten(1)
+
+    @staticmethod
+    def activate(x):
+        return F.gelu(x) + F.gelu(x, approximate="tanh") + F.softplus(x, beta=1.25)
+
+    def forward(self, x):
+        return self.activate(self.head(self.features(x)))
+
+    def integer_reference(self, x):
+        q, scale = _codes(self.features(x))
+        weights, steps = _codes(self.head.weight, per_row=True)
+        affine = F.linear(q, weights).float() * steps.flatten() * scale + self.head.bias
+        return self.activate(affine)
+
+
 def fixtures():
     def recurrent(kind, length, width, hidden):
         state, module, head = make_recurrent(kind, width=width, hidden=hidden)
@@ -145,12 +172,13 @@ def fixtures():
         ("rnn_bidir", SequenceHead("relu", True, bias=False), (9, 3)),
         ("lstm_bidir", SequenceHead("lstm", True), (11, 3)),
         ("abs_silu", PointwiseHead(), (4, 67)),
+        ("channel_gate", ChannelGate(), (4, 67)),
     ]:
         if name == "image_residual":
             oracle = lambda model, x: _quantized_reference(
                 model, torch.from_numpy(x)[None]
             ).numpy()[0]
-        elif name in ("image_stride", "abs_silu"):
+        elif name in ("image_stride", "abs_silu", "channel_gate"):
             oracle = lambda model, x: model.integer_reference(torch.from_numpy(x)[None]).numpy()[0]
         else:
             oracle = reference

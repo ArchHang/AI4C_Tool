@@ -113,4 +113,88 @@ static inline float nn_math_tanh(float value)
 #endif
 }
 
+/* 分段线性门控。先判断饱和区，避免大正数在乘以 6 时溢出。 */
+static inline float nn_math_hardsigmoid(float value)
+{
+    if (value <= -3.0f) {
+        return 0.0f;
+    }
+
+    return value >= 3.0f ? 1.0f : (value + 3.0f) / 6.0f;
+}
+
+static inline float nn_math_hardswish(float value)
+{
+    if (value <= -3.0f) {
+        return -0.0f;
+    }
+
+    return value >= 3.0f ? value : value * (value + 3.0f) / 6.0f;
+}
+
+static inline float nn_math_leaky_relu(float value, float negative_slope)
+{
+    return value > 0.0f ? value : value * negative_slope;
+}
+
+static inline float nn_math_gelu(float value)
+{
+    /* 先缩小输入，有限输入乘以误差函数的饱和值时也不会溢出。 */
+    return (0.5f * value) * (1.0f + erff(0.7071067811865475f * value));
+}
+
+static inline float nn_math_gelu_tanh(float value)
+{
+    /* 此区间外 tanh 已舍入到正负 1，直接返回极限，省去三次项。 */
+    if (fabsf(value) >= 10.0f) {
+        return value < 0.0f ? -0.0f : value;
+    }
+
+    const float cube = value * value * value;
+    const float argument = 0.7978845608028654f * (value + 0.044715f * cube);
+
+    return (0.5f * value) * (1.0f + nn_math_tanh(argument));
+}
+
+/* 仅用于 0 <= term <= 1。令 u = term/(2+term)，则 ln(1+term) = 2 atanh(u)。
+ * |u| <= 1/3，保留到 13 次项后实数截断误差小于 1.1e-8。 */
+static inline float nn_math_log1p_unit(float term)
+{
+#if NN_FAST_ACTIVATIONS
+    /* 极小量的高阶项低于半个有效位，先返回以免除以 2 损失次正规数。 */
+    if (term < 0x1p-24f) {
+        return term;
+    }
+
+    const float ratio = term / (2.0f + term);
+    const float square = ratio * ratio;
+    float series = 1.0f / 13.0f;
+
+    series = 1.0f / 11.0f + square * series;
+    series = 1.0f / 9.0f + square * series;
+    series = 1.0f / 7.0f + square * series;
+    series = 1.0f / 5.0f + square * series;
+    series = 1.0f / 3.0f + square * series;
+
+    return (2.0f * ratio) * (1.0f + square * series);
+#else
+    return log1pf(term);
+#endif
+}
+
+static inline float nn_math_softplus(float value, float beta, float threshold)
+{
+    const float scaled = beta * value;
+
+    if (scaled > threshold) {
+        return value;
+    }
+
+    /* 正半轴提取线性项，避免 exp(beta*x) 溢出。负半轴保留接近零的输出。 */
+    const float term = nn_math_exp_nonpositive(-fabsf(scaled));
+    const float correction = nn_math_log1p_unit(term) / beta;
+
+    return scaled > 0.0f ? value + correction : correction;
+}
+
 #endif

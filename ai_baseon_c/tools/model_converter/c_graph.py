@@ -366,7 +366,7 @@ def emit_cnn(spec, prefix, precision, scale, zero_point, cache=(), calibration=N
 
         const float zero_point = fminf(fmaxf(-minimum / activation.scale, 0.0f), 255.0f);
 
-        activation.zp = (int)lrintf(zero_point);
+        activation.zp = (int)nn_round_bounded_i32(zero_point);
     }}
 
     quantize_u8(workspace->fc_hidden, {d['hidden_size']}u, activation.scale, activation.zp,
@@ -582,7 +582,7 @@ def emit_entry_points(prefix, precision, scale, zero_point):
         }} else if (normalized >= {float_literal(255 - zero_point)}) {{
             workspace->input_q[index] = 255u;
         }} else {{
-            workspace->input_q[index] = (uint8_t)((int32_t)lrintf(normalized) + {zero_point});
+            workspace->input_q[index] = (uint8_t)(nn_round_bounded_i32(normalized) + {zero_point});
         }}
     }}
 

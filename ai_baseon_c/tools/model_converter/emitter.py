@@ -2,12 +2,13 @@
 
 import io
 import json
+from numbers import Real
 from pathlib import Path
 import re
 
 import numpy as np
 
-from library_sources import RUNTIME_TARGETS, bundled_build_notes, export_runtime
+from library_sources import LIBRARY, RUNTIME_TARGETS, bundled_build_notes, export_runtime
 from .c_graph import (eca_workspace_member, emit_cnn, emit_common, emit_entry_points, emit_header, emit_int8_entry,
                       emit_recurrent, float_literal, format_float_literal)
 from .c_layout import render_c
@@ -182,6 +183,9 @@ def _write_model_source(stream, spec, prefix, precision, scale, input_zero_point
 
 ''' + "\n".join(f'#include "{include_dir}/{name}.h"' for name in runtime_headers)
     stream.write(includes + "\n\n")
+    if precision in ("int8", "both"):
+        # The unbundled package can link a prebuilt library without its private headers.
+        stream.write((LIBRARY / "src/kernels/nn_round.h").read_text(encoding="utf-8").rstrip() + "\n\n")
     for name, array in arrays.items():
         _write_c_array(stream, prefix + "_" + name, array)
     for layer, table in tables.items():
@@ -214,7 +218,9 @@ def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scal
                mse_min_ratio=0.5, mse_steps=101, cache_policy="none", cache_budget_bytes=None,
                activation_policy="dynamic", calibration_data=None, calibration_samples=256,
                recurrent_block=1, calibration_method="minmax", calibration_protected_classes=None,
-               bundled_target=None, static_head_profile=None):
+               bundled_target=None, static_head_profile=None, fp32_depthwise=False):
+    if type(fp32_depthwise) is not bool or (fp32_depthwise and spec.architecture != "graph"):
+        raise ConversionError("fp32_depthwise requires a PyTorch operator graph")
     if static_head_profile is not None and (activation_policy != "static" or calibration_method != "balanced"
                                             or spec.architecture != "cnn" or precision == "fp32"):
         raise ConversionError("A static head profile requires a balanced static CNN export with INT8 weights")
@@ -238,7 +244,7 @@ def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scal
         return emit_graph(spec, output_dir, prefix=prefix, precision=precision, input_scale=input_scale,
                           input_zero_point=input_zero_point, checkpoint_sha256=checkpoint_sha256,
                           weight_scaling=weight_scaling, mse_min_ratio=mse_min_ratio, mse_steps=mse_steps,
-                          runtime_target=bundled_target or "auto")
+                          runtime_target=bundled_target or "auto", fp32_depthwise=fp32_depthwise)
     validate_portable_storage(spec)
     scale = np.float32(input_scale)
     if (not np.isfinite(scale) or scale <= 0 or not isinstance(input_zero_point, int)
@@ -253,16 +259,30 @@ def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scal
                                 for ctype, _, count in members)
     if workspace_lower_bound > 0x7fffff00:
         raise ConversionError("Combined workspace exceeds portable signed 32-bit size bounds")
-    try:
-        quantized, metrics = quantize_parameters(spec, weight_scaling, mse_min_ratio, mse_steps)
-    except ValueError as error:
-        raise ConversionError(str(error)) from error
+    # FP32 has no quantized arrays or reconstruction metrics. Validate the
+    # supplied options without scanning the weight matrices for candidate scales.
+    quantized, metrics = {}, {}
+    if precision == "fp32":
+        if weight_scaling not in ("maxabs", "mse"):
+            raise ConversionError("weight_scaling must be maxabs or mse")
+        if (not isinstance(mse_min_ratio, Real) or isinstance(mse_min_ratio, bool)
+                or not 0 < mse_min_ratio <= 1):
+            raise ConversionError("mse_min_ratio must be finite in (0,1]")
+        if type(mse_steps) is not int or not 2 <= mse_steps <= 10001:
+            raise ConversionError("mse_steps must be an integer in [2,10001]")
+        for name, array in spec.arrays.items():
+            if array.dtype != np.float32 or not np.isfinite(array).all():
+                raise ConversionError(f"Expected finite FP32 parameter tensor: {name}")
+    else:
+        try:
+            quantized, metrics = quantize_parameters(spec, weight_scaling, mse_min_ratio, mse_steps)
+        except ValueError as error:
+            raise ConversionError(str(error)) from error
     arrays = {}
     for name, value in spec.arrays.items():
         if precision in ("fp32", "both") or not quantized_weight(name):
             arrays[name] = value
-    if precision in ("int8", "both"):
-        arrays.update(quantized)
+    arrays.update(quantized)
     calibration, tables = None, {}
     if activation_policy == "static":
         from .calibration import calibrate_cnn
@@ -347,6 +367,11 @@ int main(void)
                 "with ties-even zp and magnitude/128 constant fallback; "
                 "recurrent hidden affine per time step with runtime's truncating zp",
                 "bn_eps": spec.metadata.get("bn_eps", [1e-5] * 3) if spec.architecture == "cnn" else None}
+    if precision == "fp32":
+        # The speaker-board transport also uses input_quantization to decode
+        # its byte frames for the float entry point.
+        manifest["weight_quantization"] = None
+        manifest["activation_quantization"] = None
     source_schema = spec.metadata.get("source_schema")
     if not spec.metadata.get("schema"):
         manifest["graph_source"] = "legacy_template_from_state_dict"

@@ -1,6 +1,7 @@
 """Shape and parameter contracts shared by FX capture and checkpoint import."""
 
 from math import prod
+import struct
 
 from .schema import ConversionError
 
@@ -109,6 +110,40 @@ def _pool(op, x, attrs):
     return [*x[:2], *out]
 
 
+def _float_argument(value, name):
+    """Reject values which change class when written as a binary32 C literal."""
+    if type(value) not in (int, float) or not -3.4028234663852886e38 <= value <= 3.4028234663852886e38:
+        raise ConversionError(f"{name} must be a finite float32 number")
+    rounded = struct.unpack("f", struct.pack("f", value))[0]
+    if value != 0 and rounded == 0:
+        raise ConversionError(f"{name} underflows float32")
+
+
+def _binary_shape(op, inputs, attrs, params):
+    """Right-align dimensions, including frozen channel vectors and scalar literals."""
+    left = inputs[0]
+    if len(inputs) == 1 and "scalar" in attrs:
+        _fields(attrs, ("scalar",))
+        _fields(params, ())
+        _float_argument(attrs["scalar"], "scalar")
+        return left
+    _fields(attrs, ())
+    if len(inputs) == 1:
+        _fields(params, ("other",))
+        right = list(params["other"].shape)
+    elif len(inputs) == 2:
+        _fields(params, ())
+        right = inputs[1]
+    else:
+        raise ConversionError(f"{op} requires two operands")
+    rank = max(len(left), len(right))
+    left = [1] * (rank - len(left)) + left
+    right = [1] * (rank - len(right)) + right
+    if any(a != b and a != 1 and b != 1 for a, b in zip(left, right)):
+        raise ConversionError(f"{op} cannot broadcast shapes {left} and {right}")
+    return checked_shape([max(a, b) for a, b in zip(left, right)], op)
+
+
 def infer_shape(op, inputs, attrs, params):
     """Infer dimensions from operands; never trust the recorded output dimensions."""
     if not inputs:
@@ -127,7 +162,9 @@ def infer_shape(op, inputs, attrs, params):
                for shape in inputs[1:]):
             raise ConversionError("Concatenated tensors must match on every other axis")
         return checked_shape([*x[:axis], sum(shape[axis] for shape in inputs), *x[axis + 1:]], op)
-    if len(inputs) != (2 if op == "add" else 1):
+    if op in ("add", "mul"):
+        return _binary_shape(op, inputs, attrs, params)
+    if len(inputs) != 1:
         raise ConversionError(f"{op} has the wrong number of input tensors")
     if op in ("conv1d", "conv2d"):
         return checked_shape(_convolution(op, x, attrs, params), op)
@@ -168,11 +205,23 @@ def infer_shape(op, inputs, attrs, params):
                 or sorted(dims) != list(range(len(x)))):
             raise ConversionError("Permute requires one distinct axis per input dimension")
         return [x[i] for i in dims]
+    if op == "gelu":
+        _fields(attrs, ("approximate",))
+        if type(attrs["approximate"]) is not str or attrs["approximate"] not in ("none", "tanh"):
+            raise ConversionError("GELU approximate must be 'none' or 'tanh'")
+        return x
+    if op == "softplus":
+        _fields(attrs, ("beta", "threshold"))
+        _float_argument(attrs["beta"], "beta")
+        _float_argument(attrs["threshold"], "threshold")
+        if attrs["beta"] <= 0:
+            raise ConversionError("Softplus requires beta > 0")
+        return x
+    if op == "leaky_relu":
+        _fields(attrs, ("negative_slope",))
+        _float_argument(attrs["negative_slope"], "negative_slope")
+        return x
     _fields(attrs, ())
-    if op in ("identity", "relu", "relu6", "sigmoid", "tanh", "abs", "silu"):
+    if op in ("identity", "relu", "relu6", "sigmoid", "tanh", "abs", "silu", "hardswish", "hardsigmoid"):
         return x
-    if op == "add" and x == inputs[1]:
-        return x
-    if op == "add":
-        raise ConversionError("Residual Add requires equal operand shapes; broadcasting is unsupported")
     raise ConversionError(f"Unsupported graph operator: {op}")

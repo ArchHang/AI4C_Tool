@@ -3038,6 +3038,84 @@ void cnn_silu_f32(float *values, uint32_t size)
     }
 }
 
+void cnn_hardsigmoid_f32(float *values, uint32_t size)
+{
+    if (values == NULL) {
+        return;
+    }
+
+    for (uint32_t i = 0; i < size; i++) {
+        values[i] = nn_math_hardsigmoid(values[i]);
+    }
+}
+
+void cnn_hardswish_f32(float *values, uint32_t size)
+{
+    if (values == NULL) {
+        return;
+    }
+
+    for (uint32_t i = 0; i < size; i++) {
+        values[i] = nn_math_hardswish(values[i]);
+    }
+}
+
+int32_t cnn_leaky_relu_f32(float *values, uint32_t size, float negative_slope)
+{
+    if (values == NULL) {
+        return CNN_POINTER_NULL;
+    }
+
+    if (!isfinite(negative_slope)) {
+        return CNN_DATA_EXCEPTION;
+    }
+
+    for (uint32_t i = 0; i < size; i++) {
+        values[i] = nn_math_leaky_relu(values[i], negative_slope);
+    }
+
+    return CNN_NORMAL;
+}
+
+int32_t cnn_gelu_f32(float *values, uint32_t size, cnn_gelu_mode_t mode)
+{
+    if (values == NULL) {
+        return CNN_POINTER_NULL;
+    }
+
+    /* 在循环外选择公式，避免每个元素都检查模式。 */
+    if (mode == CNN_GELU_ERF) {
+        for (uint32_t i = 0; i < size; i++) {
+            values[i] = nn_math_gelu(values[i]);
+        }
+    } else if (mode == CNN_GELU_TANH) {
+        for (uint32_t i = 0; i < size; i++) {
+            values[i] = nn_math_gelu_tanh(values[i]);
+        }
+    } else {
+        return CNN_DATA_EXCEPTION;
+    }
+
+    return CNN_NORMAL;
+}
+
+int32_t cnn_softplus_f32(float *values, uint32_t size, float beta, float threshold)
+{
+    if (values == NULL) {
+        return CNN_POINTER_NULL;
+    }
+
+    if (!isfinite(beta) || beta <= 0.0f || !isfinite(threshold)) {
+        return CNN_DATA_EXCEPTION;
+    }
+
+    for (uint32_t i = 0; i < size; i++) {
+        values[i] = nn_math_softplus(values[i], beta, threshold);
+    }
+
+    return CNN_NORMAL;
+}
+
 void cnn_abs_s8(int8_t *codes, uint32_t size)
 {
     if (codes == NULL) {

@@ -154,6 +154,9 @@ class _MutationProxy(Proxy):
     def __iadd__(self, other):
         return self.tracer.create_proxy("call_function", operator.iadd, (self, other), {})
 
+    def __imul__(self, other):
+        return self.tracer.create_proxy("call_function", operator.imul, (self, other), {})
+
 
 class _Tracer(Tracer):
     def proxy(self, node):
@@ -188,8 +191,6 @@ def _verify_example(model, traced, example, output_shape):
                               "the eager model or FX trace returned a different tensor")
     if not torch.isfinite(expected).all().item() or not torch.isfinite(actual).all().item():
         raise ConversionError("The model or its FX trace produced a non-finite output on the example")
-    if not torch.isfinite(expected).all().item():
-        raise ConversionError("The eager model produced NaN/Inf on the validation example")
     try:
         torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
     except AssertionError as exc:

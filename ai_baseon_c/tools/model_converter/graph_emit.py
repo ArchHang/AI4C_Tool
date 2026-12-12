@@ -13,20 +13,22 @@ from library_sources import F407_FLAGS, LIBRARY, RUNTIME_TARGETS, bundled_build_
 from .c_graph import emit_common, emit_header, entry_signature, float_literal
 from .c_layout import render_c
 from .quantization import quantize_rows
-from .schema import ConversionError
+from .schema import ConversionError, GRAPH_INT8_POINTWISE, GRAPH_QUANTIZABLE_OPS, depthwise_indices
 
 
 _TEMPLATES = Path(__file__).parent
 _SPATIAL_AFFINE = {"conv1d", "conv2d", "linear"}
-_INT8_POINTWISE = {"abs", "silu"}
+_EXTRA_ACTIVATIONS = {"hardswish", "hardsigmoid", "leaky_relu", "softplus", "gelu"}
 # F446 measurements cross over at 31–42 elements. Small tensors also save 256 bytes of RAM.
 _SILU_TABLE_MIN_ELEMENTS = 64
 _RECURRENT = {"rnn", "lstm", "recurrent_view", "tensor_slice"}
 _VIEWS = {"identity", "flatten", "reshape"}
-_IN_PLACE = {"relu", "relu6", "sigmoid", "tanh", "add", "batchnorm"} | _INT8_POINTWISE
+_IN_PLACE = ({"relu", "relu6", "sigmoid", "tanh", "add", "mul", "batchnorm"}
+             | GRAPH_INT8_POINTWISE | _EXTRA_ACTIVATIONS)
 _POOL = {"avgpool1d", "avgpool2d", "maxpool1d", "maxpool2d"}
 _ADAPTIVE = {"adaptiveavgpool1d", "adaptiveavgpool2d"}
-_CHECK_FINITE = _SPATIAL_AFFINE | _POOL | _ADAPTIVE | {"rnn", "lstm", "add", "batchnorm"}
+_CHECK_FINITE = (_SPATIAL_AFFINE | _POOL | _ADAPTIVE
+                 | {"rnn", "lstm", "add", "mul", "batchnorm", "leaky_relu", "softplus"})
 _LIMIT = 0x7fffffff
 
 
@@ -51,19 +53,33 @@ def _weights(node):
     return set()
 
 
-def _parameter_kinds(spec, precision):
+def _float_nodes(spec, precision, fp32_depthwise):
+    if type(fp32_depthwise) is not bool:
+        raise ConversionError("fp32_depthwise must be boolean")
+    if not fp32_depthwise:
+        return frozenset()
+    selected = depthwise_indices(spec)
+    if precision == "fp32" or not selected:
+        raise ConversionError("fp32_depthwise requires an INT8 graph with depthwise convolutions")
+    if not any(i not in selected and node["op"] in GRAPH_QUANTIZABLE_OPS
+               for i, node in enumerate(spec.metadata["nodes"])):
+        raise ConversionError("保留深度卷积后没有可量化算子，请选择 FP32 或关闭深度卷积保护。")
+    return selected
+
+
+def _parameter_kinds(spec, precision, float_nodes):
     if precision not in ("int8", "both", "fp32"):
         raise ConversionError("precision must be fp32, int8 or both")
     floating, quantized = set(), set()
-    for node in spec.metadata["nodes"]:
-        weights = _weights(node)
+    for index, node in enumerate(spec.metadata["nodes"]):
+        weights = set() if index in float_nodes else _weights(node)
         for role, key in node["params"].items():
             if precision != "int8" or role not in weights:
                 floating.add(key)
             if precision != "fp32" and role in weights:
                 quantized.add(key)
-    if precision != "fp32" and not quantized and not any(
-            node["op"] in _INT8_POINTWISE for node in spec.metadata["nodes"]):
+    if precision != "fp32" and not any(
+            node["op"] in GRAPH_QUANTIZABLE_OPS for node in spec.metadata["nodes"]):
         raise ConversionError("This graph has no INT8 operators; select fp32")
     for name in floating | quantized:
         array = spec.arrays[name]
@@ -73,7 +89,7 @@ def _parameter_kinds(spec, precision):
     return floating, quantized
 
 
-def _workspace(spec, precision):
+def _workspace(spec, precision, float_nodes=frozenset()):
     """Map aliases and last reads, then first-fit tensor intervals in one float arena."""
     nodes = spec.metadata["nodes"]
     source_count = _elements(_shape(spec, -1))
@@ -91,7 +107,7 @@ def _workspace(spec, precision):
         ends[index] = index
         for source in sources:
             ends[roots[source]] = index
-        if precision != "fp32" and op in _SPATIAL_AFFINE:
+        if precision != "fp32" and op in _SPATIAL_AFFINE and index not in float_nodes:
             quant_scratch = max(quant_scratch, counts[sources[0]])
         if precision != "fp32" and op == "silu" and counts[index] >= _SILU_TABLE_MIN_ELEMENTS:
             silu_table = True
@@ -159,10 +175,11 @@ def _resources(spec, floating, quantized, members):
     return sizes, memory
 
 
-def graph_resources(spec, precision):
+def graph_resources(spec, precision, fp32_depthwise=False):
     """Return Studio's per-array payload and workspace accounting without quantizing weights."""
-    floating, quantized = _parameter_kinds(spec, precision)
-    _, members = _workspace(spec, precision)
+    float_nodes = _float_nodes(spec, precision, fp32_depthwise)
+    floating, quantized = _parameter_kinds(spec, precision, float_nodes)
+    _, members = _workspace(spec, precision, float_nodes)
     return _resources(spec, floating, quantized, members)
 
 
@@ -219,7 +236,7 @@ def _config_decl(spec, index, node):
     return f"static const graph_{kind}_t graph_cfg_{index} = {{{{{dimensions}}}, {fields}}};"
 
 
-def _conv_source(quantized):
+def _conv_source(quantized, operators, graph_ops):
     source = (_TEMPLATES / "graph_conv.c.in").read_text(encoding="utf-8")
     values = {"KIND": "int8" if quantized else "fp32", "TYPE": "int8_t" if quantized else "float",
               "ACC": "int32_t" if quantized else "float",
@@ -230,25 +247,35 @@ def _conv_source(quantized):
               "VALUE": "graph_rescale(sum, params->scales[oc], input_scale)" if quantized else "sum"}
     for field, value in values.items():
         source = source.replace("@" + field + "@", value)
+    # A mixed graph can have an FP32 convolution and only an INT8 linear layer.
+    # Suppress the unused companion kernel for each precision in that case.
+    if graph_ops & {"conv1d", "conv2d"} and not operators & {"conv1d", "conv2d"}:
+        source = source.replace("#if GRAPH_CONV", "#if 0")
+    if "linear" in graph_ops and "linear" not in operators:
+        source = source.replace("#if GRAPH_LINEAR", "#if 0")
     return source
 
 
-def _kernel_source(ops, precision, wide_rescale):
-    has_conv = bool(ops & _SPATIAL_AFFINE)
+def _kernel_source(nodes, precision, wide_rescale, float_nodes):
+    ops = {node["op"] for node in nodes}
     flags = {"CONV": bool(ops & {"conv1d", "conv2d"}), "LINEAR": "linear" in ops,
-             "QUANTIZE": bool(has_conv or ops & (_INT8_POINTWISE | {"rnn", "lstm"})) and precision != "fp32",
+             "QUANTIZE": bool(ops & GRAPH_QUANTIZABLE_OPS) and precision != "fp32",
              "WIDE_RESCALE": wide_rescale, "POOL": bool(ops & _POOL), "ADAPTIVE": bool(ops & _ADAPTIVE)}
-    code = ["\n".join(f"#define GRAPH_{name} {int(value)}" for name, value in flags.items()),
-            (_TEMPLATES / "graph_spatial.h").read_text(encoding="utf-8")]
-    if ops & {"rnn", "lstm", "sigmoid", "tanh", "silu"} or ("abs" in ops and precision != "fp32"):
+    code = ["\n".join(f"#define GRAPH_{name} {int(value)}" for name, value in flags.items())]
+    if flags["QUANTIZE"]:
+        code.append((LIBRARY / "src/kernels/nn_round.h").read_text(encoding="utf-8"))
+    code.append((_TEMPLATES / "graph_spatial.h").read_text(encoding="utf-8"))
+    if (ops & ({"rnn", "lstm", "sigmoid", "tanh", "silu"} | _EXTRA_ACTIVATIONS)
+            or ("abs" in ops and precision != "fp32")):
         code.append((LIBRARY / "src/nn_math.h").read_text(encoding="utf-8"))
     if "silu" in ops and precision != "fp32":
         code.append((LIBRARY / "src/kernels/nn_silu_s8.h").read_text(encoding="utf-8"))
-    if has_conv:
-        if precision != "int8":
-            code.append(_conv_source(False))
-        if precision != "fp32":
-            code.append(_conv_source(True))
+    floating = ops if precision != "int8" else {nodes[i]["op"] for i in float_nodes}
+    integer = {node["op"] for i, node in enumerate(nodes) if i not in float_nodes}
+    if floating & _SPATIAL_AFFINE:
+        code.append(_conv_source(False, floating, ops))
+    if precision != "fp32" and integer & _SPATIAL_AFFINE:
+        code.append(_conv_source(True, integer, ops))
     if ops & _RECURRENT:
         from .recurrent_graph_c import recurrent_source
         code.append(recurrent_source(ops))
@@ -333,6 +360,30 @@ def _pointwise_int8(op, index, src, dst, count):
             f"    {dst}[i] = value > FLT_MAX ? FLT_MAX : value;\n}}"]
 
 
+def _broadcast_stage(left, right, destination, left_shape, right_shape, shape, symbol):
+    """Compile singleton dimensions into fixed strides. Never materialize expanded operands."""
+    def load(pointer, axes):
+        padded = [1] * (len(shape) - len(axes)) + list(axes)
+        terms = []
+        for axis, size in enumerate(padded):
+            if size == 1:
+                continue
+            stride = math.prod(padded[axis + 1:])
+            name = f"axis_{axis}"
+            terms.append(name if stride == 1 else f"{name} * {stride}u")
+        return f"{pointer}[{' + '.join(terms) or '0u'}]"
+
+    lhs = load(left, left_shape)
+    rhs = load(right, right_shape)
+    result = f"{load(destination, shape)} = {lhs} {symbol} {rhs};"
+    for axis in reversed(range(len(shape))):
+        if shape[axis] > 1:
+            name = f"axis_{axis}"
+            result = (f"for (size_t {name} = 0; {name} < {shape[axis]}u; {name}++) {{\n"
+                      f"{indent(result, '    ')}\n}}")
+    return result
+
+
 def _stages(spec, index, node, offsets, names, quantized):
     """Each returned block may be moved to a helper with only workspace as input."""
     op, inputs = node["op"], node["inputs"]
@@ -345,7 +396,7 @@ def _stages(spec, index, node, offsets, names, quantized):
         else:
             params[role] = names[key]
     count = _elements(node["shape"])
-    if quantized and op in _INT8_POINTWISE:
+    if quantized and op in GRAPH_INT8_POINTWISE:
         return _pointwise_int8(op, index, src, dst, count)
     if op in _SPATIAL_AFFINE:
         weight, bias = params["weight"], params.get("bias", "NULL")
@@ -377,16 +428,40 @@ def _stages(spec, index, node, offsets, names, quantized):
     if op == "batchnorm":
         channel = f"(i / {math.prod(node['shape'][2:])}u) % {node['shape'][1]}u"
         expr = f"{src}[i] * {params['scale']}[{channel}] + {params['offset']}[{channel}]"
-    elif op == "add":
-        expr = f"{src}[i] + {sources[1]}[i]"
+    elif op in ("add", "mul"):
+        symbol = "+" if op == "add" else "*"
+        if "scalar" in node["attrs"]:
+            expr = f"{src}[i] {symbol} {float_literal(node['attrs']['scalar'])}"
+        else:
+            left_shape = _shape(spec, inputs[0])
+            if "other" in params:
+                right = params["other"]
+                right_shape = list(spec.arrays[node["params"]["other"]].shape)
+            else:
+                right, right_shape = sources[1], _shape(spec, inputs[1])
+            if left_shape != right_shape:
+                return [_broadcast_stage(src, right, dst, left_shape, right_shape, node["shape"], symbol)]
+            expr = f"{src}[i] {symbol} {right}[i]"
     elif op == "relu":
-        expr = f"fmaxf(0.0f, {src}[i])"
+        expr = f"{src}[i] > 0.0f ? {src}[i] : 0.0f"
     elif op == "relu6":
-        expr = f"fminf(6.0f, fmaxf(0.0f, {src}[i]))"
+        expr = f"{src}[i] <= 0.0f ? 0.0f : ({src}[i] >= 6.0f ? 6.0f : {src}[i])"
     elif op == "abs":
         expr = f"fabsf({src}[i])"
     elif op == "silu":
         expr = f"nn_math_silu({src}[i])"
+    elif op in ("hardsigmoid", "hardswish"):
+        expr = f"nn_math_{op}({src}[i])"
+    elif op == "leaky_relu":
+        slope = float_literal(node["attrs"]["negative_slope"])
+        expr = f"nn_math_leaky_relu({src}[i], {slope})"
+    elif op == "gelu":
+        kernel = "nn_math_gelu_tanh" if node["attrs"]["approximate"] == "tanh" else "nn_math_gelu"
+        expr = f"{kernel}({src}[i])"
+    elif op == "softplus":
+        beta = float_literal(node["attrs"]["beta"])
+        threshold = float_literal(node["attrs"]["threshold"])
+        expr = f"nn_math_softplus({src}[i], {beta}, {threshold})"
     elif op == "tanh":
         expr = f"nn_math_tanh({src}[i])"
     elif op == "sigmoid":
@@ -431,13 +506,13 @@ def _execution_functions(prefix, mode, stages, result):
     return "\n\n".join(functions)
 
 
-def _execution(spec, prefix, offsets, names, quantized):
+def _execution(spec, prefix, offsets, names, quantized, float_nodes):
     mode = "int8" if quantized else "fp32"
     body = []
     for index, node in enumerate(spec.metadata["nodes"]):
         if node["op"] in _VIEWS:
             continue
-        stages = _stages(spec, index, node, offsets, names, quantized)
+        stages = _stages(spec, index, node, offsets, names, quantized and index not in float_nodes)
         # Check overflowing arithmetic before it feeds a quantizer or activation.
         # Pointwise bounded activations and pure data movement preserve finiteness.
         if node["op"] in _CHECK_FINITE:
@@ -539,7 +614,7 @@ int main(void)
 
 def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_scale=1 / 255,
                input_zero_point=0, checkpoint_sha256=None, weight_scaling="maxabs",
-               mse_min_ratio=0.5, mse_steps=101, runtime_target=None):
+               mse_min_ratio=0.5, mse_steps=101, runtime_target=None, fp32_depthwise=False):
     """Write a standalone export into the caller's staging directory and return its manifest."""
     from .emitter import _write_c_array
     if not re.fullmatch(r"[a-z][a-z0-9_]*", prefix):
@@ -556,8 +631,9 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
             or not 0 < input_scale <= float(np.finfo(np.float32).max) or np.float32(input_scale) <= 0
             or type(input_zero_point) is not int or not 0 <= input_zero_point <= 255):
         raise ConversionError("uint8 input requires positive finite float32 scale and zero point in [0,255]")
-    floating, quantized = _parameter_kinds(spec, precision)
-    offsets, members = _workspace(spec, precision)
+    float_nodes = _float_nodes(spec, precision, fp32_depthwise)
+    floating, quantized = _parameter_kinds(spec, precision, float_nodes)
+    offsets, members = _workspace(spec, precision, float_nodes)
     _, memory = _resources(spec, floating, quantized, members)
     nodes = spec.metadata["nodes"]
     ops = {node["op"] for node in nodes}
@@ -571,12 +647,12 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
         max(float(a.max()), -float(a.min())) * (254 * math.prod(a.shape[1:])) > float(np.finfo(np.float32).max)
         for a in (spec.arrays[key] for key in quantized)
     )
-    source = [_kernel_source(ops, precision, wide_rescale), *configurations, emit_common(prefix)]
+    source = [_kernel_source(nodes, precision, wide_rescale, float_nodes), *configurations, emit_common(prefix)]
     for is_int8 in (False, True):
         if (is_int8 and precision == "fp32") or (not is_int8 and precision == "int8"):
             continue
         mode = "int8" if is_int8 else "fp32"
-        source.append(_execution(spec, prefix, offsets, names, is_int8))
+        source.append(_execution(spec, prefix, offsets, names, is_int8, float_nodes))
         for suffix in (("run_int8", "run_quantized") if is_int8 else ("run_fp32",)):
             source.append(_entry(prefix, suffix, mode, offsets[-1], input_scale, input_zero_point))
     delegate = "run_quantized" if precision == "int8" else "run_fp32"
@@ -636,12 +712,16 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
                 "workspace_alignment": "query <prefix>_workspace_alignment() on target ABI",
                 "weight_cache": memory["weight_cache"], "parameter_bytes": memory["parameter_array_bytes"],
                 "bundled_runtime": runtime}
-    if precision != "fp32" and ops & _INT8_POINTWISE:
+    if precision != "fp32" and ops & GRAPH_INT8_POINTWISE:
         manifest["activation_quantization"] = (
             "Conv/Linear inputs and recurrent products use dynamic INT8. Abs/SiLU quantize each input "
             "tensor symmetrically (zero point 0, scale=max(max(abs(x))/127,1e-12)), compute signed "
             "INT8 output codes at the same scale, then decode to the FP32 graph arena. "
             "Other nonlinearities and recurrent states use FP32.")
+    if float_nodes:
+        manifest["fp32_depthwise_nodes"] = [nodes[i]["name"] for i in sorted(float_nodes)]
+        manifest["activation_quantization"] += (
+            " Depthwise convolutions listed in fp32_depthwise_nodes use FP32 inputs and weights.")
     if precision == "fp32":
         for field in ("weight_quantization", "activation_quantization", "input_quantization"):
             manifest[field] = None

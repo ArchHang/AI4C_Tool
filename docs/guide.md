@@ -109,11 +109,16 @@ python -c "import sys, torch, numpy, tkinter; print(sys.executable); print(torch
 | 最大池化、平均池化、自适应平均池化 | 一维或二维，输出尺寸随算子配置推导。自适应输出为 1 时可作全局平均池化 | 池化返回一个张量，索引输出需在模型侧另行处理 |
 | `nn.Linear`、`nn.Flatten`、BN、常见激活 | 线性层作用于最后一个维度。BN 使用冻结统计量。支持 ReLU、ReLU6、sigmoid、tanh | 模型在 `eval()` 模式捕获。普通 Dropout 在推理中为恒等映射 |
 | 绝对值、SiLU | 支持 `abs(x)`、`torch.abs(x)`、`torch.absolute(x)`、对应张量方法，以及 `nn.SiLU()`、`F.silu(x)`。也可单独导出只有这些算子的模型 | FP32 和 INT8 都可导出。原地写法仅用于独占的中间张量。对模型输入、共享分支或视图使用非原地写法 |
-| 残差和分支 | 同一张量可供多个后继节点读取；同形张量可逐元素相加。`torch.cat`、`torch.concat`、`torch.concatenate` 可沿固定轴拼接一个或多个张量，例如将两路卷积输出沿通道轴 1 拼接 | 拼接要求输入秩相同、除拼接轴外的各维相等，支持负轴。生成的 C 将连续数据块复制到输出，工作区会同时保留尚待复制的分支。不支持空维度或写入指定的 `out` 张量 |
+| 轻量激活 | `nn.Hardsigmoid` 可产生 0 到 1 的门值，`nn.Hardswish` 用分段函数调制输入，`nn.LeakyReLU` 可以给负半轴保留斜率 | 同时支持 `torch.nn.functional` 对应函数。原地写入需满足独占条件 |
+| 平滑激活 | `nn.GELU`、`F.gelu` 接受 `approximate="none"` 和 `"tanh"`。`nn.Softplus`、`F.softplus` 支持设置 `beta` 和 `threshold` | `beta` 为有限正数，阈值和斜率为有限 FP32 常量。以上五种激活在混合 INT8 图中使用 FP32 |
+| 逐元素加法和乘法 | 支持 `x + y`、`x * y`、`torch.add`、`torch.mul`、`torch.multiply` 和对应张量方法。可使用两个分支、一个张量和标量或模型中保存的 FP32 常量张量 | 从末轴对齐，维度相同或其中之一为 1 时可广播。加法要求 `alpha=1`。输出形状固定，最多四维 |
+| 残差和分支 | 同一张量可供多个后继节点读取；支持残差和通道门控。`torch.cat`、`torch.concat`、`torch.concatenate` 可沿固定轴拼接一个或多个张量，例如将两路卷积输出沿通道轴 1 拼接 | 拼接要求输入秩相同、除拼接轴外的各维相等，支持负轴。生成的 C 将连续数据块复制到输出，工作区会同时保留尚待复制的分支。不支持空维度或写入指定的 `out` 张量 |
 | 固定形状与轴顺序 | `reshape/view`、`squeeze/unsqueeze` 改变维度，`permute/transpose` 调整轴顺序。例如把卷积特征 `[1,C,T]` 转为循环层需要的 `[1,T,C]` | 节点记录固定形状或轴排列。转置可能需要搬运张量，即使理论 MAC 为 0 也会消耗时间 |
 | `nn.RNN`、`nn.LSTM` | 可修改层数和隐藏宽度，支持双向、可选偏置、RNN 的 tanh 或 ReLU。可接分类头，也可返回一个序列张量 | 输入 `[1,T,F]` 或 `[T,1,F]`，每次从零状态开始。LSTM 采用标准未投影结构。多返回值需在 `forward` 中选定一个张量 |
 
-每份图固定一种输入形状，批量为 1，接收和返回各一个张量。张量维数为 1 至 4，权重和输入样例使用 FP32。更改图像尺寸或序列长度时应使用新形状重新捕获，并确认 Linear 等层仍匹配。分支依赖输入数值的 Python 控制流、ONNX/TFLite 导入、QAT 图、广播加法和未实现的算子会超出当前范围。捕获错误会指出相关节点或 FX 跟踪原因，可据此修改模型。模型类名、参数键名与训练任务名称由训练工程决定。
+每份图固定一种输入形状，批量为 1，接收和返回各一个张量。张量维数为 1 至 4，权重和输入样例使用 FP32。更改图像尺寸或序列长度时应使用新形状重新捕获，并确认 Linear 等层仍匹配。分支依赖输入数值的 Python 控制流、ONNX/TFLite 导入、QAT 图和未实现的算子会超出当前范围。捕获错误会指出相关节点或 FX 跟踪原因，可据此修改模型。模型类名、参数键名与训练任务名称由训练工程决定。
+
+例如，特征张量 `x` 是 `[1,C,H,W]`，注意力分支输出的 `gate` 是 `[1,C,1,1]`。表达式 `x * gate + offset` 会让每个通道的所有像素共用相应的门值和偏移量。生成器根据固定形状计算索引，无需展开两份与输入同样大的张量。单独的 `[C]` 向量会从最后的宽度轴配对。需要通道偏置时，请在模型中将偏置存为 `[C,1,1]` 或 `[1,C,1,1]`。[PyTorch 广播规则](https://docs.pytorch.org/docs/2.12/notes/broadcasting.html)
 
 <a id="custom-checkpoint"></a>
 
@@ -321,12 +326,20 @@ Windows启动器依次使用`MODEL_STUDIO_PYTHON`指定的解释器、仓库根`
 选中目标环境的 `python.exe`。选择窗口只需要初始解释器具有 Tk。启动器会先在所选环境
 导入工作台并试算一个 CPU 张量，通过后再打开 GUI。已激活环境可直接运行
 `python ai_baseon_c/tools/model_studio_gui.py --check-environment` 查看解释器路径、版本和 CPU 自检结果。
-验证页会显示实际解释器。PyTorch 原始模型与剪枝候选都在 CPU 上比较，机器可安装 CPU 版或 CUDA 版 PyTorch。
+在“工具 → 操作记录与诊断”中可查看运行信息。PyTorch 原始模型与剪枝候选都在 CPU 上比较，机器可安装 CPU 版或 CUDA 版 PyTorch。
 
 1. 在首页点击**打开模型文件**或按 **Ctrl+O**。工作台自动识别模型。只有自定义权重而缺少连接关系时，可从首页准备计算图。
-2. 在**导入与分析**中核对输入、输出形状。点击节点可查看来源、参数和理论乘加次数（MAC）。MAC 用来判断哪些层计算量大，芯片上的实际毫秒数需要用目标设备测量。
-3. 点击**量化与导出 →**。选择精度；使用 INT8 时还可选择 MaxAbs 或 MSE 权重尺度。仅含激活、池化等无可量化矩阵的通用图会自动选择 FP32。核对部署预览中的参数字节和工作区，必要时更新估算。
-4. 点击**导出 C 模型**并选择位置。完成后，“最近一次导出”显示实际目录。点击**打开输出文件夹**即可找到 `model.c`、`model.h` 和编译说明，也可复制目录路径。
+2. 在**导入与分析**中核对输入、输出形状。按 **Ctrl+F** 输入节点名或算子名，用方向键和回车定位，**Esc** 清空搜索。右侧显示选中节点的连接、参数与理论乘加次数（MAC）。逐元素激活的 MAC 为零，执行它仍要花时间。
+3. 打开**量化与导出**，选择平台和精度。图中有卷积、全连接、循环层、绝对值或 SiLU 时可选 INT8。其他图自动采用 FP32。MaxAbs 和 MSE 设置作用于需要量化的权重。
+4. 核对部署预览中的接口、张量尺寸及生成文件。修改精度或平台后，点击**更新资源估算**核对占用，再点击**导出 C 模型**或按 **Ctrl+E**。通过“工具 → 操作记录与诊断”查看详细信息。
+
+**带深度卷积的网络。** 在 INT8 或双版本导出中，可勾选**深度卷积保留 FP32**。例如 MobileNetV3 的不同通道幅值相差较大时，逐张量量化容易抹去小通道的信息。这个选项让每组只有一个输入通道且组数大于 1 的 Conv1d/Conv2d 使用浮点输入和权重，其他量化层按原配置执行。精度保护默认关闭，优先比较同一批验证数据上的任务指标。工作区和常量数组的变化可在导出前估算。若所有可量化节点都是深度卷积，请直接选 FP32。
+
+```sh
+python ai_baseon_c/tools/convert_model.py graph.pth --output-dir build/mixed --precision int8 --fp32-depthwise
+```
+
+在 Python 中可传入 `convert_checkpoint(..., fp32_depthwise=True)`。生成的 `manifest.json` 中，`fp32_depthwise_nodes` 列出保留浮点计算的节点。使用 `both` 时，两个入口共用这部分权重。[实测数据](benchmark_report.md#studio-ops)
 
 **需要比较压缩方案时**，进入**压缩与验证**。下表七种方法适用于上文列出的固定结构时序检查点。对于 `torch_graph_v1`，可以分别导出 FP32、MaxAbs INT8 和 MSE INT8，再用同一份独立数据比较生成的 C。通用图若需物理减少通道或隐藏单元，可在原 PyTorch 工程剪枝后重新捕获。修改权重、输入预处理或压缩设置后，应重新核对目标设备上的结果。[不同模型的压缩验收](benchmark_report.md#studio-compression-compatibility)
 
@@ -517,8 +530,7 @@ MaxAbs 沿用 v1 分类头文件。为 MSE 缩放创建分类头时，用 `make_
 RNN/LSTM矩阵权重使用INT8，隐藏态按时间步动态量化。tanh、sigmoid、尺度计算以及LSTM cell
 仍有FP32运算，最终logit也是浮点；INT8是混合推理路径，不等于每一步都是整数。
 
-循环隐藏态沿用确定的零点截断规则与常量状态幅值兜底，不能随意改成CNN的规则；跨主机和MCU
-的非线性契约也需要一致。微小浮点误差在长递归和离散量化边界上可能改变后续状态。
+专用循环网络用 uint8 编码隐藏态。对于有明显变化的一行，令下限 $l=\min(0,h_{\min})$，上限 $u=\max(0,h_{\max})$，取 $s=(u-l)/255$，零点为 $-l/s$ 截断并限幅到字节范围。例如隐藏态是 $[0.45,0.50]$ 时，表示区间覆盖 $[0,0.50]$，两项可被区分。接近常量的行仍按绝对峰值定标。跨主机和 MCU 对照时，要使用相同的舍入和激活配置。需要复测历史固件时，可用 `NN_RECURRENT_INCLUDE_ZERO=0` 编译运行库，并在 `verify_models.py` 中传入 `--legacy-hidden-range`。
 
 ### 5.5 怎样减少损失
 
@@ -635,13 +647,15 @@ python ai_baseon_c/tools/convert_model.py lstm.pth --output-dir build/lstm_pair 
 <a id="platforms"></a>
 ## 7. 平台选择与编译
 
-### 在 MCU 上加速 Sigmoid、Tanh、Softmax 和 SiLU
+### 在 MCU 上加速 Sigmoid、Tanh、Softmax、SiLU 和 Softplus
 
-默认构建沿用模型的原始激活计算，适合复现原有分数。需要降低推理延迟时，可以在同一份导出包上切换到快速模式。该模式使用 16 项只读系数计算 Softmax 的非正指数，并加速 FP32 SiLU、Sigmoid、ECA 通道门控以及 RNN 和 LSTM 的状态更新。模型权重、输入编码、工作区大小和调用接口均可沿用。极负指数的回退和其他算子仍会用到平台数学库，使用 GCC 时保留链接参数 `-lm`。推理使用近似浮点值，INT8 循环状态在舍入边界处可能选中相邻编码。
+默认构建沿用模型的原始激活计算，适合复现原有分数。需要降低推理延迟时，可以在同一份导出包上切换到快速模式。该模式使用 16 项只读系数计算 Softmax 的非正指数，并加速 FP32 SiLU、Softplus、Sigmoid、ECA 通道门控以及 RNN 和 LSTM 的状态更新。模型权重、输入编码、工作区大小和调用接口均可沿用。极负指数的回退和其他算子仍会用到平台数学库，使用 GCC 时保留链接参数 `-lm`。推理使用近似浮点值，INT8 循环状态在舍入边界处可能选中相邻编码。
+
+GELU 的计算公式以训练模型的 `approximate` 为准。默认形式使用 `erff`，只有 `"tanh"` 形式会用到快速双曲正切。Softplus 在 $\beta x>\mathrm{threshold}$ 时直接返回 $x$，其余输入使用 $\max(x,0)+\ln(1+\exp(-|\beta x|))/\beta$，可避免直接求大正数的指数。快速模式只在所需区间近似对数。[GELU 定义](https://docs.pytorch.org/docs/2.12/generated/torch.nn.GELU.html) · [Softplus 定义](https://docs.pytorch.org/docs/2.12/generated/torch.nn.Softplus.html)
 
 - 从模型工具导出 C 后，在主机和板级工程中给 `model.c` 及其所有 `runtime/*.c` 一起添加编译定义 `NN_FAST_ACTIVATIONS=1`。独立通用图只需编译 `model.c`。保留 `-ffp-contract=off -fno-fast-math`，以便逐帧比较。将开关设为 0 或移除定义可恢复默认计算。
 - 直接使用本仓库的 CMake 静态库时，可运行 `cmake -S ai_baseon_c -B build/fast -DNN_FAST_ACTIVATIONS=ON`。已显式使用 `AI_MODEL_PORTABLE_RNN_TANH=1` 的通用图继续使用指定的 RNN 隐状态公式，LSTM 的门和候选状态仍受快速模式控制。
-- 在同一批输入上比较最终分数、分类或回归误差，再在目标芯片上测量整网耗时。对分数排序特别敏感、需要严格单调或逐位重放的应用可选默认模式。F446 的实测和采样误差见[数学函数基准](benchmark_report.md#activation-math)。
+- 在同一批输入上比较最终分数、分类或回归误差，再在目标芯片上测量整网耗时。对分数排序特别敏感、需要严格单调或逐位重放的应用可选默认模式。F446 的实测和采样误差见[数学函数基准](benchmark_report.md#activation-math)及 [Softplus 与有界舍入对照](benchmark_report.md#studio-ops)。
 
 ### STM32F407 使用普通 Thumb-2 指令
 
@@ -672,7 +686,7 @@ MMU。DMA/cache/DTCM放置、时钟与链接地址由板级工程负责，库不
 
 自动分派由编译目标特征决定。需要用标量 C 对拍时，可显式选择 `portable`。在 Arm DSP 后端，满足形状条件的一维卷积会把相邻窗口中的数据暂存在任务栈上，各输出通道复用这份数据。`NN_M4_PATCH_MAX` 控制可进入此路径的最大核元素数。减小它可以降低临时窗口的栈预算，超出上限的卷积走通用路径。权重复制和预展开另占模型工作区，由导出选项控制。
 
-Armv7E-M 的 DSP 构建使用 GCC 8 及以上版本、启用速度优化且目标允许非对齐字访问时，小卷积的双通道点积采用四倍循环展开，循环网络的四行整数点积采用两倍展开。使用 `-Os`、严格对齐或其他编译器时，源码保留普通循环。FP32 LSTM 在一次序列前向中复用同一份状态结构体。这些选择均由运行库处理，调用者使用导出的 `model.h` 即可。F407 可按上方无 DSP 配置选择标量实现。M4/M7 的硬浮点配置还可用 `NN_USE_ARM_HW_RNE=0` 关闭硬件舍入。[F446 当前版本的性能与边界实测](benchmark_report.md#f446-retained-features)
+Armv7E-M 的 DSP 构建使用 GCC 8 及以上版本、启用速度优化且目标允许非对齐字访问时，小卷积的双通道点积采用四倍循环展开，循环网络的四行整数点积采用两倍展开。使用 `-Os`、严格对齐或其他编译器时，源码保留普通循环。FP32 LSTM 在一次序列前向中复用同一份状态结构体。这些选择均由运行库处理，调用者使用导出的 `model.h` 即可。F407 可按上方无 DSP 配置选择标量实现。M4/M7 的硬浮点配置还可用 `NN_USE_ARM_HW_RNE=0` 关闭硬件舍入。[F446 循环展开与边界实测](benchmark_report.md#f446-retained-features) · [硬件舍入对照](benchmark_report.md#studio-ops)
 
 本项目F446有实际整网测量；其他ARM目标的交叉编译/指令语义覆盖不等于对应设备的吞吐、功耗
 或长期可靠性验证。不要将架构理论向量宽度直接当成端到端加速倍数。

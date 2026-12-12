@@ -810,6 +810,46 @@ void cnn_abs_f32(float *values, uint32_t size);
  */
 void cnn_silu_f32(float *values, uint32_t size);
 
+/** @brief 原地计算分段线性门函数 Hardsigmoid，输出范围为 [0, 1]。
+ * @param[in,out] values 连续浮点数组，NULL 时直接返回。
+ * @param[in] size 元素数，可为零。
+ */
+void cnn_hardsigmoid_f32(float *values, uint32_t size);
+
+/** @brief 原地计算 Hardswish，即 x × Hardsigmoid(x)。
+ * @param[in,out] values 连续浮点数组，NULL 时直接返回。
+ * @param[in] size 元素数，可为零。
+ */
+void cnn_hardswish_f32(float *values, uint32_t size);
+
+/** @brief 原地计算带负半轴斜率的 ReLU。
+ * @param[in,out] values 连续浮点数组，参数无效时保持原值。
+ * @param[in] size 元素数，可为零。
+ * @param[in] negative_slope 有限斜率，乘积需在单精度可表示范围内。
+ * @return CNN_NORMAL 表示成功，空指针返回 CNN_POINTER_NULL，非法斜率返回 CNN_DATA_EXCEPTION。
+ */
+int32_t cnn_leaky_relu_f32(float *values, uint32_t size, float negative_slope);
+
+/** @brief 对应 PyTorch GELU 的 approximate 选项。 */
+typedef enum cnn_gelu_mode { CNN_GELU_ERF = 0, CNN_GELU_TANH = 1 } cnn_gelu_mode_t;
+
+/** @brief 原地计算 GELU，使用与训练模型相同的公式。
+ * @param[in,out] values 连续浮点数组，参数无效时保持原值。
+ * @param[in] size 元素数，可为零。
+ * @param[in] mode CNN_GELU_ERF 或 CNN_GELU_TANH。
+ * @return CNN_NORMAL 表示成功，空指针返回 CNN_POINTER_NULL，非法模式返回 CNN_DATA_EXCEPTION。
+ */
+int32_t cnn_gelu_f32(float *values, uint32_t size, cnn_gelu_mode_t mode);
+
+/** @brief 原地计算 Softplus。beta × x 大于 threshold 时使用线性分支。
+ * @param[in,out] values 连续浮点数组，参数无效时保持原值。
+ * @param[in] size 元素数，可为零。
+ * @param[in] beta 有限正数，输出需在单精度可表示范围内。
+ * @param[in] threshold 有限的线性切换阈值。
+ * @return CNN_NORMAL 表示成功，空指针返回 CNN_POINTER_NULL，非法参数返回 CNN_DATA_EXCEPTION。
+ */
+int32_t cnn_softplus_f32(float *values, uint32_t size, float beta, float threshold);
+
 /** @brief 原地计算对称 INT8 绝对值，-128 饱和到 127，输入和输出步长相同。
  * @param[in,out] codes 零点为 0 的有符号编码，NULL 时直接返回。
  * @param[in] size 元素数。

@@ -142,6 +142,7 @@ app.close()
             self.assertEqual(visible_tabs(), ["部署预览"])
             self.assertFalse(self.app.cnn_options.winfo_manager())
             self.assertFalse(self.app.kernel_options_host.winfo_manager())
+            self.assertFalse(self.app.depthwise_host.winfo_manager())
             self.assertTrue(self.app.side_primary.instate(["!disabled"]))
             self.assertTrue(self.app.side_secondary.instate(["disabled"]))
             self.assertTrue(self.app.ptq_anchor.instate(["disabled"]))
@@ -181,6 +182,51 @@ app.close()
         self.assertEqual(self.app.export_location.get(), "")
         self.assertFalse(self.app.export_receipt.winfo_manager())
 
+    def test_depthwise_fp32_is_opt_in_and_tracks_estimate_export_and_new_import(self):
+        from model_converter import save_graph_checkpoint
+        nn = torch.nn
+        model = nn.Sequential(nn.Conv2d(4, 4, 3, groups=4), nn.Conv2d(4, 3, 1)).eval()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            source = Path(temp) / "depthwise.pth"
+            save_graph_checkpoint(model, torch.rand(1, 4, 6, 6), source)
+            self.app.model_path.set(str(source))
+            self.app.import_model()
+            self.wait_idle()
+            self.assertFalse(self.errors)
+            self.app._select_step("export")
+            self.assertTrue(self.app.depthwise_host.winfo_manager())
+            self.assertFalse(self.app.fp32_depthwise.get())
+            default_bytes = self.app.analysis["summary"]["deployed_parameter_bytes"]
+            self.app.depthwise_checkbox.invoke()
+            self.assertIn("请更新估算", self.app.subtitle.cget("text"))
+            self.assertIn("深度卷积 FP32", self.app.deploy_values["kernel"].get())
+            self.app.estimate_button.invoke()
+            self.wait_idle()
+            self.assertFalse(self.errors)
+            self.assertNotIn("请更新估算", self.app.subtitle.cget("text"))
+            estimate = self.app.analysis
+            self.assertTrue(estimate["deployment"]["fp32_depthwise"])
+            self.assertGreater(estimate["summary"]["deployed_parameter_bytes"], default_bytes)
+            with patch("model_studio.gui.filedialog.askdirectory", return_value=temp):
+                self.app.export_c()
+                self.wait_idle()
+            self.assertFalse(self.errors)
+            package = Path(self.app.export_location.get())
+            manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["fp32_depthwise_nodes"], estimate["deployment"]["fp32_depthwise_nodes"])
+            self.assertEqual(manifest["parameter_bytes"], estimate["summary"]["deployed_parameter_bytes"])
+            self.app.precision.set("fp32")
+            self.assertFalse(self.app.depthwise_host.winfo_manager())
+            self.assertFalse(self.app.fp32_depthwise.get())
+            self.app.precision.set("both")
+            self.assertTrue(self.app.depthwise_host.winfo_manager())
+            self.app.depthwise_checkbox.invoke()
+            self.app.import_model()
+            self.wait_idle()
+            self.assertFalse(self.errors)
+            self.assertFalse(self.app.fp32_depthwise.get())
+            self.assertFalse(self.app.analysis["deployment"]["fp32_depthwise"])
+
     def test_parameter_free_graph_import_selects_fp32(self):
         from model_converter import save_graph_checkpoint
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
@@ -193,6 +239,56 @@ app.close()
             self.assertEqual(self.app.precision.get(), "fp32")
             self.assertEqual(len(self.app.precision_box.cget("values")), 1)
             self.assertEqual(self.app.analysis["summary"]["total_parameters"], 0)
+
+    def test_weightless_silu_supports_int8_but_has_no_weight_scale_or_pruning(self):
+        from model_converter import save_graph_checkpoint
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            source = Path(temp) / "silu.pth"
+            save_graph_checkpoint(torch.nn.SiLU().eval(), torch.randn(1, 65), source)
+            self.app.model_path.set(str(source))
+            self.app.import_model()
+            self.wait_idle()
+            self.assertFalse(self.errors)
+            self.assertEqual(self.app.precision.get(), "int8")
+            self.assertEqual(len(self.app.precision_box.cget("values")), 3)
+            self.assertFalse(self.app.step_buttons["optimize"].winfo_manager())
+            self.app._select_step("export")
+            self.assertFalse(self.app.scaling_host.winfo_manager())
+            self.app.prefix.set("demo")
+            self.app.zero_point.set("128")
+            self.assertIn("demo_run_int8", self.app.deploy_values["input"].get())
+            self.assertIn("128", self.app.deploy_values["input"].get())
+            self.app.precision.set("fp32")
+            self.assertEqual(self.app.deploy_values["input"].get(), "FP32")
+            self.app.runtime_target.set("stm32f407-no-dsp")
+            self.assertIn("软浮点", self.app.deploy_guidance.get())
+
+    def test_search_keeps_source_indices_and_bounds_graph_items_for_deep_models(self):
+        self.load_fixture()
+        rows = self.app.analysis["layers"]
+        rows.extend(dict(rows[0], name=f"encoder.{index}") for index in range(1, 501))
+        self.app.analysis["summary"]["macs"] = 100000
+        self.app._render()
+        self.root.update()
+        self.assertLess(len(self.app.graph.find_all()), 150)
+        self.assertIn("<0.1%", self.app.details.get("1.0", "end"))
+        self.app.layer_query.set("ENCODER.49")
+        self.app._move_graph_selection(1)
+        self.assertEqual(self.app.selected_layer, 49)
+        self.app._move_graph_selection(1)
+        self.assertEqual(self.app.selected_layer, 490)
+        self.assertIn("encoder.490", self.app.details.get("1.0", "end"))
+        self.app.precision.set("fp32")
+        self.assertEqual(self.app.selected_layer, 490)
+        self.app.layer_query.set("missing")
+        self.assertIsNone(self.app.selected_layer)
+        self.assertEqual(self.app.search_count.get(), "0 / 501")
+        self.app.layer_query.set("Linear")
+        self.assertEqual(len(self.app.visible_layers), 501)
+        self.app._move_graph_selection(-1)
+        self.assertEqual(self.app.selected_layer, 500)
+        self.app._show_overview()
+        self.assertIsNone(self.app.selected_layer)
 
     def test_prepare_inventory_with_explicit_factory_in_child_process(self):
         import numpy as np

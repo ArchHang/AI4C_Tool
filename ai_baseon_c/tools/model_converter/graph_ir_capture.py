@@ -134,12 +134,22 @@ _POOL_FUNCTIONS = {F.max_pool1d: "maxpool1d", F.max_pool2d: "maxpool2d",
                    F.avg_pool1d: "avgpool1d", F.avg_pool2d: "avgpool2d",
                    F.adaptive_avg_pool1d: "adaptiveavgpool1d", F.adaptive_avg_pool2d: "adaptiveavgpool2d"}
 _UNARY_TYPES = {nn.ReLU: "relu", nn.ReLU6: "relu6", nn.Sigmoid: "sigmoid", nn.Tanh: "tanh", nn.SiLU: "silu",
+                nn.Hardsigmoid: "hardsigmoid", nn.Hardswish: "hardswish", nn.LeakyReLU: "leaky_relu",
+                nn.GELU: "gelu", nn.Softplus: "softplus",
                 nn.Dropout: "identity", nn.Dropout1d: "identity", nn.Dropout2d: "identity",
                 nn.Identity: "identity"}
 _UNARY_FUNCTIONS = {torch.relu: "relu", torch.sigmoid: "sigmoid", torch.tanh: "tanh",
+                    F.hardsigmoid: "hardsigmoid", F.hardswish: "hardswish", F.leaky_relu: "leaky_relu",
+                    F.gelu: "gelu", F.softplus: "softplus",
                     F.relu: "relu", F.relu6: "relu6", F.sigmoid: "sigmoid", F.tanh: "tanh", F.silu: "silu",
                     builtins.abs: "abs", operator.abs: "abs", torch.abs: "abs", torch.absolute: "abs",
                     torch.abs_: "abs"}
+_ACTIVATION_DEFAULTS = {
+    "leaky_relu": {"negative_slope": 0.01},
+    "softplus": {"beta": 1.0, "threshold": 20.0},
+    "gelu": {"approximate": "none"},
+}
+_INPLACE_ACTIVATIONS = {"relu", "relu6", "silu", "hardsigmoid", "hardswish", "leaky_relu"}
 
 
 def _pool_signature(op):
@@ -173,9 +183,11 @@ def _module(ctx, node, module):
     elif kind in (nn.BatchNorm1d, nn.BatchNorm2d):
         _bn(ctx, node, module, source)
     elif kind in _UNARY_TYPES:
-        if kind in (nn.ReLU, nn.ReLU6, nn.SiLU) and module.inplace:
+        op = _UNARY_TYPES[kind]
+        if op in _INPLACE_ACTIVATIONS and module.inplace:
             _inplace(ctx, source, node)
-        ctx.add(node, _UNARY_TYPES[kind], [ctx.tensor(source)], {}, {})
+        attrs = {key: getattr(module, key) for key in _ACTIVATION_DEFAULTS.get(op, ())}
+        ctx.add(node, op, [ctx.tensor(source)], attrs, {})
     elif kind in _POOL_TYPES:
         op = _POOL_TYPES[kind]
         names, _ = _pool_signature(op)
@@ -263,15 +275,68 @@ def _permute(ctx, node):
     ctx.add(node, "permute", [ref], dict(dims=dims), {})
 
 
+def _binary(ctx, node, op):
+    defaults = {"alpha": 1} if op == "add" else {}
+    if node.target in (torch.mul, torch.multiply, torch.add):
+        defaults["out"] = None
+    args = _bind(node, ("input", "other", *defaults), defaults)
+    if args.get("out") is not None:
+        raise ConversionError("A caller-supplied output tensor is unsupported")
+    alpha = args.get("alpha", 1)
+    if type(alpha) not in (int, float) or alpha != 1:
+        raise ConversionError("Add requires alpha=1")
+    left, right = args["input"], args["other"]
+    inplace = node.target in (operator.iadd, operator.imul, "add_", "mul_", "multiply_")
+    if inplace:
+        _inplace(ctx, left, node)
+    # Both operators are commutative. Keep the dynamic operand first in the stored graph.
+    if not isinstance(left, Node) or left in ctx.constants:
+        left, right = right, left
+    inputs = [ctx.tensor(left)]
+    params, attrs = {}, {}
+    if isinstance(right, Node) and right in ctx.refs:
+        inputs.append(ctx.tensor(right))
+    else:
+        value = _constant(ctx, right)
+        if isinstance(value, torch.Tensor):
+            params["other"] = value.reshape(1) if value.ndim == 0 else value
+        else:
+            attrs["scalar"] = value
+    index = ctx.add(node, op, inputs, attrs, params)
+    if inplace and ctx.shape(index) != ctx.shape(inputs[0]):
+        raise ConversionError("In-place operations cannot expand their destination")
+
+
+def _unary(ctx, node):
+    target = node.target
+    op = target.rstrip("_") if isinstance(target, str) else _UNARY_FUNCTIONS[target]
+    if op == "absolute":
+        op = "abs"
+    defaults = _ACTIVATION_DEFAULTS.get(op, {}).copy()
+    if target in (torch.abs, torch.absolute):
+        defaults["out"] = None
+    if op in _INPLACE_ACTIVATIONS and target in (F.relu, F.relu6, F.silu, F.hardsigmoid,
+                                                 F.hardswish, F.leaky_relu):
+        defaults["inplace"] = False
+    args = _bind(node, ("input", *defaults), defaults)
+    source = args.pop("input")
+    if args.pop("out", None) is not None:
+        raise ConversionError("abs with an explicit output tensor is unsupported")
+    inplace = args.pop("inplace", False)
+    if type(inplace) is not bool:
+        raise ConversionError("Activation inplace must be boolean")
+    if target in ("relu_", "abs_", "absolute_", torch.abs_) or inplace:
+        _inplace(ctx, source, node)
+    ctx.add(node, op, [ctx.tensor(source)], args, {})
+
+
 def _function(ctx, node):
     target = node.target
     if target in (operator.add, operator.iadd, torch.add, "add", "add_"):
-        a = _bind(node, ("input", "other", "alpha"), dict(alpha=1))
-        if type(a["alpha"]) not in (int, float) or a["alpha"] != 1:
-            raise ConversionError("Add requires alpha=1")
-        if target in (operator.iadd, "add_"):
-            _inplace(ctx, a["input"], node)
-        ctx.add(node, "add", [ctx.tensor(a["input"]), ctx.tensor(a["other"])], {}, {})
+        _binary(ctx, node, "add")
+    elif target in (operator.mul, operator.imul, torch.mul, torch.multiply, "mul", "mul_",
+                    "multiply", "multiply_"):
+        _binary(ctx, node, "mul")
     elif target in (torch.cat, torch.concat, torch.concatenate):
         a = _bind(node, ("tensors", "dim", "out"), dict(dim=0, out=None), {"axis": "dim"})
         if a["out"] is not None:
@@ -302,22 +367,7 @@ def _function(ctx, node):
         ctx.add(node, "identity", [ctx.tensor(a["input"])], {}, {})
     elif target in _UNARY_FUNCTIONS or target in ("relu", "relu_", "sigmoid", "tanh",
                                                    "abs", "abs_", "absolute", "absolute_"):
-        if target in (F.relu, F.relu6, F.silu):
-            a = _bind(node, ("input", "inplace"), dict(inplace=False))
-            if type(a["inplace"]) is not bool:
-                raise ConversionError("Activation inplace must be boolean")
-        elif target in (torch.abs, torch.absolute):
-            a = _bind(node, ("input", "out"), dict(out=None))
-            if a["out"] is not None:
-                raise ConversionError("abs with an explicit output tensor is unsupported")
-        else:
-            a = _bind(node, ("input",))
-        if target in ("relu_", "abs_", "absolute_", torch.abs_) or a.get("inplace"):
-            _inplace(ctx, a["input"], node)
-        op = target.rstrip("_") if isinstance(target, str) else _UNARY_FUNCTIONS[target]
-        if op == "absolute":
-            op = "abs"
-        ctx.add(node, op, [ctx.tensor(a["input"])], {}, {})
+        _unary(ctx, node)
     elif target in (F.dropout, F.dropout1d, F.dropout2d):
         a = _bind(node, ("input", "p", "training", "inplace"), dict(p=0.5, training=True, inplace=False))
         if a["training"] is not False:

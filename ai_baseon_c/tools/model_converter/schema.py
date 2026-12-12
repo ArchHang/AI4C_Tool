@@ -10,7 +10,8 @@ from .quantization import fold_batch_norm
 
 CNN_FEATURE_SCHEMAS = ("cnn_voice_features_v1", "cnn_voice_rep_features_v1")
 CNN_REP_SCHEMAS = ("cnn_voice_rep_v1", "cnn_voice_rep_features_v1")
-GRAPH_QUANTIZABLE_OPS = frozenset(("conv1d", "conv2d", "linear", "rnn", "lstm"))
+GRAPH_INT8_POINTWISE = frozenset(("abs", "silu"))
+GRAPH_QUANTIZABLE_OPS = frozenset(("conv1d", "conv2d", "linear", "rnn", "lstm")) | GRAPH_INT8_POINTWISE
 
 
 class ConversionError(ValueError):
@@ -24,6 +25,19 @@ class ModelSpec:
     dimensions: dict
     arrays: dict
     metadata: dict
+
+
+def depthwise_indices(spec):
+    """Identify one input channel per group, including channel multipliers."""
+    if spec.architecture != "graph":
+        return frozenset()
+    return frozenset(i for i, node in enumerate(spec.metadata["nodes"])
+                     if node["op"] in ("conv1d", "conv2d") and node["attrs"]["groups"] > 1
+                     and spec.arrays[node["params"]["weight"]].shape[1] == 1)
+
+
+def has_depthwise(spec):
+    return bool(depthwise_indices(spec))
 
 
 def validate_portable_storage(spec):

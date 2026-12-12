@@ -18,7 +18,7 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
                        mse_steps=101, cache_policy="none", cache_budget_bytes=None,
                        activation_policy="dynamic", calibration_data=None, calibration_samples=256,
                        recurrent_block=1, calibration_method="minmax", runtime_target="auto",
-                       calibration_protected_classes=None, static_head_profile=None):
+                       calibration_protected_classes=None, static_head_profile=None, fp32_depthwise=False):
     """Write a validated checkpoint's C package atomically and return its manifest.
 
     Use save_graph_checkpoint in the training environment to capture a custom
@@ -39,7 +39,8 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
                           calibration_data=calibration_data, calibration_samples=calibration_samples,
                           recurrent_block=recurrent_block, calibration_method=calibration_method,
                           calibration_protected_classes=calibration_protected_classes,
-                          static_head_profile=static_head_profile, bundled_target=bundled_target)
+                          static_head_profile=static_head_profile, bundled_target=bundled_target,
+                          fp32_depthwise=fp32_depthwise)
 
 
 def main(argv=None):
@@ -51,6 +52,8 @@ def main(argv=None):
                         help="Detect the model automatically (default), or require a specific weight layout. "
                              "Use rnn to confirm tanh for a matching state_dict that omits the activation.")
     parser.add_argument("--precision", choices=("int8", "fp32", "both"), default="int8")
+    parser.add_argument("--fp32-depthwise", action="store_true",
+                        help="Keep depthwise convolutions in FP32 in the quantized operator graph.")
     parser.add_argument("--prefix", default="ai_model")
     parser.add_argument("--input-length", type=int, help="CNN input width; cnn_voice_v1 defaults to 2048")
     parser.add_argument("--seq-length", type=int, help="Fixed recurrent sequence length; required without metadata")

@@ -61,8 +61,8 @@ def require_equal(name, actual, expected):
         raise AssertionError(f"{name}: {mismatches} mismatches")
 
 
-def hidden_quantization(raw):
-    """Match the C constant-range fallback, preserving the normal min/max contract."""
+def hidden_quantization(raw, *, include_zero=True):
+    """Match the per-step C range, including constant states and truncated interior zero points."""
     mn = np.float32(raw.min())
     mx = np.float32(raw.max())
     scale = np.float32((mx - mn) / np.float32(255.0))
@@ -74,6 +74,10 @@ def hidden_quantization(raw):
         else:
             scale = np.float32(1e-9)
             zero_point = 0
+    elif include_zero and (mn > 0 or mx < 0):
+        # Extending the observed interval to real zero prevents saturating the whole row.
+        scale = np.float32(max(abs(mn), abs(mx)) / np.float32(255.0))
+        zero_point = 0 if mn > 0 else 255
     else:
         zero_point = max(0, min(255, int(np.float32(-mn) / scale)))
     return scale, zero_point
@@ -149,7 +153,7 @@ def quantize_u8_py(v, scale, zp):
     return np.clip(q, 0, 255).astype(np.uint8)
 
 
-def rnn_int8_ref(x_q, p, legacy_math=False):
+def rnn_int8_ref(x_q, p, legacy_math=False, *, include_zero=True):
     """复现 C rnn_forward_int8。返回 h_q (T,H), scale (T,), zp (T,), h_f32 (T,H)。"""
     T, I = x_q.shape
     H = int(p["hidden_size"])
@@ -173,7 +177,7 @@ def rnn_int8_ref(x_q, p, legacy_math=False):
         y = (acc_ih.astype(np.float32) * w_ih_s + b_ih +
              acc_hh.astype(np.float32) * (w_hh_s * hprev_scale) + b_hh)
         raw = tanhf_reference(y, legacy_math)
-        scale, zp = hidden_quantization(raw)
+        scale, zp = hidden_quantization(raw, include_zero=include_zero)
         h_q[t] = quantize_u8_py(raw, scale, zp)
         h_f[t] = raw
         h_s[t] = scale
@@ -183,7 +187,7 @@ def rnn_int8_ref(x_q, p, legacy_math=False):
     return h_q, h_s, h_z, h_f
 
 
-def lstm_int8_ref(x_q, p, legacy_math=False):
+def lstm_int8_ref(x_q, p, legacy_math=False, *, include_zero=True):
     """复现 C lstm_forward_int8。返回 h_q (T,H), scale (T,), zp (T,), h_f32 (T,H)。"""
     T, I = x_q.shape
     H = int(p["hidden_size"])
@@ -213,7 +217,7 @@ def lstm_int8_ref(x_q, p, legacy_math=False):
         go = sigmoidf(y[3], legacy_math)
         c = gf * c + gi * gg
         raw = (go * tanhf_reference(c, legacy_math)).astype(np.float32)
-        scale, zp = hidden_quantization(raw)
+        scale, zp = hidden_quantization(raw, include_zero=include_zero)
         h_q[t] = quantize_u8_py(raw, scale, zp)
         h_f[t] = raw
         h_s[t] = scale
@@ -308,7 +312,7 @@ def cmp_float(name, a, b):
             "le1e-6": int((diff <= 1e-6).sum())}
 
 
-def verify_one(kind, n, exe_dir, use_torch=True, accuracy_only=False, device="cpu"):
+def verify_one(kind, n, exe_dir, use_torch=True, accuracy_only=False, device="cpu", *, include_zero=True):
     if kind not in ("rnn", "lstm"):
         raise ValueError(f"Unknown model: {kind}")
     p = load_params(kind)
@@ -363,9 +367,9 @@ def verify_one(kind, n, exe_dir, use_torch=True, accuracy_only=False, device="cp
     hz_py = np.zeros_like(h_z_c)
     for i in range(n):
         if kind == "rnn":
-            hq, hs, hz, _ = rnn_int8_ref(x_q[i], p)
+            hq, hs, hz, _ = rnn_int8_ref(x_q[i], p, include_zero=include_zero)
         else:
-            hq, hs, hz, _ = lstm_int8_ref(x_q[i], p)
+            hq, hs, hz, _ = lstm_int8_ref(x_q[i], p, include_zero=include_zero)
         hq_py[i] = hq
         hs_py[i] = hs
         hz_py[i] = hz
@@ -432,6 +436,8 @@ def main():
                     help="Directory containing test_rnn.exe and test_lstm.exe (default: build/make/auto)")
     ap.add_argument("--no-torch", action="store_true")
     ap.add_argument("--accuracy-only", action="store_true")
+    ap.add_argument("--legacy-hidden-range", action="store_true",
+                    help="Match C tests compiled with NN_RECURRENT_INCLUDE_ZERO=0")
     ap.add_argument("--device", choices=("cpu", "cuda"), default="cpu",
                     help="PyTorch reference device; CPU is portable and deterministic")
     args = ap.parse_args()
@@ -441,7 +447,8 @@ def main():
     for kind in args.models.split(","):
         try:
             verify_one(kind.strip(), args.n, args.exe_dir, use_torch=not args.no_torch,
-                       accuracy_only=args.accuracy_only, device=args.device)
+                       accuracy_only=args.accuracy_only, device=args.device,
+                       include_zero=not args.legacy_hidden_range)
         except (AssertionError, ValueError, RuntimeError, OSError, subprocess.TimeoutExpired) as error:
             failures.append(f"{kind}: {error}")
             print(f"FAIL {failures[-1]}", file=sys.stderr)
