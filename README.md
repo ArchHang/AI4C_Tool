@@ -85,6 +85,7 @@ python ai_baseon_c/tools/check_repository.py --build-system cmake
 | 在已有 C 工程中接入算子或生成的模型 | [运行库入口](ai_baseon_c/README.md) · [C 调用与工作区](docs/guide.md#c-api) |
 | 转换自己的模型、选择校准数据或压缩方法 | [使用手册](docs/guide.md) |
 | 查找其他模型或平台的测量、限制和复现资料 | [基准报告与实验索引](docs/benchmark_report.md) |
+| 判断 MobileNetV3 是否适合目标硬件 | [PyTorch 与 C 的同模型实测、量化误差和内存预算](docs/benchmark_report.md#mobilenet-study) |
 | 修改内核、导出器或工作台，定位应改的文件 | [目录与模块职责](docs/project_layout.md) · [贡献与验证要求](CONTRIBUTING.md) |
 | 核对本次算子重构的数值、速度与代码体积 | [同模型逐帧对照与跨平台验证](docs/benchmark_report.md#runtime-style-20261202) |
 | 反馈可复现问题 | [GitHub Issues](https://github.com/ArchHang/AI4C_Tool/issues) |

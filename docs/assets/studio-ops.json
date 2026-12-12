@@ -457,5 +457,222 @@
         }
       }
     }
+  },
+  "mobilenet_v3_study": {
+    "baseline": "1e19f4a",
+    "model": "MobileNetV3-Small",
+    "host": "Intel Core i5-13600KF, Windows x64, CPU, one thread",
+    "torch": "2.12.1+cu132",
+    "torchvision": "0.27.1+cu132",
+    "gcc": "x86_64-w64-mingw32-gcc.exe (conda-forge gcc 15.2.0-19) 15.2.0",
+    "compiler_flags": "-O3 -std=c11 -ffp-contract=off -fno-fast-math",
+    "metric": "100 preprocessed images, 3 warm-ups per path, rotating call order, batch=1. Float32 input, 1000 scores. No file I/O or preprocessing in timer.",
+    "latency_ms": {
+      "torch": {
+        "p25": 4.90658,
+        "p50": 5.0724,
+        "p75": 5.41752,
+        "p95": 7.61868
+      },
+      "float": {
+        "p25": 50.13833,
+        "p50": 50.6295,
+        "p75": 51.62115,
+        "p95": 58.66639
+      },
+      "standard": {
+        "p25": 129.40152,
+        "p50": 130.2046,
+        "p75": 132.83345,
+        "p95": 152.10641
+      },
+      "mixed": {
+        "p25": 126.14798,
+        "p50": 127.2022,
+        "p75": 129.37105,
+        "p95": 151.92355
+      },
+      "tile": {
+        "p25": 70.57202,
+        "p50": 71.0783,
+        "p75": 72.5497,
+        "p95": 84.31609
+      }
+    },
+    "tile_experiment": {
+      "base": "mixed",
+      "change": "Minimum kernel width 2 to 1 for four-column INT8 tile",
+      "scores_bit_identical": 100000,
+      "faster_images": 100,
+      "median_reduction_percent": 44.12
+    },
+    "depthwise_experiment": {
+      "scope": "11 depthwise convolutions only. Other layers use standard dynamic MaxAbs. Single-error probes reconstruct FP32 before convolution.",
+      "modes": {
+        "standard": {
+          "classes_scored": 1000,
+          "top1_correct": 9,
+          "top5_correct": 11,
+          "changed_top1": 91,
+          "lost_correct": 58,
+          "gained_correct": 1
+        },
+        "float_depthwise": {
+          "classes_scored": 1000,
+          "top1_correct": 65,
+          "top5_correct": 83,
+          "changed_top1": 6,
+          "lost_correct": 1,
+          "gained_correct": 0
+        },
+        "input_only": {
+          "classes_scored": 1000,
+          "top1_correct": 7,
+          "top5_correct": 14,
+          "changed_top1": 92,
+          "lost_correct": 59,
+          "gained_correct": 0
+        },
+        "weight_only": {
+          "classes_scored": 1000,
+          "top1_correct": 64,
+          "top5_correct": 84,
+          "changed_top1": 6,
+          "lost_correct": 2,
+          "gained_correct": 0
+        },
+        "channelwise": {
+          "classes_scored": 1000,
+          "top1_correct": 64,
+          "top5_correct": 83,
+          "changed_top1": 7,
+          "lost_correct": 3,
+          "gained_correct": 1
+        },
+        "channel_split_control": {
+          "classes_scored": 1000,
+          "top1_correct": 9,
+          "top5_correct": 11,
+          "changed_top1": 91,
+          "lost_correct": 58,
+          "gained_correct": 1
+        }
+      },
+      "split_control_scores_bit_identical": 100000
+    },
+    "c_fp32_max_abs_vs_torch_100_images": 2.574920654296875e-05,
+    "parameters": {
+      "stem": 432,
+      "bn": 12112,
+      "dw": 58584,
+      "se": 461640,
+      "pointwise": 394240,
+      "head": 1615848
+    },
+    "macs": {
+      "stem": 5419008,
+      "dw": 7460544,
+      "se": 458752,
+      "pointwise": 41558272,
+      "head": 1613824
+    },
+    "output_elements": {
+      "stem": 200704,
+      "bn": 1412768,
+      "dw": 410816,
+      "se": 2888,
+      "pointwise": 801248,
+      "head": 2024
+    },
+    "shape_study_units": [
+      "parameter_array_bytes",
+      "workspace_bytes_lower_bound"
+    ],
+    "square_input_shape_study": {
+      "224": {
+        "fp32": [
+          10171424,
+          1404928
+        ],
+        "maxabs": [
+          2637800,
+          1630720
+        ],
+        "mixed": [
+          2803728,
+          1555456
+        ]
+      },
+      "160": {
+        "fp32": [
+          10171424,
+          716800
+        ],
+        "maxabs": [
+          2637800,
+          832000
+        ],
+        "mixed": [
+          2803728,
+          793600
+        ]
+      },
+      "128": {
+        "fp32": [
+          10171424,
+          458752
+        ],
+        "maxabs": [
+          2637800,
+          532480
+        ],
+        "mixed": [
+          2803728,
+          507904
+        ]
+      },
+      "96": {
+        "fp32": [
+          10171424,
+          258048
+        ],
+        "maxabs": [
+          2637800,
+          299520
+        ],
+        "mixed": [
+          2803728,
+          285696
+        ]
+      },
+      "64": {
+        "fp32": [
+          10171424,
+          114688
+        ],
+        "maxabs": [
+          2637800,
+          133120
+        ],
+        "mixed": [
+          2803728,
+          126976
+        ]
+      },
+      "48": {
+        "fp32": [
+          10171424,
+          64512
+        ],
+        "maxabs": [
+          2637800,
+          74880
+        ],
+        "mixed": [
+          2803728,
+          71424
+        ]
+      }
+    }
   }
 }
