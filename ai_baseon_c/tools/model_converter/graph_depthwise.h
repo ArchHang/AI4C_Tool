@@ -1,0 +1,50 @@
+/**
+ * @file graph_depthwise.h
+ * @brief 分通道量化深度卷积的输入，所有通道共用一块平面大小的编码缓冲区。
+ */
+
+#ifndef AI4C_GRAPH_DEPTHWISE_H_
+#define AI4C_GRAPH_DEPTHWISE_H_
+
+/* 仅用于每组一个输入通道的卷积。一个输入通道可对应多个输出通道。
+ * 临时切片只移动只读指针，保持核内累加次序及每个输出通道的独立缩放。 */
+static void graph_depthwise_int8(const graph_conv_t *cfg, const float *input,
+                                 const graph_filter_int8_t *params, int8_t *codes, float *output)
+{
+    const graph_spatial_t *s = &cfg->spatial;
+    const int32_t plane = s->height * s->width;
+    const int32_t output_plane = s->output_height * s->output_width;
+    const int32_t kernel = s->kernel_height * s->kernel_width;
+    const int32_t multiplier = cfg->outputs / cfg->groups;
+    const graph_conv_t single = {*s, 1, 1, multiplier, 1};
+
+    for (int32_t batch = 0; batch < cfg->batches; batch++) {
+        for (int32_t ic = 0; ic < cfg->inputs; ic++) {
+            const int32_t oc = ic * multiplier;
+            const float *x = input + (batch * cfg->inputs + ic) * plane;
+            float *y = output + (batch * cfg->outputs + oc) * output_plane;
+            const float step = graph_quantize(x, (size_t)plane, codes);
+            graph_filter_int8_t filter = *params;
+            graph_post_t post;
+
+            filter.weights += oc * kernel;
+            filter.scales += oc;
+
+            if (filter.bias != NULL) {
+                filter.bias += oc;
+            }
+
+            /* 后处理以内核局部通道编号索引 BN 参数。 */
+            if (filter.post != NULL && filter.post->scale != NULL) {
+                post = *filter.post;
+                post.scale += oc;
+                post.offset += oc;
+                filter.post = &post;
+            }
+
+            graph_conv_int8(&single, codes, &filter, step, y);
+        }
+    }
+}
+
+#endif

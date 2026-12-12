@@ -18,7 +18,7 @@ TOOLS = Path(__file__).resolve().parents[2] / "tools"
 sys.path.insert(0, str(TOOLS))
 from model_converter.schema import ConversionError
 from model_studio.gui import ModelStudio, main
-from model_studio.presentation import HELP, reduction, validation_view
+from model_studio.presentation import HELP, deployment_budget, reduction, validation_view
 
 
 def session_fixture():
@@ -88,6 +88,41 @@ app.close()
              patch("model_studio.analysis.analyze_session", side_effect=report_fixture):
             self.app.import_model()
             self.wait_idle()
+
+    def test_budget_detects_overflow_exact_fit_and_invalid_limits(self):
+        report = report_fixture()
+        report["deployment"].update(
+            array_payload_by_parameter={"largest": 2},
+            workspace_members=[{"name": "codes", "type": "int8_t", "elements": 4}],
+            workspace_peak_node="conv_first", quant_scratch_node="conv_second")
+        text, exceeded = deployment_budget(report, "1", "1", "1", "0.99609375")
+        self.assertTrue(exceeded)
+        for part in ("至少超出 2 B", "最多余下 0 B", "conv_first", "conv_second", "largest", "codes"):
+            self.assertIn(part, text)
+        self.assertFalse(deployment_budget(report, "0.5", "1", "0", "0")[1])
+        for bad in ("", "-1", "0", "NaN", "1e3", "0.1", "9" * 100):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                deployment_budget(report, bad, "2", "0", "0")
+        with self.assertRaises(ValueError):
+            deployment_budget(report, "1", "2", "0", "3")
+
+    def test_budget_dialog_does_not_accept_stale_estimates(self):
+        self.load_fixture()
+        self.app.precision.set("fp32")
+        with self.assertRaisesRegex(ValueError, "更新资源估算"):
+            self.app._open_budget()
+        self.app.precision.set("int8")
+        self.app.budget_values = ("512", "128", "100", "16")
+        dialog = self.app._open_budget()
+        try:
+            body = next(w for w in dialog.winfo_children() if isinstance(w, tk.Text))
+            self.assertIn("421,888 B", body.get("1.0", "end"))
+            field = next(w for group in dialog.winfo_children() for w in group.winfo_children()
+                         if w.winfo_class() == "TEntry")
+            field.insert("end", "0")
+            self.assertEqual(body.get("1.0", "end").strip(), "")
+        finally:
+            dialog.destroy()
 
     def test_async_load_renders_layers_and_tensor_selection(self):
         self.load_fixture()
@@ -182,7 +217,7 @@ app.close()
         self.assertEqual(self.app.export_location.get(), "")
         self.assertFalse(self.app.export_receipt.winfo_manager())
 
-    def test_depthwise_fp32_is_opt_in_and_tracks_estimate_export_and_new_import(self):
+    def test_depthwise_modes_track_estimate_export_and_new_import(self):
         from model_converter import save_graph_checkpoint
         nn = torch.nn
         model = nn.Sequential(nn.Conv2d(4, 4, 3, groups=4), nn.Conv2d(4, 3, 1)).eval()
@@ -195,37 +230,86 @@ app.close()
             self.assertFalse(self.errors)
             self.app._select_step("export")
             self.assertTrue(self.app.depthwise_host.winfo_manager())
-            self.assertFalse(self.app.fp32_depthwise.get())
+            self.assertEqual(self.app.depthwise_mode.get(), "tensor")
+            choices = self.app.depthwise_box
+            self.assertEqual(len(choices.cget("values")), 3)
+            self.assertIn("整张量", choices.get())
             default_bytes = self.app.analysis["summary"]["deployed_parameter_bytes"]
-            self.app.depthwise_checkbox.invoke()
-            self.assertIn("请更新估算", self.app.subtitle.cget("text"))
-            self.assertIn("深度卷积 FP32", self.app.deploy_values["kernel"].get())
-            self.app.estimate_button.invoke()
-            self.wait_idle()
-            self.assertFalse(self.errors)
-            self.assertNotIn("请更新估算", self.app.subtitle.cget("text"))
-            estimate = self.app.analysis
-            self.assertTrue(estimate["deployment"]["fp32_depthwise"])
-            self.assertGreater(estimate["summary"]["deployed_parameter_bytes"], default_bytes)
-            with patch("model_studio.gui.filedialog.askdirectory", return_value=temp):
-                self.app.export_c()
-                self.wait_idle()
-            self.assertFalse(self.errors)
-            package = Path(self.app.export_location.get())
-            manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(manifest["fp32_depthwise_nodes"], estimate["deployment"]["fp32_depthwise_nodes"])
-            self.assertEqual(manifest["parameter_bytes"], estimate["summary"]["deployed_parameter_bytes"])
+            for index, option, hint in ((2, "fp32_depthwise", "FP32"),
+                                        (1, "depthwise_per_channel", "逐通道")):
+                with self.subTest(option=option):
+                    choices.current(index)
+                    choices.event_generate("<<ComboboxSelected>>")
+                    self.assertIn("请更新估算", self.app.subtitle.cget("text"))
+                    self.assertIn(hint, self.app.deploy_values["kernel"].get())
+                    if option == "depthwise_per_channel":
+                        self.app.runtime_target.set("stm32f407-no-dsp")
+                        self.assertIn("标量", self.app.deploy_values["kernel"].get())
+                        self.assertEqual(self.app.depthwise_mode.get(), "channel")
+                    self.app.estimate_button.invoke()
+                    self.wait_idle()
+                    self.assertFalse(self.errors)
+                    self.assertNotIn("请更新估算", self.app.subtitle.cget("text"))
+                    estimate = self.app.analysis
+                    other = "depthwise_per_channel" if option == "fp32_depthwise" else "fp32_depthwise"
+                    self.assertTrue(estimate["deployment"][option])
+                    self.assertFalse(estimate["deployment"][other])
+                    self.assertNotIn(other, self.app._report_options())
+                    payload = estimate["summary"]["deployed_parameter_bytes"]
+                    if option == "fp32_depthwise":
+                        self.assertGreater(payload, default_bytes)
+                    else:
+                        self.assertEqual(payload, default_bytes)
+                    with patch("model_studio.gui.filedialog.askdirectory", return_value=temp):
+                        self.app.export_c()
+                        self.wait_idle()
+                    self.assertFalse(self.errors)
+                    self.assertIn(hint, self.app.export_summary.get())
+                    package = Path(self.app.export_location.get())
+                    manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
+                    key = option + "_nodes"
+                    self.assertEqual(manifest[key], estimate["deployment"][key])
+                    self.assertNotIn(other + "_nodes", manifest)
+                    self.assertEqual(manifest["parameter_bytes"], payload)
+                    self.assertEqual(manifest["workspace_bytes_lower_bound"],
+                                     estimate["summary"]["workspace_bytes_lower_bound"])
             self.app.precision.set("fp32")
             self.assertFalse(self.app.depthwise_host.winfo_manager())
-            self.assertFalse(self.app.fp32_depthwise.get())
+            self.assertEqual(self.app.depthwise_mode.get(), "tensor")
+            self.assertNotIn("depthwise_per_channel", self.app._report_options())
             self.app.precision.set("both")
             self.assertTrue(self.app.depthwise_host.winfo_manager())
-            self.app.depthwise_checkbox.invoke()
+            choices.current(2)
+            choices.event_generate("<<ComboboxSelected>>")
             self.app.import_model()
             self.wait_idle()
             self.assertFalse(self.errors)
-            self.assertFalse(self.app.fp32_depthwise.get())
+            self.assertEqual(self.app.depthwise_mode.get(), "tensor")
             self.assertFalse(self.app.analysis["deployment"]["fp32_depthwise"])
+            self.assertFalse(self.app.analysis["deployment"]["depthwise_per_channel"])
+
+    def test_depthwise_only_graph_offers_quantization_without_invalid_float_override(self):
+        from model_converter import save_graph_checkpoint
+        nn = torch.nn
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temp:
+            source = Path(temp) / "depthwise.pth"
+            model = nn.Sequential(nn.Conv1d(2, 4, 3, groups=2), nn.ReLU()).eval()
+            save_graph_checkpoint(model, torch.zeros(1, 2, 7), source)
+            self.app.model_path.set(str(source))
+            self.app.import_model()
+            self.wait_idle()
+            self.assertFalse(self.errors)
+            self.app._select_step("export")
+            self.assertTrue(self.app.depthwise_host.winfo_manager())
+            values = self.app.depthwise_box.cget("values")
+            self.assertEqual(len(values), 2)
+            self.assertTrue(all("INT8" in value for value in values))
+            self.app.depthwise_mode.set("channel")
+            self.assertTrue(self.app._report_options()["depthwise_per_channel"])
+            self.app.import_model()
+            self.wait_idle()
+            self.assertFalse(self.errors)
+            self.assertEqual(self.app.depthwise_mode.get(), "tensor")
 
     def test_parameter_free_graph_import_selects_fp32(self):
         from model_converter import save_graph_checkpoint

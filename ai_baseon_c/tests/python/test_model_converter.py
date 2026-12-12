@@ -7,6 +7,7 @@ Run with a Python environment containing torch/numpy and gcc on PATH:
 import _ctypes
 import ctypes as ct
 import csv
+import io
 import json
 import os
 from pathlib import Path
@@ -311,6 +312,29 @@ class ConverterTests(unittest.TestCase):
             torch.save({"state_dict": state, "metadata": metadata}, path)
             paths[arch] = path
         return paths
+
+    def test_depthwise_cli_and_api_are_exclusive_validate_shape_and_preserve_last_export(self):
+        from model_converter.cli import main
+        path = self.directory / "dw.pth"
+        other = self.directory / "grouped.pth"
+        sample = torch.zeros(1, 4, 3, 5)
+        save_graph_checkpoint(nn.Conv2d(4, 8, 1, groups=4).eval(), sample, path)
+        save_graph_checkpoint(nn.Conv2d(4, 8, 1, groups=2).eval(), sample, other)
+        dest = self.directory / "dw"
+        args = [str(path), "--output-dir", str(dest), "--precision", "both", "--depthwise-per-channel"]
+        with patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(main(args), 0)
+        receipt = (dest / "manifest.json").read_bytes()
+        self.assertEqual(len(json.loads(receipt)["depthwise_per_channel_nodes"]), 1)
+        with patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit) as rejected:
+            main(args + ["--fp32-depthwise"])
+        self.assertEqual(rejected.exception.code, 2)
+        for checkpoint, options in ((other, {}), (path, {"fp32_depthwise": True}),
+                                    (path, {"precision": "fp32"})):
+            with self.subTest(options=options), self.assertRaises(ConversionError):
+                convert_checkpoint(checkpoint, dest, depthwise_per_channel=True, **options)
+        self.assertEqual((dest / "manifest.json").read_bytes(), receipt)
+        self.assertFalse(list(self.directory.glob(".studio-export-*")))
 
     def test_cli_retires_only_unchanged_previous_runtime_on_architecture_and_bundle_change(self):
         paths = self._cli_checkpoints()

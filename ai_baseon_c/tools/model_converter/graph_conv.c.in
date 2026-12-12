@@ -6,9 +6,111 @@
 typedef struct graph_filter_@KIND@ {
     const @TYPE@ *weights;
     const float *bias;@SCALE_MEMBER@
+    const graph_post_t *post;
 } graph_filter_@KIND@_t;
 
 #if GRAPH_CONV
+#ifndef NN_GRAPH_USE_POINTWISE
+#define NN_GRAPH_USE_POINTWISE 1
+#endif
+#if NN_GRAPH_USE_POINTWISE != 0 && NN_GRAPH_USE_POINTWISE != 1
+#error "NN_GRAPH_USE_POINTWISE must be 0 or 1"
+#endif
+
+#if NN_GRAPH_USE_POINTWISE && !defined(__OPTIMIZE_SIZE__)
+/* 无补零且步幅为 1 时，将整个空间平面看成一行。跨越图像行尾仍为同一
+ * 输入通道，无需在乘加循环内重复计算窗口、边界和步幅。 */
+static void graph_pointwise_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
+                                   const graph_filter_@KIND@_t *params, @SCALE_ARG@float *output)
+{
+    const int32_t channels = cfg->inputs / cfg->groups;
+    const int32_t outputs = cfg->outputs / cfg->groups;
+    const size_t plane = (size_t)cfg->spatial.height * (size_t)cfg->spatial.width;
+
+    for (int32_t batch = 0; batch < cfg->batches; batch++) {
+        for (int32_t oc = 0; oc < cfg->outputs; oc++) {
+            const int32_t first = batch * cfg->inputs + (oc / outputs) * channels;
+            const @TYPE@ *group = input + (size_t)first * plane;
+            const @TYPE@ *filter = params->weights + oc * channels;
+            const float offset = params->bias == NULL ? 0.0f : params->bias[oc];
+            size_t pos = 0u;
+
+#if @INT8@
+            /* 全局池化后的通道门控只有一个空间位置，可直接做连续点积。 */
+            if (plane == 1u) {
+                const int32_t sum = graph_dot_s8(group, filter, (size_t)channels);
+                const float value = @VALUE@ + offset;
+
+                *output++ = graph_postprocess(value, params->post, oc);
+                continue;
+            }
+
+#if GRAPH_USE_NEON
+            /* 同一通道的八个连续位置共享权重，乘法扩展到 32 位后累加。 */
+            for (; plane - pos >= 8u; pos += 8u) {
+                int32x4_t low = vdupq_n_s32(0);
+                int32x4_t high = vdupq_n_s32(0);
+                int32_t sums[8];
+
+                for (int32_t ic = 0; ic < channels; ic++) {
+                    const int16x8_t x = vmovl_s8(vld1_s8(group + (size_t)ic * plane + pos));
+                    const int16_t w = (int16_t)filter[ic];
+
+                    low = vmlal_n_s16(low, vget_low_s16(x), w);
+                    high = vmlal_n_s16(high, vget_high_s16(x), w);
+                }
+
+                vst1q_s32(sums, low);
+                vst1q_s32(sums + 4, high);
+
+                for (int32_t lane = 0; lane < 8; lane++) {
+                    const int32_t sum = sums[lane];
+                    const float value = @VALUE@ + offset;
+
+                    *output++ = graph_postprocess(value, params->post, oc);
+                }
+            }
+
+#endif
+#endif
+            /* 每个位置的累加顺序与通用卷积一致。四列共享一次权重读取。 */
+            for (; plane - pos >= 4u; pos += 4u) {
+                @ACC@ sums[4] = {0};
+
+                for (int32_t ic = 0; ic < channels; ic++) {
+                    const @TYPE@ *x = group + (size_t)ic * plane + pos;
+                    const @ACC@ w = (@ACC@)filter[ic];
+
+                    for (int32_t lane = 0; lane < 4; lane++) {
+                        sums[lane] += (@ACC@)x[lane] * w;
+                    }
+                }
+
+                for (int32_t lane = 0; lane < 4; lane++) {
+                    const @ACC@ sum = sums[lane];
+                    const float value = @VALUE@ + offset;
+
+                    *output++ = graph_postprocess(value, params->post, oc);
+                }
+            }
+
+            /* 剩余一至三列逐点处理，不要求输入和权重另作补齐。 */
+            for (size_t tail = 0u; tail < (plane & 3u); tail++) {
+                @ACC@ sum = 0;
+
+                for (int32_t ic = 0; ic < channels; ic++) {
+                    sum += (@ACC@)group[(size_t)ic * plane + pos + tail] * (@ACC@)filter[ic];
+                }
+
+                const float value = @VALUE@ + offset;
+
+                *output++ = graph_postprocess(value, params->post, oc);
+            }
+        }
+    }
+}
+#endif
+
 /* 步幅为 1 时，相邻窗口共用卷积核。每个输出仍按通道、行、列的顺序累加。
  * 遇到补零边界或行尾不足一组时，逐点计算，避免跨行读取。 */
 static inline void graph_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *group,
@@ -63,6 +165,17 @@ static void graph_conv_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
     const int32_t plane = s->height * s->width;
     const int32_t kernel = s->kernel_height * s->kernel_width;
 
+#if NN_GRAPH_USE_POINTWISE && !defined(__OPTIMIZE_SIZE__)
+    if (kernel == 1 && s->stride_x == 1 && s->stride_y == 1 && s->pad_x == 0 && s->pad_y == 0) {
+#if @INT8@
+        graph_pointwise_int8(cfg, input, params, input_scale, output);
+#else
+        graph_pointwise_fp32(cfg, input, params, output);
+#endif
+        return;
+    }
+
+#endif
     for (int32_t batch = 0; batch < cfg->batches; batch++) {
         for (int32_t oc = 0; oc < cfg->outputs; oc++) {
             const int32_t first_input = (oc / group_outputs) * group_inputs;
@@ -76,7 +189,7 @@ static void graph_conv_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
                 for (int32_t ox = 0; ox < s->output_width;) {
                     const int32_t origin = ox * s->stride_x - s->pad_x;
                     const int32_t full_tile = GRAPH_TILE_WIDTH > 1
-                        && s->kernel_width >= @MIN_TILE_KERNEL@
+                        && s->kernel_width >= (@INT8@ && !NN_GRAPH_USE_POINTWISE ? 2 : 1)
                         && s->stride_x == 1 && s->dilation_x == 1 && origin >= 0
                         && s->output_width - ox >= GRAPH_TILE_WIDTH
                         && s->width - origin - s->kernel_width >= GRAPH_TILE_WIDTH - 1;
@@ -89,8 +202,9 @@ static void graph_conv_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
 
                     for (int32_t lane = 0; lane < window.outputs; lane++) {
                         const @ACC@ sum = sums[lane];
+                        const float value = @VALUE@ + offset;
 
-                        *output++ = @VALUE@ + offset;
+                        *output++ = graph_postprocess(value, params->post, oc);
                     }
 
                     ox += window.outputs;
@@ -111,12 +225,16 @@ static void graph_linear_@KIND@(const graph_dense_t *cfg, const @TYPE@ *input,
 
         for (int32_t oc = 0; oc < cfg->outputs; oc++) {
             const @TYPE@ *filter = params->weights + oc * cfg->inputs;
+#if @INT8@
+            const int32_t sum = graph_dot_s8(source, filter, (size_t)cfg->inputs);
+#else
             @ACC@ sum = 0;
 
             for (int32_t i = 0; i < cfg->inputs; i++) {
                 sum += (@ACC@)source[i] * (@ACC@)filter[i];
             }
 
+#endif
             *output++ = @VALUE@ + (params->bias == NULL ? 0.0f : params->bias[oc]);
         }
     }

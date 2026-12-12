@@ -674,5 +674,513 @@
         ]
       }
     }
+  },
+  "graph_optimizations": {
+    "baseline": "fe60f33",
+    "target": "MobileNetV3-Small IMAGENET1K_V1, 100 Imagenette images, 224x224, 1000 outputs",
+    "parameters": 2542856,
+    "accuracy_single_precision": {
+      "fp32": {
+        "top1_correct": 66,
+        "top5_correct": 82,
+        "changed_top1": 0,
+        "parameter_bytes": 10171424,
+        "workspace_bytes": 1204224
+      },
+      "maxabs": {
+        "top1_correct": 9,
+        "top5_correct": 11,
+        "changed_top1": 91,
+        "parameter_bytes": 2637800,
+        "workspace_bytes": 1430020
+      },
+      "mse": {
+        "top1_correct": 7,
+        "top5_correct": 12,
+        "changed_top1": 92,
+        "parameter_bytes": 2637800,
+        "workspace_bytes": 1430020
+      },
+      "maxabs_depthwise": {
+        "top1_correct": 65,
+        "top5_correct": 83,
+        "changed_top1": 6,
+        "parameter_bytes": 2803728,
+        "workspace_bytes": 1354756
+      },
+      "mse_depthwise": {
+        "top1_correct": 63,
+        "top5_correct": 81,
+        "changed_top1": 8,
+        "parameter_bytes": 2803728,
+        "workspace_bytes": 1354756
+      },
+      "maxabs_channel": {
+        "top1_correct": 64,
+        "top5_correct": 83,
+        "changed_top1": 7,
+        "parameter_bytes": 2637800,
+        "workspace_bytes": 1354756
+      },
+      "mse_channel": {
+        "top1_correct": 64,
+        "top5_correct": 84,
+        "changed_top1": 9,
+        "parameter_bytes": 2637800,
+        "workspace_bytes": 1354756
+      }
+    },
+    "cpu_method": "Windows x64, i5-13600KF, logical processor 6. GCC 15.2.0 -O3 -ffp-contract=off -fno-fast-math. Dual export. Float input. 3 warm-ups, round-robin across 100 images. Isolated from packaging, compilation and tests.",
+    "cpu_paths": {
+      "base_fp": {
+        "workspace": 1630720,
+        "reference": "float",
+        "source_sha256": "faf4fc325798806c6b1d75baac1df44247760773cb5375f194cb8dd475c59d3c",
+        "timing_ms": {
+          "p25": 49.93782,
+          "p50": 50.26335,
+          "p75": 50.9404,
+          "p95": 56.78546
+        },
+        "bitwise_equal": 100000
+      },
+      "base_std": {
+        "workspace": 1630720,
+        "reference": "standard",
+        "source_sha256": "faf4fc325798806c6b1d75baac1df44247760773cb5375f194cb8dd475c59d3c",
+        "timing_ms": {
+          "p25": 128.7794,
+          "p50": 129.66175,
+          "p75": 131.50835,
+          "p95": 138.17404
+        },
+        "bitwise_equal": 100000
+      },
+      "base_mix": {
+        "workspace": 1555456,
+        "reference": "mixed",
+        "source_sha256": "27fe0107fa007088d46d830b68267a1718dcef3bb480d5ecb11e7248388a8309",
+        "timing_ms": {
+          "p25": 125.31165,
+          "p50": 125.81355,
+          "p75": 127.5628,
+          "p95": 132.54609
+        },
+        "bitwise_equal": 100000
+      },
+      "fp": {
+        "workspace": 1430020,
+        "reference": "float",
+        "source_sha256": "e452a395b3c12e84972cb1a1b2922a289a72e94645b1c30b65faae17a243f1b9",
+        "timing_ms": {
+          "p25": 20.22622,
+          "p50": 20.3232,
+          "p75": 20.5152,
+          "p95": 22.37693
+        },
+        "bitwise_equal": 100000
+      },
+      "std": {
+        "workspace": 1430020,
+        "reference": "standard",
+        "source_sha256": "e452a395b3c12e84972cb1a1b2922a289a72e94645b1c30b65faae17a243f1b9",
+        "timing_ms": {
+          "p25": 21.66493,
+          "p50": 21.8495,
+          "p75": 22.06597,
+          "p95": 23.86175
+        },
+        "bitwise_equal": 100000
+      },
+      "mix": {
+        "workspace": 1354756,
+        "reference": "mixed",
+        "source_sha256": "034191b20ef3ceef213eb9a16cb607484942df96d0719b2a1ec7963aabe3d336",
+        "timing_ms": {
+          "p25": 18.25665,
+          "p50": 18.38,
+          "p75": 18.58138,
+          "p95": 19.84261
+        },
+        "bitwise_equal": 100000
+      },
+      "channelwise": {
+        "workspace": 1354756,
+        "reference": "channelwise",
+        "source_sha256": "b7560f20d44ab4266abd8f5a0219dfeeeaf294b36ad604524bb3da6bee8c9d4c",
+        "timing_ms": {
+          "p25": 21.80427,
+          "p50": 21.99255,
+          "p75": 22.2833,
+          "p95": 25.32082
+        },
+        "bitwise_equal": 100000
+      },
+      "no_fusion": {
+        "workspace": 1354756,
+        "reference": "channelwise",
+        "source_sha256": "f22266d0a5a7531d2ad4fb85562ec66bba280ce5d9ece8641f0d0b8515b73ee7",
+        "timing_ms": {
+          "p25": 20.65325,
+          "p50": 20.80315,
+          "p75": 21.0916,
+          "p95": 27.45207
+        },
+        "bitwise_equal": 100000
+      },
+      "no_reuse": {
+        "workspace": 1354752,
+        "reference": "channelwise",
+        "source_sha256": "5b48b33872d4bacdf6cf361c9484d0cf1efac61cb57984e94d2917a1ce9c5002",
+        "timing_ms": {
+          "p25": 21.8844,
+          "p50": 22.09485,
+          "p75": 22.29573,
+          "p95": 25.47534
+        },
+        "bitwise_equal": 100000
+      },
+      "no_pointwise": {
+        "workspace": 1354756,
+        "reference": "channelwise",
+        "source_sha256": "b7560f20d44ab4266abd8f5a0219dfeeeaf294b36ad604524bb3da6bee8c9d4c",
+        "timing_ms": {
+          "p25": 121.14558,
+          "p50": 121.6077,
+          "p75": 123.42305,
+          "p95": 133.53533
+        },
+        "bitwise_equal": 100000
+      }
+    },
+    "alternative_post_pass_p50_ms": {
+      "method": "Separate run, 100 images, interleaved, all 100000 scores per variant identical. Threshold is the minimum plane size for applying BN plus activation after convolution, leaving single tails separate.",
+      "default": 21.9745,
+      "no_fusion": 20.8457,
+      "plane_256": 21.15605,
+      "plane_16": 21.35885
+    },
+    "microbench_method": "31 alternating rounds. Four parallel Linear heads: 300 calls per round. Conv chains: 16 calls per round. Bitwise checks on 16 inputs per pair.",
+    "microbench": {
+      "shared": {
+        "on": {
+          "median_us": 2.210667,
+          "workspace_bytes": 2628
+        },
+        "off": {
+          "median_us": 5.88,
+          "workspace_bytes": 2624
+        }
+      },
+      "fusion": {
+        "on": {
+          "median_us": 50.44375,
+          "workspace_bytes": 26884
+        },
+        "off": {
+          "median_us": 51.225,
+          "workspace_bytes": 26884
+        }
+      },
+      "peak": {
+        "on": {
+          "median_us": 51.2875,
+          "workspace_bytes": 26884
+        },
+        "off": {
+          "median_us": 55.6875,
+          "workspace_bytes": 26880
+        }
+      },
+      "wide": {
+        "on": {
+          "median_us": 174.1125,
+          "workspace_bytes": 84484
+        },
+        "off": {
+          "median_us": 203.34375,
+          "workspace_bytes": 84484
+        }
+      }
+    },
+    "emulation": {
+      "baseline": "fe60f33",
+      "measurement": "Emulation and static sizes only. No board timing.",
+      "graphs": {
+        "project_1x1": {
+          "shape": [
+            12,
+            8,
+            13
+          ],
+          "baseline_bytes": 14560,
+          "equal_host_scores_vs_baseline": 48,
+          "current_bytes": 9652
+        },
+        "branch_1x1": {
+          "shape": [
+            7,
+            5,
+            9
+          ],
+          "baseline_bytes": 5536,
+          "equal_host_scores_vs_baseline": 48,
+          "current_bytes": 5540
+        },
+        "depthwise_x2": {
+          "shape": [
+            3,
+            7,
+            9
+          ],
+          "baseline_bytes": 2460,
+          "equal_host_scores_vs_baseline": 48,
+          "current_bytes": 2464,
+          "perchannel_bytes": 2336
+        },
+        "mobile_block": {
+          "shape": [
+            5,
+            6,
+            11
+          ],
+          "baseline_bytes": 8448,
+          "equal_host_scores_vs_baseline": 48,
+          "current_bytes": 8452,
+          "perchannel_bytes": 8452
+        }
+      },
+      "targets": {
+        "m4": {
+          "cases": 6,
+          "instructions": {
+            "smlad": 70
+          },
+          "scores": 288,
+          "host_exact": 288,
+          "max_abs_vs_oracle": 1.6093254089355469e-06
+        },
+        "m7": {
+          "cases": 6,
+          "instructions": {
+            "smlad": 70
+          },
+          "scores": 288,
+          "host_exact": 288,
+          "max_abs_vs_oracle": 1.6093254089355469e-06
+        },
+        "f407-no-dsp": {
+          "cases": 6,
+          "instructions": {},
+          "scores": 288,
+          "host_exact": 288,
+          "max_abs_vs_oracle": 1.6093254089355469e-06,
+          "thumb_instructions_checked": 21528
+        },
+        "virt-a7": {
+          "cases": 6,
+          "instructions": {
+            "vmull.s8": 63,
+            "vpadal.s16": 12,
+            "vmlal.s16": 30
+          },
+          "scores": 288,
+          "host_exact": 288,
+          "max_abs_vs_oracle": 1.6093254089355469e-06
+        },
+        "zynq-a9": {
+          "cases": 6,
+          "instructions": {
+            "vmull.s8": 79,
+            "vpadal.s16": 12,
+            "vmlal.s16": 30
+          },
+          "scores": 288,
+          "host_exact": 288,
+          "max_abs_vs_oracle": 1.6093254089355469e-06
+        },
+        "zynqmp-a53": {
+          "cases": 6,
+          "instructions": {
+            "smull": 38,
+            "sadalp": 12,
+            "smull2": 23,
+            "smlal": 14,
+            "smlal2": 14
+          },
+          "scores": 288,
+          "host_exact": 288,
+          "max_abs_vs_oracle": 1.6093254089355469e-06
+        }
+      },
+      "combined_f446_test_elf": {
+        "baseline": {
+          "text": 54640,
+          "data": 12,
+          "bss": 40596
+        },
+        "current": {
+          "text": 55436,
+          "data": 12,
+          "bss": 35700
+        }
+      },
+      "cross_compiler": "arm-none-eabi-gcc.exe (GNU Tools for STM32 14.3.rel1.20251027-0700) 14.3.1 20250623",
+      "qemu": "QEMU emulator version 6.1.0 (v2.6.0-46350-g63e8a6dade-dirty)"
+    },
+    "python_tests": {
+      "tests": 280,
+      "skipped": 0,
+      "failures": 0,
+      "errors": 0
+    },
+    "windows": {
+      "sha256": "ae1717b0e266d7566a7ea439861726c9a0bc4a94f65195354416ca4cd496981c",
+      "size_bytes": 115883583,
+      "torch": "2.12.1+cpu",
+      "exports": {
+        "std": {
+          "workspace": 1430020,
+          "sha256": "e452a395b3c12e84972cb1a1b2922a289a72e94645b1c30b65faae17a243f1b9",
+          "parameters": 2637800,
+          "fp32": {
+            "reference": "float",
+            "top1": 66,
+            "top5": 82,
+            "max_abs_difference": 0.0,
+            "bitwise_equal": true,
+            "scores": 100000
+          },
+          "int8": {
+            "reference": "standard",
+            "top1": 9,
+            "top5": 11,
+            "max_abs_difference": 0.0,
+            "bitwise_equal": true,
+            "scores": 100000
+          },
+          "workspace_peak_node": "model_features_1_block_2_0",
+          "quant_scratch_node": "model_features_2_block_1_0",
+          "workspace_members": [
+            {
+              "type": "float",
+              "name": "arena",
+              "elements": 301056
+            },
+            {
+              "type": "float",
+              "name": "code_scale",
+              "elements": 1
+            },
+            {
+              "type": "int8_t",
+              "name": "codes",
+              "elements": 225792
+            }
+          ],
+          "optimization_counts": {
+            "direct_input": true,
+            "conv_epilogues": 52,
+            "contiguous_post_passes": 0,
+            "shared_input_codes": 0,
+            "producer_scales": 53
+          }
+        },
+        "mix": {
+          "workspace": 1354756,
+          "sha256": "034191b20ef3ceef213eb9a16cb607484942df96d0719b2a1ec7963aabe3d336",
+          "parameters": 2803728,
+          "fp32": {
+            "reference": "float",
+            "top1": 66,
+            "top5": 82,
+            "max_abs_difference": 0.0,
+            "bitwise_equal": true,
+            "scores": 100000
+          },
+          "int8": {
+            "reference": "mixed",
+            "top1": 65,
+            "top5": 83,
+            "max_abs_difference": 0.0,
+            "bitwise_equal": true,
+            "scores": 100000
+          },
+          "workspace_peak_node": "model_features_1_block_2_0",
+          "quant_scratch_node": "model_features_0_0",
+          "workspace_members": [
+            {
+              "type": "float",
+              "name": "arena",
+              "elements": 301056
+            },
+            {
+              "type": "float",
+              "name": "code_scale",
+              "elements": 1
+            },
+            {
+              "type": "int8_t",
+              "name": "codes",
+              "elements": 150528
+            }
+          ],
+          "optimization_counts": {
+            "direct_input": true,
+            "conv_epilogues": 52,
+            "contiguous_post_passes": 0,
+            "shared_input_codes": 0,
+            "producer_scales": 42
+          }
+        },
+        "pc": {
+          "workspace": 1354756,
+          "sha256": "b7560f20d44ab4266abd8f5a0219dfeeeaf294b36ad604524bb3da6bee8c9d4c",
+          "parameters": 2637800,
+          "fp32": {
+            "reference": "float",
+            "top1": 66,
+            "top5": 82,
+            "max_abs_difference": 0.0,
+            "bitwise_equal": true,
+            "scores": 100000
+          },
+          "int8": {
+            "reference": "channelwise",
+            "top1": 64,
+            "top5": 83,
+            "max_abs_difference": 0.0,
+            "bitwise_equal": true,
+            "scores": 100000
+          },
+          "workspace_peak_node": "model_features_1_block_2_0",
+          "quant_scratch_node": "model_features_0_0",
+          "workspace_members": [
+            {
+              "type": "float",
+              "name": "arena",
+              "elements": 301056
+            },
+            {
+              "type": "float",
+              "name": "code_scale",
+              "elements": 1
+            },
+            {
+              "type": "int8_t",
+              "name": "codes",
+              "elements": 150528
+            }
+          ],
+          "optimization_counts": {
+            "direct_input": true,
+            "conv_epilogues": 52,
+            "contiguous_post_passes": 0,
+            "shared_input_codes": 0,
+            "producer_scales": 42
+          }
+        }
+      }
+    }
   }
 }

@@ -174,7 +174,24 @@ class ServicesTests(unittest.TestCase):
             self.assertEqual(analysis["layers"][1]["weight_bytes"], 0)
             self.assertEqual(analysis["summary"]["deployed_parameter_bytes"], manifest["parameter_bytes"])
             self.assertEqual(analysis["summary"]["workspace_bytes_lower_bound"], manifest["workspace_bytes_lower_bound"])
+            result = export_session(session, self.directory / (precision + "-channel"),
+                                    precision=precision, depthwise_per_channel=True)
+            analysis, manifest = result["analysis"], result["manifest"]
+            self.assertEqual(analysis["deployment"]["depthwise_per_channel_nodes"],
+                             manifest["depthwise_per_channel_nodes"])
+            self.assertEqual(len(manifest["depthwise_per_channel_nodes"]), 2)
+            self.assertNotIn("fp32_depthwise_nodes", manifest)
+            self.assertEqual(analysis["layers"][1]["weight_bytes"], 0)
+            self.assertIn("独立计算量化步长", "".join(analysis["layers"][1]["notes"]))
+            self.assertNotIn("独立计算量化步长", "".join(analysis["layers"][2]["notes"]))
+            self.assertEqual(analysis["summary"]["deployed_parameter_bytes"], manifest["parameter_bytes"])
+            self.assertEqual(analysis["summary"]["workspace_bytes_lower_bound"],
+                             manifest["workspace_bytes_lower_bound"])
         for candidate, options in ((self.session, {"fp32_depthwise": True}),
+                                   (self.session, {"depthwise_per_channel": True}),
+                                   (session, {"precision": "fp32", "depthwise_per_channel": True}),
+                                   (session, {"fp32_depthwise": True, "depthwise_per_channel": True}),
+                                   (session, {"depthwise_per_channel": 1}),
                                    (session, {"precision": "fp32", "fp32_depthwise": True}),
                                    (session, {"fp32_depthwise": "false"})):
             with self.assertRaises(ConversionError):

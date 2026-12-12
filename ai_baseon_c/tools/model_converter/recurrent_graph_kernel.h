@@ -41,11 +41,7 @@ static float graph_project(const graph_projection_t *matrix, size_t row, graph_v
 
 #if GRAPH_QUANTIZE
     if (matrix->codes != NULL) {
-        int32_t sum = 0;
-
-        for (size_t i = 0; i < vector.count; ++i) {
-            sum += (int32_t)matrix->codes[start + i] * vector.codes[i];
-        }
+        const int32_t sum = graph_dot_s8(vector.codes, matrix->codes + start, vector.count);
 
         return graph_rescale(sum, matrix->scales[row], vector.scale) + bias;
     }

@@ -13,16 +13,15 @@ from library_sources import F407_FLAGS, LIBRARY, RUNTIME_TARGETS, bundled_build_
 from .c_graph import emit_common, emit_header, entry_signature, float_literal
 from .c_layout import render_c
 from .quantization import quantize_rows
-from .schema import ConversionError, GRAPH_INT8_POINTWISE, GRAPH_QUANTIZABLE_OPS, depthwise_indices
+from .schema import ConversionError, GRAPH_INT8_POINTWISE, GRAPH_QUANTIZABLE_OPS
+from .graph_plan import AFFINE as _SPATIAL_AFFINE, VIEWS as _VIEWS, compact_intervals, make_plan
 
 
 _TEMPLATES = Path(__file__).parent
-_SPATIAL_AFFINE = {"conv1d", "conv2d", "linear"}
 _EXTRA_ACTIVATIONS = {"hardswish", "hardsigmoid", "leaky_relu", "softplus", "gelu"}
 # F446 measurements cross over at 31–42 elements. Small tensors also save 256 bytes of RAM.
 _SILU_TABLE_MIN_ELEMENTS = 64
 _RECURRENT = {"rnn", "lstm", "recurrent_view", "tensor_slice"}
-_VIEWS = {"identity", "flatten", "reshape"}
 _IN_PLACE = ({"relu", "relu6", "sigmoid", "tanh", "add", "mul", "batchnorm"}
              | GRAPH_INT8_POINTWISE | _EXTRA_ACTIVATIONS)
 _POOL = {"avgpool1d", "avgpool2d", "maxpool1d", "maxpool2d"}
@@ -53,20 +52,6 @@ def _weights(node):
     return set()
 
 
-def _float_nodes(spec, precision, fp32_depthwise):
-    if type(fp32_depthwise) is not bool:
-        raise ConversionError("fp32_depthwise must be boolean")
-    if not fp32_depthwise:
-        return frozenset()
-    selected = depthwise_indices(spec)
-    if precision == "fp32" or not selected:
-        raise ConversionError("fp32_depthwise requires an INT8 graph with depthwise convolutions")
-    if not any(i not in selected and node["op"] in GRAPH_QUANTIZABLE_OPS
-               for i, node in enumerate(spec.metadata["nodes"])):
-        raise ConversionError("保留深度卷积后没有可量化算子，请选择 FP32 或关闭深度卷积保护。")
-    return selected
-
-
 def _parameter_kinds(spec, precision, float_nodes):
     if precision not in ("int8", "both", "fp32"):
         raise ConversionError("precision must be fp32, int8 or both")
@@ -89,17 +74,16 @@ def _parameter_kinds(spec, precision, float_nodes):
     return floating, quantized
 
 
-def _workspace(spec, precision, float_nodes=frozenset()):
+def _workspace(spec, precision, plan):
     """Map aliases and last reads, then first-fit tensor intervals in one float arena."""
     nodes = spec.metadata["nodes"]
     source_count = _elements(_shape(spec, -1))
     roots, ends, counts = {-1: -1}, {-1: -1}, {-1: source_count}
     quant_scratch = recurrent_scratch_size = 0
+    quant_scratch_node = None
     silu_table = False
     for index, node in enumerate(nodes):
         op, sources = node["op"], node["inputs"]
-        if not sources or any(source not in roots for source in sources):
-            raise ConversionError(f"Graph node {index} needs previously computed inputs")
         counts[index] = _elements(node["shape"])
         if op in _VIEWS and counts[index] != counts[sources[0]]:
             raise ConversionError(f"View at node {index} changes the number of elements")
@@ -107,8 +91,13 @@ def _workspace(spec, precision, float_nodes=frozenset()):
         ends[index] = index
         for source in sources:
             ends[roots[source]] = index
-        if precision != "fp32" and op in _SPATIAL_AFFINE and index not in float_nodes:
-            quant_scratch = max(quant_scratch, counts[sources[0]])
+        if precision != "fp32" and op in _SPATIAL_AFFINE and index not in plan.floating:
+            needed = counts[sources[0]]
+            if index in plan.per_channel:
+                needed = math.prod(_shape(spec, sources[0])[2:])
+            if needed > quant_scratch:
+                quant_scratch = needed
+                quant_scratch_node = node["name"]
         if precision != "fp32" and op == "silu" and counts[index] >= _SILU_TABLE_MIN_ELEMENTS:
             silu_table = True
         if op in _RECURRENT:
@@ -119,10 +108,15 @@ def _workspace(spec, precision, float_nodes=frozenset()):
     if output not in roots or counts[output] != spec.dimensions["num_classes"]:
         raise ConversionError("Graph output is missing or disagrees with the declared output size")
     ends[roots[output]] = len(nodes)
-    offsets, active, capacity = {}, {}, 0
+    offsets, aliases, active, capacity = {}, {}, {}, 0
     for index in range(-1, len(nodes)):
+        if index == -1 and plan.direct_input:
+            # Float input is read in place, byte input is converted directly to codes.
+            offsets[index] = 0
+            continue
         if roots[index] != index:
             offsets[index] = offsets[roots[index]]
+            aliases[index] = aliases[roots[index]]
             continue
         size = counts[index]
         active = {root: offset for root, offset in active.items() if ends[root] >= index}
@@ -142,8 +136,12 @@ def _workspace(spec, precision, float_nodes=frozenset()):
         else:
             offset = active.pop(reuse)
         offsets[index] = active[index] = offset
+        aliases[index] = index if reuse is None else aliases[reuse]
         capacity = max(capacity, offset + size)
+    offsets, capacity = compact_intervals(offsets, aliases, ends, counts, capacity)
     members = [("float", "arena", capacity)]
+    if plan.peaks or plan.reused:
+        members.append(("float", "code_scale", 1))
     if recurrent_scratch_size:
         members.append(("float", "recurrent", recurrent_scratch_size))
     if quant_scratch:
@@ -152,7 +150,14 @@ def _workspace(spec, precision, float_nodes=frozenset()):
         members.append(("int8_t", "silu_table", 256))
     if _workspace_bytes(members) > 0x7fffff00:
         raise ConversionError("Combined graph workspace exceeds the portable 32-bit object limit")
-    return offsets, members
+    # The high-water mark is a property of the final placement. The largest
+    # single output need not reach it when residual inputs are still live.
+    peak = next(i for i in aliases if offsets[i] + counts[i] == capacity)
+    locations = {
+        "workspace_peak_node": nodes[peak]["name"] if peak >= 0 else "input",
+        "quant_scratch_node": quant_scratch_node,
+    }
+    return offsets, members, locations
 
 
 def _workspace_bytes(members):
@@ -175,12 +180,13 @@ def _resources(spec, floating, quantized, members):
     return sizes, memory
 
 
-def graph_resources(spec, precision, fp32_depthwise=False):
+def graph_resources(spec, precision, fp32_depthwise=False, depthwise_per_channel=False):
     """Return Studio's per-array payload and workspace accounting without quantizing weights."""
-    float_nodes = _float_nodes(spec, precision, fp32_depthwise)
-    floating, quantized = _parameter_kinds(spec, precision, float_nodes)
-    _, members = _workspace(spec, precision, float_nodes)
-    return _resources(spec, floating, quantized, members)
+    plan = make_plan(spec, precision, fp32_depthwise, depthwise_per_channel)
+    floating, quantized = _parameter_kinds(spec, precision, plan.floating)
+    _, members, locations = _workspace(spec, precision, plan)
+    payload, memory = _resources(spec, floating, quantized, members)
+    return payload, {**memory, **locations}
 
 
 def _as_hw(values, default):
@@ -240,8 +246,7 @@ def _conv_source(quantized, operators, graph_ops):
     source = (_TEMPLATES / "graph_conv.c.in").read_text(encoding="utf-8")
     values = {"KIND": "int8" if quantized else "fp32", "TYPE": "int8_t" if quantized else "float",
               "ACC": "int32_t" if quantized else "float",
-              # A one-column INT8 filter gets no adjacent-tap reuse to offset lane setup.
-              "MIN_TILE_KERNEL": "2" if quantized else "1",
+              "INT8": "1" if quantized else "0",
               "SCALE_MEMBER": "\n    const float *scales;" if quantized else "",
               "SCALE_ARG": "float input_scale, " if quantized else "",
               "VALUE": "graph_rescale(sum, params->scales[oc], input_scale)" if quantized else "sum"}
@@ -256,18 +261,23 @@ def _conv_source(quantized, operators, graph_ops):
     return source
 
 
-def _kernel_source(nodes, precision, wide_rescale, float_nodes):
+def _kernel_source(nodes, precision, wide_rescale, plan, target):
     ops = {node["op"] for node in nodes}
+    float_nodes = plan.floating
     flags = {"CONV": bool(ops & {"conv1d", "conv2d"}), "LINEAR": "linear" in ops,
              "QUANTIZE": bool(ops & GRAPH_QUANTIZABLE_OPS) and precision != "fp32",
-             "WIDE_RESCALE": wide_rescale, "POOL": bool(ops & _POOL), "ADAPTIVE": bool(ops & _ADAPTIVE)}
+             "WIDE_RESCALE": wide_rescale, "POOL": bool(ops & _POOL), "ADAPTIVE": bool(ops & _ADAPTIVE),
+             "ALLOW_SIMD": target == "auto", "POST": bool(plan.fused.keys() - plan.deferred),
+             "HARDSWISH": "hardswish" in ops, "HARDSIGMOID": "hardsigmoid" in ops}
     code = ["\n".join(f"#define GRAPH_{name} {int(value)}" for name, value in flags.items())]
     if flags["QUANTIZE"]:
         code.append((LIBRARY / "src/kernels/nn_round.h").read_text(encoding="utf-8"))
-    code.append((_TEMPLATES / "graph_spatial.h").read_text(encoding="utf-8"))
     if (ops & ({"rnn", "lstm", "sigmoid", "tanh", "silu"} | _EXTRA_ACTIVATIONS)
             or ("abs" in ops and precision != "fp32")):
         code.append((LIBRARY / "src/nn_math.h").read_text(encoding="utf-8"))
+    code.append((_TEMPLATES / "graph_spatial.h").read_text(encoding="utf-8"))
+    if precision != "fp32" and ops & (_SPATIAL_AFFINE | _RECURRENT):
+        code.append((_TEMPLATES / "graph_int8_backend.h").read_text(encoding="utf-8"))
     if "silu" in ops and precision != "fp32":
         code.append((LIBRARY / "src/kernels/nn_silu_s8.h").read_text(encoding="utf-8"))
     floating = ops if precision != "int8" else {nodes[i]["op"] for i in float_nodes}
@@ -276,6 +286,8 @@ def _kernel_source(nodes, precision, wide_rescale, float_nodes):
         code.append(_conv_source(False, floating, ops))
     if precision != "fp32" and integer & _SPATIAL_AFFINE:
         code.append(_conv_source(True, integer, ops))
+    if plan.per_channel:
+        code.append((_TEMPLATES / "graph_depthwise.h").read_text(encoding="utf-8"))
     if ops & _RECURRENT:
         from .recurrent_graph_c import recurrent_source
         code.append(recurrent_source(ops))
@@ -384,7 +396,75 @@ def _broadcast_stage(left, right, destination, left_shape, right_shape, shape, s
     return result
 
 
-def _stages(spec, index, node, offsets, names, quantized):
+def _post_filter(nodes, index, plan, names):
+    """BN remains an affine operation after the biased dot product, even in INT8."""
+    chain = plan.fused.get(index)
+    if not chain or index in plan.deferred:
+        return "", "NULL"
+    first, last = nodes[chain[0]], nodes[chain[-1]]
+    scale = offset = "NULL"
+    if first["op"] == "batchnorm":
+        scale, offset = (names[first["params"][key]] for key in ("scale", "offset"))
+    op = last["op"] if last["op"] != "batchnorm" else "none"
+    text = f"static const graph_post_t post_{index} = {{{scale}, {offset}, GRAPH_ACT_{op.upper()}}};\n"
+    return text, f"&post_{index}"
+
+
+def _contiguous_post(nodes, chain, dst, names):
+    """A narrow 1x1 writes raw channels. Run BN and activation in one contiguous pass."""
+    bn, act = (nodes[i] for i in chain)
+    scale, bias = (names[bn["params"][key]] for key in ("scale", "offset"))
+    plane = math.prod(bn["shape"][2:])
+    if act["op"] == "relu":
+        expr = "value > 0.0f ? value : 0.0f"
+    elif act["op"] == "relu6":
+        expr = "value <= 0.0f ? 0.0f : (value >= 6.0f ? 6.0f : value)"
+    else:
+        expr = f"nn_math_{act['op']}(value)"
+    return ("/* 小通道逐点卷积沿平面连续执行归一化与激活，避免在乘加循环内分派。 */\n"
+            f"for (size_t j = 0; j < {math.prod(bn['shape'][:2])}u; j++) {{\n"
+            f"    const size_t c = j % {bn['shape'][1]}u;\n"
+            f"    float *channel = {dst} + j * {plane}u;\n\n"
+            f"    for (size_t i = 0; i < {plane}u; i++) {{\n"
+            f"        const float value = channel[i] * {scale}[c] + {bias}[c];\n\n"
+            "        if (!isfinite(value)) {\n            return CNN_DATA_EXCEPTION;\n        }\n\n"
+            f"        channel[i] = {expr};\n    }}\n}}")
+
+
+def _affine_stage(spec, index, node, params, src, dst, quantized, plan, names):
+    weight, bias = params["weight"], params.get("bias", "NULL")
+    config = f"&graph_cfg_{index}"
+    kernel = "graph_linear" if node["op"] == "linear" else "graph_conv"
+    setup, post = _post_filter(spec.metadata["nodes"], index, plan, names)
+    direct = index == 0 and plan.direct_input
+    if not quantized:
+        src = "input" if direct else src
+        return (setup + f"static const graph_filter_fp32_t filter_{index} = "
+                f"{{{weight}, {bias}, {post}}};\n\n"
+                f"{kernel}_fp32({config}, {src}, &filter_{index}, {dst});")
+    setup += (f"static const graph_filter_int8_t filter_{index} = {{\n"
+              f"    {weight}, {bias}, {params['weight_scale']}, {post}\n}};\n\n")
+    if index in plan.per_channel:
+        return (setup + f"graph_depthwise_int8({config}, {src}, &filter_{index}, "
+                f"workspace->codes, {dst});")
+    elements = _elements(_shape(spec, node["inputs"][0]))
+    if direct:
+        step = "input_step"
+    elif index in plan.reused:
+        step = "workspace->code_scale[0]"
+        setup += "/* 输入张量未改变，直接读取上个分支保留的编码和步长。 */\n"
+    elif index in plan.consumers_with_scale:
+        step = "workspace->code_scale[0]"
+        setup += f"graph_encode({src}, {elements}u, workspace->codes, {step});\n"
+    else:
+        step = f"scale_{index}"
+        setup += f"const float {step} = graph_quantize({src}, {elements}u, workspace->codes);\n\n"
+    if index in plan.shared_producers and step != "workspace->code_scale[0]":
+        setup += f"workspace->code_scale[0] = {step};\n"
+    return setup + f"{kernel}_int8({config}, workspace->codes, &filter_{index}, {step}, {dst});"
+
+
+def _stages(spec, index, node, offsets, names, quantized, plan):
     """Each returned block may be moved to a helper with only workspace as input."""
     op, inputs = node["op"], node["inputs"]
     sources = [_pointer(offsets[item]) for item in inputs]
@@ -399,18 +479,9 @@ def _stages(spec, index, node, offsets, names, quantized):
     if quantized and op in GRAPH_INT8_POINTWISE:
         return _pointwise_int8(op, index, src, dst, count)
     if op in _SPATIAL_AFFINE:
-        weight, bias = params["weight"], params.get("bias", "NULL")
-        config = f"&graph_cfg_{index}"
-        kernel = "graph_linear" if op == "linear" else "graph_conv"
-        if quantized:
-            elements = _elements(_shape(spec, inputs[0]))
-            return [f"static const graph_filter_int8_t filter_{index} = {{\n"
-                    f"    {weight}, {bias}, {params['weight_scale']}\n"
-                    "};\n\n"
-                    f"const float scale_{index} = graph_quantize({src}, {elements}u, workspace->codes);\n\n"
-                    f"{kernel}_int8({config}, workspace->codes, &filter_{index}, scale_{index}, {dst});"]
-        return [f"static const graph_filter_fp32_t filter_{index} = {{{weight}, {bias}}};\n\n"
-                f"{kernel}_fp32({config}, {src}, &filter_{index}, {dst});"]
+        final = plan.fused.get(index, (index,))[-1]
+        return [_affine_stage(spec, index, node, params, src, _pointer(offsets[final]),
+                              quantized, plan, names)]
     if op in _POOL:
         return [f"graph_pool(&graph_cfg_{index}, {src}, {dst});"]
     if op in _ADAPTIVE:
@@ -506,33 +577,68 @@ def _execution_functions(prefix, mode, stages, result):
     return "\n\n".join(functions)
 
 
-def _execution(spec, prefix, offsets, names, quantized, float_nodes):
+def _execution(spec, prefix, offsets, names, quantized, plan):
     mode = "int8" if quantized else "fp32"
     body = []
-    for index, node in enumerate(spec.metadata["nodes"]):
-        if node["op"] in _VIEWS:
+    nodes = spec.metadata["nodes"]
+    skipped = {index for chain in plan.fused.values() for index in chain}
+    for index, node in enumerate(nodes):
+        if node["op"] in _VIEWS or index in skipped:
             continue
-        stages = _stages(spec, index, node, offsets, names, quantized and index not in float_nodes)
+        stages = _stages(spec, index, node, offsets, names, quantized and index not in plan.floating, plan)
+        chain = plan.fused.get(index, ())
+        final = chain[-1] if chain else index
+        pointer = _pointer(offsets[final])
+        count = _elements(node["shape"])
+        if chain and index in plan.deferred:
+            stages[-1] += "\n\n" + _contiguous_post(nodes, chain, pointer, names)
         # Check overflowing arithmetic before it feeds a quantizer or activation.
         # Pointwise bounded activations and pure data movement preserve finiteness.
-        if node["op"] in _CHECK_FINITE:
-            gap = "\n\n" if stages[-1].endswith("}") else "\n"
-            stages[-1] += (gap + f"if ({prefix}_finite({_pointer(offsets[index])}, {_elements(node['shape'])}u)"
+        gap = "\n\n" if stages[-1].endswith("}") else "\n"
+        if quantized and final in plan.peaks:
+            stages[-1] += (gap + f"if (graph_check_scale({pointer}, {count}u, workspace->code_scale)"
+                           " != CNN_NORMAL) {\n    return CNN_DATA_EXCEPTION;\n}")
+        elif node["op"] in _CHECK_FINITE:
+            stages[-1] += (gap + f"if ({prefix}_finite({pointer}, {count}u)"
                            " != CNN_NORMAL) {\n    return CNN_DATA_EXCEPTION;\n}")
         # Use the validated operator and graph index, never a user-supplied module name.
         for part, stage in enumerate(stages, 1):
             suffix = f"，第 {part}/{len(stages)} 段" if len(stages) > 1 else ""
-            label = f"/* 节点 {index}，{node['op']}{suffix}。 */"
+            ops = " + ".join(nodes[i]["op"] for i in (index, *chain))
+            label = f"/* 节点 {index}，{ops}{suffix}。 */"
             body.append(indent(label + "\n" + stage, "    "))
     result = _pointer(offsets[spec.metadata["output"]])
-    return _execution_functions(prefix, mode, body, result)
+    first = ""
+    if plan.direct_input:
+        param = "float input_step" if quantized else "const float *input"
+        first = (f"/* 首层从调用方输入或已编码的字节区读取，不占用浮点输入副本。 */\n"
+                 f"static int32_t {prefix}_first_{mode}({prefix}_workspace_t *workspace, {param})\n"
+                 "{\n" + body.pop(0) + "\n\n    return CNN_NORMAL;\n}\n\n")
+    return first + _execution_functions(prefix, mode, body, result)
 
 
-def _entry(prefix, suffix, mode, input_offset, input_scale, zero_point):
+def _entry(prefix, suffix, mode, input_offset, input_scale, zero_point, direct_input):
     is_byte = suffix == "run_int8"
     input_type = "uint8_t" if is_byte else "float"
     dst = _pointer(input_offset)
-    if is_byte:
+    if direct_input:
+        if is_byte:
+            prepare = (f"const float step = graph_encode_bytes(input, input_elements, workspace->codes, "
+                       f"{float_literal(input_scale)}, {zero_point});\n\n"
+                       "if (step == 0.0f) {\n    return CNN_DATA_EXCEPTION;\n}")
+        elif mode == "int8":
+            prepare = ("float step;\n\n"
+                       "if ((uintptr_t)input % _Alignof(float) != 0u\n"
+                       "    || graph_check_scale(input, input_elements, &step) != CNN_NORMAL) {\n"
+                       "    return CNN_DATA_EXCEPTION;\n}\n\n"
+                       "graph_encode(input, input_elements, workspace->codes, step);")
+        else:
+            prepare = (f"if ({prefix}_finite(input, input_elements) != CNN_NORMAL) {{\n"
+                       "    return CNN_DATA_EXCEPTION;\n}")
+        source = "step" if mode == "int8" else "input"
+        prepare += (f"\n\nif ({prefix}_first_{mode}(workspace, {source}) != CNN_NORMAL) {{\n"
+                    "    return CNN_DATA_EXCEPTION;\n}")
+    elif is_byte:
         prepare = f"""for (size_t i = 0; i < input_elements; i++) {{
     {dst}[i] = ((float)input[i] - {float_literal(zero_point)}) * {float_literal(input_scale)};
 }}
@@ -568,7 +674,8 @@ memcpy({dst}, input, input_elements * sizeof(float));"""
 
 def _runtime_info(target):
     runtime = {"target": target, "sources": [], "hashes": {},
-               "implementation": "scalar C kernels embedded in model.c",
+               "implementation": ("C kernels in model.c with optional Arm DSP/NEON for INT8"
+                                  if target == "auto" else "scalar C kernels embedded in model.c"),
                "required_compile_flags": ["-ffp-contract=off", "-fno-fast-math"],
                "required_fp_environment": "binary32_nearest_even_gradual_underflow"}
     if target == "stm32f407-no-dsp":
@@ -614,7 +721,8 @@ int main(void)
 
 def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_scale=1 / 255,
                input_zero_point=0, checkpoint_sha256=None, weight_scaling="maxabs",
-               mse_min_ratio=0.5, mse_steps=101, runtime_target=None, fp32_depthwise=False):
+               mse_min_ratio=0.5, mse_steps=101, runtime_target=None, fp32_depthwise=False,
+               depthwise_per_channel=False):
     """Write a standalone export into the caller's staging directory and return its manifest."""
     from .emitter import _write_c_array
     if not re.fullmatch(r"[a-z][a-z0-9_]*", prefix):
@@ -631,9 +739,10 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
             or not 0 < input_scale <= float(np.finfo(np.float32).max) or np.float32(input_scale) <= 0
             or type(input_zero_point) is not int or not 0 <= input_zero_point <= 255):
         raise ConversionError("uint8 input requires positive finite float32 scale and zero point in [0,255]")
-    float_nodes = _float_nodes(spec, precision, fp32_depthwise)
+    plan = make_plan(spec, precision, fp32_depthwise, depthwise_per_channel)
+    float_nodes = plan.floating
     floating, quantized = _parameter_kinds(spec, precision, float_nodes)
-    offsets, members = _workspace(spec, precision, float_nodes)
+    offsets, members, locations = _workspace(spec, precision, plan)
     _, memory = _resources(spec, floating, quantized, members)
     nodes = spec.metadata["nodes"]
     ops = {node["op"] for node in nodes}
@@ -647,14 +756,15 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
         max(float(a.max()), -float(a.min())) * (254 * math.prod(a.shape[1:])) > float(np.finfo(np.float32).max)
         for a in (spec.arrays[key] for key in quantized)
     )
-    source = [_kernel_source(nodes, precision, wide_rescale, float_nodes), *configurations, emit_common(prefix)]
+    source = [_kernel_source(nodes, precision, wide_rescale, plan, target), *configurations, emit_common(prefix)]
     for is_int8 in (False, True):
         if (is_int8 and precision == "fp32") or (not is_int8 and precision == "int8"):
             continue
         mode = "int8" if is_int8 else "fp32"
-        source.append(_execution(spec, prefix, offsets, names, is_int8, float_nodes))
+        source.append(_execution(spec, prefix, offsets, names, is_int8, plan))
         for suffix in (("run_int8", "run_quantized") if is_int8 else ("run_fp32",)):
-            source.append(_entry(prefix, suffix, mode, offsets[-1], input_scale, input_zero_point))
+            source.append(_entry(prefix, suffix, mode, offsets[-1], input_scale, input_zero_point,
+                                 plan.direct_input))
     delegate = "run_quantized" if precision == "int8" else "run_fp32"
     source.append(f"""
 {entry_signature(prefix, "run")}
@@ -694,6 +804,7 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
     manifest = {"format_version": 1, "architecture": spec.architecture, "schema": spec.schema,
                 "prefix": prefix, "precision": precision, "checkpoint_sha256": checkpoint_sha256,
                 "dimensions": spec.dimensions, "nodes": nodes, "output_node": spec.metadata["output"],
+                "graph_optimizations": plan.describe(nodes),
                 "input_layout": "contiguous PyTorch tensor in declared input_shape order",
                 "activation_policy": "dynamic", "input_quantization": {
                     "scale": float(np.float32(input_scale)), "zero_point": input_zero_point,
@@ -706,7 +817,7 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
                 "activation_quantization": "INT8 Conv/Linear quantize the input tensor dynamically. "
                     "RNN/LSTM quantize inputs and hidden state per step. Products accumulate in int32. "
                     "Bias, nonlinearities, recurrent states and inter-operator tensors use FP32.",
-                "runtime_allocation": "none", "workspace_members": memory["workspace_members"],
+                "runtime_allocation": "none", "workspace_members": memory["workspace_members"], **locations,
                 "workspace_bytes_lower_bound": memory["workspace_bytes_lower_bound"],
                 "workspace_size": "query <prefix>_workspace_size() on target ABI",
                 "workspace_alignment": "query <prefix>_workspace_alignment() on target ABI",
@@ -718,6 +829,11 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
             "tensor symmetrically (zero point 0, scale=max(max(abs(x))/127,1e-12)), compute signed "
             "INT8 output codes at the same scale, then decode to the FP32 graph arena. "
             "Other nonlinearities and recurrent states use FP32.")
+    if plan.per_channel:
+        manifest["depthwise_per_channel_nodes"] = [nodes[i]["name"] for i in sorted(plan.per_channel)]
+        manifest["activation_quantization"] += (
+            " For depthwise_per_channel_nodes, each input plane has its own dynamic scale "
+            "max(max(abs(x_channel))/127,1e-12), int8 [-127,127], nearest even rounding.")
     if float_nodes:
         manifest["fp32_depthwise_nodes"] = [nodes[i]["name"] for i in sorted(float_nodes)]
         manifest["activation_quantization"] += (

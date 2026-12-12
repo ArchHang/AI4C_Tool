@@ -122,7 +122,7 @@ int run_models(void)
     qemu_write("BEGIN");
 
 #ifdef CASE_STANDALONE_GRAPH
-    /* Standalone exports embed only scalar C; there is no runtime backend selector. */
+    /* 通用图没有运行库后端查询接口。保留协议占位值，指令集须另查链接后的 ELF。 */
     write_hex(1u);
 #else
     write_hex((uint32_t)nn_get_backend());

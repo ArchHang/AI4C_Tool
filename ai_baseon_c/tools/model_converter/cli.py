@@ -18,12 +18,16 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
                        mse_steps=101, cache_policy="none", cache_budget_bytes=None,
                        activation_policy="dynamic", calibration_data=None, calibration_samples=256,
                        recurrent_block=1, calibration_method="minmax", runtime_target="auto",
-                       calibration_protected_classes=None, static_head_profile=None, fp32_depthwise=False):
+                       calibration_protected_classes=None, static_head_profile=None, fp32_depthwise=False,
+                       depthwise_per_channel=False):
     """Write a validated checkpoint's C package atomically and return its manifest.
 
     Use save_graph_checkpoint in the training environment to capture a custom
     model's operators, parameters and fixed input shape. For a supported weight
     layout without input dimensions, supply input_length or seq_length.
+    Depthwise convolutions in quantized graphs use one input scale by default.
+    Set depthwise_per_channel to scale each input channel independently, or
+    fp32_depthwise to keep these convolutions in floating point.
     """
     if runtime_target not in RUNTIME_TARGETS:
         raise ConversionError("Unknown runtime target: " + str(runtime_target))
@@ -40,7 +44,7 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
                           recurrent_block=recurrent_block, calibration_method=calibration_method,
                           calibration_protected_classes=calibration_protected_classes,
                           static_head_profile=static_head_profile, bundled_target=bundled_target,
-                          fp32_depthwise=fp32_depthwise)
+                          fp32_depthwise=fp32_depthwise, depthwise_per_channel=depthwise_per_channel)
 
 
 def main(argv=None):
@@ -52,8 +56,12 @@ def main(argv=None):
                         help="Detect the model automatically (default), or require a specific weight layout. "
                              "Use rnn to confirm tanh for a matching state_dict that omits the activation.")
     parser.add_argument("--precision", choices=("int8", "fp32", "both"), default="int8")
-    parser.add_argument("--fp32-depthwise", action="store_true",
-                        help="Keep depthwise convolutions in FP32 in the quantized operator graph.")
+    depthwise = parser.add_mutually_exclusive_group()
+    depthwise.add_argument("--depthwise-per-channel", action="store_true",
+                           help="Compute a separate dynamic INT8 input scale for each channel "
+                                "of a depthwise Conv1d/Conv2d in an operator graph.")
+    depthwise.add_argument("--fp32-depthwise", action="store_true",
+                           help="Keep depthwise convolutions in FP32 in the quantized operator graph.")
     parser.add_argument("--prefix", default="ai_model")
     parser.add_argument("--input-length", type=int, help="CNN input width; cnn_voice_v1 defaults to 2048")
     parser.add_argument("--seq-length", type=int, help="Fixed recurrent sequence length; required without metadata")

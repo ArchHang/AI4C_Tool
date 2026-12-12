@@ -13,8 +13,8 @@ import traceback
 
 from .help_ui import help_icon
 from .preparation import PreparationDialog, prepared_checkpoint
-from .presentation import (CACHE_POLICIES, GRAPH_CANDIDATE_HINT, HELP, METHODS, METHOD_HINTS,
-                           PRECISIONS, SCALINGS, change_description, reduction, validation_view)
+from .presentation import (CACHE_POLICIES, DEPTHWISE_MODES, GRAPH_CANDIDATE_HINT, HELP, METHODS, METHOD_HINTS,
+                           PRECISIONS, SCALINGS, change_description, deployment_budget, reduction, validation_view)
 
 
 BACKGROUND = "#f2f5fa"
@@ -55,6 +55,16 @@ def _fp32_only_graph(spec):
     return not any(node["op"] in GRAPH_QUANTIZABLE_OPS for node in spec.metadata["nodes"])
 
 
+def _depthwise_choices(spec):
+    """Only offer FP32 depthwise if the graph retains another quantized operator."""
+    from model_converter.schema import can_keep_depthwise_fp32, depthwise_indices
+    selected = depthwise_indices(spec)
+    if not selected:
+        return ()
+    allow_fp32 = can_keep_depthwise_fp32(spec, selected)
+    return tuple(label for label, mode in DEPTHWISE_MODES.items() if mode != "fp32" or allow_fp32)
+
+
 class ModelStudio:
     def __init__(self, root):
         self.root = root
@@ -81,7 +91,7 @@ class ModelStudio:
         self._dimension_path = None
         self.model_path.trace_add("write", self._reset_dimensions_on_file_change)
         self.precision = tk.StringVar(root, "int8")
-        self.fp32_depthwise = tk.BooleanVar(root, False)
+        self.depthwise_mode = tk.StringVar(root, "tensor")
         self.scaling = tk.StringVar(root, "maxabs")
         self.cache_policy = tk.StringVar(root, "none")
         self.cache_budget = tk.StringVar(root)
@@ -109,19 +119,20 @@ class ModelStudio:
         self.visible_layers = []
         self.selected_layer = None
         self.diagnostic_window = None
+        self.budget_values = ("", "", "0", "0")
         self._build()
         for variable in (self.model_path, self.input_length, self.seq_length):
             variable.trace_add("write", self._sync_import_actions)
         for variable in (self.scale, self.zero_point, self.dataset, self.samples):
             variable.trace_add("write", self._invalidate_validation)
-        for variable in (self.precision, self.fp32_depthwise, self.scaling, self.cache_policy, self.cache_budget,
+        for variable in (self.precision, self.depthwise_mode, self.scaling, self.cache_policy, self.cache_budget,
                          self.recurrent_block, self.activation_policy, self.calibration_method):
             variable.trace_add("write", self._mark_estimate_pending)
         self.pruning.trace_add("write", self._sync_method_options)
         self.amount.trace_add("write", self._sync_method_options)
         self.activation_policy.trace_add("write", self._sync_ptq_options)
         self.calibration_method.trace_add("write", self._sync_ptq_options)
-        for variable in (self.runtime_target, self.precision, self.fp32_depthwise, self.prefix,
+        for variable in (self.runtime_target, self.precision, self.depthwise_mode, self.prefix,
                          self.activation_policy, self.cache_policy,
                          self.calibration_method, self.recurrent_block, self.ptq_data, self.scale, self.zero_point):
             variable.trace_add("write", self._refresh_deployment)
@@ -142,6 +153,7 @@ class ModelStudio:
         tools_menu = tk.Menu(menu, tearoff=False)
         tools_menu.add_command(label="从训练权重准备计算图…", command=self.open_preparation)
         tools_menu.add_command(label="查找算子", accelerator="Ctrl+F", command=self._find_layer)
+        tools_menu.add_command(label="检查部署预算…", command=lambda: self._guard(self._open_budget))
         tools_menu.add_command(label="操作记录与诊断…", command=self._open_diagnostics)
         menu.add_cascade(label="工具", menu=tools_menu)
         self.root.configure(menu=menu)
@@ -544,19 +556,8 @@ class ModelStudio:
         self.scaling_box = self._field(self.scaling_host, "权重量化方法", self.scaling, SCALINGS,
                                       help_text=lambda: HELP[self.scaling.get()])
         self.depthwise_host = tk.Frame(deploy, bg=SIDEBAR)
-        self.depthwise_checkbox = tk.Checkbutton(
-            self.depthwise_host, text="深度卷积保留 FP32", variable=self.fp32_depthwise,
-            anchor="w", bg=SIDEBAR, fg="white", activebackground=SIDEBAR, activeforeground="white",
-            selectcolor=SIDEBAR, disabledforeground="#98acbf", borderwidth=0, highlightthickness=0,
-            font=("Microsoft YaHei UI", 10))
-        self.depthwise_checkbox.pack(fill="x", pady=(7, 2))
-        self.controls.append((self.depthwise_checkbox, "normal"))
-        depthwise_hint = tk.Label(
-            self.depthwise_host, bg=SIDEBAR, fg="#bacfe9", justify="left", anchor="w",
-            font=("Microsoft YaHei UI", 9), wraplength=220,
-            text="可减小量化误差，可能增加 Flash 和耗时。请用同一批输入验证。")
-        depthwise_hint.pack(fill="x", pady=(0, 4))
-        self.depthwise_host.bind("<Configure>", lambda e: depthwise_hint.configure(wraplength=max(100, e.width - 4)))
+        self.depthwise_box = self._field(self.depthwise_host, "深度卷积", self.depthwise_mode,
+                                        DEPTHWISE_MODES, help_text=HELP["depthwise"])
         self.cnn_options = tk.Frame(deploy, bg=SIDEBAR)
         self.ptq_anchor = self._field(self.cnn_options, "激活量化", self.activation_policy,
             {"动态 · 逐样本": "dynamic", "静态 · 校准 INT8 CNN": "static"}, help_text=HELP["activations"])
@@ -767,9 +768,13 @@ class ModelStudio:
                            (self.recurrent_block.get() + " 步输入投影" if arch else "按模型结构选择")),
                 "files": files + "\nREADME.txt、manifest.json、analysis.json"}
         if arch == "graph":
-            info["kernel"] = "可移植标量 FP32" if precision == "fp32" else "可移植标量 · 动态 INT8 / FP32 混合算子"
-            if self.fp32_depthwise.get():
-                info["kernel"] = "可移植标量 · 动态 INT8 · 深度卷积 FP32"
+            backend = "编译时选择内核" if target == "auto" else "可移植标量"
+            policy = "FP32" if precision == "fp32" else "动态 INT8 / FP32 混合算子"
+            if self.depthwise_mode.get() == "fp32":
+                policy = "动态 INT8 · 深度卷积 FP32"
+            elif self.depthwise_mode.get() == "channel":
+                policy = "动态 INT8 · 深度卷积输入逐通道定标"
+            info["kernel"] = f"{backend} · {policy}"
         for key, value in info.items():
             self.deploy_values[key].set(value)
         if not arch:
@@ -927,8 +932,10 @@ class ModelStudio:
         }
         if options["activation_policy"] == "static":
             options["calibration_method"] = self.calibration_method.get()
-        if self.fp32_depthwise.get():
+        if self.depthwise_mode.get() == "fp32":
             options["fp32_depthwise"] = True
+        elif self.depthwise_mode.get() == "channel":
+            options["depthwise_per_channel"] = True
         return options
 
     def _sync_ptq_options(self, *args):
@@ -983,16 +990,14 @@ class ModelStudio:
             self.scaling_host.pack(fill="x", after=self.precision_box)
         else:
             self.scaling_host.pack_forget()
-        depthwise = False
-        if quantized and arch == "graph":
-            from model_converter.schema import has_depthwise
-            depthwise = has_depthwise(self.current.spec)
-        if depthwise:
+        modes = _depthwise_choices(self.current.spec) if quantized and arch == "graph" else ()
+        if modes:
+            self.depthwise_box.configure(values=modes)
             self.depthwise_host.pack(fill="x", after=self.scaling_host)
         else:
             self.depthwise_host.pack_forget()
-            if self.fp32_depthwise.get():
-                self.fp32_depthwise.set(False)
+        if self.depthwise_mode.get() != "tensor" and self.depthwise_box.get() not in modes:
+            self.depthwise_mode.set("tensor")
         convolution = quantized and arch in (None, "cnn")
         recurrent = quantized and arch in (None, "rnn", "lstm")
         if not convolution:
@@ -1130,6 +1135,7 @@ class ModelStudio:
         session = load_session(path, **options)
         settings = dict(report_options)
         settings.pop("fp32_depthwise", None)
+        settings.pop("depthwise_per_channel", None)
         if _fp32_only_graph(session.spec):
             settings["precision"] = "fp32"
         if session.spec and (session.spec.architecture != "cnn" or settings["precision"] == "fp32"):
@@ -1200,7 +1206,7 @@ class ModelStudio:
 
     def _clear(self):
         self.loaded_input_fields = None
-        self.fp32_depthwise.set(False)
+        self.depthwise_mode.set("tensor")
         self.visible_layers.clear()
         self.selected_layer = None
         self.layer_query.set("")
@@ -1422,6 +1428,10 @@ class ModelStudio:
                 self.export_location.set(result["directory"])
                 self._select_step("export")
                 summary = "已生成 model.c、model.h 和编译说明 README.txt。"
+                if manifest.get("depthwise_per_channel_nodes"):
+                    summary += f" {len(manifest['depthwise_per_channel_nodes'])} 个深度卷积的输入逐通道定标。"
+                elif manifest.get("fp32_depthwise_nodes"):
+                    summary += f" {len(manifest['fp32_depthwise_nodes'])} 个深度卷积保留 FP32。"
                 if "activation_calibration" in manifest:
                     record = manifest["activation_calibration"]
                     summary += f" 静态校准使用 {record['samples']} 个样本，逐层尺度见 manifest.json。"
@@ -1465,20 +1475,27 @@ class ModelStudio:
                                font=("Microsoft YaHei UI", 11), width=width - 20)
         self.graph.configure(scrollregion=(0, 0, width, 180))
 
-    def _update_estimate_label(self):
-        """Reflect edits without repopulating the tensor tables and graph on every keystroke."""
-        report = self.analysis
-        report_precision = report.get("deployment", {}).get("precision", "未标明")
-        deployment = report.get("deployment", {})
-        changed = report_precision != self.precision.get() or deployment.get("cache_policy", "none") != self.cache_policy.get()
+    def _estimate_changed(self) -> bool:
+        """Check whether the displayed estimate still matches the export policy."""
+        deployment = self.analysis.get("deployment", {})
+        changed = deployment.get("precision") != self.precision.get()
+        changed |= deployment.get("cache_policy", "none") != self.cache_policy.get()
         changed = changed or deployment.get("weight_scaling", self.scaling.get()) != self.scaling.get()
-        changed |= deployment.get("fp32_depthwise", False) != self.fp32_depthwise.get()
+        changed |= deployment.get("fp32_depthwise", False) != (self.depthwise_mode.get() == "fp32")
+        changed |= deployment.get("depthwise_per_channel", False) != (self.depthwise_mode.get() == "channel")
         budget = self.cache_budget.get().strip()
         changed |= budget != ("" if deployment.get("cache_budget_bytes") is None else str(deployment["cache_budget_bytes"]))
         changed |= str(deployment.get("recurrent_block", 1)) != self.recurrent_block.get()
         changed |= deployment.get("activation_policy", "dynamic") != self.activation_policy.get()
         if self.activation_policy.get() == "static":
             changed |= deployment.get("calibration_method") != self.calibration_method.get()
+        return changed
+
+    def _update_estimate_label(self):
+        """Reflect edits without repopulating the tensor tables and graph on every keystroke."""
+        report = self.analysis
+        report_precision = report.get("deployment", {}).get("precision", "未标明")
+        changed = self._estimate_changed()
         pending = "（部署设置已改，请更新估算）" if changed else ""
         subtitle = (f"{report.get('schema') or '仅张量查看'}   ·   报告 {report_precision}{pending}"
                     f"   ·   {len(report['layers'])} 个计算节点")
@@ -1793,6 +1810,78 @@ class ModelStudio:
             self.diagnostic_events.append(timestamp + text + "\n" + detail)
             self.diagnostic_events = self.diagnostic_events[-20:]
             self._set_text(self.diagnostics, "\n\n".join(self.diagnostic_events)[-100000:])
+
+    def _open_budget(self):
+        """Compare the active model estimate with user-supplied device capacities."""
+        if self.busy:
+            return
+        self._require_model()
+        if self._estimate_changed():
+            raise ValueError("部署设置已更改，请在“量化与导出”中点击“更新资源估算”。")
+
+        window = tk.Toplevel(self.root, background=BACKGROUND, padx=18, pady=14)
+        window.title("检查部署预算")
+        window.transient(self.root)
+        window.geometry("610x460")
+        window.minsize(520, 380)
+        title = f"{Path(self.current.source).name if self.current.source else '当前模型'}  ·  {self.precision.get().upper()}"
+        ttk.Label(window, text=title, foreground=INK, font=("Microsoft YaHei UI", 11, "bold")).pack(fill="x")
+        form = ttk.Frame(window)
+        form.pack(fill="x", pady=10)
+        for column, heading in enumerate(("存储", "总容量 (KiB)", "预留 (KiB)")):
+            ttk.Label(form, text=heading, foreground=MUTED).grid(row=0, column=column, sticky="w", padx=4)
+            form.columnconfigure(column, weight=int(column > 0))
+        fields = []
+        for row, label in enumerate(("Flash", "SRAM"), 1):
+            ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", padx=4)
+        for index, initial in enumerate(self.budget_values):
+            entry = ttk.Entry(form, width=14)
+            entry.insert(0, initial)
+            entry.grid(row=1 + index % 2, column=1 + index // 2, padx=4, pady=3, sticky="ew")
+            fields.append(entry)
+        description = ("为程序代码、常驻数据、栈、外设及输入输出预留空间。结果仅计参数数组和单个工作区下界，"
+                       "请用链接映射与实际工作区大小核对整机占用。")
+        ttk.Label(window, text=description, foreground=MUTED, wraplength=470).pack(fill="x")
+        actions = ttk.Frame(window)
+        actions.pack(side="bottom", fill="x", pady=(8, 0))
+        status = ttk.Label(actions, text="请填写总容量。1 KiB = 1024 B", foreground=MUTED)
+        status.pack(side="left")
+        output = self._text(window, height=7, wrap="char")
+        scroll = ttk.Scrollbar(window, command=output.yview)
+        output.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y", pady=(10, 0))
+        output.pack(fill="both", expand=True, pady=(10, 0))
+
+        def calculate(event=None):
+            values = tuple(entry.get() for entry in fields)
+            try:
+                text, exceeded = deployment_budget(self.analysis, *values)
+            except ValueError as error:
+                self._set_text(output, str(error))
+                status.configure(text="请检查输入", foreground="#b04b22")
+                return
+            self.budget_values = values
+            self._set_text(output, text)
+            status.configure(text="下界已超出预算" if exceeded else "下界未超限，仍需核对整机",
+                             foreground="#b04b22" if exceeded else ACCENT)
+
+        def invalidate():
+            self._set_text(output, "")
+            status.configure(text="输入已更改，请重新检查", foreground=MUTED)
+            return True
+
+        validation = window.register(invalidate)
+        for entry in fields:
+            entry.configure(validate="key", validatecommand=validation)
+        ttk.Button(actions, text="关闭", command=window.destroy).pack(side="right")
+        ttk.Button(actions, text="检查预算", command=calculate, style="Accent.TButton").pack(side="right", padx=6)
+        window.bind("<Return>", calculate)
+        window.bind("<Escape>", lambda event: window.destroy())
+        window.grab_set()
+        fields[0].focus_set()
+        if self.budget_values[0]:
+            calculate()
+        return window
 
     def _open_diagnostics(self):
         if self.diagnostic_window and self.diagnostic_window.winfo_exists():

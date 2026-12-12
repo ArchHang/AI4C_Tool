@@ -19,6 +19,16 @@ TARGETS = {
 }
 
 
+def compiler_path(vitis, target):
+    """Locate the same A-profile toolchain for compilation and ELF inspection."""
+    bits = TARGETS[target][2]
+    osdir = "nt" if os.name == "nt" else "lin"
+    tool = "aarch64-none-elf" if bits == 64 else "arm-none-eabi"
+    gccdir = (f"gnu/aarch64/{osdir}/aarch64-none/bin" if bits == 64 else
+              f"gnu/aarch32/{osdir}/gcc-arm-none-eabi/bin")
+    return vitis_binary(vitis, tool + "-gcc", [gccdir])
+
+
 def run_target(target, work, package, harness, *, vitis, timeout=120, extra_cflags=()):
     """Return the guest's full output and the build identity for one exported model."""
     machine, cpu, bits, base = TARGETS[target]
@@ -26,12 +36,8 @@ def run_target(target, work, package, harness, *, vitis, timeout=120, extra_cfla
     work = Path(work).resolve()
     work.mkdir(parents=True, exist_ok=True)
     vitis = Path(vitis).resolve()
-    osdir = "nt" if os.name == "nt" else "lin"
     arch = "aarch64" if bits == 64 else "arm"
-    tool = "aarch64-none-elf" if bits == 64 else "arm-none-eabi"
-    gccdir = (f"gnu/aarch64/{osdir}/aarch64-none/bin" if bits == 64 else
-              f"gnu/aarch32/{osdir}/gcc-arm-none-eabi/bin")
-    compiler = vitis_binary(vitis, tool + "-gcc", [gccdir])
+    compiler = compiler_path(vitis, target)
     qemu = qemu_binary(vitis, arch)
     manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
     runtime = manifest["bundled_runtime"]

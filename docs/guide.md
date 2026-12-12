@@ -270,10 +270,11 @@ python ai_baseon_c/tools/convert_model.py build/example_models/lstm.pth --output
 |---|---|
 | `--architecture auto/graph/cnn/rnn/lstm` | 默认自动识别。批处理可指定期望的类型以核对输入；仅在已确认训练模型的结构时显式指定 |
 | `--input-length`、`--seq-length` | 补充时序检查点缺少的输入宽度或序列长度。通用图的尺寸在捕获时固定 |
-| `--runtime-target auto/portable/stm32f407-no-dsp` | 通用图各目标均使用自包含标量 C。调用 C 算子库的模型在 auto 模式按编译目标选择内核。F407 严格模式还提供禁用 DSP 与硬浮点的参数 |
+| `--runtime-target auto/portable/stm32f407-no-dsp` | `auto` 按编译目标选择内核，`portable` 使用可移植 C，F407 严格模式另给出禁用 DSP 与硬浮点的编译参数。通用图自包含，无需再链接推理库 |
 | `--precision fp32/int8/both` | 选择部署路径；both用于对拍，会同时保留两套参数和缓冲区 |
 | `--input-scale`、`--input-zero-point` | 默认 1/255 和 0。通用图仅在 uint8 输入入口使用这个反量化契约 |
 | `--weight-scaling maxabs/mse` | 每输出行的权重尺度选择 |
+| `--depthwise-per-channel` 或 `--fp32-depthwise` | 仅用于带深度卷积的 INT8 或双版本通用图。两者互斥，均省略时使用整张量动态定标 |
 | `--cache-policy none/copy/packed` | 通用图从常量直接读取。三段时域 CNN 的 `copy` 将完整 INT8 卷积权重复制到工作区，`packed` 将其展开供 Arm DSP 内核使用 |
 | `--cache-budget-bytes` | 用于缓存权重的总字节数。`copy` 默认 4096。按计算顺序选择放得下的完整层，跳过超预算的层。预算 0 表示没有权重副本 |
 | `--recurrent-block 1/2` | 单层 INT8 RNN/LSTM 分类器可用两步投影复用权重，增加暂存区。通用图固定逐步投影 |
@@ -333,13 +334,31 @@ Windows启动器依次使用`MODEL_STUDIO_PYTHON`指定的解释器、仓库根`
 3. 打开**量化与导出**，选择平台和精度。图中有卷积、全连接、循环层、绝对值或 SiLU 时可选 INT8。其他图自动采用 FP32。MaxAbs 和 MSE 设置作用于需要量化的权重。
 4. 核对部署预览中的接口、张量尺寸及生成文件。修改精度或平台后，点击**更新资源估算**核对占用，再点击**导出 C 模型**或按 **Ctrl+E**。通过“工具 → 操作记录与诊断”查看详细信息。
 
-**带深度卷积的网络。** 在 INT8 或双版本导出中，可勾选**深度卷积保留 FP32**。例如 MobileNetV3 的不同通道幅值相差较大时，逐张量量化容易抹去小通道的信息。这个选项让每组只有一个输入通道且组数大于 1 的 Conv1d/Conv2d 使用浮点输入和权重，其他量化层按原配置执行。精度保护默认关闭，优先比较同一批验证数据上的任务指标。工作区和常量数组的变化可在导出前估算。若所有可量化节点都是深度卷积，请直接选 FP32。
+<a id="depthwise-quantization"></a>
+#### 如何选择深度卷积的精度
+
+当图中有每组恰好一个输入通道且组数大于 1 的 Conv1d 或 Conv2d 时，选择 INT8 或双版本导出，打开**量化与导出 → 深度卷积**。这里调整的是深度卷积输入的处理方法。权重设置中的 MaxAbs 与 MSE 决定每个输出通道的权重步长，两项可以分别比较。
+
+| 选择 | 适用情况 | 主要代价 |
+|---|---|---|
+| INT8 · 整张量定标（默认） | 各输入通道幅度相近，先建立基准 | 所有通道共用一步长。个别通道的强峰值可能将弱通道压到零 |
+| INT8 · 逐通道定标 | 默认 INT8 掉点明显，又希望保持 INT8 权重大小 | 每个输入通道独立计算步长，编码区只暂存一个平面。整网工作区由最大需求决定 |
+| 保留 FP32 | 需要判断精度损失是否来自深度卷积 | 该层的输入和权重均用浮点。若已无其他可量化层，直接导出 FP32 |
+
+例如两个通道的峰值为 12.7 和 0.0127。共用步长 0.1 时，第二个通道的所有值都会舍入成零。逐通道处理时，第二个通道的步长约为 0.0001。一个输入通道对应多个输出通道时，它们共用这次编码。整个过程使用当前输入，无需校准集。先用独立验证数据比较任务指标，确认后再检查目标平台的资源和耗时。
 
 ```sh
+python ai_baseon_c/tools/convert_model.py graph.pth --output-dir build/channel --precision int8 --depthwise-per-channel
 python ai_baseon_c/tools/convert_model.py graph.pth --output-dir build/mixed --precision int8 --fp32-depthwise
 ```
 
-在 Python 中可传入 `convert_checkpoint(..., fp32_depthwise=True)`。生成的 `manifest.json` 中，`fp32_depthwise_nodes` 列出保留浮点计算的节点。使用 `both` 时，两个入口共用这部分权重。[实测数据](benchmark_report.md#studio-ops)
+Python 调用 `convert_checkpoint` 时，对应参数为 `depthwise_per_channel=True` 或 `fp32_depthwise=True`。导出后检查 `manifest.json` 中的 `depthwise_per_channel_nodes` 或 `fp32_depthwise_nodes`。双版本的 FP32 入口始终计算浮点结果。
+
+#### 如何估算板上空间
+
+点击**更新资源估算**，再用**工具 → 检查部署预算**填写目标容量和其他用途的预留量。预留时考虑启动程序、应用代码、任务栈、外设和外部输入输出缓冲。常量数组与工作区分别给出 Flash 和 RAM 的最低需求。即使都低于预算，也要检查链接映射、栈深和目标 ABI 下的 `ai_model_workspace_size()`。
+
+通用图清单的 `workspace_members` 列出各缓冲区。`workspace_peak_node` 指出哪个张量最先用到浮点缓冲区最高地址，`quant_scratch_node` 指出哪个算子需要最大的临时编码区。两者可以出现在不同层，残差分支还会延长早期张量的生命周期。[MobileNetV3 实测](benchmark_report.md#graph-optimizations)
 
 **需要比较压缩方案时**，进入**压缩与验证**。下表七种方法适用于上文列出的固定结构时序检查点。对于 `torch_graph_v1`，可以分别导出 FP32、MaxAbs INT8 和 MSE INT8，再用同一份独立数据比较生成的 C。通用图若需物理减少通道或隐藏单元，可在原 PyTorch 工程剪枝后重新捕获。修改权重、输入预处理或压缩设置后，应重新核对目标设备上的结果。[不同模型的压缩验收](benchmark_report.md#studio-compression-compatibility)
 
@@ -665,7 +684,15 @@ python ai_baseon_c/tools/convert_model.py build/example_models/image.pth --outpu
 
 将上述通用图的 `model.c` 和 `model.h` 加入 F407 工程。导出清单的 `bundled_runtime.sources` 若有条目，将列出的运行库文件一并加入工程。在 CubeIDE 的编译和链接设置中统一使用 `-mthumb -march=armv7-m -mtune=cortex-m4 -mfloat-abi=soft`，并使用 F407 启动文件、链接脚本和软浮点 ABI 数学库。检查编译日志，确认指令集为 ARMv7-M、浮点 ABI 为 soft。固件调用方式见[第 6 节](#c-api)。
 
-使用 C 算子库时，可通过 `nn_get_backend()` 检查后端，期望值为 `NN_BACKEND_ID_PORTABLE`。通用图自带标量算子，清单的 `bundled_runtime.sources` 为空。下表列出 C 算子库支持的后端。[F407 标量导出验证](assets/f407-portable-verification.json)
+使用 C 算子库时，通过 `nn_get_backend()` 检查 F407 配置，期望值为 `NN_BACKEND_ID_PORTABLE`。通用图的 `bundled_runtime.sources` 为空。若要确保没有引入 DSP 或 FPU 指令，应使用随包编译参数并检查最终反汇编。[F407 标量导出验证](assets/f407-portable-verification.json)
+
+**其他目标的通用图优化。** 选择 `auto` 后，编译器的目标宏决定能否使用 Arm 扩展。兼容的 M4/M7 可使用 DSP 点积，适用于全连接、循环层投影和仅有一个空间位置的 INT8 逐点卷积。启用 NEON 且满足 ABI 条件的 Cortex-A 可使用向量点积和八位置 INT8 逐点卷积。无扩展时使用可移植实现。没有运行时探测或额外动态分配。
+
+- 对步长 1、无填充的 1×1 卷积，可移植快路径同时处理四个连续位置，尾部逐个计算。定义 `NN_GRAPH_USE_POINTWISE=0` 可做对照。编译器定义 `__OPTIMIZE_SIZE__` 时跳过专用路径。
+- 定义 `NN_GRAPH_USE_ARM_DSP=0` 或 `NN_GRAPH_USE_NEON=0` 仅关闭对应的手写内核。编译器自身仍可能自动向量化。
+- 清单中的 `graph_optimizations` 记录首层直读、融合写回、连续后处理、共享输入编码和复用峰值扫描的具体节点。导出器自动按图选择，无需改 PyTorch 模型。
+
+下表列出独立 C 算子库支持的后端。
 
 选择默认的 `auto` 时，同一份 C 模型可以重新编译给其他 CPU。静态激活的 GAP CNN 已在主机标量、AVX2 和十种 Arm 编译配置下分别运行，每种都检查实际后端编号。三个真实输入帧的 INT8 和 FP32 输出各有四个分数，全部与主机标量参考逐位匹配。Arm 配置覆盖 M4 的标量与 DSP、M7 DSP、A7/A9 NEON、A9 标量，以及 A35/A53 的 AArch32 和 AArch64。A35/A53 的 AArch32 程序使用 Unicorn 的通用 ARM32 模型，A35 的 AArch64 程序使用 A53 模型执行。计时与能耗仍需在目标板上测量。[各 CPU 的编译参数、模拟器和输出误差](assets/modern-cnn-platforms.json)
 
@@ -752,7 +779,14 @@ python ai_baseon_c/tests/f446/check_models.py audit --cases build/f446-results/m
 <a id="qemu-validation"></a>
 ### 用 Vitis QEMU 验证导出的 C 部署包
 
-通用图提供一个无 DSP Cortex-M 裸机回归，涵盖带残差的二维 CNN、两层双向 RNN 和 LSTM。脚本生成临时模型与固件，从模拟设备读取输出，对照主机参考结果。运行平台矩阵时还可检查 C 算子库在不同架构上选择的后端。
+以下两条命令生成四个小图并用模拟器回放，不访问板子。默认矩阵为 M4、M7、F407 无 DSP、A7、A9、A53。第二轮使用新的构建、结果目录和输出文件，保留相同的检查点目录。第一条只选 `--case depthwise_x2 --case mobile_block` 并加上 `--depthwise-per-channel`，第二条的 `--cases` 指向第二轮的 `models.json`。模拟器用于指令兼容性和数值核对，无法据此计算真实延迟。
+
+```sh
+python ai_baseon_c/tests/f446/check_models.py build --gcc "<arm-none-eabi-gcc路径>" --work build/graph-work --out build/graph-results --checkpoints build/graph-inputs --case project_1x1 --case branch_1x1 --case depthwise_x2 --case mobile_block
+python ai_baseon_c/tests/f446/check_models.py emulate --cases build/graph-results/models.json --checkpoints build/graph-inputs --vitis "<Vitis-2022.2目录>" --gcc "<arm-none-eabi-gcc路径>" --out build/graph-qemu.json
+```
+
+另有一个无 DSP Cortex-M 裸机回归，涵盖带残差的二维 CNN、两层双向 RNN 和 LSTM。
 
 ```sh
 python ai_baseon_c/tests/qemu/check_operator_graph.py --vitis "<Vitis-2022.2目录>" --m-compiler "<arm-none-eabi-gcc路径>"

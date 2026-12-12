@@ -198,26 +198,30 @@ def evaluate(name, args, rows):
         baseline = None
         modes = ["fp32", "maxabs", "mse"]
         if name == "mobilenet_v3_small":
-            modes.extend(("maxabs_depthwise", "mse_depthwise"))
+            modes.extend(("maxabs_depthwise", "mse_depthwise", "maxabs_channel", "mse_channel"))
         for mode in modes:
             print(f"{name} {mode}: exporting, compiling and running {len(rows)} images", flush=True)
             precision = "fp32" if mode == "fp32" else "int8"
             dest = work / mode
             protect = mode.endswith("_depthwise")
-            scaling = "maxabs" if mode == "fp32" else mode.removesuffix("_depthwise")
+            channelwise = mode.endswith("_channel")
+            scaling = "maxabs" if mode == "fp32" else mode.split("_", 1)[0]
             report = export_session(session, dest, precision=precision, weight_scaling=scaling,
-                                    fp32_depthwise=protect)
+                                    fp32_depthwise=protect, depthwise_per_channel=channelwise)
             native = ExportedModel(dest, session.spec, precision=precision, extra_flags=("-std=c11", "-fno-fast-math"))
             try:
                 scores = run_native(native, inputs, "run_fp32" if mode == "fp32" else "run_quantized", args.jobs)
                 manifest = report["manifest"]
-                if bool(manifest.get("fp32_depthwise_nodes")) != protect:
+                if (bool(manifest.get("fp32_depthwise_nodes")) != protect
+                        or bool(manifest.get("depthwise_per_channel_nodes")) != channelwise):
                     raise AssertionError("Unexpected depthwise precision in exported package")
                 measured = {"parameter_bytes": manifest["parameter_bytes"],
                             "workspace_bytes": native.library.ai_model_workspace_size(),
                             "macs": report["analysis"]["summary"]["macs"]}
                 if protect:
                     measured["fp32_depthwise_nodes"] = manifest["fp32_depthwise_nodes"]
+                if channelwise:
+                    measured["depthwise_per_channel_nodes"] = manifest["depthwise_per_channel_nodes"]
                 if mode != "fp32":
                     measured["weight_scaling"] = manifest["weight_quantization"]
                     measured["improved_weight_rows"] = sum(item["improved_rows"] for item in
@@ -242,7 +246,7 @@ def main():
     parser.add_argument("--image-dir", type=Path, required=True, help="Directory for selected images and label manifest")
     parser.add_argument("--weight-dir", type=Path, required=True)
     parser.add_argument("--models", nargs="+", choices=tuple(VISION_WEIGHTS), default=list(WEIGHTS),
-                        help="Use mobilenet_v3_small to compare INT8 and FP32 depthwise convolutions")
+                        help="Use mobilenet_v3_small to compare per-tensor INT8, per-channel INT8 and FP32 depthwise")
     parser.add_argument("--download-weights", action="store_true")
     parser.add_argument("--work-parent", type=Path, help="Existing parent for temporary C packages")
     parser.add_argument("--jobs", type=int, default=4, help="Independent native workspaces for image inference")

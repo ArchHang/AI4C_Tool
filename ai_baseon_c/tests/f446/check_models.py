@@ -5,13 +5,17 @@ Use separate empty build/output directories and the same checkpoint directory.
 Flash models.elf, reset the board and wait for DONE (0x444f4e45) at 0x20000004.
 Read 16 KiB starting at 0x20000000. The audit action checks that record against
 the matching models.json and independent float/quantized references.
+The optional emulate action replays generated operator graphs on Vitis QEMU
+without a board. It checks scores and linked instructions, not MCU latency.
 """
 import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
+import tempfile
 
 import numpy as np
 import torch
@@ -46,6 +50,15 @@ FLAGS = [
     "-ffunction-sections",
     "-fdata-sections",
 ]
+GRAPH_SCALE = 1 / 64
+GRAPH_ZERO_POINT = 128
+
+
+def graph_options(per_channel=False):
+    options = ["--input-scale", str(GRAPH_SCALE), "--input-zero-point", str(GRAPH_ZERO_POINT)]
+    if per_channel:
+        options.append("--depthwise-per-channel")
+    return options
 
 
 def digest(path):
@@ -140,7 +153,81 @@ class ChannelGate(nn.Module):
         return self.activate(affine)
 
 
-def fixtures():
+class MobileBlock(nn.Module):
+    """Exercise one of four small spatial graphs with one shared integer reference."""
+
+    def __init__(self, kind, per_channel):
+        super().__init__()
+        self.kind = kind
+        self.per_channel = per_channel
+        if kind == "project_1x1":
+            self.first = nn.Conv2d(12, 20, 1)
+            channels = 20
+        elif kind == "branch_1x1":
+            self.first = nn.Conv2d(7, 11, 1)
+            self.second = nn.Conv2d(7, 11, 1)
+            channels = 11
+        elif kind == "depthwise_x2":
+            self.register_buffer("gain", torch.tensor([1., .03125, .00390625]).view(1, 3, 1, 1))
+            self.depth = nn.Conv2d(3, 6, 3, padding=1, groups=3, bias=False)
+            channels = 6
+        elif kind == "mobile_block":
+            self.first = nn.Conv2d(5, 12, 1, bias=False)
+            self.depth = nn.Conv2d(12, 12, 3, padding=1, groups=12)
+            self.last = nn.Conv2d(12, 5, 1)
+            channels = 5
+        else:
+            raise ValueError(f"Unknown graph: {kind}")
+        self.norm = nn.BatchNorm2d(12 if kind == "mobile_block" else channels)
+        with torch.no_grad():
+            self.norm.running_mean.uniform_(-.1, .1)
+            self.norm.running_var.uniform_(.5, 1.5)
+            self.norm.weight.uniform_(.5, 1.25)
+            self.norm.bias.uniform_(-.25, .25)
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        self.head = nn.Linear(channels, 3)
+
+    def features(self, x, conv):
+        if self.kind == "project_1x1":
+            return self.norm(conv(self.first, x)).relu()
+        if self.kind == "branch_1x1":
+            return F.hardswish(self.norm(conv(self.first, x) + conv(self.second, x)))
+        if self.kind == "depthwise_x2":
+            return self.norm(conv(self.depth, x * self.gain))
+        expanded = F.hardswish(self.norm(conv(self.first, x)))
+        return conv(self.last, conv(self.depth, expanded).relu()) + x
+
+    def forward(self, x):
+        features = self.features(x, lambda layer, values: layer(values))
+        return self.head(self.pool(features).flatten(1))
+
+    def integer_reference(self, x):
+        def conv(layer, values):
+            # Each output of a depthwise multiplier uses its source channel's scale.
+            if self.per_channel and layer.groups == layer.in_channels:
+                codes, scale = _codes(values.transpose(0, 1), per_row=True)
+                codes = codes.transpose(0, 1)
+                multiplier = layer.out_channels // layer.in_channels
+                scale = scale.flatten().repeat_interleave(multiplier).view(1, -1, 1, 1)
+            else:
+                codes, scale = _codes(values)
+            weights, steps = _codes(layer.weight, per_row=True)
+            dots = F.conv2d(codes, weights, padding=layer.padding, groups=layer.groups)
+            output = dots.float() * steps.view(1, -1, 1, 1) * scale
+            if layer.bias is not None:
+                output = output + layer.bias.view(1, -1, 1, 1)
+            return output
+
+        pooled = self.pool(self.features(x, conv)).flatten(1)
+        codes, scale = _codes(pooled)
+        weights, steps = _codes(self.head.weight, per_row=True)
+        return F.linear(codes, weights).float() * steps.flatten() * scale + self.head.bias
+
+
+def fixtures(depthwise_per_channel=False):
+    def spatial_reference(model, values):
+        return model.integer_reference(torch.from_numpy(values)[None]).numpy()[0]
+
     def recurrent(kind, length, width, hidden):
         state, module, head = make_recurrent(kind, width=width, hidden=hidden)
         schema = "rnn_tanh_v1" if kind == "rnn" else "lstm_ifgo_v1"
@@ -179,15 +266,20 @@ def fixtures():
                 model, torch.from_numpy(x)[None]
             ).numpy()[0]
         elif name in ("image_stride", "abs_silu", "channel_gate"):
-            oracle = lambda model, x: model.integer_reference(torch.from_numpy(x)[None]).numpy()[0]
+            oracle = spatial_reference
         else:
             oracle = reference
-        yield name, shape, None, None, net.eval(), oracle, [
-            "--input-scale",
-            "0.015625",
-            "--input-zero-point",
-            "128",
-        ]
+        yield name, shape, None, None, net.eval(), oracle, graph_options()
+    torch.manual_seed(20261212)
+    for name, shape in [
+        ("project_1x1", (12, 8, 13)),
+        ("branch_1x1", (7, 5, 9)),
+        ("depthwise_x2", (3, 7, 9)),
+        ("mobile_block", (5, 6, 11)),
+    ]:
+        per_channel = depthwise_per_channel and name in ("depthwise_x2", "mobile_block")
+        net = MobileBlock(name, per_channel).eval()
+        yield name, shape, None, None, net, spatial_reference, graph_options(per_channel)
 
 
 def inputs(shape):
@@ -220,7 +312,7 @@ def make_case(work, shared, library, fixture, cc, extra_cflags=()):
     graph = state is None
     frames = inputs(shape)
     decoded = (
-        (frames.astype(np.float32) - 128) * np.float32(1 / 64)
+        (frames.astype(np.float32) - GRAPH_ZERO_POINT) * np.float32(GRAPH_SCALE)
         if graph
         else frames.astype(np.float32) / np.float32(255)
     ).reshape(-1, *shape)
@@ -416,10 +508,13 @@ def build(args):
     torch.set_num_threads(1)
     flags = ("-DNN_FAST_ACTIVATIONS=1",) if getattr(args, "fast_activations", False) else ()
     with torch.inference_mode():
-        selected = [f for f in fixtures() if not args.case or f[0] in args.case]
+        per_channel = getattr(args, "depthwise_per_channel", False)
+        selected = [f for f in fixtures(per_channel) if not args.case or f[0] in args.case]
         missing = set(args.case or ()) - {f[0] for f in selected}
         if missing:
             raise ValueError(f"Unknown test cases: {sorted(missing)}")
+        if per_channel and not any("--depthwise-per-channel" in f[-1] for f in selected):
+            raise ValueError("Select depthwise_x2 or mobile_block for per-channel tests")
         cases = [make_case(work, shared, args.library.resolve(), f, args.cc, flags) for f in selected]
     tag, elf_hash = compile_image(work, out, cases, args.gcc.resolve(), args.clock_project, flags)
     dump(
@@ -437,6 +532,26 @@ def build(args):
             mailbox_address="0x20000000",
             cases=cases,
         ),
+    )
+
+
+def compare_scores(case, mode, words):
+    """Apply the same numeric and repeated-frame checks to SWD and QEMU records."""
+    native = np.asarray(case["reference_words"][mode], np.uint32)
+    actual = words.view(np.float32)
+    oracle = np.asarray(case["oracle"][mode], np.float32)
+    for expected in (native.view(np.float32), oracle):
+        if not np.isfinite(actual).all() or not np.isfinite(expected).all():
+            raise ValueError(f"{case['name']}/{mode}: nonfinite inference or reference scores")
+        np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=2e-5, equal_nan=False)
+        np.testing.assert_array_equal(actual.argmax(1), expected.argmax(1))
+    np.testing.assert_array_equal(words[0], words[-1])
+    return dict(
+        scores=int(native.size),
+        host_exact=int((native == words).sum()),
+        max_abs_host=float(np.max(np.abs(actual - native.view(np.float32)))),
+        max_abs_oracle=float(np.max(np.abs(actual - oracle))),
+        matching_predictions=case["frames"],
     )
 
 
@@ -498,24 +613,8 @@ def audit(args):
         size = m["frames"] * m["classes"] * 2
         logits = words[idx + 6 : idx + 6 + size].reshape(m["frames"], 2, m["classes"])
         idx += 6 + size
-        metrics = {}
-        for i, mode in enumerate(("fp32", "int8")):
-            native = np.array(m["reference_words"][mode], np.uint32)
-            actual = logits[:, i].view(np.float32)
-            oracle = np.asarray(m["oracle"][mode], np.float32)
-            for expected in [native.view(np.float32), oracle]:
-                if not np.isfinite(actual).all() or not np.isfinite(expected).all():
-                    raise ValueError(f"{m['name']}/{mode}: nonfinite board or reference scores")
-                np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=2e-5, equal_nan=False)
-                np.testing.assert_array_equal(actual.argmax(1), expected.argmax(1))
-            np.testing.assert_array_equal(logits[0, i], logits[-1, i])
-            metrics[mode] = dict(
-                scores=int(native.size),
-                host_exact=int((native == logits[:, i]).sum()),
-                max_abs_host=float(np.max(np.abs(actual - native.view(np.float32)))),
-                max_abs_oracle=float(np.max(np.abs(actual - oracle))),
-                matching_predictions=m["frames"],
-            )
+        metrics = {mode: compare_scores(m, mode, logits[:, i])
+                   for i, mode in enumerate(("fp32", "int8"))}
         repeats = src["repetitions"]
         if min(sums) == 0:
             raise ValueError(f"{m['name']}: missing DWT cycle count")
@@ -547,6 +646,114 @@ def audit(args):
     )
 
 
+GUESTS = ("m4", "m7", "f407-no-dsp", "virt-a7", "zynq-a9", "zynqmp-a53")
+
+
+def graph_instructions(compiler, elf):
+    """Count acceleration instructions in graph functions, not startup or libm."""
+    objdump = compiler.with_name(compiler.name.replace("gcc", "objdump"))
+    assembly = subprocess.check_output(
+        [objdump, "-d", "--no-show-raw-insn", elf], text=True, timeout=60
+    )
+    symbols = re.split(r"^\s*[0-9a-f]+ <([^>]+)>:\s*$", assembly, flags=re.M)
+    counts = {}
+    for name, body in zip(symbols[1::2], symbols[2::2]):
+        if not name.startswith(("graph_", "ai_model_")):
+            continue
+        # AArch64 multiply-long mnemonics also have scalar integer forms.
+        for op in re.findall(
+            r"^\s*[0-9a-f]+:\s+(smlad|vmlal\.s16|vmull\.s8|vpadal\.s16|"
+            r"(?:smlal2?|smull2?|sadalp)(?=\s+v\d+\.))\s+",
+            body,
+            flags=re.M,
+        ):
+            counts[op] = counts.get(op, 0) + 1
+    return counts
+
+
+def export_guest_packages(case, checkpoints, work, targets):
+    from model_converter import convert_checkpoint
+
+    name = case["name"]
+    if not re.fullmatch(r"[a-z0-9_]+", name):
+        raise ValueError("Invalid case name")
+    checkpoint = checkpoints / name / "checkpoint.pth"
+    frames = inputs(case["shape"])
+    if (digest(checkpoint) != case["checkpoint_sha256"]
+            or hashlib.sha256(frames.tobytes()).hexdigest() != case["input_sha256"]):
+        raise ValueError(f"{name}: checkpoints or test inputs do not match the build")
+
+    per_channel = "--depthwise-per-channel" in case["options"]
+    if case["options"] != graph_options(per_channel):
+        raise ValueError(f"{name}: unsupported graph options")
+    # Re-export the original first, even if only the F407 variant was requested.
+    packages = {}
+    policies = ["auto", "stm32f407-no-dsp"] if "f407-no-dsp" in targets else ["auto"]
+    for policy in policies:
+        package = work / policy
+        convert_checkpoint(
+            checkpoint, package, precision="both", runtime_target=policy,
+            input_scale=GRAPH_SCALE, input_zero_point=GRAPH_ZERO_POINT,
+            depthwise_per_channel=per_channel,
+        )
+        write_inputs(package, frames)
+        model_hash = digest(package / "model.c")
+        if policy == "auto" and model_hash != case["model_c_sha256"]:
+            raise ValueError(f"{name}: generated C changed since the build")
+        packages[policy] = package, model_hash
+    return packages
+
+
+def run_guest(args, target, work, case, packages, flags):
+    from arm_targets import compiler_path, run_target as run_arm
+    from m_targets import TARGETS, run_target as run_m
+    from model_cases import _read_transcript
+
+    package, model_hash = packages["stm32f407-no-dsp" if target == "f407-no-dsp" else "auto"]
+    harness = LIB / "tests/qemu/guest_model.c"
+    options = dict(vitis=args.vitis, extra_cflags=flags)
+    if target in TARGETS:
+        cc = args.gcc.resolve()
+        guest = run_m(target, work, package, harness, compiler=cc, **options)
+    else:
+        cc = compiler_path(args.vitis, target)
+        guest = run_arm(target, work, package, harness, **options)
+
+    actual = _read_transcript(package, guest["stdout"])
+    manifest = json.loads((package / "manifest.json").read_bytes())
+    if actual["workspace_bytes"] < manifest["workspace_bytes_lower_bound"]:
+        raise ValueError(f"{case['name']}: guest workspace smaller than declared")
+    metrics = {mode: compare_scores(case, mode, np.asarray(actual[mode], np.uint32))
+               for mode in ("fp32", "int8")}
+    return dict(
+        cpu=guest["cpu"], compiler=guest["compiler_version"], qemu=guest["qemu_version"],
+        elf_sha256=guest["elf_sha256"], model_c_sha256=model_hash,
+        elf_audit=guest.get("elf_audit"), workspace=actual["workspace_bytes"],
+        instructions=graph_instructions(cc, work / "guest.elf"), metrics=metrics,
+    )
+
+
+def emulate(args):
+    src = json.loads(args.cases.read_bytes())
+    flags = src["extra_cflags"]
+    if flags not in ([], ["-DNN_FAST_ACTIVATIONS=1"]):
+        raise ValueError("Unsupported compile flags in the case file")
+    cases = [c for c in src["cases"] if c["schema"] == "torch_graph_v1"]
+    if not cases or args.out.exists():
+        raise ValueError("Require at least one operator graph and a new output file")
+    results = {target: {} for target in args.target or GUESTS}
+    torch.set_num_threads(1)
+    for case in cases:
+        with tempfile.TemporaryDirectory(prefix="graph-guests-") as temp:
+            work = Path(temp)
+            name = case["name"]
+            packages = export_guest_packages(case, args.checkpoints, work, results)
+            for target, rows in results.items():
+                rows[name] = run_guest(args, target, work / target, case, packages, flags)
+                print(target, name, rows[name]["instructions"], flush=True)
+    dump(args.out, results)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
@@ -554,6 +761,8 @@ if __name__ == "__main__":
     cmd.add_argument("--case", action="append", help="Only build this named fixture. Repeat to select several.")
     cmd.add_argument("--fast-activations", action="store_true",
                      help="Use NN_FAST_ACTIVATIONS=1 on the host and the F446.")
+    cmd.add_argument("--depthwise-per-channel", action="store_true",
+                     help="Use per-channel activation scales for depthwise_x2 and mobile_block.")
     cmd.add_argument(
         "--clock-project",
         type=Path,
@@ -600,5 +809,12 @@ if __name__ == "__main__":
         required=True,
         help="New file for verified numerical results and DWT cycle counts.",
     )
+    cmd = actions.add_parser("emulate", help="Replay the graph cases on Vitis QEMU without a board")
+    cmd.add_argument("--cases", type=Path, required=True, help="models.json from the build action")
+    cmd.add_argument("--checkpoints", type=Path, required=True, help="Matching checkpoints directory")
+    cmd.add_argument("--gcc", type=Path, required=True, help="Cortex-M arm-none-eabi-gcc path")
+    cmd.add_argument("--vitis", type=Path, required=True, help="Vitis installation directory")
+    cmd.add_argument("--target", action="append", choices=GUESTS, help="Repeat to select guests")
+    cmd.add_argument("--out", type=Path, required=True, help="New file for emulation results")
     options = parser.parse_args()
-    (build if options.action == "build" else audit)(options)
+    {"build": build, "audit": audit, "emulate": emulate}[options.action](options)

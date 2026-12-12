@@ -14,7 +14,7 @@ import numpy as np
 import torch
 
 from model_converter.emitter import (quantized_weight, workspace_members, weight_cache_metadata,
-                                     validate_graph_options)
+                                     validate_depthwise_options, validate_graph_options)
 from model_converter.schema import (CNN_FEATURE_SCHEMAS, CNN_REP_SCHEMAS, ConversionError, ModelSpec,
                                     parse_spec, positive_dimension, validate_portable_storage)
 
@@ -352,7 +352,7 @@ def _json_safe(value):
 
 def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_policy="none",
                     cache_budget_bytes=None, recurrent_block=1, activation_policy="dynamic",
-                    calibration_method="minmax", fp32_depthwise=False):
+                    calibration_method="minmax", fp32_depthwise=False, depthwise_per_channel=False):
     """Return JSON-safe graph/inventory data without exporting or running inference.
 
     ``weight_bytes`` is deployed constant-array payload assigned to a logical
@@ -374,8 +374,7 @@ def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_po
     if calibration_method == "balanced" and activation_policy != "static":
         raise ConversionError("Balanced calibration requires activation_policy=static")
     graph = session.spec is not None and session.spec.architecture == "graph"
-    if type(fp32_depthwise) is not bool or (fp32_depthwise and not graph):
-        raise ConversionError("fp32_depthwise requires a PyTorch operator graph and a boolean value")
+    validate_depthwise_options(session.spec, fp32_depthwise, depthwise_per_channel)
     _validate_state(session.state, allow_empty=session.metadata.get("schema") == "torch_graph_v1")
     tensors = [_tensor_inventory(name, value) for name, value in session.state.items()]
     summary = {"total_parameters": None, "state_elements": sum(item["elements"] for item in tensors),
@@ -395,15 +394,20 @@ def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_po
         if graph:
             from model_converter.graph_emit import graph_resources
             validate_graph_options(cache_policy, cache_budget_bytes, recurrent_block, activation_policy, calibration_method)
-            payload, memory = graph_resources(session.spec, precision, fp32_depthwise=fp32_depthwise)
+            payload, memory = graph_resources(session.spec, precision, fp32_depthwise=fp32_depthwise,
+                                              depthwise_per_channel=depthwise_per_channel)
             deployment["fp32_depthwise"] = fp32_depthwise
+            deployment["depthwise_per_channel"] = depthwise_per_channel
             layers, weight_names = _operator_layers(session.spec, payload)
-            if fp32_depthwise:
+            if fp32_depthwise or depthwise_per_channel:
                 from model_converter.schema import depthwise_indices
                 selected = [layers[i] for i in sorted(depthwise_indices(session.spec))]
-                deployment["fp32_depthwise_nodes"] = [layer["name"] for layer in selected]
+                key = "fp32_depthwise_nodes" if fp32_depthwise else "depthwise_per_channel_nodes"
+                deployment[key] = [layer["name"] for layer in selected]
+                note = ("在 INT8 路径中，此深度卷积的输入和权重保留 FP32。" if fp32_depthwise else
+                        "在 INT8 路径中，此深度卷积的每个输入通道独立计算量化步长。")
                 for layer in selected:
-                    layer["notes"].append("在 INT8 路径中，此深度卷积的输入和权重保留 FP32。")
+                    layer["notes"].append(note)
         else:
             payload, memory = _deployment_memory(session.spec, precision, cache_policy, cache_budget_bytes,
                                                  recurrent_block, activation_policy, calibration_method)

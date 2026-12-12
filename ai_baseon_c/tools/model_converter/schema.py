@@ -36,8 +36,10 @@ def depthwise_indices(spec):
                      and spec.arrays[node["params"]["weight"]].shape[1] == 1)
 
 
-def has_depthwise(spec):
-    return bool(depthwise_indices(spec))
+def can_keep_depthwise_fp32(spec, selected):
+    """Retain at least one quantized node outside the selected depthwise layers."""
+    return bool(selected) and any(i not in selected and node["op"] in GRAPH_QUANTIZABLE_OPS
+                                  for i, node in enumerate(spec.metadata["nodes"]))
 
 
 def validate_portable_storage(spec):

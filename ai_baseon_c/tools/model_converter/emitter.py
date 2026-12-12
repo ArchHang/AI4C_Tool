@@ -213,14 +213,26 @@ def validate_graph_options(cache_policy, cache_budget_bytes, recurrent_block, ac
                               "and leave calibration_method at its default.")
 
 
+def validate_depthwise_options(spec, fp32_depthwise, depthwise_per_channel):
+    """Validate shared API options before dispatch to the selected model type."""
+    for name, enabled in (("fp32_depthwise", fp32_depthwise),
+                          ("depthwise_per_channel", depthwise_per_channel)):
+        if type(enabled) is not bool:
+            raise ConversionError(f"{name} must be boolean")
+        if enabled and (spec is None or spec.architecture != "graph"):
+            raise ConversionError(f"{name} requires a PyTorch operator graph")
+    if fp32_depthwise and depthwise_per_channel:
+        raise ConversionError("fp32_depthwise and depthwise_per_channel cannot be used together")
+
+
 def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scale=1 / 255,
                input_zero_point=0, checkpoint_sha256=None, weight_scaling="maxabs",
                mse_min_ratio=0.5, mse_steps=101, cache_policy="none", cache_budget_bytes=None,
                activation_policy="dynamic", calibration_data=None, calibration_samples=256,
                recurrent_block=1, calibration_method="minmax", calibration_protected_classes=None,
-               bundled_target=None, static_head_profile=None, fp32_depthwise=False):
-    if type(fp32_depthwise) is not bool or (fp32_depthwise and spec.architecture != "graph"):
-        raise ConversionError("fp32_depthwise requires a PyTorch operator graph")
+               bundled_target=None, static_head_profile=None, fp32_depthwise=False,
+               depthwise_per_channel=False):
+    validate_depthwise_options(spec, fp32_depthwise, depthwise_per_channel)
     if static_head_profile is not None and (activation_policy != "static" or calibration_method != "balanced"
                                             or spec.architecture != "cnn" or precision == "fp32"):
         raise ConversionError("A static head profile requires a balanced static CNN export with INT8 weights")
@@ -244,7 +256,8 @@ def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scal
         return emit_graph(spec, output_dir, prefix=prefix, precision=precision, input_scale=input_scale,
                           input_zero_point=input_zero_point, checkpoint_sha256=checkpoint_sha256,
                           weight_scaling=weight_scaling, mse_min_ratio=mse_min_ratio, mse_steps=mse_steps,
-                          runtime_target=bundled_target or "auto", fp32_depthwise=fp32_depthwise)
+                          runtime_target=bundled_target or "auto", fp32_depthwise=fp32_depthwise,
+                          depthwise_per_channel=depthwise_per_channel)
     validate_portable_storage(spec)
     scale = np.float32(input_scale)
     if (not np.isfinite(scale) or scale <= 0 or not isinstance(input_zero_point, int)

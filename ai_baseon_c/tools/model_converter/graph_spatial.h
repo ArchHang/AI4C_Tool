@@ -17,6 +17,20 @@ typedef struct graph_spatial {
     int32_t pad_y, pad_x, dilation_y, dilation_x;
 } graph_spatial_t;
 
+typedef enum graph_activation {
+    GRAPH_ACT_NONE,
+    GRAPH_ACT_RELU,
+    GRAPH_ACT_RELU6,
+    GRAPH_ACT_HARDSWISH,
+    GRAPH_ACT_HARDSIGMOID
+} graph_activation_t;
+
+typedef struct graph_post {
+    const float *scale;
+    const float *offset;
+    graph_activation_t activation;
+} graph_post_t;
+
 #if GRAPH_CONV
 typedef struct graph_conv {
     graph_spatial_t spatial;
@@ -35,6 +49,47 @@ typedef struct graph_window {
     int32_t x;
     int32_t outputs;
 } graph_window_t;
+
+/* 卷积写回前按原顺序执行 BN 与激活，保留中间的浮点舍入。
+ * 若乘加溢出，交给输出检查处理，不能让饱和激活掩盖这个错误。 */
+static inline float graph_postprocess(float value, const graph_post_t *post, int32_t channel)
+{
+#if GRAPH_POST
+    if (post == NULL) {
+        return value;
+    }
+
+    if (post->scale != NULL) {
+        value = value * post->scale[channel] + post->offset[channel];
+    }
+
+    if (!isfinite(value)) {
+        return value;
+    }
+
+    switch (post->activation) {
+        case GRAPH_ACT_RELU:
+            return value > 0.0f ? value : 0.0f;
+        case GRAPH_ACT_RELU6:
+            return value <= 0.0f ? 0.0f : (value >= 6.0f ? 6.0f : value);
+#if GRAPH_HARDSWISH
+        case GRAPH_ACT_HARDSWISH:
+            return nn_math_hardswish(value);
+#endif
+#if GRAPH_HARDSIGMOID
+        case GRAPH_ACT_HARDSIGMOID:
+            return nn_math_hardsigmoid(value);
+#endif
+        default:
+            break;
+    }
+#else
+    (void)post;
+    (void)channel;
+#endif
+
+    return value;
+}
 #endif
 
 #if GRAPH_LINEAR
@@ -44,6 +99,30 @@ typedef struct graph_dense {
 #endif
 
 #if GRAPH_QUANTIZE
+/* 生产者在检查结果时同时计算下一个算子的步长，只遍历一次浮点张量。 */
+static inline int32_t graph_check_scale(const float *values, size_t count, float *step)
+{
+    float peak = 0.0f;
+
+    for (size_t i = 0; i < count; i++) {
+        const float magnitude = fabsf(values[i]);
+
+        if (!isfinite(magnitude)) {
+            return CNN_DATA_EXCEPTION;
+        }
+
+        if (magnitude > peak) {
+            peak = magnitude;
+        }
+    }
+
+    const float scale = peak / 127.0f;
+
+    *step = scale > 1e-12f ? scale : 1e-12f;
+
+    return CNN_NORMAL;
+}
+
 static inline float graph_rescale(int32_t sum, float weight_scale, float input_scale)
 {
     const float weighted = (float)sum * weight_scale;
@@ -90,12 +169,52 @@ static inline int8_t graph_symmetric_code(float input, float scale)
     return (int8_t)nn_round_bounded_i32(value);
 }
 
+static inline void graph_encode(const float *input, size_t count, int8_t *codes, float scale)
+{
+    for (size_t i = 0; i < count; i++) {
+        codes[i] = graph_symmetric_code(input[i], scale);
+    }
+}
+
 static inline float graph_quantize(const float *input, size_t count, int8_t *codes)
 {
     const float scale = graph_symmetric_scale(input, count);
 
+    graph_encode(input, count, codes, scale);
+
+    return scale;
+}
+
+/* 字节入口的仿射解码是单调的。只需解码两个端点就能求峰值。
+ * 编码仍严格按先解码、再除以步长的顺序执行，避免半码误差。 */
+static inline float graph_encode_bytes(const uint8_t *input, size_t count, int8_t *codes,
+                                       float input_scale, int32_t zero_point)
+{
+    uint8_t low = UINT8_MAX;
+    uint8_t high = 0;
+
     for (size_t i = 0; i < count; i++) {
-        codes[i] = graph_symmetric_code(input[i], scale);
+        const uint8_t value = input[i];
+
+        low = value < low ? value : low;
+        high = value > high ? value : high;
+    }
+
+    const int32_t left = zero_point - low;
+    const int32_t right = high - zero_point;
+    const float peak = (float)(left > right ? left : right) * input_scale;
+
+    if (!isfinite(peak)) {
+        return 0.0f;
+    }
+
+    const float step = peak / 127.0f;
+    const float scale = step > 1e-12f ? step : 1e-12f;
+
+    for (size_t i = 0; i < count; i++) {
+        const float value = (float)(input[i] - zero_point) * input_scale;
+
+        codes[i] = graph_symmetric_code(value, scale);
     }
 
     return scale;

@@ -1,5 +1,8 @@
 """Small, testable summaries for people; raw evidence stays in diagnostics."""
 
+import decimal
+import re
+
 METHODS = {
     "线性头 SVD（CNN）": "svd",
     "剪枝后蒸馏（需训练数据）": "distillation",
@@ -12,6 +15,7 @@ METHODS = {
 
 PRECISIONS = {"INT8 · 量化推理": "int8", "FP32 · 浮点参考": "fp32", "INT8 + FP32 · 双版本": "both"}
 SCALINGS = {"最大绝对值 · MaxAbs": "maxabs", "最小重建误差 · MSE": "mse"}
+DEPTHWISE_MODES = {"INT8 · 整张量定标": "tensor", "INT8 · 逐通道定标": "channel", "保留 FP32": "fp32"}
 CACHE_POLICIES = {"常量直读": "none", "复制到工作区 RAM · 跨平台": "copy", "SRAM 预打包 · Cortex-M DSP": "packed"}
 GRAPH_CANDIDATE_HINT = ("此算子图可直接量化并导出 C。要剪枝，请在训练环境缩减网络后重新保存计算图，"
                         "并用相同输入比较原模型和压缩模型的输出。")
@@ -27,8 +31,13 @@ METHOD_HINTS = {
 
 HELP = {
     "static_head_profile": "选择训练时保存的静态输出层 JSON，并沿用拟合时的权重定标方式。导出时核对模型、激活量程、校准样本及分类头量化。留空使用普通均衡校准。",
-    "target": "通用算子图导出自包含的标量 C。使用 C 运行库的模型在自动模式下由目标编译器选择内核。"
+    "target": "自动模式按目标编译选项选择可用内核。需要跨平台标量实现时请选择通用 C。"
               "F407 严格模式给出 Armv7-M 软浮点编译参数，请在整个固件工程使用相同 ABI。",
+    "depthwise": "仅影响 INT8 路径中的深度卷积。\n"
+                 "整张量定标让所有输入通道共用步长，单个峰值可能掩盖较弱通道。\n"
+                 "逐通道定标为每个输入通道单独计算步长，适合通道幅值相差大的网络。\n"
+                 "保留 FP32 可避免该层量化误差，通常会增加参数占用。需要至少一个其他可量化算子。\n"
+                 "建议用同一批验证输入比较精度和目标设备耗时。",
     "calibration_method": "MinMax 按观测范围定标。均衡校准用带标签的训练数据逐层选择量程并拟合分类偏置。指定保护类别时，还会参考动态 INT8 的分数差补偿漏检，这可能增加误报。",
     "precision": "INT8 对矩阵权重逐输出通道量化。通用图的绝对值和 SiLU 直接处理有符号整数码，也可独立导出。\n"
                  "FP32：保留浮点参数，适合作为数值参考。\nboth：同时导出两套，便于对拍，但体积更大。\n"
@@ -75,6 +84,58 @@ HELP = {
                       "优点：真正缩小稠密形状，同时考虑通道相关性与输出重建。\n"
                       "限制：只拟合校准分布，免训练不代表无精度损失；必须使用独立验证集。",
 }
+
+
+def _kib_bytes(text: str, label: str) -> int:
+    """Accept plain decimal KiB amounts that represent exact, nonnegative byte counts."""
+    value = text.strip()
+    if len(value) > 24 or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value):
+        raise ValueError(f"{label}请填写非负数，单位 KiB。")
+    amount = decimal.Decimal(value) * 1024
+    if amount != int(amount):
+        raise ValueError(f"{label}换算后需为整数个字节。")
+    return int(amount)
+
+
+def _budget_line(name: str, capacity: str, reserve: str, required: int) -> tuple[str, bool]:
+    total = _kib_bytes(capacity, name + " 总容量")
+    reserved = _kib_bytes(reserve, name + " 预留")
+    if total == 0 or reserved > total:
+        raise ValueError(f"{name} 总容量须大于零，预留不能超过总容量。")
+    available = total - reserved
+    difference = available - required
+    status = "至少超出" if difference < 0 else "最多余下"
+    return (f"{name}    可分配 {available:,} B    下界 {required:,} B    "
+            f"{status} {abs(difference):,} B", difference < 0)
+
+
+def deployment_budget(report: dict, flash: str, sram: str, flash_reserve: str,
+                      sram_reserve: str) -> tuple[str, bool]:
+    """Compare a refreshed report against KiB limits. Raise ValueError for invalid inputs."""
+    summary = report["summary"]
+    parameters = summary.get("deployed_parameter_bytes")
+    workspace = summary.get("workspace_bytes_lower_bound")
+    if parameters is None or workspace is None:
+        raise ValueError("缺少部署估算，请导入支持导出的模型并更新估算。")
+    constants, flash_exceeded = _budget_line("Flash", flash, flash_reserve, parameters)
+    memory, sram_exceeded = _budget_line("SRAM", sram, sram_reserve, workspace)
+    lines = [constants, memory, ""]
+    info = report["deployment"]
+    arrays = info.get("array_payload_by_parameter", {})
+    if arrays:
+        largest = max(arrays, key=arrays.get)
+        lines.append(f"最大参数    {largest}    {arrays[largest]:,} B")
+    widths = {"float": 4, "int32_t": 4, "int": 4, "int16_t": 2, "int8_t": 1, "uint8_t": 1}
+    buffers = {m["name"]: widths[m["type"]] * m["elements"] for m in info.get("workspace_members", [])}
+    if buffers:
+        largest = max(buffers, key=buffers.get)
+        lines.append(f"最大工作区成员    {largest}    {buffers[largest]:,} B")
+    if info.get("workspace_peak_node"):
+        lines.append(f"浮点区峰值节点    {info['workspace_peak_node']}")
+    if info.get("quant_scratch_node"):
+        size = f"    {buffers['codes']:,} B" if "codes" in buffers else ""
+        lines.append(f"编码区峰值节点    {info['quant_scratch_node']}{size}")
+    return "\n".join(lines), flash_exceeded or sram_exceeded
 
 
 def percent(value):
