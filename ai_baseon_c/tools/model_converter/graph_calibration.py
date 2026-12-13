@@ -108,14 +108,19 @@ _FUNCTIONS = {
 
 @torch.inference_mode()
 def calibrate_graph(spec: ModelSpec, counts: dict[int, int], path: Path | str,
-                    limit: int, scale: float, zero_point: int) -> tuple[dict, dict]:
-    """Observe the FP32 inputs of INT8 nodes over a checked training subset."""
+                    limit: int, scale: float, zero_point: int,
+                    output_peaks: dict[int, float] | None = None,
+                    lookup_inputs: dict[int, list] | None = None) -> tuple[dict, dict]:
+    """Track node inputs and optional integer-region peaks in the same pass."""
     frames = _samples(spec, path, limit)
     nodes = spec.metadata["nodes"]
     arrays = {key: torch.from_numpy(value) for key, value in spec.arrays.items()}
     peaks = {i: torch.zeros(n, dtype=torch.float32) for i, n in counts.items()}
     input_shape = spec.dimensions["input_shape"]
     uses = Counter(source for node in nodes for source in node["inputs"])
+    # Bound lookup-grid training memory independently of activation shapes.
+    budget = min(4096, 2_000_000 // max(1, len(lookup_inputs or {})))
+    per_frame = max(1, budget // len(frames))
     for sample, frame in enumerate(frames):
         x = torch.from_numpy(frame.reshape(input_shape))
         if x.dtype == torch.uint8:
@@ -134,6 +139,12 @@ def calibrate_graph(spec: ModelSpec, counts: dict[int, int], path: Path | str,
                 raise ConversionError(f"Cannot calibrate {node['name']}: {error}") from error
             if list(y.shape) != node["shape"] or not torch.isfinite(y).all():
                 raise ConversionError(f"Invalid calibration output at {node['name']}, sample {sample}")
+            if output_peaks is not None and i in output_peaks:
+                output_peaks[i] = max(output_peaks[i], float(y.abs().max()))
+            if lookup_inputs and i in lookup_inputs and sample * per_frame < budget:
+                src = values[0].reshape(-1)
+                stride = max(1, (src.numel() + per_frame - 1) // per_frame)
+                lookup_inputs[i].append(src[sample % stride::stride].numpy().copy())
             live[i] = y
             for j in node["inputs"]:
                 remaining[j] -= 1

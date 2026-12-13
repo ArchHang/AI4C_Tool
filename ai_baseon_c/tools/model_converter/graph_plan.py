@@ -27,17 +27,30 @@ class GraphPlan:
     scales: dict = field(default_factory=dict)
     q28: dict = field(default_factory=dict)
     q28_skips: dict = field(default_factory=dict)
+    integer_units: dict = field(default_factory=dict)
+
+    @cached_property
+    def merged_sums(self):
+        return {unit.readers[0]: i for i, unit in self.integer_units.items()
+                if unit.skip is not None}
 
     @cached_property
     def encoded_inputs(self):
+        if self.integer_units:
+            return {j: i for i, unit in self.integer_units.items() for j in unit.readers}
         return {edge.consumer: i for i, edge in self.q28.items()}
 
     @cached_property
     def encoded_pools(self):
+        if self.integer_units:
+            return frozenset(i for i, unit in self.integer_units.items() if unit.maximum)
         return frozenset(edge.pool for edge in self.q28.values() if edge.pool is not None)
 
     @cached_property
     def encoded_tail(self):
+        if self.integer_units:
+            return frozenset(j for i, unit in self.integer_units.items()
+                             for j in range(i + 1, unit.end + 1))
         return frozenset(j for i, edge in self.q28.items()
                          for j in range(i + 1, edge.consumer) if j != edge.pool)
 

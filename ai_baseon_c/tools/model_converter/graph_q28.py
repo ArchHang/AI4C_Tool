@@ -1,4 +1,4 @@
-"""Select private INT8 edges by operator semantics and lower their requantization."""
+"""Select INT8 connections and lower convolutions and projections to Q28."""
 
 from collections import Counter
 from dataclasses import dataclass, replace
@@ -6,13 +6,14 @@ from math import prod
 
 import numpy as np
 
+from . import graph_integer
 from .graph_plan import AFFINE, VIEWS, GraphPlan, make_plan
 from .schema import ConversionError, ModelSpec
 
 
 @dataclass(frozen=True)
 class Edge:
-    """A consecutive single-reader path. Views preserve byte order."""
+    """Fixed-point projection and its first downstream reader."""
 
     consumer: int
     batchnorm: int | None
@@ -20,7 +21,7 @@ class Edge:
     pool: int | None
 
 
-def _supported_pool(node, source, static):
+def _supported_pool(node, source):
     attrs = node["attrs"]
     dims = len(attrs["kernel_size"])
     if not (tuple(attrs["kernel_size"]) == tuple(attrs["stride"]) == (2,) * dims
@@ -29,16 +30,14 @@ def _supported_pool(node, source, static):
         return False
     # Dynamic peak detection precedes pooling. An ignored odd tail must
     # never determine the scale of the next layer.
-    return static or all(n % 2 == 0 for n in source["shape"][-dims:])
+    return all(n % 2 == 0 for n in source["shape"][-dims:])
 
 
-def _candidate(nodes, index, uses, plan, static):
+def _dynamic_edge(nodes, index, uses, plan):
     if index in plan.floating or index in plan.per_channel:
         return None, "requires a single INT8 input scale"
     if uses[index] == 1 and index + 1 == len(nodes):
         return None, "model output"
-    if nodes[index]["op"] == "linear" and not static:
-        return None, "dynamic Linear uses row-specific weight scales"
     cursor = index
     bn = pool = None
     relu = False
@@ -61,9 +60,11 @@ def _candidate(nodes, index, uses, plan, static):
         elif op == "relu" and not relu and pool is None:
             relu = True
         elif op in ("maxpool1d", "maxpool2d") and pool is None:
-            if not _supported_pool(node, nodes[cursor - 1], static) or not (static or relu):
+            if nodes[index]["op"] == "linear":
+                return None, "pool axes differ from the projection"
+            if not relu or not _supported_pool(node, nodes[cursor - 1]):
                 return None, "pool geometry or signed dynamic peak"
-            if not static and nodes[cursor - 1]["shape"] != nodes[index]["shape"]:
+            if nodes[cursor - 1]["shape"] != nodes[index]["shape"]:
                 return None, "pool axes differ from the convolution"
             pool = cursor
         elif op not in VIEWS:
@@ -76,7 +77,9 @@ def available(spec: ModelSpec, static: bool, depthwise: str) -> bool:
     uses = Counter(s for node in nodes for s in node["inputs"])
     uses[spec.metadata["output"]] += 1
     plan = make_plan(spec, "int8", depthwise == "fp32", depthwise == "channel")
-    return any(_candidate(nodes, i, uses, plan, static)[0] is not None
+    if static:
+        return bool(graph_integer.select_units(spec, plan))
+    return any(_dynamic_edge(nodes, i, uses, plan)[0] is not None
                for i, node in enumerate(nodes) if node["op"] in AFFINE)
 
 
@@ -90,10 +93,20 @@ def select(spec: ModelSpec, plan: GraphPlan, enabled: bool, precision: str) -> G
     uses = Counter(s for node in nodes for s in node["inputs"])
     uses[spec.metadata["output"]] += 1
     edges, skipped = {}, {}
+    units = graph_integer.select_units(spec, plan) if plan.scales else {}
     for i, node in enumerate(nodes):
         if node["op"] not in AFFINE:
             continue
-        edge, reason = _candidate(nodes, i, uses, plan, bool(plan.scales))
+        if plan.scales:
+            if i in units:
+                unit = units[i]
+                relu = units[unit.readers[0]].relu if unit.skip is not None else unit.relu
+                edges[i] = Edge(unit.readers[0], unit.bn, relu, None)
+            else:
+                skipped[i] = ("model output" if i == spec.metadata["output"] else
+                              "float output or incompatible reader/scale")
+            continue
+        edge, reason = _dynamic_edge(nodes, i, uses, plan)
         if edge is None:
             skipped[i] = reason
         else:
@@ -102,7 +115,14 @@ def select(spec: ModelSpec, plan: GraphPlan, enabled: bool, precision: str) -> G
         raise ConversionError("没有可用的 Q28 层间连接。请检查分支、激活与池化条件，或选择浮点重定标。")
     consumers = {edge.consumer for edge in edges.values()}
     peaks = {i: j for i, j in plan.peaks.items() if j not in consumers}
-    return replace(plan, q28=edges, q28_skips=skipped, peaks=peaks)
+    # A byte input has its own arena lifetime. It cannot share the transient
+    # encoder buffer with a later floating-input layer.
+    byte_sources = {u.end for u in units.values()}
+    reused = {j: i for j, i in plan.reused.items()
+              if nodes[i]["inputs"][0] not in byte_sources
+              and nodes[j]["inputs"][0] not in byte_sources}
+    return replace(plan, q28=edges, q28_skips=skipped, peaks=peaks,
+                   integer_units=units, reused=reused)
 
 
 def describe(spec: ModelSpec, plan: GraphPlan) -> dict:
@@ -110,24 +130,32 @@ def describe(spec: ModelSpec, plan: GraphPlan) -> dict:
     if not plan.q28:
         return {}
     nodes = spec.metadata["nodes"]
+    paths = (graph_integer.paths(nodes, plan) if plan.integer_units else
+             [[nodes[j]["name"] for j in range(i, edge.consumer + 1)]
+              for i, edge in plan.q28.items()])
     return {"q28": {
         "mode": "static" if plan.scales else "dynamic",
         "fraction_bits": 28,
         "range": [-127, 127],
-        "paths": [[nodes[j]["name"] for j in range(i, edge.consumer + 1)]
-                  for i, edge in plan.q28.items()],
+        "fused_residuals": [nodes[i]["name"] for i in plan.merged_sums],
+        "paths": paths,
+        "lookup_entries": {nodes[u.lookup]["name"]: 2 * graph_integer.LUT_RADIUS + 1
+                           for u in plan.integer_units.values() if u.lookup is not None},
+        "integer_operators": [nodes[i]["name"] for i in sorted(
+            set(plan.q28) | set(plan.integer_units) | plan.encoded_tail | plan.encoded_pools)],
         "float_boundaries": {nodes[i]["name"]: why for i, why in plan.q28_skips.items()},
     }}
 
 
-def static_rows(spec: ModelSpec, plan: GraphPlan, index: int,
-                weights: np.ndarray) -> tuple[np.ndarray, float]:
+def static_rows(spec: ModelSpec, plan: GraphPlan, index: int, weights: np.ndarray,
+                sy: float | np.ndarray, residual: float) -> tuple[np.ndarray, float | np.ndarray]:
     """Fold per-channel BN and bias. Reject unsafe sums before emitting C."""
     nodes = spec.metadata["nodes"]
     params = nodes[index]["params"]
     edge = plan.q28[index]
-    sx = float(plan.scales[index][0])
-    sy = float(plan.scales[edge.consumer][0])
+    sx = plan.scales[index].astype(np.float64)
+    if sx.size > 1:
+        sx = np.repeat(sx, weights.size // sx.size)
     gain = weights.astype(np.float64) * sx
     bias = np.zeros_like(gain)
     if "bias" in params:
@@ -146,52 +174,49 @@ def static_rows(spec: ModelSpec, plan: GraphPlan, index: int,
     if not np.all(safe):
         raise ConversionError(f"Q28 overflow risk at {nodes[index]['name']}. "
                               "Reduce input magnitude or check FP32 parameters.")
+    if plan.integer_units[index].hard_gate:
+        # The nonnegative output code clamps x / 6 + 1/2 at both ends.
+        gain /= 6.0
+        bias = bias / 6.0 + 0.5
+        worst = np.abs(gain) * bound + np.abs(bias)
     # A silent ReLU can give the next node a step of only 1e-12. Increase
     # that private step just enough to represent the entire int32 envelope.
     # Reserve room for both coefficient roundings and round the step upward.
-    minimum = float(worst.max()) * (1 << 28) / (8.0e18 - bound - 1)
-    if sy < minimum:
-        sy = float(np.nextafter(np.float32(minimum), np.float32(np.inf)))
-    rows = np.rint(np.column_stack((gain, bias)) / sy * (1 << 28))
+    minimum = (worst + 127 * residual) * (1 << 28) / (8.0e18 - bound - 128)
+    floor = np.nextafter(minimum.astype(np.float32), np.float32(np.inf))
+    if np.ndim(sy):
+        sy = np.maximum(sy, floor)
+        divisor = sy[:, None]
+    else:
+        sy = max(float(sy), float(floor.max()))
+        divisor = sy
+    rows = np.rint(np.column_stack((gain, bias)) / divisor * (1 << 28))
     # Leave headroom for rounding the bound itself, even on binary64 hosts.
     maximum = np.abs(rows[:, 0]) * bound + np.abs(rows[:, 1])
+    if residual:
+        maximum += round(residual * (1 << 28) / sy) * 127
     if not np.all(maximum < 9.0e18):
         raise ConversionError(f"Q28 overflow risk at {nodes[index]['name']}. "
                               "Check calibration data or use floating requantization.")
     return rows.astype(np.int64), sy
 
 
-def fixed_tables(spec: ModelSpec, plan: GraphPlan, weights: dict, calibration: dict):
-    """Propagate protected steps in graph order, including shared weights."""
-    nodes = spec.metadata["nodes"]
-    for i, edge in plan.q28.items():
-        key = nodes[i]["params"]["weight"]
-        rows, step = static_rows(spec, plan, i, weights[key])
-        observed = float(plan.scales[edge.consumer][0])
-        if step != observed:
-            name = nodes[edge.consumer]["name"]
-            plan.scales[edge.consumer][0] = step
-            calibration["input_scales"][name] = [step]
-            calibration.setdefault("q28_step_adjustments", {})[name] = {
-                "observed": observed, "deployed": step,
-                "reason": "INT64 multiply-add bound",
-            }
-        yield i, rows
-
-
 def compact_counts(plan: GraphPlan, counts: dict, precision: str) -> None:
     """Store a byte per code, retaining int32 space for dynamic accumulators."""
     if precision != "int8":
         return
+    if plan.integer_units:
+        for start, unit in plan.integer_units.items():
+            for i in range(start, unit.end + 1):
+                counts[i] = (counts[i] + 3) // 4
+        return
     for index, edge in plan.q28.items():
-        if not plan.scales and edge.pool is not None:
+        if edge.pool is not None:
             # The rolling maximum needs one int32 per pooled cell. It is
             # compacted in place before the pool's byte output is copied.
             for i in range(index, edge.pool):
                 counts[i] = counts[edge.pool]
-        start = index if plan.scales else edge.pool
-        if start is not None:
-            for i in range(start, edge.consumer):
+            for i in range(edge.pool, edge.consumer):
                 counts[i] = (counts[i] + 3) // 4
 
 
@@ -200,13 +225,17 @@ def codes(offset: int) -> str:
     return f"((int8_t *)(void *)workspace->arena + {offset * 4}u)"
 
 
-def stage(nodes, index, plan, names, weights, src, dst, step) -> str:
+def stage(nodes, index, plan, names, weights, src, offsets, step) -> str:
     """Emit a fused dot product with either dynamic or offline coefficients."""
     edge = plan.q28[index]
     params = nodes[index]["params"]
     relu = int(edge.relu)
     if plan.scales:
-        fields = f"{weights}, q28_rows_{index}, {relu}"
+        lookup = ""
+        if any(u.lookup is not None for u in plan.integer_units.values()):
+            name = f"q28_lut_{index}" if plan.integer_units[index].lookup is not None else "NULL"
+            lookup = f", {name}"
+        fields = f"{weights}, q28_rows_{index}{lookup}, {relu}"
     else:
         bias = names[params["bias"]] if "bias" in params else "NULL"
         scale = offset = "NULL"
@@ -219,10 +248,22 @@ def stage(nodes, index, plan, names, weights, src, dst, step) -> str:
         fields = (f"{weights}, {names[params['weight']]}_scale, {bias}, "
                   f"{scale}, {offset}, {height}, {relu}")
     config = f"static const graph_q28_filter_t fixed_{index} = {{\n    {fields}\n}};\n\n"
-    args = f"&graph_cfg_{index}, {src}, &fixed_{index}, {dst}"
-    if nodes[index]["op"] == "linear":
-        return config + f"graph_q28_linear({args});"
+    dst = codes(offsets[index])
     if plan.scales:
-        return config + f"graph_q28_conv({args});"
-    return (config + f"if (graph_q28_conv({args}, {step}, workspace->q28_step) != CNN_NORMAL) {{\n"
+        fields = dst
+        if plan.merged_sums:
+            skip = plan.integer_units[index].skip
+            if skip is None:
+                fields += ", NULL, 0"
+            else:
+                fields += f", {codes(offsets[skip])}, q28_mix_{edge.consumer}[0]"
+        dst = f"target_{index}"
+        config += f"graph_q28_target_t {dst} = {{\n    {fields}\n}};\n\n"
+    args = f"&graph_cfg_{index}, {src}, &fixed_{index}, {dst}"
+    kernel = "linear" if nodes[index]["op"] == "linear" else "conv"
+    if plan.scales:
+        return config + f"graph_q28_{kernel}({args});"
+    if step != "workspace->q28_step[0]":
+        config += f"workspace->q28_step[0] = {step};\n"
+    return (config + f"if (graph_q28_{kernel}({args}, workspace->q28_step) != CNN_NORMAL) {{\n"
             "    return CNN_DATA_EXCEPTION;\n}")

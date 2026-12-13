@@ -329,7 +329,8 @@ def _operator_layers(spec, payload):
         layer = _layer(node["name"], op, input_shapes[0] if len(sources) == 1 else input_shapes,
                        shape, sum(spec.arrays[key].size for key in arrays),
                        sum(payload[key] for key in new_arrays) + payload.get(f"activation_step:{len(layers)}", 0)
-                       + payload.get(f"q28_rows:{len(layers)}", 0), macs,
+                       + payload.get(f"q28_rows:{len(layers)}", 0)
+                       + payload.get(f"q28_extra:{len(layers)}", 0), macs,
                        attributes=node["attrs"], tensors=arrays, notes=notes)
         layer["input_nodes"] = predecessors
         layer["parameter_roles"] = params
@@ -406,11 +407,20 @@ def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_po
             layers, weight_names = _operator_layers(session.spec, payload)
             if q28:
                 paths = memory["q28"]["paths"]
-                by_name = {path[0]: path[-1] for path in paths}
+                by_name = {}
+                for path in paths:
+                    by_name.setdefault(path[0], []).append(path[-1])
+                tables = memory["q28"]["lookup_entries"]
+                merged = memory["q28"]["fused_residuals"]
                 for layer in layers:
-                    target = by_name.get(layer["name"])
-                    if target:
-                        layer["notes"].append(f"Q28 重定标，直接将 INT8 编码交给 {target}。")
+                    name = layer["name"]
+                    if name in by_name:
+                        targets = "、".join(dict.fromkeys(by_name[name]))
+                        layer["notes"].append(f"从这里到 {targets} 使用 Q28 整数路径。")
+                    if name in tables:
+                        layer["notes"].append(f"离线生成 {tables[name]} 字节激活表。")
+                    if name in merged:
+                        layer["notes"].append("跳连在定点域相加后只舍入一次。")
             if fp32_depthwise or depthwise_per_channel:
                 from model_converter.schema import depthwise_indices
                 selected = [layers[i] for i in sorted(depthwise_indices(session.spec))]

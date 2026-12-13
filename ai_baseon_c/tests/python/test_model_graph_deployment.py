@@ -210,6 +210,120 @@ class DeploymentTests(unittest.TestCase):
                             np.testing.assert_allclose(actual.run(v, "run_fp32"),
                                                        model(torch.from_numpy(v)).numpy()[0], atol=2e-6)
 
+    @torch.no_grad()
+    def test_integer_branch_gate_pool_and_projection(self):
+        class ResidualGate(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.first = nn.Sequential(nn.Conv2d(2, 4, 3, padding=1), nn.SiLU())
+                self.project = nn.Sequential(nn.Conv2d(4, 4, 1), nn.BatchNorm2d(4))
+                self.pool = nn.AvgPool2d((2, 3))
+                self.gate = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Conv2d(4, 4, 1),
+                                          nn.Hardsigmoid())
+                self.head = nn.Sequential(nn.Flatten(), nn.Linear(4 * 2 * 2, 3))
+
+            def forward(self, x):
+                y = self.first(x)
+                z = self.pool(torch.relu(y + self.project(y)))
+                return self.head(self.gate(z) * z)
+
+        x = torch.randn(1, 2, 5, 7)
+        net = ResidualGate().eval()
+        session = self.capture(net, x)
+        np.save(self.data, torch.cat([x, -x]).numpy())
+        for precision in ("int8", "both"):
+            path = self.root / precision
+            bundle = export_session(session, path, precision=precision, q28=True,
+                                    activation_policy="static", calibration_data=self.data)
+            m = bundle["manifest"]
+            self.assertEqual(len(m["q28"]["fused_residuals"]), 1)
+            self.assertEqual(list(m["q28"]["lookup_entries"].values()), [1023])
+            self.assertEqual(len(m["q28"]["integer_operators"]), len(m["nodes"]) - 1)
+            self.assertEqual(bundle["analysis"]["summary"]["deployed_parameter_bytes"],
+                             m["parameter_bytes"])
+            c = self.native(path, session, precision)
+            for data in (x, -x, x * 0):
+                target = net(data).numpy().ravel()
+                np.testing.assert_allclose(c.run(data.numpy(), "run_quantized"),
+                                           target, atol=.025, rtol=.02)
+                if precision == "both":
+                    np.testing.assert_allclose(c.run(data.numpy(), "run_fp32"),
+                                               target, atol=2e-6)
+
+    @torch.no_grad()
+    def test_q28_activations_and_signed_byte_input(self):
+        class Absolute(nn.Module):
+            def forward(self, x):
+                return x.abs()
+
+        # Identity projections make the expected output directly observable.
+        x = torch.arange(-128, 128).reshape(1, 1, -1).float() / 16
+        raw = np.arange(256, dtype=np.uint8)
+        np.save(self.data, x.numpy())
+        activations = (nn.ReLU6(), nn.Hardsigmoid(), nn.Hardswish(), nn.SiLU(),
+                       nn.GELU(), nn.GELU(approximate="tanh"), nn.Softplus(beta=2.),
+                       nn.LeakyReLU(.15), nn.Sigmoid(), nn.Tanh(), Absolute())
+        for i, activation in enumerate(activations):
+            model = nn.Sequential(nn.Conv1d(1, 1, 1, bias=False), activation,
+                                  nn.Conv1d(1, 1, 1, bias=False)).eval()
+            model[0].weight.fill_(1.0)
+            model[2].weight.fill_(1.0)
+            session = self.capture(model, x)
+            path = self.root / str(i)
+            manifest = convert_checkpoint(self.file, path, q28=True, activation_policy="static",
+                                          calibration_data=self.data, input_scale=1 / 16,
+                                          input_zero_point=128)
+            self.assertEqual(len(manifest["q28"]["lookup_entries"]), int(i >= 2))
+            c = self.native(path, session, opt="-Os" if i % 2 else "-O3")
+            y = c.run(x.numpy(), "run_quantized")
+            np.testing.assert_array_equal(c.run(raw, "run_int8"), y)
+            np.testing.assert_allclose(y, model(x).numpy().ravel(), atol=.102)
+            self.assertTrue(np.isfinite(c.run(x.numpy() * 100, "run_quantized")).all())
+
+    @torch.no_grad()
+    def test_q28_depthwise_multiplier_and_channel_scale(self):
+        model = nn.Sequential(nn.Conv1d(2, 3, 1), nn.ReLU(), nn.Conv1d(3, 6, 3, groups=3),
+                              nn.Hardswish(), nn.AvgPool1d(2), nn.Conv1d(6, 2, 1)).eval()
+        x = torch.randn(1, 2, 17)
+        session = self.capture(model, x)
+        np.save(self.data, torch.cat([x, -x]).numpy())
+        m = convert_checkpoint(self.file, self.package, activation_policy="static",
+                               depthwise_per_channel=True, q28=True, calibration_data=self.data)
+        self.assertEqual(len(m["q28"]["integer_operators"]), 5)
+        c = self.native(self.package, session)
+        for v in (x, -x):
+            np.testing.assert_allclose(c.run(v.numpy(), "run_quantized"),
+                                       model(v).numpy().ravel(), atol=.025, rtol=.02)
+
+    @torch.no_grad()
+    def test_q28_dynamic_multirow_projection_and_static_branch_barrier(self):
+        x = torch.randn(1, 3, 7)
+        model = nn.Sequential(nn.Linear(7, 9), nn.ReLU(), nn.Linear(9, 4))
+        session = self.capture(model, x)
+        convert_checkpoint(self.file, self.package, q28=True)
+        c = self.native(self.package, session)
+        np.testing.assert_allclose(c.run(x.numpy(), "run_quantized"),
+                                   model(x).numpy().ravel(), atol=.02, rtol=.02)
+
+        class Branch(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.left = nn.Linear(7, 7)
+                self.right = nn.Linear(7, 7)
+                self.head = nn.Linear(7, 2)
+
+            def forward(self, v):
+                a = self.left(v)
+                return self.head(self.right(a) + a * .125)
+
+        # The scalar multiply reads a floating value, so the fork must stay
+        # floating. It would be unsafe to mix a byte tensor with that reader.
+        self.capture(Branch(), x)
+        np.save(self.data, x.numpy())
+        with self.assertRaisesRegex(ConversionError, "Q28"):
+            convert_checkpoint(self.file, self.root / "bad", q28=True,
+                               activation_policy="static", calibration_data=self.data)
+
     def test_q28_dynamic_coefficients_round_across_word_boundaries(self):
         model = nn.Sequential(nn.Conv1d(1, 1, 1), nn.Conv1d(1, 1, 1))
         session = self.capture(model, torch.ones(1, 1, 3))

@@ -11,7 +11,7 @@ from textwrap import indent
 import numpy as np
 
 from library_sources import F407_FLAGS, LIBRARY, RUNTIME_TARGETS, bundled_build_notes
-from . import graph_q28
+from . import graph_integer, graph_q28
 from .c_graph import emit_common, emit_header, entry_signature, float_literal
 from .c_layout import render_c
 from .quantization import quantize_rows
@@ -102,7 +102,7 @@ def _workspace(spec, precision, plan):
         if (precision != "fp32" and op in _SPATIAL_AFFINE and index not in plan.floating
                 and index not in plan.encoded_inputs):
             needed = counts[sources[0]]
-            if index in plan.per_channel:
+            if index in plan.per_channel and index not in plan.q28:
                 needed = math.prod(_shape(spec, sources[0])[2:])
             if index not in plan.reused:
                 last = last_reader.get(index, index)
@@ -111,7 +111,8 @@ def _workspace(spec, precision, plan):
             if needed > quant_scratch:
                 quant_scratch = needed
                 quant_scratch_node = node["name"]
-        if precision != "fp32" and op == "silu" and counts[index] >= _SILU_TABLE_MIN_ELEMENTS:
+        if (precision != "fp32" and op == "silu" and index not in plan.encoded_tail
+                and counts[index] >= _SILU_TABLE_MIN_ELEMENTS):
             silu_table = True
             requests.append(Scratch("silu_table", index, index, 256))
         if op in _RECURRENT:
@@ -139,8 +140,17 @@ def _workspace(spec, precision, plan):
         active = {root: offset for root, offset in active.items() if ends[root] >= index}
         reuse = None
         if index >= 0 and nodes[index]["op"] in _IN_PLACE:
-            for source in nodes[index]["inputs"]:
+            candidates = nodes[index]["inputs"]
+            if index in plan.merged_sums:
+                # Write the result into the private projection, preserving
+                # the skip input until its final read even for x + f(x).
+                candidates = [index - 1]
+            for source in candidates:
                 root = roots[source]
+                if index in plan.integer_units and nodes[source]["shape"] != nodes[index]["shape"]:
+                    # Byte counts can round to the same word for a gate and
+                    # its expanded plane. Never overwrite a broadcast operand.
+                    continue
                 if ends[root] == index and counts[root] == size:
                     reuse = root
                     break
@@ -188,6 +198,10 @@ def _workspace_bytes(members):
     return sum((4 if ctype == "float" else 1) * count for ctype, _, count in members)
 
 
+def _needs_step(plan, i):
+    return i not in plan.encoded_tail and (i not in plan.q28 or i not in plan.encoded_inputs)
+
+
 def _resources(spec, kinds, members, counts, plan):
     floating, quantized, scales = kinds
     sizes = {}
@@ -199,11 +213,13 @@ def _resources(spec, kinds, members, counts, plan):
             sizes[key] += 4 * int(array.shape[0])
     # Keep generated tables outside the namespace of checkpoint identifiers.
     sizes.update({f"activation_step:{i}": 4 * n for i, n in counts.items()
-                  if i not in plan.q28 or i not in plan.encoded_inputs})
+                  if _needs_step(plan, i)})
     if plan.scales:
         for i in plan.q28:
             key = spec.metadata["nodes"][i]["params"]["weight"]
             sizes[f"q28_rows:{i}"] = 16 * int(spec.arrays[key].shape[0])
+        extra = graph_integer.extra_bytes(spec.metadata["nodes"], plan)
+        sizes.update({f"q28_extra:{i}": n for i, n in extra.items()})
     total = sum(sizes.values())
     if total > _LIMIT:
         raise ConversionError("Parameter arrays exceed the portable signed 32-bit byte limit")
@@ -309,7 +325,8 @@ def _conv_source(quantized, operators, graph_ops, static_planes=False, regular=N
     return source
 
 
-def _kernel_source(nodes, precision, wide_rescale, plan, target):
+def _kernel_source(spec, precision, wide_rescale, plan, target):
+    nodes = spec.metadata["nodes"]
     ops = {node["op"] for node in nodes}
     float_nodes = plan.floating
     flags = {"CONV": bool(ops & {"conv1d", "conv2d"}), "LINEAR": "linear" in ops,
@@ -319,11 +336,26 @@ def _kernel_source(nodes, precision, wide_rescale, plan, target):
              "HARDSWISH": "hardswish" in ops, "HARDSIGMOID": "hardsigmoid" in ops}
     flags["STATIC_PLANES"] = bool(plan.per_channel and plan.scales)
     if plan.q28:
-        if (precision == "int8" and plan.encoded_pools
-                and all(n["op"] not in _POOL or i in plan.encoded_pools for i, n in enumerate(nodes))):
+        if (precision == "int8"
+                and all(n["op"] not in _POOL or i in plan.encoded_pools or i in plan.integer_units
+                        for i, n in enumerate(nodes))):
             flags["Q28_ONLY_POOL"] = True
+        if precision == "int8":
+            flags["ADAPTIVE"] = any(n["op"] in _ADAPTIVE and i not in plan.integer_units
+                                    for i, n in enumerate(nodes))
+        flags["Q28_MEAN"] = any(nodes[i]["op"] in graph_integer.MEAN for i in plan.integer_units)
+        flags["Q28_POINTWISE"] = bool(plan.scales) and any(
+            nodes[i]["op"] != "linear"
+            and math.prod(spec.arrays[nodes[i]["params"]["weight"]].shape[2:]) == 1
+            for i in plan.q28)
+        flags["Q28_LUT"] = any(u.lookup is not None for u in plan.integer_units.values())
+        flags["Q28_RESIDUAL"] = bool(plan.merged_sums)
+        if flags["Q28_LUT"]:
+            flags["Q28_RADIUS"] = graph_integer.LUT_RADIUS
         flags.update(Q28_STATIC=bool(plan.scales), Q28_POOL=bool(plan.encoded_pools),
-                     Q28_RELU=all(edge.relu for edge in plan.q28.values()),
+                     Q28_RELU=all(edge.relu for edge in plan.q28.values())
+                     and not any(i not in plan.q28 and not u.relu and not u.maximum
+                                 for i, u in plan.integer_units.items()),
                      Q28_CONV=any(nodes[i]["op"] != "linear" for i in plan.q28),
                      Q28_LINEAR=any(nodes[i]["op"] == "linear" for i in plan.q28))
     code = ["\n".join(f"#define GRAPH_{name} {int(value)}" for name, value in flags.items())]
@@ -349,7 +381,7 @@ def _kernel_source(nodes, precision, wide_rescale, plan, target):
         regular = {node["op"] for i, node in enumerate(nodes)
                    if i not in float_nodes and i not in plan.q28}
         code.append(_conv_source(True, integer, ops, flags["STATIC_PLANES"], regular))
-    if plan.per_channel:
+    if plan.per_channel - plan.q28.keys():
         code.append((_TEMPLATES / "graph_depthwise.h").read_text(encoding="utf-8"))
     if plan.q28:
         code.append((_TEMPLATES / "graph_q28.h").read_text(encoding="utf-8"))
@@ -518,13 +550,22 @@ def _affine_stage(spec, index, node, params, src, dst, quantized, plan, names, o
         setup += (f"static const graph_filter_int8_t filter_{index} = {{\n"
                   f"    {weight}, {bias}, {params['weight_scale']}, {planes}{post}\n}};\n\n")
     codes = plan.buffer(index)
-    if index in plan.per_channel:
+    if index in plan.per_channel and not fixed:
         return (setup + f"graph_depthwise_int8({config}, {src}, &filter_{index}, "
                 f"{codes}, {dst});")
     elements = _elements(_shape(spec, node["inputs"][0]))
     if index in plan.encoded_inputs:
         codes = graph_q28.codes(offsets[node["inputs"][0]])
         step = f"activation_step_{index}[0]" if plan.scales else "workspace->q28_step[0]"
+    elif index in plan.per_channel:
+        shape = _shape(spec, node["inputs"][0])
+        plane = math.prod(shape[2:])
+        step = ""
+        setup += (f"for (size_t c = 0; c < {shape[0] * shape[1]}u; c++) {{\n"
+                  f"    const size_t offset = c * {plane}u;\n\n"
+                  f"    graph_encode({src} + offset, {plane}u,\n"
+                  f"                 {codes} + offset, activation_step_{index}[c % {shape[1]}u]);\n"
+                  "}\n\n")
     elif direct:
         step = "input_step"
         if fixed and plan.scales:
@@ -545,8 +586,7 @@ def _affine_stage(spec, index, node, params, src, dst, quantized, plan, names, o
     if not plan.scales and index in plan.shared_producers and step != "workspace->code_scale[0]":
         setup += f"workspace->code_scale[0] = {step};\n"
     if fixed:
-        return setup + graph_q28.stage(nodes, index, plan, names, weight, codes,
-                                       graph_q28.codes(offsets[index]), step)
+        return setup + graph_q28.stage(nodes, index, plan, names, weight, codes, offsets, step)
     return setup + f"{kernel}_int8({config}, {codes}, &filter_{index}, {step}, {dst});"
 
 
@@ -571,6 +611,10 @@ def _stages(spec, index, node, offsets, names, quantized, plan):
     if quantized and index in plan.encoded_pools:
         return [f"graph_q28_pool(&graph_cfg_{index}, {graph_q28.codes(offsets[inputs[0]])}, "
                 f"{graph_q28.codes(offsets[index])});"]
+    if quantized and index in plan.integer_units:
+        addresses = {i: graph_q28.codes(offsets[i]) for i in (*inputs, index)}
+        return [graph_integer.stage(spec.metadata["nodes"], index, plan.integer_units[index],
+                                    addresses)]
     if op in _POOL:
         return [f"graph_pool(&graph_cfg_{index}, {src}, {dst});"]
     if op in _ADAPTIVE:
@@ -673,6 +717,10 @@ def _execution(spec, prefix, offsets, names, quantized, plan):
     skipped = {index for chain in plan.fused.values() for index in chain}
     if quantized:
         skipped.update(plan.encoded_tail)
+        for i, projection in plan.merged_sums.items():
+            if offsets[i] != offsets[projection]:
+                raise ConversionError("Fused residual must share its projection buffer")
+            skipped.add(i)
     for index, node in enumerate(nodes):
         if node["op"] in _VIEWS or index in skipped:
             continue
@@ -681,7 +729,8 @@ def _execution(spec, prefix, offsets, names, quantized, plan):
         final = chain[-1] if chain else index
         pointer = _pointer(offsets[final])
         count = _elements(node["shape"])
-        encoded = quantized and (index in plan.q28 or index in plan.encoded_pools)
+        encoded = quantized and (index in plan.q28 or index in plan.encoded_pools
+                                 or index in plan.integer_units)
         if chain and index in plan.deferred and not encoded:
             stages[-1] += "\n\n" + _contiguous_post(nodes, chain, pointer, names)
         # Check overflowing arithmetic before it feeds a quantizer or activation.
@@ -694,9 +743,15 @@ def _execution(spec, prefix, offsets, names, quantized, plan):
             stages[-1] += (gap + f"if ({prefix}_finite({pointer}, {count}u)"
                            " != CNN_NORMAL) {\n    return CNN_DATA_EXCEPTION;\n}")
         # Use the validated operator and graph index, never a user-supplied module name.
+        if quantized and index in plan.integer_units:
+            unit = plan.integer_units[index]
+            last = plan.integer_units[unit.readers[0]].end if unit.skip is not None else unit.end
+            chain = range(index + 1, last + 1)
         for part, stage in enumerate(stages, 1):
             suffix = f"，第 {part}/{len(stages)} 段" if len(stages) > 1 else ""
             ops = " + ".join(nodes[i]["op"] for i in (index, *chain))
+            if len(ops) > 64:
+                ops = f"{node['op']} 等 {len(chain) + 1} 个算子"
             label = f"/* 节点 {index}，{ops}{suffix}。 */"
             body.append(indent(label + "\n" + stage, "    "))
     result = _pointer(offsets[spec.metadata["output"]])
@@ -715,7 +770,20 @@ def _entry(prefix, suffix, mode, input_offset, input_scale, zero_point, plan):
     dst = _pointer(input_offset)
     if plan.direct_input:
         codes = plan.buffer(0)
-        if mode == "int8" and plan.scales:
+        if mode == "int8" and is_byte and plan.integer_units:
+            prepare = f"""/* 入口字节直接查表。保留的 -128 表示解码超出浮点范围。 */
+const float step = activation_step_0[0];
+
+for (size_t i = 0; i < input_elements; i++) {{
+    const int8_t code = q28_input_codes[input[i]];
+
+    if (code == INT8_MIN) {{
+        return CNN_DATA_EXCEPTION;
+    }}
+
+    {codes}[i] = code;
+}}"""
+        elif mode == "int8" and plan.scales:
             value = (f"((float)input[i] - {float_literal(zero_point)}) * {float_literal(input_scale)}"
                      if is_byte else "input[i]")
             prepare = ("" if is_byte else
@@ -852,16 +920,22 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
             or type(input_zero_point) is not int or not 0 <= input_zero_point <= 255):
         raise ConversionError("uint8 input requires positive finite float32 scale and zero point in [0,255]")
     plan = make_plan(spec, precision, fp32_depthwise, depthwise_per_channel)
-    counts, calibration = {}, None
+    counts, calibration, output_peaks = {}, None, None
     if activation_policy == "static":
         from .graph_calibration import calibrate_graph, scale_counts
         counts = scale_counts(spec, plan, precision)
+        plan = graph_q28.select(spec, replace(plan, scales=counts, peaks={}), q28, precision)
+        output_peaks = graph_integer.observed_outputs(plan)
+        lookup_inputs = {u.lookup: [] for u in plan.integer_units.values()
+                         if u.lookup is not None}
         steps, calibration = calibrate_graph(spec, counts, calibration_data, calibration_samples,
-                                             np.float32(input_scale), input_zero_point)
+                                             np.float32(input_scale), input_zero_point,
+                                             output_peaks, lookup_inputs)
         plan = replace(plan, scales=steps, peaks={})
     elif activation_policy != "dynamic" or calibration_data is not None:
         raise ConversionError("Invalid activation policy or calibration data")
-    plan = graph_q28.select(spec, plan, q28, precision)
+    else:
+        plan = graph_q28.select(spec, plan, q28, precision)
     float_nodes = plan.floating
     kinds = _parameter_kinds(spec, precision, plan)
     floating, quantized, needed_scales = kinds
@@ -871,7 +945,9 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
     ops = {node["op"] for node in nodes}
     names = {key: f"graph_param_{i}" for i, key in enumerate(spec.arrays)}
     configurations = [_config_decl(spec, i, node) for i, node in enumerate(nodes)
-                      if node["op"] in _SPATIAL_AFFINE | _POOL | _ADAPTIVE]
+                      if node["op"] in _SPATIAL_AFFINE | _POOL | _ADAPTIVE
+                      and not (precision == "int8" and i in plan.integer_units
+                               and node["op"] in graph_integer.MEAN)]
     # A MaxAbs (or clipped) row scale is at most max(|w|)/127 with a 1e-12
     # floor. The extra factor of two keeps the float32 rounding boundary clear.
     # Ordinary models compile out the exceptional rescale path altogether.
@@ -879,7 +955,8 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
         max(float(a.max()), -float(a.min())) * (254 * math.prod(a.shape[1:])) > float(np.finfo(np.float32).max)
         for a in (spec.arrays[key] for key in quantized)
     )
-    source = [_kernel_source(nodes, precision, wide_rescale, plan, target), *configurations, emit_common(prefix)]
+    source = [_kernel_source(spec, precision, wide_rescale, plan, target),
+              *configurations, emit_common(prefix)]
     for is_int8 in (False, True):
         if (is_int8 and precision == "fp32") or (not is_int8 and precision == "int8"):
             continue
@@ -928,10 +1005,15 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
                 if key in fixed_weights:
                     row_scales[key] = scales
         if fixed_weights:
-            for i, rows in graph_q28.fixed_tables(spec, plan, row_scales, calibration):
-                _write_c_array(stream, f"q28_rows_{i}", rows)
+            if plan.direct_input:
+                table = graph_integer.encode_bytes(input_scale, input_zero_point, plan.scales[0][0])
+                _write_c_array(stream, "q28_input_codes", table)
+            for name, array in graph_integer.constants(spec, plan, row_scales, calibration,
+                                                        output_peaks, lookup_inputs,
+                                                        graph_q28.static_rows):
+                _write_c_array(stream, name, array)
         for index, steps in plan.scales.items():
-            if index not in plan.q28 or index not in plan.encoded_inputs:
+            if _needs_step(plan, index):
                 _write_c_array(stream, f"activation_step_{index}", steps)
         stream.write(render_c(*source))
     runtime = _runtime_info(target)
@@ -980,9 +1062,10 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
             " Depthwise convolutions listed in fp32_depthwise_nodes use FP32 inputs and weights.")
     if plan.q28:
         manifest["activation_quantization"] = (
-            f"{activation_policy.capitalize()} signed INT8. See manifest q28.paths for integer "
-            "edges using Q28 requantization and nearest-even rounding. Other boundaries and "
-            "final scores use FP32. Dynamic channels outside the safe fixed-point range use FP32.")
+            f"{activation_policy.capitalize()} signed INT8. See q28.paths for integer edges, "
+            "q28.lookup_entries for calibrated activation tables, and q28.fused_residuals "
+            "for projections with one rounding after addition. Final scores and unsupported "
+            "boundaries use FP32. Dynamic channels outside the safe Q28 range use FP32.")
     if precision == "fp32":
         for field in ("weight_quantization", "activation_quantization", "input_quantization"):
             manifest[field] = None
