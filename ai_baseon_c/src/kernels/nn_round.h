@@ -25,7 +25,7 @@
 #error "NN_USE_ARM_HW_RNE must be 0 or 1"
 #endif
 
-/* 调用方已处理 NaN 和饱和值。传入的数在 [-255, 255] 内，可以直接舍入为整数。 */
+/* 调用方保证输入有限且舍入后可用 int32_t 表示，适用于字节编码和定点系数。 */
 static inline int32_t nn_round_bounded_i32(float value)
 {
 #if NN_USE_ARM_HW_RNE && NN_ARM_HW_RNE_AVAILABLE

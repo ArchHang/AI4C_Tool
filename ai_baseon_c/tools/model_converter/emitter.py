@@ -19,14 +19,16 @@ from .schema import CNN_FEATURE_SCHEMAS, CNN_REP_SCHEMAS, ConversionError, valid
 def _write_c_array(stream, name, array):
     """Write bounded chunks so a large weight matrix never becomes a list of Python strings."""
     array = np.asarray(array)
-    if array.dtype == np.float32:
+    if array.dtype == np.int64:
+        ctype = "int64_t"
+    elif array.dtype == np.float32:
         ctype = "float"
     else:
         ctype = "int8_t" if array.dtype == np.int8 else "int32_t"
     stream.write(f"static const {ctype} {name}[{array.size}] = {{\n")
     # Bound the line width even for the longest signed literal of each type.
     # Keep fixed groups so export never needs a second pass over the weights.
-    columns = {"float": 5, "int8_t": 16, "int32_t": 7}[ctype]
+    columns = {"float": 5, "int8_t": 16, "int32_t": 7, "int64_t": 4}[ctype]
     flat = array.reshape(-1)
     chunk_size = columns * (1024 // columns)
     for begin in range(0, flat.size, chunk_size):
@@ -230,8 +232,10 @@ def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scal
                activation_policy="dynamic", calibration_data=None, calibration_samples=256,
                recurrent_block=1, calibration_method="minmax", calibration_protected_classes=None,
                bundled_target=None, static_head_profile=None, fp32_depthwise=False,
-               depthwise_per_channel=False):
+               depthwise_per_channel=False, q28=False):
     validate_depthwise_options(spec, fp32_depthwise, depthwise_per_channel)
+    if type(q28) is not bool or (q28 and spec.architecture != "graph"):
+        raise ConversionError("q28 is a boolean option for INT8 operator graphs")
     if static_head_profile is not None and (activation_policy != "static" or calibration_method != "balanced"
                                             or spec.architecture != "cnn" or precision == "fp32"):
         raise ConversionError("A static head profile requires a balanced static CNN export with INT8 weights")
@@ -257,7 +261,7 @@ def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scal
                           input_zero_point=input_zero_point, checkpoint_sha256=checkpoint_sha256,
                           weight_scaling=weight_scaling, mse_min_ratio=mse_min_ratio, mse_steps=mse_steps,
                           runtime_target=bundled_target or "auto", fp32_depthwise=fp32_depthwise,
-                          depthwise_per_channel=depthwise_per_channel, activation_policy=activation_policy,
+                          depthwise_per_channel=depthwise_per_channel, activation_policy=activation_policy, q28=q28,
                           calibration_data=calibration_data, calibration_samples=calibration_samples)
     validate_portable_storage(spec)
     scale = np.float32(input_scale)

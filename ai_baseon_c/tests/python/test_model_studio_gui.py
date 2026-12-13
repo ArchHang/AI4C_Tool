@@ -159,6 +159,34 @@ app.close()
         press(dialog, "解除限制")
         self.assertFalse(self.app.export_limits)
 
+    def test_q28_controls_follow_real_graph_and_export(self):
+        from model_converter import save_graph_checkpoint
+        nn = torch.nn
+        model = nn.Sequential(nn.Conv2d(1, 3, 3), nn.ReLU(), nn.MaxPool2d(2),
+                              nn.Flatten(), nn.Linear(27, 4)).eval()
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "classifier.pth"
+            save_graph_checkpoint(model, torch.ones(1, 1, 8, 8), source)
+            self.app.model_path.set(str(source))
+            self.app.import_model()
+            self.wait_idle()
+            self.app._select_step("export")
+            self.assertEqual(self.app.q28_host.winfo_manager(), "pack")
+            self.app.requantization.set("q28")
+            self.assertTrue(self.app._estimate_changed())
+            with patch("model_studio.gui.filedialog.askdirectory", return_value=temp):
+                self.app._export_shortcut()
+                self.wait_idle()
+            self.assertFalse(self.errors)
+            package = Path(self.app.export_location.get())
+            manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["q28"]["mode"], "dynamic")
+            self.assertEqual(len(manifest["q28"]["paths"]), 1)
+            self.assertIn("Q28", self.app.export_summary.get())
+            self.app.precision.set("fp32")
+            self.assertEqual(self.app.requantization.get(), "float")
+            self.assertFalse(self.app.q28_host.winfo_manager())
+
     def test_real_image_graph_import_options_and_export(self):
         from model_converter import save_graph_checkpoint
         nn = torch.nn
@@ -206,6 +234,7 @@ app.close()
             self.assertTrue(self.app.side_secondary.instate(["disabled"]))
             self.assertTrue(self.app.ptq_anchor.instate(["!disabled"]))
             self.assertEqual(tuple(self.app.method_box.cget("values")), ("范围定标 · MinMax",))
+            self.assertFalse(self.app.q28_host.winfo_manager())
             import numpy as np
             data = Path(temp) / "train.npy"
             np.save(data, np.ones((2, 3, 5, 7), dtype=np.float32))

@@ -25,6 +25,21 @@ class GraphPlan:
     peaks: dict
     scratch: dict = field(default_factory=dict)
     scales: dict = field(default_factory=dict)
+    q28: dict = field(default_factory=dict)
+    q28_skips: dict = field(default_factory=dict)
+
+    @cached_property
+    def encoded_inputs(self):
+        return {edge.consumer: i for i, edge in self.q28.items()}
+
+    @cached_property
+    def encoded_pools(self):
+        return frozenset(edge.pool for edge in self.q28.values() if edge.pool is not None)
+
+    @cached_property
+    def encoded_tail(self):
+        return frozenset(j for i, edge in self.q28.items()
+                         for j in range(i + 1, edge.consumer) if j != edge.pool)
 
     def buffer(self, index, name="codes"):
         """Return a typed pointer, keeping shared codes alive through their last consumer."""

@@ -14,6 +14,8 @@
 
 **激活步长**　默认按输入动态计算。对于不含 RNN / LSTM 的图，可用[训练样本静态校准](guide.md#static-calibration)固定 Conv1d、Conv2d、Linear、Abs 和 SiLU 的输入步长。该选项不改变下表的算子精度，节点间仍可传递 FP32 张量。
 
+**整数直传**　可选的 [Q28 重定标](guide.md#q28) 按连接关系识别可直接传递 INT8 编码的片段。允许卷积、紧邻卷积的推理态 BN、ReLU、满足条件的最大池化和视图接入下一层卷积或 Linear。静态定标时 Linear 也可作为起点。具体路径见导出清单中的 `q28.paths`。
+
 <a id="layers"></a>
 ## 卷积、全连接和归一化
 

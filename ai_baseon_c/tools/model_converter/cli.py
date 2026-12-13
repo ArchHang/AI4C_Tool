@@ -21,7 +21,7 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
                        recurrent_block=1, calibration_method="minmax", runtime_target="auto",
                        calibration_protected_classes=None, static_head_profile=None, fp32_depthwise=False,
                        depthwise_per_channel=False, flash_budget_bytes: int | None = None,
-                       ram_budget_bytes: int | None = None) -> dict:
+                       ram_budget_bytes: int | None = None, q28: bool = False) -> dict:
     """Write a validated checkpoint's C package atomically and return its manifest.
 
     Use save_graph_checkpoint in the training environment to capture a custom
@@ -46,7 +46,8 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
                           recurrent_block=recurrent_block, calibration_method=calibration_method,
                           calibration_protected_classes=calibration_protected_classes,
                           static_head_profile=static_head_profile, bundled_target=bundled_target,
-                          fp32_depthwise=fp32_depthwise, depthwise_per_channel=depthwise_per_channel)
+                          fp32_depthwise=fp32_depthwise, depthwise_per_channel=depthwise_per_channel,
+                          q28=q28)
         enforce_budget(staging, manifest, flash_budget_bytes, ram_budget_bytes)
         return manifest
 
@@ -73,6 +74,9 @@ def main(argv=None):
                         help="INT8 RNN/LSTM input-projection time steps per block (2 trades RAM for weight reuse)")
     parser.add_argument("--input-scale", type=float, default=1 / 255)
     parser.add_argument("--input-zero-point", type=int, default=0)
+    parser.add_argument("--q28", action="store_true",
+                        help="Use Q28 integer edges between compatible graph operators. "
+                             "Requires int8 or both. Check accuracy after export.")
     parser.add_argument("--activation-policy", choices=("dynamic", "static"), default="dynamic",
                         help="Static PTQ requires representative inputs for a feed-forward graph or CNN")
     parser.add_argument("--calibration-data", type=Path,

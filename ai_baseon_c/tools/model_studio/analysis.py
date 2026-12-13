@@ -328,7 +328,8 @@ def _operator_layers(spec, payload):
             notes.append("沿指定轴依次复制各输入到输出。MAC 为零，输出占用工作区。")
         layer = _layer(node["name"], op, input_shapes[0] if len(sources) == 1 else input_shapes,
                        shape, sum(spec.arrays[key].size for key in arrays),
-                       sum(payload[key] for key in new_arrays) + payload.get(f"activation_step:{len(layers)}", 0), macs,
+                       sum(payload[key] for key in new_arrays) + payload.get(f"activation_step:{len(layers)}", 0)
+                       + payload.get(f"q28_rows:{len(layers)}", 0), macs,
                        attributes=node["attrs"], tensors=arrays, notes=notes)
         layer["input_nodes"] = predecessors
         layer["parameter_roles"] = params
@@ -352,7 +353,8 @@ def _json_safe(value):
 
 def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_policy="none",
                     cache_budget_bytes=None, recurrent_block=1, activation_policy="dynamic",
-                    calibration_method="minmax", fp32_depthwise=False, depthwise_per_channel=False):
+                    calibration_method="minmax", fp32_depthwise=False, depthwise_per_channel=False,
+                    q28: bool = False):
     """Return JSON-safe graph/inventory data without exporting or running inference.
 
     ``weight_bytes`` is deployed constant-array payload assigned to a logical
@@ -374,6 +376,8 @@ def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_po
     if calibration_method == "balanced" and activation_policy != "static":
         raise ConversionError("Balanced calibration requires activation_policy=static")
     graph = session.spec is not None and session.spec.architecture == "graph"
+    if type(q28) is not bool or (q28 and not graph):
+        raise ConversionError("q28 is a boolean option for INT8 operator graphs")
     validate_depthwise_options(session.spec, fp32_depthwise, depthwise_per_channel)
     _validate_state(session.state, allow_empty=session.metadata.get("schema") == "torch_graph_v1")
     tensors = [_tensor_inventory(name, value) for name, value in session.state.items()]
@@ -396,10 +400,17 @@ def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_po
             validate_graph_options(cache_policy, cache_budget_bytes, recurrent_block, activation_policy, calibration_method)
             payload, memory = graph_resources(session.spec, precision, fp32_depthwise=fp32_depthwise,
                                               depthwise_per_channel=depthwise_per_channel,
-                                              activation_policy=activation_policy)
+                                              activation_policy=activation_policy, q28=q28)
             deployment["fp32_depthwise"] = fp32_depthwise
             deployment["depthwise_per_channel"] = depthwise_per_channel
             layers, weight_names = _operator_layers(session.spec, payload)
+            if q28:
+                paths = memory["q28"]["paths"]
+                by_name = {path[0]: path[-1] for path in paths}
+                for layer in layers:
+                    target = by_name.get(layer["name"])
+                    if target:
+                        layer["notes"].append(f"Q28 重定标，直接将 INT8 编码交给 {target}。")
             if fp32_depthwise or depthwise_per_channel:
                 from model_converter.schema import depthwise_indices
                 selected = [layers[i] for i in sorted(depthwise_indices(session.spec))]

@@ -99,6 +99,7 @@ class ModelStudio:
         self.model_path.trace_add("write", self._reset_dimensions_on_file_change)
         self.precision = tk.StringVar(root, "int8")
         self.depthwise_mode = tk.StringVar(root, "tensor")
+        self.requantization = tk.StringVar(root, "float")
         self.scaling = tk.StringVar(root, "maxabs")
         self.cache_policy = tk.StringVar(root, "none")
         self.cache_budget = tk.StringVar(root)
@@ -134,18 +135,19 @@ class ModelStudio:
         for variable in (self.scale, self.zero_point, self.dataset, self.samples):
             variable.trace_add("write", self._invalidate_validation)
         for variable in (self.precision, self.depthwise_mode, self.scaling, self.cache_policy, self.cache_budget,
-                         self.recurrent_block, self.activation_policy, self.calibration_method):
+                         self.recurrent_block, self.activation_policy, self.calibration_method, self.requantization):
             variable.trace_add("write", self._mark_estimate_pending)
         self.pruning.trace_add("write", self._sync_method_options)
         self.amount.trace_add("write", self._sync_method_options)
         self.activation_policy.trace_add("write", self._sync_ptq_options)
         self.calibration_method.trace_add("write", self._sync_ptq_options)
         for variable in (self.runtime_target, self.precision, self.depthwise_mode, self.prefix,
-                         self.activation_policy, self.cache_policy,
+                         self.activation_policy, self.cache_policy, self.requantization,
                          self.calibration_method, self.recurrent_block, self.ptq_data, self.scale, self.zero_point):
             variable.trace_add("write", self._refresh_deployment)
         for variable in (self.runtime_target, self.precision):
             variable.trace_add("write", self._sync_graph_controls)
+        self.depthwise_mode.trace_add("write", self._sync_ptq_options)
         self.root.bind("<Control-o>", lambda event: self._open_checkpoint())
         self.root.bind("<Control-f>", self._find_layer)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
@@ -566,6 +568,10 @@ class ModelStudio:
         self.depthwise_host = tk.Frame(deploy, bg=SIDEBAR)
         self.depthwise_box = self._field(self.depthwise_host, "深度卷积", self.depthwise_mode,
                                         DEPTHWISE_MODES, help_text=HELP["depthwise"])
+        self.q28_host = tk.Frame(deploy, bg=SIDEBAR)
+        self.q28_box = self._field(self.q28_host, "层间重定标", self.requantization,
+                                   {"FP32 · 参考": "float", "Q28 · 整数直传": "q28"},
+                                   help_text=HELP["q28"])
         self.cnn_options = tk.Frame(deploy, bg=SIDEBAR)
         self.ptq_anchor = self._field(self.cnn_options, "激活量化", self.activation_policy,
             {"动态 · 逐样本": "dynamic", "静态 · 训练样本校准": "static"}, help_text=HELP["activations"])
@@ -784,7 +790,11 @@ class ModelStudio:
             elif self.depthwise_mode.get() == "channel":
                 policy = "动态 INT8 · 深度卷积输入逐通道定标"
             if static:
-                policy = policy.replace("动态 INT8", "静态 INT8") + " · 层间 FP32"
+                policy = policy.replace("动态 INT8", "静态 INT8")
+            if self.requantization.get() == "q28":
+                policy += " · Q28 整数直传"
+            elif static:
+                policy += " · 层间 FP32"
             info["kernel"] = f"{backend} · {policy}"
         for key, value in info.items():
             self.deploy_values[key].set(value)
@@ -943,6 +953,8 @@ class ModelStudio:
         }
         if options["activation_policy"] == "static":
             options["calibration_method"] = self.calibration_method.get()
+        if self.requantization.get() == "q28":
+            options["q28"] = True
         if self.depthwise_mode.get() == "fp32":
             options["fp32_depthwise"] = True
         elif self.depthwise_mode.get() == "channel":
@@ -952,6 +964,23 @@ class ModelStudio:
     def _sync_ptq_options(self, *args):
         arch = self.current.spec.architecture if self.current and self.current.spec else None
         int8 = self.precision.get() != "fp32"
+        eligible = False
+        if int8 and arch == "graph":
+            from model_converter.graph_q28 import available
+            from model_converter.schema import ConversionError
+            try:
+                eligible = available(self.current.spec, self.activation_policy.get() == "static",
+                                     self.depthwise_mode.get())
+            except ConversionError:
+                # During import, the previous graph's depthwise mode can still be selected.
+                eligible = False
+        if eligible:
+            self.q28_host.pack(fill="x", before=self.estimate_button)
+            self.q28_box.configure(state="disabled" if self.busy else "readonly")
+        else:
+            self.q28_host.pack_forget()
+            if self.requantization.get() != "float":
+                self.requantization.set("float")
         if int8 and (arch == "cnn" or (arch == "graph" and _static_graph(self.current.spec))):
             self.cnn_options.pack(fill="x", before=self.estimate_button)
         else:
@@ -1155,6 +1184,7 @@ class ModelStudio:
         settings = dict(report_options)
         settings.pop("fp32_depthwise", None)
         settings.pop("depthwise_per_channel", None)
+        settings.pop("q28", None)
         if _fp32_only_graph(session.spec):
             settings["precision"] = "fp32"
         if session.spec and (session.spec.architecture != "cnn" or settings["precision"] == "fp32"):
@@ -1169,6 +1199,7 @@ class ModelStudio:
         session, analysis, settings = result
         self.original = self.current = session
         self.analysis = self.baseline = analysis
+        self.requantization.set("float")
         self.precision.set(settings["precision"])
         self.activation_policy.set(settings["activation_policy"])
         self.recurrent_block.set(str(settings["recurrent_block"]))
@@ -1448,6 +1479,8 @@ class ModelStudio:
                 self.export_location.set(result["directory"])
                 self._select_step("export")
                 summary = "已生成 model.c、model.h 和编译说明 README.txt。"
+                if "q28" in manifest:
+                    summary += f" {len(manifest['q28']['paths'])} 段使用 Q28。请核对验证集输出。"
                 if manifest.get("depthwise_per_channel_nodes"):
                     summary += f" {len(manifest['depthwise_per_channel_nodes'])} 个深度卷积的输入逐通道定标。"
                 elif manifest.get("fp32_depthwise_nodes"):
@@ -1455,6 +1488,8 @@ class ModelStudio:
                 if "activation_calibration" in manifest:
                     record = manifest["activation_calibration"]
                     summary += f" 静态校准使用 {record['samples']} 个样本，逐层尺度见 manifest.json。"
+                    if record.get("q28_step_adjustments"):
+                        summary += " 为避免整数溢出，部分步长已增大，请检查校准覆盖范围。"
                     if record.get("warnings"):
                         summary += "\n" + "\n".join(record["warnings"])
                 self.export_summary.set(summary)
@@ -1507,6 +1542,7 @@ class ModelStudio:
         changed |= budget != ("" if deployment.get("cache_budget_bytes") is None else str(deployment["cache_budget_bytes"]))
         changed |= str(deployment.get("recurrent_block", 1)) != self.recurrent_block.get()
         changed |= deployment.get("activation_policy", "dynamic") != self.activation_policy.get()
+        changed |= bool(deployment.get("q28")) != (self.requantization.get() == "q28")
         if self.activation_policy.get() == "static":
             changed |= deployment.get("calibration_method") != self.calibration_method.get()
         return changed

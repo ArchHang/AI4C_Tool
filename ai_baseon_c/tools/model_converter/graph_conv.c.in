@@ -17,7 +17,7 @@ typedef struct graph_filter_@KIND@ {
 #error "NN_GRAPH_USE_POINTWISE must be 0 or 1"
 #endif
 
-#if NN_GRAPH_USE_POINTWISE && !defined(__OPTIMIZE_SIZE__)
+#if @NORMAL_CONV@ && NN_GRAPH_USE_POINTWISE && !defined(__OPTIMIZE_SIZE__)
 #ifndef NN_GRAPH_WIDE_POINTWISE
 /* 带双精度 FPU 的 Armv7E-M 使用较宽的连续读取。保留手动开关供其他
  * 缓存配置在目标板上配对测量。平台选择不影响输入数据布局。 */
@@ -213,6 +213,7 @@ static inline void graph_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *gr
     }
 }
 
+#if @NORMAL_CONV@
 static void graph_conv_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
                               const graph_filter_@KIND@_t *params, @SCALE_ARG@float *output)
 {
@@ -272,7 +273,9 @@ static void graph_conv_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
 }
 #endif
 
-#if GRAPH_LINEAR
+#endif
+
+#if GRAPH_LINEAR && @NORMAL_LINEAR@
 /* 全连接沿最后一维做点积。输入和权重在行内连续存放，无需判断补零或步幅。 */
 static void graph_linear_@KIND@(const graph_dense_t *cfg, const @TYPE@ *input,
                                 const graph_filter_@KIND@_t *params, @SCALE_ARG@float *output)

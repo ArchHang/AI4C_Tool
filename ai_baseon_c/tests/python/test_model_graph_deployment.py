@@ -167,6 +167,135 @@ class DeploymentTests(unittest.TestCase):
                                    calibration_data=self.data, **bad)
         self.assertFalse(self.package.exists())
 
+    @torch.no_grad()
+    def test_fixed_point_pooling_and_negative_batchnorm(self):
+        """Negative BN reverses extrema. Verify both layouts and calibration policies."""
+        for dim, conv, norm, pool, shape in (
+                (1, nn.Conv1d, nn.BatchNorm1d, nn.MaxPool1d, (1, 2, 18)),
+                (2, nn.Conv2d, nn.BatchNorm2d, nn.MaxPool2d, (1, 2, 6, 10))):
+            bn = norm(4)
+            bn.weight.copy_(torch.tensor([-2., 0., .75, 1.5]))
+            bn.bias.copy_(torch.tensor([.1, .2, -.3, 0.]))
+            model = nn.Sequential(conv(2, 4, 3, padding=1, groups=2), bn, nn.ReLU(),
+                                  pool(2), conv(4, 3, 1), nn.ReLU(), nn.Flatten(),
+                                  nn.Linear(27 if dim == 1 else 45, 5)).eval()
+            x = torch.randn(shape)
+            session = self.capture(model, x)
+            np.save(self.data, x.numpy())
+            for policy in ("dynamic", "static"):
+                options = {"activation_policy": policy}
+                if policy == "static":
+                    options["calibration_data"] = self.data
+                base = self.root / f"ref{dim}{policy}"
+                ref = convert_checkpoint(self.file, base, **options)
+                expected = self.native(base, session)
+                for precision in ("int8", "both"):
+                    path = self.root / f"q{dim}{policy}{precision}"
+                    result = export_session(session, path, precision=precision, q28=True, **options)
+                    manifest = result["manifest"]
+                    self.assertEqual(len(manifest["q28"]["paths"]), 2)
+                    self.assertEqual(result["analysis"]["summary"]["deployed_parameter_bytes"],
+                                     manifest["parameter_bytes"])
+                    self.assertEqual(result["analysis"]["deployment"]["workspace_members"],
+                                     manifest["workspace_members"])
+                    if precision == "int8":
+                        self.assertLess(manifest["workspace_bytes_lower_bound"],
+                                        ref["workspace_bytes_lower_bound"])
+                    actual = self.native(path, session, precision)
+                    for v in (x.numpy(), -x.numpy(), x.numpy() * 0):
+                        a = actual.run(v, "run_quantized")
+                        b = expected.run(v, "run_quantized")
+                        np.testing.assert_allclose(a, b, atol=.02, rtol=.01)
+                        if precision == "both":
+                            np.testing.assert_allclose(actual.run(v, "run_fp32"),
+                                                       model(torch.from_numpy(v)).numpy()[0], atol=2e-6)
+
+    def test_q28_dynamic_coefficients_round_across_word_boundaries(self):
+        model = nn.Sequential(nn.Conv1d(1, 1, 1), nn.Conv1d(1, 1, 1))
+        session = self.capture(model, torch.ones(1, 1, 3))
+        convert_checkpoint(self.file, self.package, q28=True)
+        # Expose the private helper only in this test's translation unit.
+        with (self.package / "model.c").open("a", encoding="utf-8") as source:
+            source.write("\nint64_t test_coefficient(float x) { return graph_q28_round(x); }\n")
+        coefficient = self.native(self.package, session).library.test_coefficient
+        coefficient.argtypes = [ct.c_float]
+        coefficient.restype = ct.c_int64
+        for magnitude in (0., .5, 1.5, 2.5, 2**23, 2**31, 2**32, 3 * 2**32, 2**55, 7.99e18):
+            x = np.float32(magnitude)
+            for v in (np.nextafter(x, np.float32(0)), x, np.nextafter(x, np.float32(np.inf))):
+                for sign in (-1, 1):
+                    value = sign * float(v)
+                    self.assertEqual(coefficient(value), round(value), value)
+
+    @torch.no_grad()
+    def test_q28_signed_rounding_and_saturation(self):
+        # Each row has unit maximum. Calibration peaks of 127 on both sides
+        # make the input and hidden scales one. The middle rows exercise ties.
+        a, b = nn.Linear(3, 5), nn.Linear(5, 5, bias=False)
+        a.weight.copy_(torch.eye(3)[[0, 1, 1, 2, 2]])
+        a.bias.copy_(torch.tensor([0., 2.5, 3.5, -2.5, -3.5]))
+        b.weight.copy_(torch.eye(5))
+        model = nn.Sequential(a, b).eval()
+        np.save(self.data, np.array([[1., 0., 0.], [-127., 0., 0.]], np.float32))
+        session = self.capture(model, torch.zeros(1, 3))
+        convert_checkpoint(self.file, self.package, activation_policy="static",
+                           calibration_data=self.data, q28=True)
+        c = self.native(self.package, session)
+        for v, target in (([0, 0, 0], [0, 2, 4, -2, -4]),
+                          ([999, 127, -127], [127, 127, 127, -127, -127])):
+            np.testing.assert_allclose(c.run(np.array(v, np.float32), "run_quantized"),
+                                       target, atol=1e-5)
+
+    @torch.no_grad()
+    def test_q28_rejects_unsafe_or_unsupported_paths(self):
+        class FanOut(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj = nn.Conv1d(1, 2, 1)
+                self.head = nn.Conv1d(2, 2, 1)
+
+            def forward(self, x):
+                y = self.proj(x)
+                return self.head(y) + y
+
+        x = torch.ones(1, 1, 7)
+        for model in (FanOut(), nn.Sequential(nn.Conv1d(1, 2, 1), nn.ReLU(),
+                                              nn.MaxPool1d(2), nn.Conv1d(2, 1, 1))):
+            self.capture(model, x)
+            with self.assertRaisesRegex(ConversionError, "Q28"):
+                convert_checkpoint(self.file, self.package, q28=True)
+            self.assertFalse(self.package.exists())
+        model = nn.Sequential(nn.Conv1d(1, 2, 1), nn.ReLU(), nn.Conv1d(2, 1, 1))
+        model[0].weight.fill_(-1.)
+        model[0].bias.fill_(-1.)
+        session = self.capture(model, x)
+        np.save(self.data, x.numpy())
+        fixed = self.root / "silent"
+        report = convert_checkpoint(self.file, fixed, q28=True, activation_policy="static",
+                                    calibration_data=self.data)
+        limits = report["activation_calibration"]["q28_step_adjustments"]
+        step = next(iter(limits.values()))
+        self.assertGreater(step["deployed"], step["observed"])
+        static = self.native(fixed, session)
+        np.testing.assert_allclose(static.run(x.numpy(), "run_quantized"),
+                                   model(x).numpy().ravel(), atol=1e-6)
+        # A dynamic all-negative channel has a tiny output scale. Its guarded
+        # fallback must produce finite zeros before applying the last bias.
+        convert_checkpoint(self.file, self.package, q28=True)
+        c = self.native(self.package, session)
+        np.testing.assert_allclose(c.run(x.numpy(), "run_quantized"),
+                                   model(x).numpy().ravel(), atol=1e-6)
+
+        # A finite calibration example cannot make an unsafe FP32 envelope valid.
+        huge = nn.Sequential(nn.Linear(2, 1, bias=False), nn.Linear(1, 1))
+        huge[0].weight.copy_(torch.tensor([[2e38, -2e38]]))
+        self.capture(huge, torch.ones(1, 2))
+        np.save(self.data, np.ones((1, 2), np.float32))
+        with self.assertRaisesRegex(ConversionError, "overflow"):
+            convert_checkpoint(self.file, self.root / "unsafe", q28=True,
+                               activation_policy="static", calibration_data=self.data)
+        self.assertFalse((self.root / "unsafe").exists())
+
     def test_cli_and_studio_share_a_budget_check(self):
         session = self.capture(nn.Linear(5, 3), torch.ones(1, 5))
         report = analyze_session(session)

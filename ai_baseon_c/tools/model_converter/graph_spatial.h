@@ -229,6 +229,7 @@ typedef struct graph_pool {
     float divisor;
 } graph_pool_t;
 
+#ifndef GRAPH_Q28_ONLY_POOL
 typedef struct graph_pool_span {
     int32_t first, last;
     int32_t count;
@@ -324,6 +325,8 @@ static void graph_pool(const graph_pool_t *cfg, const float *input, float *outpu
         }
     }
 }
+#endif
+
 #endif
 
 #if GRAPH_ADAPTIVE
