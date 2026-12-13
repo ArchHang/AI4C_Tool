@@ -11,14 +11,13 @@ import tempfile
 import unittest
 
 LIBRARY = Path(__file__).resolve().parents[2]
-ROOT = LIBRARY.parent
 sys.path.insert(0, str(LIBRARY / "tools"))
 import plot_benchmark_report as plot
 
 
 class PublicReportTests(unittest.TestCase):
     def setUp(self):
-        self.payload = (ROOT / "docs/assets/benchmark-summary.json").read_bytes()
+        self.payload = plot.DEFAULT_SUMMARY.read_bytes()
         self.summary = json.loads(self.payload)
 
     def test_real_public_counts_macro_and_weight_compression(self):

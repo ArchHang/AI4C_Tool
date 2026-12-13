@@ -1,120 +1,78 @@
-# Contributing
+# AI4C Tool 开发与维护
 
-## Scope
+[用户使用手册](docs/guide.md) · [算子速查](docs/operators.md) · [许可范围](NOTICE.md) · [收尾要求](AGENTS.md)
 
-AI4C Tool maintains a C inference library and a Python/Tk model-conversion
-application. Read the [user guide](docs/guide.md),
-[project layout](docs/project_layout.md), and [license notices](NOTICE.md)
-before proposing a change. Source publication does not imply a new license grant
-for unannotated components.
+<a id="layout"></a>
+## 工程目录
 
-## Development
+从仓库根目录运行本文命令。产品代码与验证代码放在 `ai_baseon_c/`，用户文档集中在 `docs/`。
 
-1. Create a branch from `main` and keep the change focused.
-2. Use Python 3.10 or newer and the documented NumPy/PyTorch dependencies.
-3. Run `python ai_baseon_c/tools/check_repository.py --build-system cmake`.
-   Use `--require-gui` when a display and Tk are available.
-4. For an operator, backend, quantization rule, or schema change, add an
-   independent numerical reference or a regression that distinguishes the bug.
-   Include relevant size, overflow, alignment, repeated-call, and boundary cases.
-5. Explain the change, validation, compatibility impact, and any unverified
-   platforms in the pull request.
+| 要修改的内容 | 位置及职责 |
+|---|---|
+| C 算子和平台支持 | [include/ai_baseon_c/](ai_baseon_c/include/ai_baseon_c) 声明公共接口。[src/](ai_baseon_c/src) 实现 CNN、RNN、LSTM 和平台选择，`src/kernels/` 放平台内核 |
+| 构建和安装 | [CMakeLists.txt](ai_baseon_c/CMakeLists.txt)、[Makefile](ai_baseon_c/Makefile) 与 `cmake/` |
+| 用户入口 | [prepare_graph.py](ai_baseon_c/tools/prepare_graph.py) 准备计算图，[convert_model.py](ai_baseon_c/tools/convert_model.py) 执行转换，[model_studio_gui.py](ai_baseon_c/tools/model_studio_gui.py) 启动桌面程序 |
+| 转换器 | [tools/model_converter/](ai_baseon_c/tools/model_converter) 负责图捕获、形状校验、量化、内存规划和 C 生成。`tools/library_sources.py` 收集独立运行库文件 |
+| 图形工作台 | [tools/model_studio/](ai_baseon_c/tools/model_studio) 负责导入、分析、剪枝、验证和交付。Windows 打包方案在 [packaging/windows/](ai_baseon_c/packaging/windows) |
+| 回归和兼容性验证 | [tests/](ai_baseon_c/tests) 下的 `test_*.c` 覆盖算子，`python/` 覆盖转换和桌面服务，`verify_*.py` 覆盖跨模块功能。目标专用程序按目录隔离 |
+| 固定测试输入 | [tests/fixtures/](ai_baseon_c/tests/fixtures) 中的 `recurrent/` 同时保存 C 头文件及 Python 的 NPZ 参考。`benchmark-summary.json` 用于检验报告计算与绘图，`studio_packaged_factory.py` 用于打包流程检查 |
 
-Keep C code in `ai_baseon_c/src` and public headers in
-`ai_baseon_c/include/ai_baseon_c`. Compatibility forwarding files are not a second
-implementation. Preserve C11 portability, caller-owned workspaces, and the
-documented floating-point and rounding contracts. Do not enable fast-math to
-obtain a speed result that changes numerical semantics.
+### 文件如何归类
 
-Changes to supported model graphs must update the schema parser, emitter,
-analysis, compression dependencies, and conversion tests together. An unknown
-state dictionary must not be presented as a supported inference graph.
+| 内容 | 存放与保留方式 |
+|---|---|
+| 部署包、编译和打包结果 | `build/` 或 `ai_baseon_c/build/`。GNU Make 的 `BUILD_DIR` 必须在后者内。Windows 桌面成品在 `ai_baseon_c/build/windows-x64/` |
+| 一次性文件 | `.work/<任务>/`。确认交付物和复核流程不再使用后清理 |
+| 实验报告、指标、原始输出、固件与恢复备份 | 本地 `results/<项目>_<日期>/`，同组材料放在一起。按需保留原始数据、版本、方法、限制和复现命令，不放入用户手册 |
+| 训练数据、业务模型及开发环境 | 本地 `datasets/`、`speech/`、`vision/`、`integration/`、`environment_migration/` 等独立目录。公开源码检出不依赖这些内容 |
 
-Use the library's [formatting configuration](ai_baseon_c/.clang-format) for touched C code. Use four spaces, a
-100-column limit, braces around control flow, and pointer stars next to the
-declared name. Document buffer lengths, aliasing, ownership and status values
-on public interfaces. Preserve existing ABI and member order when improving
-older APIs. Keep ISA-specific arithmetic in the backend headers. When extracting
-a hot helper, compare the target binary and latency with the same inputs.
-Changes in compiler inlining can affect MCU timings even with identical logits.
+`tools/train_models.py` 默认在 `ai_baseon_c/build/marker-training/run-*/model/` 生成合成模型的参考数组、头文件、检查点和 C 部署包。只有显式指定 `--refresh-fixtures` 才更新四个固定参考文件。`tools/test_platform_matrix.py` 和 `tools/verify_cnn_model.py` 的默认结果分别位于库内 `build/platform-matrix/` 和 `build/cnn-verification/`。可用 `--output-dir` 指定新目录。
 
-Leave exactly one empty line after a group of local declarations, including
-initialized variables inside a loop. Separate complete outer control blocks,
-even consecutive guard clauses. Give input checks, preparation, computation,
-writeback and the final return their own paragraphs when present. Keep comments
-with the code they explain, calls with their error checks, and each `if` chain
-or `do ... while` intact. Omit empty lines just inside braces.
+## 提交前检查
 
-Apply the same rules in both C emitters. Mark logical breaks in the templates.
-`model_converter/c_layout.py` handles optional sections and wraps expressions
-after symbol substitution. Stream weight arrays separately so formatting does
-not require a second copy of the model or a formatter on the user's machine.
-For deep graphs, keep each operation and its error check together. Split only
-where all live tensors are already in the caller's workspace. Check that a
-failure in a later helper leaves the output untouched. Compare optimized
-objects as well as outputs, since changing C scopes can alter register use.
+使用 Python 3.10+、Tk、GCC 兼容编译器和 CMake 3.21+，默认生成器为 Ninja。安装依赖后在根目录运行以下命令。
 
-Write explanatory comments in Simplified Chinese (UTF-8) throughout the C
-runtime, public headers, backend kernels and C code emitted by the converter.
-Document caller requirements at the declaration and explain algorithms, data
-flow and edge cases beside the implementation. Preserve original license
-notices, identifiers, instruction names, standard abbreviations and Doxygen tags.
+```sh
+python -m pip install -r ai_baseon_c/requirements-dev.txt
+python ai_baseon_c/tools/check_repository.py --build-system cmake
+```
 
-When reviewing the runtime, check the public headers as standalone C11 and C++
-includes. Match each declaration against its implementation and its documented
-parameters. Exercise boundary inputs at both `-O0` and `-O3`. For changes to
-quantized arithmetic, compare outputs against an independent reference.
+有桌面显示时加 `--require-gui`。独立 Make 入口使用 `--build-system make`。需要保存检查结果时，传入 `--output build/check.json` 并使用新文件名。默认检查在临时目录内编译 C 测试、生成示例模型、执行转换、编译并运行部署包，再检查 Python 回归。专用工具链和真实数据的验证需单独安排。
 
-For each public function, document the buffer element type, element count,
-direction, permitted overlap and return values next to its declaration. Use a
-named configuration or buffer descriptor when a new operation has several
-related arguments. Keep exported signatures available to existing C and C++
-callers. Private backend headers use `static inline` so the compiler can select
-an instruction sequence and fold constant widths without an indirect call.
+- 新增算子时，先确认 `graph_ir_capture.py` 支持的 PyTorch 写法，在 `graph_ir_ops.py` 中独立复核形状、属性和参数。循环层另见 `recurrent_graph.py`。
+- 通用图的工作区和融合策略由 `graph_plan.py` 规划，`graph_emit.py` 与同目录 C 模板负责生成。专用结构使用 `schema.py`、`c_graph.py` 和 `emitter.py`。两条路径都要检查工作台估算与转换结果是否一致。
+- 同步更新[算子速查](docs/operators.md)中的模块、函数、精度和限制。检查捕获、检查点加载、GUI 分析、导出、独立编译及数值结果。加入不兼容参数或形状的失败用例，避免把仅含权重的文件误识别为完整推理图。
+- 内核与量化变更应使用独立参考，覆盖边界、溢出、对齐、缓冲重叠、异常后恢复、重复调用及不同优化级别。性能对照须固定模型、输入、编译参数和计时范围，分别记录参数量、常量字节、固件和运行内存。区分实际运行、编译检查和模拟结果。
 
-Check handwritten C from the repository root with clang-format 15 or newer.
-Review logical grouping separately. The Python conversion tests also inspect
-the generated files, including the expanded convolution template.
+## C 代码约定
+
+采用 C11，保持公开 ABI、调用方持有工作区和浮点舍入约定。使用[格式配置](ai_baseon_c/.clang-format)，每级缩进四个空格，每行最多 100 列，控制语句使用花括号，指针星号紧贴变量名。
+
+- 局部声明、最外层控制块之后空一行。参数检查、准备、计算、写回和最终返回之间按职责分段。说明性注释放在对应代码的正上方，调用与对应错误检查放在一起，花括号内侧不留空行。
+- 公共头文件可独立被 C11 和 C++ 包含。说明缓冲区类型、容量单位、所有权、可否重叠和返回值。参数较多时优先使用描述符。保留版权与许可声明。
+- C 源码和生成代码统一使用 UTF-8 简体中文注释。声明处写调用约束，实现处说明算法、数据流与边界原因。平台专用算术放在内核头文件。调整热点函数后同时核对结果和目标机器码。
+- 两条生成路径采用相同规范。`c_layout.py` 在符号替换后处理可选段和折行，权重数组单独流式输出。拆分长图时要确认跨函数张量已安排在工作区中，保留每步错误检查。
+
+使用 clang-format 15 或更新版本检查手写 C 文件。
 
 ```powershell
 $files = git ls-files 'ai_baseon_c/src/*.[ch]' 'ai_baseon_c/include/*.h' 'ai_baseon_c/tests/*.c' 'ai_baseon_c/tools/model_converter/*.h'
 clang-format --dry-run --Werror $files
 ```
 
-For a new operator, start with `tools/model_converter/graph_ir_capture.py` for
-PyTorch forms and `graph_ir_ops.py` for the independent shape and parameter
-checks. `graph_emit.py` plans live buffers and emits a standalone C package
-using the private C templates beside it. Sequence operators share
-`recurrent_graph.py` and `recurrent_graph_c.py`. Exercise the public capture,
-checkpoint import, Studio analysis and native C entry points with a model whose
-module names and topology reflect a normal training project. Check a negative
-case with an incompatible shape or operator.
+## Windows 单文件打包
 
-The specialized deployment formats use `model_converter/c_graph.py` for their
-C call sequence, `emitter.py` for parameters and `library_sources.py` for the
-runtime files. Compile every generated package as a separate consumer.
+在 Windows x64 构建机上准备带 Tcl/Tk 的 Python 3.10 和 MSVC v14 x64 运行库。以下命令使用隔离的 CPU 环境，最后一步还需要本机 GCC 和图形桌面。
 
-## Evidence and documentation
+```powershell
+py -3.10 -m venv ai_baseon_c/build/studio-venv
+$py = (Resolve-Path -LiteralPath 'ai_baseon_c/build/studio-venv/Scripts/python.exe').Path
+& $py -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch==2.12.1+cpu'
+& $py -m pip install 'numpy==2.2.6' 'pyinstaller==6.22.3' 'pyinstaller-hooks-contrib==2026.10' 'zstandard==0.25.0'
+& $py -m PyInstaller --noconfirm --distpath ai_baseon_c/build/windows-x64 --workpath ai_baseon_c/build/studio-work ai_baseon_c/packaging/windows/model_studio.spec
+& $py -B ai_baseon_c/tests/verify_windows_exe.py ai_baseon_c/build/windows-x64/AI4C-Model-Studio.exe
+```
 
-Keep the README short. Put usage and numerical definitions in the user guide;
-put experiments, methods, results, and limitations in the benchmark report.
-Use repository-relative links and documented commands. Report parameter count,
-weight bytes, total firmware size, and runtime memory separately.
+## 版本管理
 
-Performance comparisons must use the same checkpoint, input, clock, compiler,
-timing boundary, and runtime configuration for the factor being compared.
-Distinguish host execution, target compilation, instruction emulation, and
-physical measurements. Do not call an aggregate speaker accuracy a general
-speaker-verification result.
-
-## Files and cleanup
-
-Keep generated exports, build products, and temporary files under `build/`,
-`artifacts/`, or a task-owned `.work/` directory. Clean only files whose purpose
-has ended; preserve inputs, final artifacts, key logs, and recovery evidence.
-Follow [AGENTS.md](AGENTS.md) for Windows path and cleanup rules.
-
-Before committing, review `git diff --cached --stat` and
-`git diff --cached --check`. Do not commit recordings, real speaker checkpoints,
-credentials, machine snapshots, generated executables, or SDK installations.
-Add any public fixture by an explicit path and document its synthetic origin.
+提交前检查 `git diff --cached --stat` 和 `git diff --cached --check`。说明修改范围、兼容性影响、已执行的检查和未覆盖场景。只提交必要的源码、合成测试输入和文档。不要提交真实录音、私有权重、凭据、环境快照、SDK 或构建产物。

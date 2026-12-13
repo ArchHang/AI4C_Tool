@@ -28,7 +28,7 @@ from train_models import make_dataset  # noqa: E402
 from speaker_benchmark.activation_reference import PortableMath  # noqa: E402
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-MODEL_DIR = os.path.join(ROOT, "model")
+MODEL_DIR = os.path.join(ROOT, "tests", "fixtures", "recurrent")
 SEQ_LEN = 16
 X_SCALE = np.float32(1.0 / 255.0)
 X_ZP = 0

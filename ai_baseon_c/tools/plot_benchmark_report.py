@@ -17,7 +17,7 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_SUMMARY = ROOT / "docs/assets/benchmark-summary.json"
+DEFAULT_SUMMARY = ROOT / "ai_baseon_c/tests/fixtures/benchmark-summary.json"
 OUTPUTS = ("model-resources.png", "same-model-comparison.png")
 KINDS = ("cnn", "rnn", "lstm")
 PRECISIONS = ("fp32", "int8")
@@ -257,7 +257,10 @@ def _safe_output(directory):
 def render_report(summary=DEFAULT_SUMMARY, output_directory=None, *, overwrite=False):
     require(type(overwrite) is bool, "overwrite must be boolean")
     summary = Path(summary).absolute();report, summary_sha = load_summary(summary)
-    directory = _safe_output(output_directory if output_directory is not None else summary.parent)
+    if output_directory is None:
+        output_directory = (ROOT / "build/figures" if summary == DEFAULT_SUMMARY
+                            else summary.parent)
+    directory = _safe_output(output_directory)
     targets = [directory / name for name in OUTPUTS]
     for target in targets:
         _safe_output(target)

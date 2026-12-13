@@ -36,8 +36,13 @@ EXTERNAL_TESTS = frozenset((
     "test_model_converter.ConverterTests.test_real_cnn_all_dataset_frames",
     "test_model_converter.ConverterTests.test_real_repository_cnn_checkpoint",
 ))
-REQUIRED_FIXTURES = ("examples/models/rnn_model.h", "examples/models/lstm_model.h",
-                     "model/rnn_params.npz", "model/lstm_params.npz")
+REQUIRED_FIXTURES = (
+    "tests/fixtures/recurrent/rnn_model.h",
+    "tests/fixtures/recurrent/lstm_model.h",
+    "tests/fixtures/recurrent/rnn_params.npz",
+    "tests/fixtures/recurrent/lstm_params.npz",
+    "tests/fixtures/benchmark-summary.json",
+)
 
 
 def _flatten(suite):

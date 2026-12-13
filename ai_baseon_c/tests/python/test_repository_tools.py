@@ -1,14 +1,16 @@
 """Portable release-check and untrained-example contracts; no corpus or hardware."""
 
-import hashlib
 import contextlib
+import hashlib
 import io
 import json
+import operator
 from pathlib import Path
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
-import subprocess
 from unittest.mock import patch
 
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
@@ -18,6 +20,72 @@ from check_repository import _print_failed_process, _python_tests
 import configure_make
 from generate_example_models import generate_examples
 from verification_output import fresh_run_directory
+
+
+class DocumentationTests(unittest.TestCase):
+    """Check navigation and operator names against this checkout."""
+
+    def test_local_document_links(self) -> None:
+        root = TOOLS.parents[1]
+        pages = [
+            root / "README.md",
+            root / "CONTRIBUTING.md",
+            TOOLS.parent / "README.md",
+            *sorted((root / "docs").glob("*.md")),
+        ]
+        for page in pages:
+            content = page.read_text(encoding="utf-8")
+            for link in re.findall(r"\]\(([^)]+)\)", content):
+                if link.startswith(("https://", "http://", "mailto:")):
+                    continue
+                with self.subTest(page=page.name, link=link):
+                    name, _, anchor = link.partition("#")
+                    target = page.parent / name if name else page
+                    self.assertTrue(target.exists(), target)
+                    if anchor:
+                        text = target.read_text(encoding="utf-8")
+                        self.assertEqual(text.count(f'id="{anchor}"'), 1)
+
+    def test_operator_reference_covers_dispatch_tables(self) -> None:
+        import torch
+        from model_converter import graph_ir_capture as capture
+        from model_converter import schema
+
+        page = TOOLS.parents[1] / "docs/operators.md"
+        supported, marker, _ = page.read_text(encoding="utf-8").partition(
+            '<a id="unsupported"></a>'
+        )
+        self.assertTrue(marker)
+        # Compare objects so aliases shared by torch and functional work too.
+        namespaces = {
+            "F": torch.nn.functional,
+            "nn": torch.nn,
+            "operator": operator,
+            "torch": torch,
+        }
+        documented = set()
+        symbol = r"`(nn|F|torch|operator)\.(\w+)`"
+        for prefix, name in re.findall(symbol, supported):
+            documented.add(getattr(namespaces[prefix], name))
+        if "`abs(x)`" in supported:
+            documented.add(abs)
+        for table in (
+            capture._POOL_TYPES, capture._POOL_FUNCTIONS,
+            capture._UNARY_TYPES, capture._UNARY_FUNCTIONS,
+        ):
+            self.assertFalse(table.keys() - documented)
+
+        # Only rows explicitly marked INT8 should advertise integer kernels.
+        quantized = set()
+        for row in supported.splitlines():
+            if row.startswith("|") and "**INT8**" in row:
+                if "`torch.abs`" in row:
+                    quantized.add("abs")
+                else:
+                    name = re.search(r"`nn\.(\w+)`", row)
+                    self.assertIsNotNone(name, row)
+                    quantized.add(name.group(1).lower())
+        self.assertEqual(quantized, schema.GRAPH_QUANTIZABLE_OPS)
 
 
 class RepositoryToolsTests(unittest.TestCase):
@@ -120,8 +188,13 @@ class RepositoryToolsTests(unittest.TestCase):
         self.assertFalse(any("speaker_" in name or "f446_" in name or "board_matrix" in name for name in identities))
         self.assertIn("test_model_studio_system", CORE_TEST_MODULES)
         self.assertNotIn("test_model_studio_gui", CORE_TEST_MODULES)
-        self.assertEqual(set(REQUIRED_FIXTURES), {"examples/models/rnn_model.h", "examples/models/lstm_model.h",
-                                                 "model/rnn_params.npz", "model/lstm_params.npz"})
+        self.assertEqual(set(REQUIRED_FIXTURES), {
+            "tests/fixtures/recurrent/rnn_model.h",
+            "tests/fixtures/recurrent/lstm_model.h",
+            "tests/fixtures/recurrent/rnn_params.npz",
+            "tests/fixtures/recurrent/lstm_params.npz",
+            "tests/fixtures/benchmark-summary.json",
+        })
 
     def test_windows_launcher_has_no_personal_environment_default(self):
         text = (TOOLS.parent / "start_model_studio.cmd").read_text(encoding="utf-8")

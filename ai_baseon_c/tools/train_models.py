@@ -11,13 +11,13 @@
   2) GPU 训练 nn.RNN / nn.LSTM + 分类头；
   3) 权重 per-row 对称 int8 量化，导出：
        - model/rnn_params.npz / lstm_params.npz（Python 验证用）
-       - examples/models/{rnn,lstm}_model.h（C 端数值验证用）
+       - model/{rnn,lstm}_model.h（C 端数值验证用）
        - model/{rnn,lstm}.pth（张量 checkpoint + schema 元数据）
        - model/generated/{rnn,lstm}/（完整 C 模型与独立运行库）
 
 用法：
   python tools/train_models.py [--epochs 30] [--hidden 32] [--seq-len 16]
-  默认写入 build/marker-training/run-*。--refresh-fixtures 将成功导出的两套参数和头文件更新到库内。
+  默认写入 build/marker-training/run-*。--refresh-fixtures 只更新 tests/fixtures/recurrent 中的四份对照文件。
 """
 
 import argparse
@@ -38,7 +38,6 @@ from model_converter.quantization import quantize_rows
 from verification_output import fresh_run_directory
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-MODEL_DIR = os.path.join(ROOT, "model")
 
 
 def make_dataset(n, seq_len, input_dim, num_classes, seed):
@@ -123,8 +122,10 @@ def quantize_row_wise(w):
 
 
 def export_params(kind, rnn, head, args, *, output_root=None):
-    model_dir = Path(MODEL_DIR) if output_root is None else Path(output_root) / "model"
-    root = Path(ROOT) if output_root is None else Path(output_root)
+    """Write both numerical references and the C export to the run directory."""
+    root = (Path(ROOT) / "build/marker-training/export" if output_root is None
+            else Path(output_root))
+    model_dir = root / "model"
     model_dir.mkdir(parents=True, exist_ok=True)
     w_ih = rnn.weight_ih_l0.detach().cpu().numpy()
     b_ih = rnn.bias_ih_l0.detach().cpu().numpy()
@@ -164,9 +165,7 @@ def export_params(kind, rnn, head, args, *, output_root=None):
 
     npz_path = model_dir / f"{kind}_params.npz"
     np.savez(npz_path, **d)
-    example_dir = root / "examples" / "models"
-    example_dir.mkdir(parents=True, exist_ok=True)
-    write_c_header(kind, d, example_dir / f"{kind}_model.h")
+    write_c_header(kind, d, model_dir / f"{kind}_model.h")
 
     # Store graph semantics explicitly; tensor shapes alone do not encode RNN nonlinearity.
     state = {"rnn." + name: value.detach().cpu() for name, value in rnn.state_dict().items()}
@@ -233,25 +232,25 @@ def write_c_header(kind, d, path):
         f.write("\n".join(lines) + "\n")
 
 
-def refresh_fixtures(output, root):
-    """Refresh only the four maintained fixtures; restore previous files if a replacement fails."""
-    paths = [Path(directory) / f"{kind}{suffix}" for kind in ("rnn", "lstm")
-             for directory, suffix in (("model", "_params.npz"), ("examples/models", "_model.h"))]
+def refresh_fixtures(output: Path, root: Path) -> None:
+    """Replace both reference pairs together, rolling back on failure."""
+    folder = root / "tests/fixtures/recurrent"
+    names = ("rnn_params.npz", "rnn_model.h", "lstm_params.npz", "lstm_model.h")
     lock = root / ".marker-fixtures.lock"
     lock.mkdir()
     try:
         with tempfile.TemporaryDirectory(dir=root, prefix=".marker-fixtures-") as tmp:
             staging = Path(tmp)
             installed = []
-            for relative in paths:
-                target = root / relative
+            for name in names:
+                target = folder / name
                 if target.resolve() != target or not target.is_file():
                     raise ValueError(f"Expected a maintained fixture file: {target}")
                 shutil.copyfile(target, staging / (target.name + ".old"))
-                shutil.copyfile(output / relative, staging / target.name)
+                shutil.copyfile(output / "model" / name, staging / name)
             try:
-                for relative in paths:
-                    target = root / relative
+                for name in names:
+                    target = folder / name
                     (staging / target.name).replace(target)
                     installed.append(target)
             except BaseException:

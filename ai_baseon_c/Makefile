@@ -5,7 +5,7 @@ PYTHON ?= python
 BACKEND ?= auto
 BUILD_DIR ?= build/make/$(BACKEND)
 CFLAGS ?= -O3 -std=c11 -Wall -Wextra -Werror
-NN_CPPFLAGS = -Iinclude -Iexamples/models -Isrc
+NN_CPPFLAGS = -Iinclude -Isrc
 ARCH_FLAGS ?=
 NN_ARCH_FLAGS =
 FP_FLAGS ?= -ffp-contract=off -fno-fast-math
@@ -51,6 +51,7 @@ $(BUILD_DIR)/test_%.o: tests/test_%.c $(CONFIG)
 
 $(BUILD_DIR)/test_kernels.o: TEST_FLAGS = -DTEST_HAS_SCRATCH=1
 $(BUILD_DIR)/test_fast_math.o: TEST_FLAGS = -DNN_FAST_ACTIVATIONS=1
+$(BUILD_DIR)/test_rnn.o $(BUILD_DIR)/test_lstm.o: TEST_FLAGS = -Itests/fixtures/recurrent
 
 $(LIBRARY): $(OBJECTS)
 	"$(AR)" rcs "$@" $(OBJECTS)

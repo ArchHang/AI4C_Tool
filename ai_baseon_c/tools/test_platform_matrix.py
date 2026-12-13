@@ -79,7 +79,7 @@ def compile_row(name, compiler, flags, backend, expected, output, environment, e
     defines = ["-DNN_BACKEND=NN_BACKEND_" + backend.upper()]
     common = [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off",
               "-fno-fast-math", "-I" + str(LIBRARY / "include"),
-              "-I" + str(LIBRARY / "src"), "-I" + str(LIBRARY / "examples/models")]
+              "-I" + str(LIBRARY / "src"), "-I" + str(LIBRARY / "tests/fixtures/recurrent")]
     common += flags + defines
     row = {"name": name, "backend_requested": backend, "expected_backend": expected,
            "evidence": "desktop_execution" if execute else "compile_only", "commands": []}

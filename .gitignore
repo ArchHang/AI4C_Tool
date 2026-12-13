@@ -43,7 +43,6 @@
 **/*.key
 **/.DS_Store
 **/Thumbs.db
-/ai_baseon_c/model/generated/
 
 # Model checkpoints and recordings stay local; committed examples are synthetic.
 **/*.pth
@@ -104,13 +103,15 @@
 !/ai_baseon_c/tests/python/test_repository_tools.py
 !/ai_baseon_c/tests/python/test_public_report.py
 
-/ai_baseon_c/model/*
-!/ai_baseon_c/model/rnn_params.npz
-!/ai_baseon_c/model/lstm_params.npz
+# Only the two synthetic sequence references belong in source control.
+**/*.npz
+!/ai_baseon_c/tests/fixtures/recurrent/rnn_params.npz
+!/ai_baseon_c/tests/fixtures/recurrent/lstm_params.npz
 
-# Publish only the curated documentation surface and its small aggregate assets.
+# Documentation is for users. Reports and measurements go in results/.
 /docs/*
 !/docs/guide.md
-!/docs/benchmark_report.md
-!/docs/project_layout.md
+!/docs/operators.md
 !/docs/assets/
+/docs/assets/*
+!/docs/assets/model-studio.png

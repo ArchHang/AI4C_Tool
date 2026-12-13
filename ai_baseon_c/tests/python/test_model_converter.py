@@ -111,7 +111,7 @@ class CLayoutTests(unittest.TestCase):
             previous = line
 
     def test_runtime_layout(self):
-        for folder in ("include", "src", "examples/models", "tools/model_converter"):
+        for folder in ("include", "src", "tests/fixtures/recurrent", "tools/model_converter"):
             for path in (LIBRARY / folder).rglob("*.[ch]"):
                 with self.subTest(path=path):
                     self.check_layout(path)
@@ -935,7 +935,7 @@ class ConverterTests(unittest.TestCase):
         report = {}
         torch.set_num_threads(1)
         for kind in ("rnn", "lstm"):
-            path = LIBRARY / "model" / (kind + "_params.npz")
+            path = LIBRARY / "tests/fixtures/recurrent" / (kind + "_params.npz")
             if not path.is_file():
                 self.skipTest("Trained recurrent NPZ fixtures unavailable")
             parameters = np.load(path)
@@ -966,18 +966,17 @@ class ConverterTests(unittest.TestCase):
     def test_train_export_uses_unified_converter(self):
         from types import SimpleNamespace
         import train_models
-        previous_root, previous_model_dir = train_models.ROOT, train_models.MODEL_DIR
-        try:
-            train_models.ROOT = str(self.directory)
-            train_models.MODEL_DIR = str(self.directory / "model")
-            _, recurrent, head = make_recurrent("rnn")
+        for kind, schema in (("rnn", "rnn_tanh_v1"), ("lstm", "lstm_ifgo_v1")):
+            _, recurrent, head = make_recurrent(kind)
             args = SimpleNamespace(input_dim=3, hidden=5, num_classes=3, seq_len=7)
-            train_models.export_params("rnn", recurrent, head, args)
-            destination = self.directory / "model" / "generated" / "rnn"
-            self.assertTrue((self.directory / "model" / "rnn.pth").is_file())
-            self.assertTrue((self.directory / "examples" / "models" / "rnn_model.h").is_file())
+            train_models.export_params(kind, recurrent, head, args, output_root=self.directory)
+            folder = self.directory / "model"
+            destination = folder / "generated" / kind
+            self.assertTrue((folder / f"{kind}.pth").is_file())
+            self.assertTrue((folder / f"{kind}_model.h").is_file())
+            self.assertTrue((folder / f"{kind}_params.npz").is_file())
             manifest = json.loads((destination / "manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(manifest["schema"], "rnn_tanh_v1")
+            self.assertEqual(manifest["schema"], schema)
             self.assertEqual(manifest["dimensions"]["seq_length"], 7)
             executable = destination / ("example.exe" if os.name == "nt" else "example")
             subprocess.run(["gcc", "-std=c99", "-O3", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",
@@ -986,8 +985,6 @@ class ConverterTests(unittest.TestCase):
                            [str(destination / "runtime" / source) for source in manifest["bundled_runtime"]["sources"]]
                            + ["-lm", "-o", str(executable)], check=True, capture_output=True, text=True)
             subprocess.run([str(executable)], check=True, capture_output=True, text=True)
-        finally:
-            train_models.ROOT, train_models.MODEL_DIR = previous_root, previous_model_dir
 
     def test_marker_training_seed_controls_initialization_and_shuffling(self):
         from types import SimpleNamespace
@@ -1009,17 +1006,16 @@ class ConverterTests(unittest.TestCase):
         import train_models
 
         root = self.directory
+        fixtures = root / "tests/fixtures/recurrent"
+        fixtures.mkdir(parents=True)
         for kind in ("rnn", "lstm"):
-            for name in (f"model/{kind}_params.npz", f"examples/models/{kind}_model.h"):
-                path = root / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(b"previous")
+            for name in (f"{kind}_params.npz", f"{kind}_model.h"):
+                (fixtures / name).write_bytes(b"previous")
 
         def export(kind, _rnn, _head, _args, *, output_root):
-            for name in (f"model/{kind}_params.npz", f"examples/models/{kind}_model.h"):
-                path = output_root / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(kind.encode())
+            (output_root / "model").mkdir(exist_ok=True)
+            for name in (f"{kind}_params.npz", f"{kind}_model.h"):
+                (output_root / "model" / name).write_bytes(kind.encode())
 
         with patch.object(train_models, "ROOT", str(root)), patch.object(train_models, "train",
                   return_value=(None, None)), patch.object(train_models, "export_params", side_effect=export):
@@ -1027,18 +1023,18 @@ class ConverterTests(unittest.TestCase):
             runs = list((root / "build/marker-training").iterdir())
             self.assertEqual(len(runs), 1)
             for kind in ("rnn", "lstm"):
-                for name in (f"model/{kind}_params.npz", f"examples/models/{kind}_model.h"):
-                    self.assertEqual((root / name).read_bytes(), b"previous")
-                    self.assertEqual((runs[0] / name).read_bytes(), kind.encode())
+                for name in (f"{kind}_params.npz", f"{kind}_model.h"):
+                    self.assertEqual((fixtures / name).read_bytes(), b"previous")
+                    self.assertEqual((runs[0] / "model" / name).read_bytes(), kind.encode())
             with patch.object(train_models, "train", side_effect=[(None, None), RuntimeError("interrupted")]):
                 failed = root / "failed"
                 with self.assertRaisesRegex(RuntimeError, "interrupted"):
                     train_models.main(["--refresh-fixtures", "--output-dir", str(failed)])
                 self.assertEqual(list(failed.iterdir()), [])
-                self.assertEqual((root / "model/rnn_params.npz").read_bytes(), b"previous")
+                self.assertEqual((fixtures / "rnn_params.npz").read_bytes(), b"previous")
             train_models.main(["--refresh-fixtures", "--output-dir", str(root / "confirmed")])
-            self.assertEqual((root / "model/rnn_params.npz").read_bytes(), b"rnn")
-            self.assertEqual((root / "examples/models/lstm_model.h").read_bytes(), b"lstm")
+            self.assertEqual((fixtures / "rnn_params.npz").read_bytes(), b"rnn")
+            self.assertEqual((fixtures / "lstm_model.h").read_bytes(), b"lstm")
 
     def test_verification_refuses_existing_evidence_and_discards_failed_dumps(self):
         output = self.directory / "evidence"
