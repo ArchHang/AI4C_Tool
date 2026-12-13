@@ -40,7 +40,8 @@ python ai_baseon_c/tools/check_repository.py --build-system cmake
 有桌面显示时加 `--require-gui`。独立 Make 入口使用 `--build-system make`。需要保存检查结果时，传入 `--output build/check.json` 并使用新文件名。默认检查在临时目录内编译 C 测试、生成示例模型、执行转换、编译并运行部署包，再检查 Python 回归。专用工具链和真实数据的验证需单独安排。
 
 - 新增算子时，先确认 `graph_ir_capture.py` 支持的 PyTorch 写法，在 `graph_ir_ops.py` 中独立复核形状、属性和参数。循环层另见 `recurrent_graph.py`。
-- 通用图的工作区和融合策略由 `graph_plan.py` 规划，`graph_emit.py` 与同目录 C 模板负责生成。专用结构使用 `schema.py`、`c_graph.py` 和 `emitter.py`。两条路径都要检查工作台估算与转换结果是否一致。
+- 通用图用 `graph_plan.py` 规划融合与张量复用，`graph_memory.py` 为临时数组寻找空闲区间。参考 [TFLite Micro 离线内存规划](https://github.com/tensorflow/tflite-micro/blob/main/docs/memory_management.md)，偏移在导出时确定。新增算子需核对最后一次读取、视图、原位写入和共享分支，读写发生在同一步时按冲突处理。
+- `graph_calibration.py` 在 CPU 上按白名单重放前馈图。新增前馈算子需同步验证校准语义。`graph_emit.py` 与同目录 C 模板生成通用图，专用结构使用 `schema.py`、`c_graph.py` 和 `emitter.py`。两条路径共用 `budget.py`，均需检查工作台估算与实际导出的一致性。
 - 同步更新[算子速查](docs/operators.md)中的模块、函数、精度和限制。检查捕获、检查点加载、GUI 分析、导出、独立编译及数值结果。加入不兼容参数或形状的失败用例，避免把仅含权重的文件误识别为完整推理图。
 - 内核与量化变更应使用独立参考，覆盖边界、溢出、对齐、缓冲重叠、异常后恢复、重复调用及不同优化级别。性能对照须固定模型、输入、编译参数和计时范围，分别记录参数量、常量字节、固件和运行内存。区分实际运行、编译检查和模拟结果。
 

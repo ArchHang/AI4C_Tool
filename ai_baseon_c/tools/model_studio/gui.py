@@ -14,7 +14,8 @@ import traceback
 from .help_ui import help_icon
 from .preparation import PreparationDialog, prepared_checkpoint
 from .presentation import (CACHE_POLICIES, DEPTHWISE_MODES, GRAPH_CANDIDATE_HINT, HELP, METHODS, METHOD_HINTS,
-                           PRECISIONS, SCALINGS, change_description, deployment_budget, reduction, validation_view)
+                           PRECISIONS, SCALINGS, change_description, deployment_budget, export_limits,
+                           reduction, validation_view)
 
 
 BACKGROUND = "#f2f5fa"
@@ -53,6 +54,12 @@ def _fp32_only_graph(spec):
         return False
     from model_converter.schema import GRAPH_QUANTIZABLE_OPS
     return not any(node["op"] in GRAPH_QUANTIZABLE_OPS for node in spec.metadata["nodes"])
+
+
+def _static_graph(spec):
+    """Only offer offline calibration for supported feed-forward graphs."""
+    return (spec is not None and spec.architecture == "graph" and not _fp32_only_graph(spec)
+            and not any(n["op"] in ("lstm", "rnn") for n in spec.metadata["nodes"]))
 
 
 def _depthwise_choices(spec):
@@ -120,6 +127,7 @@ class ModelStudio:
         self.selected_layer = None
         self.diagnostic_window = None
         self.budget_values = ("", "", "0", "0")
+        self.export_limits = {}
         self._build()
         for variable in (self.model_path, self.input_length, self.seq_length):
             variable.trace_add("write", self._sync_import_actions)
@@ -560,9 +568,9 @@ class ModelStudio:
                                         DEPTHWISE_MODES, help_text=HELP["depthwise"])
         self.cnn_options = tk.Frame(deploy, bg=SIDEBAR)
         self.ptq_anchor = self._field(self.cnn_options, "激活量化", self.activation_policy,
-            {"动态 · 逐样本": "dynamic", "静态 · 校准 INT8 CNN": "static"}, help_text=HELP["activations"])
+            {"动态 · 逐样本": "dynamic", "静态 · 训练样本校准": "static"}, help_text=HELP["activations"])
         self.ptq_panel = tk.Frame(self.cnn_options, bg=SIDEBAR)
-        self._field(self.ptq_panel, "校准方法", self.calibration_method,
+        self.method_box = self._field(self.ptq_panel, "校准方法", self.calibration_method,
                     {"范围定标 · MinMax": "minmax", "均衡校准 · 需标签": "balanced"},
                     help_text=HELP["calibration_method"])
         self.protection_panel = tk.Frame(self.ptq_panel, bg=SIDEBAR)
@@ -583,6 +591,7 @@ class ModelStudio:
         self.recurrent_box = self._field(self.projection_fields, "INT8 循环层的输入投影", self.recurrent_block,
                     {"逐步 · 最小工作区": "1", "两步 · 复用权重": "2"}, help_text=HELP["recurrent_block"])
         self.estimate_button = self._button(deploy, "更新资源估算", self.reanalyze)
+        self.limit_button = self._button(deploy, "检查部署预算…", lambda: self._guard(self._open_budget))
         input_options = self._foldout(deploy, "export", "输入预处理与 C 接口")
         self._input_fields(input_options)
         self._field(input_options, "C 符号前缀", self.prefix)
@@ -774,17 +783,19 @@ class ModelStudio:
                 policy = "动态 INT8 · 深度卷积 FP32"
             elif self.depthwise_mode.get() == "channel":
                 policy = "动态 INT8 · 深度卷积输入逐通道定标"
+            if static:
+                policy = policy.replace("动态 INT8", "静态 INT8") + " · 层间 FP32"
             info["kernel"] = f"{backend} · {policy}"
         for key, value in info.items():
             self.deploy_values[key].set(value)
         if not arch:
             note = "先导入具有已知计算图的模型，再选择目标平台和导出精度。"
+        elif static and not self.ptq_data.get().strip():
+            note = "请选择与推理预处理一致的训练输入。通用图使用 .npy 或 .npz 文件。"
         elif arch == "graph" and target != "stm32f407-no-dsp":
             note = "按 README.txt 编译 model.c，并用训练时的输入布局和预处理核对输出。"
         elif target != "auto" and cache == "packed":
             note = "当前目标使用标量内核。请在内核设置中选择常量直读或复制到 RAM。"
-        elif static and not self.ptq_data.get().strip():
-            note = "静态量化需要训练校准数据。请选择与推理相同预处理的样本。"
         elif target == "stm32f407-no-dsp":
             note = "F407 使用标量 Thumb-2。按导出 README 中的 CPU 和软浮点 ABI 参数编译、链接整个固件。"
         else:
@@ -941,11 +952,13 @@ class ModelStudio:
     def _sync_ptq_options(self, *args):
         arch = self.current.spec.architecture if self.current and self.current.spec else None
         int8 = self.precision.get() != "fp32"
-        if int8 and arch == "cnn":
+        if int8 and (arch == "cnn" or (arch == "graph" and _static_graph(self.current.spec))):
             self.cnn_options.pack(fill="x", before=self.estimate_button)
-            self.cache_fields.pack(fill="x")
         else:
             self.cnn_options.pack_forget()
+        if int8 and arch == "cnn":
+            self.cache_fields.pack(fill="x")
+        else:
             self.cache_fields.pack_forget()
         if int8 and arch in ("rnn", "lstm"):
             self.projection_fields.pack(fill="x")
@@ -1000,9 +1013,14 @@ class ModelStudio:
             self.depthwise_mode.set("tensor")
         convolution = quantized and arch in (None, "cnn")
         recurrent = quantized and arch in (None, "rnn", "lstm")
+        graph_ptq = quantized and arch == "graph" and _static_graph(self.current.spec)
+        self.method_box.configure(values=("范围定标 · MinMax",) if graph_ptq else
+                                  ("范围定标 · MinMax", "均衡校准 · 需标签"))
+        if graph_ptq and self.calibration_method.get() != "minmax":
+            self.calibration_method.set("minmax")
+        if not (convolution or graph_ptq) and self.activation_policy.get() != "dynamic":
+            self.activation_policy.set("dynamic")
         if not convolution:
-            if self.activation_policy.get() != "dynamic":
-                self.activation_policy.set("dynamic")
             if self.cache_budget.get():
                 self.cache_budget.set("")
         if not convolution or (self.runtime_target.get() != "auto" and self.cache_policy.get() == "packed"):
@@ -1013,7 +1031,7 @@ class ModelStudio:
         self.cache_box.configure(values=tuple(label for label, value in CACHE_POLICIES.items()
                                              if self.runtime_target.get() == "auto" or value != "packed"))
         for widget, enabled, state in ((self.scaling_box, quantized and weighted, "readonly"),
-                                       (self.ptq_anchor, convolution, "readonly"),
+                                       (self.ptq_anchor, convolution or graph_ptq, "readonly"),
                                        (self.cache_box, convolution, "readonly"),
                                        (self.cache_budget_box, convolution, "normal"),
                                        (self.recurrent_box, recurrent, "readonly"),
@@ -1110,8 +1128,9 @@ class ModelStudio:
             self.calibration.set(path)
 
     def choose_ptq_data(self):
+        formats = "*.npy *.npz" if self.current and _static_graph(self.current.spec) else "*.npy *.npz *.csv"
         path = filedialog.askopenfilename(parent=self.root, title="选择量化校准样本",
-                                         filetypes=[("校准输入", "*.npy *.npz *.csv")])
+                                          filetypes=[("校准输入", formats)])
         if path:
             self.ptq_data.set(path)
 
@@ -1411,12 +1430,13 @@ class ModelStudio:
             destination = Path(parent) / name
             candidate, reference, validation = self.current, self.original, self.validation
             prefix, scale, zp = self.prefix.get(), float(self.scale.get()), int(self.zero_point.get())
+            limits = self.export_limits.copy()
             def work():
                 from .analysis import analyze_session
                 from .services import export_session
                 result = export_session(candidate, destination, prefix=prefix,
                         input_scale=scale, input_zero_point=zp, validation=validation, runtime_target=target,
-                        **options, **calibration)
+                        **options, **calibration, **limits)
                 result["baseline"] = (result["analysis"] if candidate is reference
                                       else analyze_session(reference, **options))
                 return result
@@ -1839,8 +1859,8 @@ class ModelStudio:
             entry.insert(0, initial)
             entry.grid(row=1 + index % 2, column=1 + index // 2, padx=4, pady=3, sticky="ew")
             fields.append(entry)
-        description = ("为程序代码、常驻数据、栈、外设及输入输出预留空间。结果仅计参数数组和单个工作区下界，"
-                       "请用链接映射与实际工作区大小核对整机占用。")
+        description = ("请预留代码、栈、输入输出等空间。仅核对参数数组和一个按自然对齐估算的工作区。"
+                       "应用后，本次会话每次导出都将重新检查，超限时停止导出。")
         ttk.Label(window, text=description, foreground=MUTED, wraplength=470).pack(fill="x")
         actions = ttk.Frame(window)
         actions.pack(side="bottom", fill="x", pady=(8, 0))
@@ -1852,7 +1872,7 @@ class ModelStudio:
         scroll.pack(side="right", fill="y", pady=(10, 0))
         output.pack(fill="both", expand=True, pady=(10, 0))
 
-        def calculate(event=None):
+        def calculate(event=None, *, apply=False):
             values = tuple(entry.get() for entry in fields)
             try:
                 text, exceeded = deployment_budget(self.analysis, *values)
@@ -1860,7 +1880,14 @@ class ModelStudio:
                 self._set_text(output, str(error))
                 status.configure(text="请检查输入", foreground="#b04b22")
                 return
-            self.budget_values = values
+            # Reopening the dialog must show the limits used by the next export.
+            if apply or not self.export_limits:
+                self.budget_values = values
+            if apply:
+                self.export_limits = export_limits(*values)
+                self.limit_button.configure(text="部署预算已启用 · 修改…")
+                window.destroy()
+                return
             self._set_text(output, text)
             status.configure(text="下界已超出预算" if exceeded else "下界未超限，仍需核对整机",
                              foreground="#b04b22" if exceeded else ACCENT)
@@ -1873,7 +1900,15 @@ class ModelStudio:
         validation = window.register(invalidate)
         for entry in fields:
             entry.configure(validate="key", validatecommand=validation)
-        ttk.Button(actions, text="关闭", command=window.destroy).pack(side="right")
+
+        def clear_limits():
+            self.export_limits = {}
+            self.limit_button.configure(text="检查部署预算…")
+            window.destroy()
+
+        ttk.Button(actions, text="应用到导出", command=lambda: calculate(apply=True)).pack(side="right")
+        if self.export_limits:
+            ttk.Button(actions, text="解除限制", command=clear_limits).pack(side="right")
         ttk.Button(actions, text="检查预算", command=calculate, style="Accent.TButton").pack(side="right", padx=6)
         window.bind("<Return>", calculate)
         window.bind("<Escape>", lambda event: window.destroy())

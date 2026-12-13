@@ -328,7 +328,7 @@ def _operator_layers(spec, payload):
             notes.append("沿指定轴依次复制各输入到输出。MAC 为零，输出占用工作区。")
         layer = _layer(node["name"], op, input_shapes[0] if len(sources) == 1 else input_shapes,
                        shape, sum(spec.arrays[key].size for key in arrays),
-                       sum(payload[key] for key in new_arrays), macs,
+                       sum(payload[key] for key in new_arrays) + payload.get(f"activation_step:{len(layers)}", 0), macs,
                        attributes=node["attrs"], tensors=arrays, notes=notes)
         layer["input_nodes"] = predecessors
         layer["parameter_roles"] = params
@@ -395,7 +395,8 @@ def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_po
             from model_converter.graph_emit import graph_resources
             validate_graph_options(cache_policy, cache_budget_bytes, recurrent_block, activation_policy, calibration_method)
             payload, memory = graph_resources(session.spec, precision, fp32_depthwise=fp32_depthwise,
-                                              depthwise_per_channel=depthwise_per_channel)
+                                              depthwise_per_channel=depthwise_per_channel,
+                                              activation_policy=activation_policy)
             deployment["fp32_depthwise"] = fp32_depthwise
             deployment["depthwise_per_channel"] = depthwise_per_channel
             layers, weight_names = _operator_layers(session.spec, payload)

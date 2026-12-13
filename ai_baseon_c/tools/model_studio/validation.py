@@ -102,6 +102,9 @@ def build_model(session):
 
 def _shape(spec):
     dimensions = spec.dimensions
+    if spec.architecture == "graph":
+        shape = tuple(dimensions["input_shape"])
+        return shape[1:] if shape[0] == 1 and len(shape) > 1 else shape
     if spec.architecture == "cnn":
         return (dimensions["input_channels"], dimensions["input_length"])
     return (dimensions["seq_length"], dimensions["input_size"])
@@ -230,8 +233,8 @@ def _balanced_indices(labels, limit):
 def _arrays(inputs, labels, spec, limit, plan=None, *, balanced=False):
     expected = _shape(spec)
     elements = spec.dimensions["input_elements"]
-    if (inputs.ndim not in (2, 3) or tuple(inputs.shape[1:]) not in ((elements,), expected)):
-        raise ConversionError(f"inputs must have shape [N, {elements}] or [N, {expected[0]}, {expected[1]}]")
+    if tuple(inputs.shape[1:]) not in ((elements,), expected):
+        raise ConversionError(f"inputs must have shape [N, {elements}] or [N, {', '.join(map(str, expected))}]")
     _capacity(inputs.shape[0], elements)
     if inputs.nbytes > MAX_DATA_BYTES:
         raise ConversionError(f"Input array exceeds the {MAX_DATA_BYTES}-byte capacity")
@@ -316,7 +319,7 @@ def _inspect_numpy_header(stream, size, spec, labels=False, count=None):
     else:
         expected = _shape(spec)
         elements = spec.dimensions["input_elements"]
-        if len(shape) not in (2, 3) or shape[1:] not in ((elements,), expected):
+        if shape[1:] not in ((elements,), expected):
             raise ConversionError(f"inputs header has incompatible shape {shape}")
         _capacity(shape[0], elements)
         if dtype != np.uint8 and not np.issubdtype(dtype, np.floating):

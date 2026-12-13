@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 import sys
 
+from .budget import enforce_budget
 from .emitter import emit_model
 from .loaders import load_checkpoint
 from .publication import staged_export
@@ -19,7 +20,8 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
                        activation_policy="dynamic", calibration_data=None, calibration_samples=256,
                        recurrent_block=1, calibration_method="minmax", runtime_target="auto",
                        calibration_protected_classes=None, static_head_profile=None, fp32_depthwise=False,
-                       depthwise_per_channel=False):
+                       depthwise_per_channel=False, flash_budget_bytes: int | None = None,
+                       ram_budget_bytes: int | None = None) -> dict:
     """Write a validated checkpoint's C package atomically and return its manifest.
 
     Use save_graph_checkpoint in the training environment to capture a custom
@@ -37,7 +39,7 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
     spec = parse_spec(state, metadata, architecture, input_length, seq_length)
     bundled_target = runtime_target if bundle_runtime or runtime_target != "auto" else None
     with staged_export(output_dir, allow_existing=True) as staging:
-        return emit_model(spec, staging, prefix, precision, input_scale, input_zero_point, digest,
+        manifest = emit_model(spec, staging, prefix, precision, input_scale, input_zero_point, digest,
                           weight_scaling, mse_min_ratio, mse_steps, cache_policy=cache_policy,
                           cache_budget_bytes=cache_budget_bytes, activation_policy=activation_policy,
                           calibration_data=calibration_data, calibration_samples=calibration_samples,
@@ -45,6 +47,8 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
                           calibration_protected_classes=calibration_protected_classes,
                           static_head_profile=static_head_profile, bundled_target=bundled_target,
                           fp32_depthwise=fp32_depthwise, depthwise_per_channel=depthwise_per_channel)
+        enforce_budget(staging, manifest, flash_budget_bytes, ram_budget_bytes)
+        return manifest
 
 
 def main(argv=None):
@@ -70,7 +74,7 @@ def main(argv=None):
     parser.add_argument("--input-scale", type=float, default=1 / 255)
     parser.add_argument("--input-zero-point", type=int, default=0)
     parser.add_argument("--activation-policy", choices=("dynamic", "static"), default="dynamic",
-                        help="Static INT8 CNN PTQ requires representative training inputs")
+                        help="Static PTQ requires representative inputs for a feed-forward graph or CNN")
     parser.add_argument("--calibration-data", type=Path,
                         help="Preprocessed training features in .npy, .npz or feat_bin manifest.csv")
     parser.add_argument("--calibration-samples", type=int, default=256,
@@ -99,6 +103,8 @@ def main(argv=None):
                         help="Copy the required C runtime into the export for a self-contained build")
     parser.add_argument("--runtime-target", choices=RUNTIME_TARGETS, default="auto",
                         help="Embedded backend policy. Selecting a portable target includes the runtime and compiler instructions.")
+    parser.add_argument("--flash-budget-bytes", type=int, help="Available bytes for constant parameter arrays only")
+    parser.add_argument("--ram-budget-bytes", type=int, help="Available bytes for one aligned workspace")
     args = parser.parse_args(argv)
     try:
         manifest = convert_checkpoint(**vars(args))
@@ -113,4 +119,7 @@ def main(argv=None):
     output_elements = dimensions.get("output_elements", dimensions["num_classes"])
     print(f"input={dimensions['input_elements']}, output={output_elements}, "
           f"parameters={manifest['parameter_bytes']} bytes")
+    if "deployment_budget" in manifest:
+        size = manifest["deployment_budget"]["workspace_bytes_aligned"]
+        print(f"workspace={size} bytes (estimated). Verify code, I/O and stack separately.")
     return 0

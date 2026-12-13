@@ -39,6 +39,8 @@ python ai_baseon_c/tools/convert_model.py build/examples/image.pth --output-dir 
 
 打开 `build/image/README.txt` 查看编译命令。该示例接收 `[1,3,16,24]` 的连续浮点图像，返回 4 个分数。用自己的模型部署时，务必复用训练预处理，并用真实输入[核对输出和内存预算](docs/guide.md#validation)。
 
+通用图导出时自动复用工作区。INT8 默认动态定标，前馈模型也可用[代表性训练样本固定步长](docs/guide.md#static-calibration)。目标设备内存紧张时，可以在[部署预算](docs/guide.md#deployment-budget)中限制参数数组和工作区的大小。
+
 ## 许可和反馈
 
 现有 C 文件的 BSD 3-Clause 条款见 [LICENSE](LICENSE)。其他组件的授权范围请查看 [NOTICE](NOTICE.md) 和各文件声明。反馈问题请附可公开的最小示例、输入形状和错误信息，提交到 [GitHub Issues](https://github.com/ArchHang/AI4C_Tool/issues)。

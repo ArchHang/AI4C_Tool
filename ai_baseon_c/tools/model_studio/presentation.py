@@ -71,8 +71,8 @@ HELP = {
              "SRAM 预打包：为合适的卷积预先扩展和排列权重，减少 Cortex-M4/M7 DSP 内核的重复读取与转换。\n"
              "代价：增加工作区 RAM，并有首次初始化成本；其他后端自动回退。\n"
              "速度取决于目标芯片与内存配置，必须分别实测；该选项不是所有平台的加速保证。",
-    "activations": "通用图的 INT8 矩阵与卷积按输入动态定标，算子间保留浮点张量。"
-                   "对于支持静态量化的 CNN，可用代表性训练输入校准激活范围。请用独立数据检查是否饱和。",
+    "activations": "动态模式按当前输入定标，不需要数据集。静态模式使用训练样本预先固定步长，"
+                   "超出范围会饱和。通用前馈图仍保留浮点层间张量。循环图使用动态定标。",
     "recurrent_block": "1 步使用最小工作区。2 步让相邻输入共用一次权重读取，"
                        "额外暂存两步输入投影。隐藏状态仍按时间顺序更新。",
     "structure": "结构图展示逻辑节点。融合层或 Flatten 可以复用缓冲区。\n"
@@ -97,12 +97,22 @@ def _kib_bytes(text: str, label: str) -> int:
     return int(amount)
 
 
-def _budget_line(name: str, capacity: str, reserve: str, required: int) -> tuple[str, bool]:
+def _available(name: str, capacity: str, reserve: str) -> int:
     total = _kib_bytes(capacity, name + " 总容量")
     reserved = _kib_bytes(reserve, name + " 预留")
     if total == 0 or reserved > total:
         raise ValueError(f"{name} 总容量须大于零，预留不能超过总容量。")
-    available = total - reserved
+    return total - reserved
+
+
+def export_limits(flash: str, ram: str, flash_reserve: str, ram_reserve: str) -> dict:
+    """Convert the checked KiB dialog configuration to exporter byte limits."""
+    return {"flash_budget_bytes": _available("Flash", flash, flash_reserve),
+            "ram_budget_bytes": _available("SRAM", ram, ram_reserve)}
+
+
+def _budget_line(name: str, capacity: str, reserve: str, required: int) -> tuple[str, bool]:
+    available = _available(name, capacity, reserve)
     difference = available - required
     status = "至少超出" if difference < 0 else "最多余下"
     return (f"{name}    可分配 {available:,} B    下界 {required:,} B    "
@@ -117,10 +127,15 @@ def deployment_budget(report: dict, flash: str, sram: str, flash_reserve: str,
     workspace = summary.get("workspace_bytes_lower_bound")
     if parameters is None or workspace is None:
         raise ValueError("缺少部署估算，请导入支持导出的模型并更新估算。")
+    from model_converter.budget import aligned_workspace
+    info = report["deployment"]
+    if info.get("workspace_members"):
+        workspace = max(workspace, aligned_workspace(info["workspace_members"]))
     constants, flash_exceeded = _budget_line("Flash", flash, flash_reserve, parameters)
     memory, sram_exceeded = _budget_line("SRAM", sram, sram_reserve, workspace)
     lines = [constants, memory, ""]
-    info = report["deployment"]
+    if info.get("scratch_reuse_bytes"):
+        lines.append(f"临时缓冲复用    已节省 {info['scratch_reuse_bytes']:,} B")
     arrays = info.get("array_payload_by_parameter", {})
     if arrays:
         largest = max(arrays, key=arrays.get)

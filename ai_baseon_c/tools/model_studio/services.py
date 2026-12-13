@@ -8,6 +8,7 @@ from pathlib import Path
 
 import torch
 
+from model_converter.budget import enforce_budget
 from model_converter.emitter import emit_model
 from model_converter.publication import staged_export
 from model_converter.schema import ConversionError
@@ -32,7 +33,8 @@ def export_session(session, output_dir, prefix="ai_model", precision="int8",
                    recurrent_block=1, activation_policy="dynamic", calibration_data=None,
                    calibration_samples=256, calibration_method="minmax", runtime_target="auto",
                    calibration_protected_classes=None, static_head_profile=None, fp32_depthwise=False,
-                   depthwise_per_channel=False):
+                   depthwise_per_channel=False, flash_budget_bytes: int | None = None,
+                   ram_budget_bytes: int | None = None) -> dict:
     """Publish a complete new directory; never reload the original checkpoint."""
     if session.spec is None:
         raise ConversionError("当前仅能查看张量；缺少受支持的计算图，不能生成 C。")
@@ -60,6 +62,7 @@ def export_session(session, output_dir, prefix="ai_model", precision="int8",
                               static_head_profile=static_head_profile,
                               bundled_target=runtime_target if bundle_runtime else None,
                               **deployment)
+        enforce_budget(staging, manifest, flash_budget_bytes, ram_budget_bytes)
         manifest["studio_provenance"] = {
             "source_checkpoint": str(session.source) if session.source else None,
             "source_checkpoint_sha256": session.sha256,

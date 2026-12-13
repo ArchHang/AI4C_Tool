@@ -49,8 +49,13 @@ class ActivationGraphTests(unittest.TestCase):
                     self.assertEqual(manifest['workspace_members'], memory['workspace_members'])
                     self.assertEqual(manifest['parameter_bytes'], sum(sizes.values()))
                     self.assertEqual(manifest['fp32_depthwise_nodes'], [spec.metadata['nodes'][0]['name']])
-                    self.assertEqual(next(m['elements'] for m in memory['workspace_members']
-                                          if m['name'] == 'codes'), 4)
+                    # Only the four pooled features need encoding. The dead convolution
+                    # output provides enough space, so no permanent codes array is needed.
+                    self.assertNotIn("codes", {m["name"] for m in memory["workspace_members"]})
+                    self.assertEqual(memory["scratch_reuse_bytes"], 4)
+                    self.assertEqual(set(memory["scratch_offsets_bytes"]),
+                                     {spec.metadata["nodes"][-1]["name"]})
+                    self.assertEqual(manifest["scratch_offsets_bytes"], memory["scratch_offsets_bytes"])
                     self.assertEqual(sizes['p0'], model[0].weight.numel() * 4)
                     binary = ExportedModel(dest, spec, precision)
                     try:

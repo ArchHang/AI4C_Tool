@@ -1,7 +1,7 @@
 """Static graph optimizations shared by resource estimation and C code generation."""
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from math import prod
 
@@ -23,6 +23,18 @@ class GraphPlan:
     deferred: frozenset
     reused: dict
     peaks: dict
+    scratch: dict = field(default_factory=dict)
+    scales: dict = field(default_factory=dict)
+
+    def buffer(self, index, name="codes"):
+        """Return a typed pointer, keeping shared codes alive through their last consumer."""
+        offset = self.scratch.get(self.reused.get(index, index))
+        if offset is None:
+            return f"workspace->{name}"
+        address = f"(workspace->arena + {offset}u)"
+        if name == "recurrent":
+            return address
+        return f"((int8_t *)(void *){address})"
 
     @cached_property
     def consumers_with_scale(self):

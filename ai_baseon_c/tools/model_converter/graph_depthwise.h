@@ -23,10 +23,19 @@ static void graph_depthwise_int8(const graph_conv_t *cfg, const float *input,
             const int32_t oc = ic * multiplier;
             const float *x = input + (batch * cfg->inputs + ic) * plane;
             float *y = output + (batch * cfg->outputs + oc) * output_plane;
-            const float step = graph_quantize(x, (size_t)plane, codes);
             graph_filter_int8_t filter = *params;
             graph_post_t post;
 
+#if GRAPH_STATIC_PLANES
+            /* 每个输入通道单独校准，同一通道的所有输出共用编码。 */
+            const float step = params->input_steps[ic];
+
+            graph_encode(x, (size_t)plane, codes, step);
+
+#else
+            const float step = graph_quantize(x, (size_t)plane, codes);
+
+#endif
             filter.weights += oc * kernel;
             filter.scales += oc;
 

@@ -208,9 +208,8 @@ def validate_graph_options(cache_policy, cache_budget_bytes, recurrent_block, ac
         raise ConversionError("Operator graphs read constant weights directly. Use cache_policy=none without a cache budget.")
     if type(recurrent_block) is not int or recurrent_block != 1:
         raise ConversionError("Operator graphs process one recurrent step at a time. Use recurrent_block=1.")
-    if activation_policy != "dynamic" or calibration_method != "minmax":
-        raise ConversionError("Operator graphs use dynamic activation quantization. Use activation_policy=dynamic "
-                              "and leave calibration_method at its default.")
+    if activation_policy not in ("dynamic", "static") or calibration_method != "minmax":
+        raise ConversionError("Operator graphs support dynamic or static MinMax calibration only.")
 
 
 def validate_depthwise_options(spec, fp32_depthwise, depthwise_per_channel):
@@ -251,13 +250,15 @@ def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scal
     if spec.architecture == "graph":
         from .graph_emit import emit_graph
         validate_graph_options(cache_policy, cache_budget_bytes, recurrent_block, activation_policy, calibration_method)
-        if calibration_samples != 256 or calibration_protected_classes is not None:
-            raise ConversionError("Operator graphs use dynamic activation quantization. Omit static calibration settings.")
+        if ((activation_policy == "dynamic" and calibration_samples != 256)
+                or calibration_protected_classes is not None):
+            raise ConversionError("Invalid static calibration options for operator graph.")
         return emit_graph(spec, output_dir, prefix=prefix, precision=precision, input_scale=input_scale,
                           input_zero_point=input_zero_point, checkpoint_sha256=checkpoint_sha256,
                           weight_scaling=weight_scaling, mse_min_ratio=mse_min_ratio, mse_steps=mse_steps,
                           runtime_target=bundled_target or "auto", fp32_depthwise=fp32_depthwise,
-                          depthwise_per_channel=depthwise_per_channel)
+                          depthwise_per_channel=depthwise_per_channel, activation_policy=activation_policy,
+                          calibration_data=calibration_data, calibration_samples=calibration_samples)
     validate_portable_storage(spec)
     scale = np.float32(input_scale)
     if (not np.isfinite(scale) or scale <= 0 or not isinstance(input_zero_point, int)

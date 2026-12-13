@@ -135,6 +135,30 @@ app.close()
         self.app.show_layer(0)
         self.assertIn("Linear", self.app.layer_details.get("1.0", "end"))
 
+    def test_budget_applies_only_when_requested(self):
+        self.load_fixture()
+        initial = ("512", "128", "100", "16")
+        self.app.budget_values = initial
+
+        def press(dialog, label):
+            next(w for group in dialog.winfo_children() for w in group.winfo_children()
+                 if w.winfo_class() == "TButton" and w.cget("text") == label).invoke()
+
+        dialog = self.app._open_budget()
+        self.assertFalse(self.app.export_limits)
+        press(dialog, "应用到导出")
+        limits = {"flash_budget_bytes": 412 * 1024, "ram_budget_bytes": 112 * 1024}
+        self.assertEqual(self.app.export_limits, limits)
+        dialog = self.app._open_budget()
+        field = next(w for group in dialog.winfo_children() for w in group.winfo_children()
+                     if w.winfo_class() == "TEntry")
+        field.insert("end", "0")
+        press(dialog, "检查预算")
+        self.assertEqual(self.app.budget_values, initial)
+        self.assertEqual(self.app.export_limits, limits)
+        press(dialog, "解除限制")
+        self.assertFalse(self.app.export_limits)
+
     def test_real_image_graph_import_options_and_export(self):
         from model_converter import save_graph_checkpoint
         nn = torch.nn
@@ -175,12 +199,18 @@ app.close()
             self.assertTrue(self.app.evaluate_button.instate(["disabled"]))
             self.app._select_step("export")
             self.assertEqual(visible_tabs(), ["部署预览"])
-            self.assertFalse(self.app.cnn_options.winfo_manager())
+            self.assertEqual(self.app.cnn_options.winfo_manager(), "pack")
             self.assertFalse(self.app.kernel_options_host.winfo_manager())
             self.assertFalse(self.app.depthwise_host.winfo_manager())
             self.assertTrue(self.app.side_primary.instate(["!disabled"]))
             self.assertTrue(self.app.side_secondary.instate(["disabled"]))
-            self.assertTrue(self.app.ptq_anchor.instate(["disabled"]))
+            self.assertTrue(self.app.ptq_anchor.instate(["!disabled"]))
+            self.assertEqual(tuple(self.app.method_box.cget("values")), ("范围定标 · MinMax",))
+            import numpy as np
+            data = Path(temp) / "train.npy"
+            np.save(data, np.ones((2, 3, 5, 7), dtype=np.float32))
+            self.app.activation_policy.set("static")
+            self.app.ptq_data.set(str(data))
             with patch("model_studio.gui.filedialog.askdirectory", return_value=temp), \
                  patch("model_studio.gui.messagebox.showinfo") as popup:
                 self.app._export_shortcut()
@@ -192,6 +222,7 @@ app.close()
             self.assertIn("model.h", self.app.export_summary.get())
             manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["dimensions"]["output_shape"], [1, 2])
+            self.assertEqual(manifest["activation_calibration"]["samples"], 2)
             self.assertEqual(manifest["studio_analysis"]["macs"], self.app.analysis["summary"]["macs"])
             self.assertTrue((package / "model.c").is_file())
             with patch.object(self.root, "clipboard_clear") as clear, patch.object(self.root, "clipboard_append") as copy:
