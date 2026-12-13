@@ -62,13 +62,13 @@ def _static_graph(spec):
             and not any(n["op"] in ("lstm", "rnn") for n in spec.metadata["nodes"]))
 
 
-def _depthwise_choices(spec):
+def _depthwise_choices(spec, precision="int8"):
     """Only offer FP32 depthwise if the graph retains another quantized operator."""
     from model_converter.schema import can_keep_depthwise_fp32, depthwise_indices
     selected = depthwise_indices(spec)
     if not selected:
         return ()
-    allow_fp32 = can_keep_depthwise_fp32(spec, selected)
+    allow_fp32 = can_keep_depthwise_fp32(spec, selected, precision)
     return tuple(label for label, mode in DEPTHWISE_MODES.items() if mode != "fp32" or allow_fp32)
 
 
@@ -570,7 +570,7 @@ class ModelStudio:
                                         DEPTHWISE_MODES, help_text=HELP["depthwise"])
         self.q28_host = tk.Frame(deploy, bg=SIDEBAR)
         self.q28_box = self._field(self.q28_host, "层间重定标", self.requantization,
-                                   {"FP32 · 参考": "float", "Q28 · 整数直传": "q28"},
+                                   {"浮点重定标 · FP32": "float", "定点重定标 · Q28": "q28"},
                                    help_text=HELP["q28"])
         self.cnn_options = tk.Frame(deploy, bg=SIDEBAR)
         self.ptq_anchor = self._field(self.cnn_options, "激活量化", self.activation_policy,
@@ -784,17 +784,16 @@ class ModelStudio:
                 "files": files + "\nREADME.txt、manifest.json、analysis.json"}
         if arch == "graph":
             backend = "编译时选择内核" if target == "auto" else "可移植标量"
-            policy = "FP32" if precision == "fp32" else "动态 INT8 / FP32 混合算子"
-            if self.depthwise_mode.get() == "fp32":
-                policy = "动态 INT8 · 深度卷积 FP32"
-            elif self.depthwise_mode.get() == "channel":
-                policy = "动态 INT8 · 深度卷积输入逐通道定标"
-            if static:
-                policy = policy.replace("动态 INT8", "静态 INT8")
-            if self.requantization.get() == "q28":
-                policy += " · Q28 整数直传"
-            elif static:
-                policy += " · 层间 FP32"
+            policy = "FP32"
+            if precision != "fp32":
+                width = "INT16" if precision == "int16" else "INT8"
+                policy = ("静态 " if static else "动态 ") + width
+                if self.depthwise_mode.get() == "fp32":
+                    policy += " · 深度卷积 FP32"
+                elif self.depthwise_mode.get() == "channel":
+                    policy += " · 深度卷积逐通道定标"
+                policy += (" · 定点重定标 Q28" if self.requantization.get() == "q28"
+                           else " · 浮点重定标 FP32")
             info["kernel"] = f"{backend} · {policy}"
         for key, value in info.items():
             self.deploy_values[key].set(value)
@@ -963,7 +962,8 @@ class ModelStudio:
 
     def _sync_ptq_options(self, *args):
         arch = self.current.spec.architecture if self.current and self.current.spec else None
-        int8 = self.precision.get() != "fp32"
+        quantized = self.precision.get() != "fp32"
+        int8 = self.precision.get() in ("int8", "both")
         eligible = False
         if int8 and arch == "graph":
             from model_converter.graph_q28 import available
@@ -981,7 +981,7 @@ class ModelStudio:
             self.q28_host.pack_forget()
             if self.requantization.get() != "float":
                 self.requantization.set("float")
-        if int8 and (arch == "cnn" or (arch == "graph" and _static_graph(self.current.spec))):
+        if quantized and (arch == "cnn" or (arch == "graph" and _static_graph(self.current.spec))):
             self.cnn_options.pack(fill="x", before=self.estimate_button)
         else:
             self.cnn_options.pack_forget()
@@ -1021,9 +1021,17 @@ class ModelStudio:
         choices = [label for label, method in METHODS.items()
                    if not (arch in ("rnn", "lstm") and method in ("svd", "reconstruction"))]
         self.pruning_box.configure(values=choices)
-        fp32_only = _fp32_only_graph(self.current.spec if self.current else None)
-        self.precision_box.configure(values=tuple(label for label, value in PRECISIONS.items()
-                                                  if not fp32_only or value == "fp32"))
+        spec = self.current.spec if self.current else None
+        fp32_only = _fp32_only_graph(spec)
+        wide = False
+        if arch == "graph":
+            from model_converter.model_types import supports_int16
+            wide = supports_int16(spec)
+        choices = tuple(label for label, value in PRECISIONS.items()
+                        if (not fp32_only or value == "fp32") and (wide or value != "int16"))
+        self.precision_box.configure(values=choices)
+        if not wide and self.precision.get() == "int16":
+            self.precision.set("int8")
         if fp32_only and self.precision.get() != "fp32":
             self.precision.set("fp32")
         quantized = self.precision.get() != "fp32"
@@ -1032,7 +1040,7 @@ class ModelStudio:
             self.scaling_host.pack(fill="x", after=self.precision_box)
         else:
             self.scaling_host.pack_forget()
-        modes = _depthwise_choices(self.current.spec) if quantized and arch == "graph" else ()
+        modes = _depthwise_choices(self.current.spec, self.precision.get()) if quantized and arch == "graph" else ()
         if modes:
             self.depthwise_box.configure(values=modes)
             self.depthwise_host.pack(fill="x", after=self.scaling_host)
@@ -1185,6 +1193,9 @@ class ModelStudio:
         settings.pop("fp32_depthwise", None)
         settings.pop("depthwise_per_channel", None)
         settings.pop("q28", None)
+        from model_converter.model_types import supports_int16
+        if settings["precision"] == "int16" and not supports_int16(session.spec):
+            settings["precision"] = "int8"
         if _fp32_only_graph(session.spec):
             settings["precision"] = "fp32"
         if session.spec and (session.spec.architecture != "cnn" or settings["precision"] == "fp32"):

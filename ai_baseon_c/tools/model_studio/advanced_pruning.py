@@ -150,9 +150,11 @@ def compress_linear_head(state, spec, amount):
 
 
 def _calibration(session, data_path, max_samples, input_scale, input_zero_point, *, ridge_head=True):
-    from .validation import (_validated_spec, _evaluation_plan, _manifest_data,
-                             _numpy_data, _check_evaluation_count,
-                             MAX_CPU_WORKING_BYTES, MAX_CPU_MODEL_BYTES)
+    from model_converter.input_data import (
+        MAX_CPU_MODEL_BYTES, MAX_CPU_WORKING_BYTES, _check_evaluation_count,
+        _evaluation_plan, _manifest_data, _numpy_data,
+    )
+    from .validation import _validated_spec
     if data_path is None or not str(data_path).strip():
         raise ConversionError("Data-driven pruning requires a separate representative calibration dataset")
     if (isinstance(max_samples, bool) or not isinstance(max_samples, int)

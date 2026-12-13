@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from math import prod
 
+from .quantization import INT8, INT16, QuantizationFormat
 from .schema import ConversionError, can_keep_depthwise_fp32, depthwise_indices
 
 
@@ -23,6 +24,7 @@ class GraphPlan:
     deferred: frozenset
     reused: dict
     peaks: dict
+    numeric: QuantizationFormat = INT8
     scratch: dict = field(default_factory=dict)
     scales: dict = field(default_factory=dict)
     q28: dict = field(default_factory=dict)
@@ -115,6 +117,7 @@ def _fusions(spec, nodes, uses):
 
 def make_plan(spec, precision, fp32_depthwise=False, depthwise_per_channel=False):
     """Separate numeric choices from always-safe scheduling decisions."""
+    numeric = INT16 if precision == "int16" else INT8
     nodes = spec.metadata["nodes"]
     uses = Counter()
     for index, node in enumerate(nodes):
@@ -130,8 +133,8 @@ def make_plan(spec, precision, fp32_depthwise=False, depthwise_per_channel=False
     selected = depthwise_indices(spec) if fp32_depthwise or depthwise_per_channel else frozenset()
     if (fp32_depthwise or depthwise_per_channel) and (precision == "fp32" or not selected):
         option = "fp32_depthwise" if fp32_depthwise else "depthwise_per_channel"
-        raise ConversionError(f"{option} requires an INT8 graph with depthwise convolutions")
-    if fp32_depthwise and not can_keep_depthwise_fp32(spec, selected):
+        raise ConversionError(f"{option} requires a quantized graph with depthwise convolutions")
+    if fp32_depthwise and not can_keep_depthwise_fp32(spec, selected, precision):
         raise ConversionError("保留深度卷积后没有可量化算子，请选择 FP32 或关闭深度卷积保护。")
     floating = selected if fp32_depthwise else frozenset()
     per_channel = selected if depthwise_per_channel else frozenset()
@@ -153,6 +156,9 @@ def make_plan(spec, precision, fp32_depthwise=False, depthwise_per_channel=False
                 continue
             roots[index] = index
             previous, last_written = last_written, index
+            if numeric == INT16 and node["op"] in ("rnn", "lstm"):
+                # Recurrent projections borrow the same int16_t array as convolutions.
+                cached = None
             if node["op"] not in AFFINE or index in floating:
                 continue
             if index in per_channel:
@@ -167,7 +173,7 @@ def make_plan(spec, precision, fp32_depthwise=False, depthwise_per_channel=False
             # operation consumes this result. A view only changes its shape.
             if root >= 0 and root == previous:
                 peaks[root] = index
-    return GraphPlan(floating, per_channel, direct, fused, deferred, reused, peaks)
+    return GraphPlan(floating, per_channel, direct, fused, deferred, reused, peaks, numeric=numeric)
 
 
 def compact_intervals(offsets, aliases, ends, counts, capacity):

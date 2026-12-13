@@ -15,7 +15,7 @@ HALF_INT64 = ((1 << 63) - 1) // 2
 
 def _read_frames(path, spec, limit, with_teacher=False, balanced=False):
     # Use the same bounded, pickle-free format checks and CHW layout as Studio validation.
-    from model_studio.validation import (MAX_SAMPLES, _evaluation_plan, _manifest_data,
+    from .input_data import (MAX_SAMPLES, _evaluation_plan, _manifest_data,
                                           _numpy_data)
 
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_SAMPLES:

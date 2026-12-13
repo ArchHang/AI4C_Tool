@@ -1,5 +1,5 @@
 /** @file graph_conv.c.in
- *  @brief FP32 和 INT8 卷积及全连接计算。特征按 NCHW 排列，权重沿用 PyTorch 顺序。
+ *  @brief 浮点和量化卷积及全连接计算。特征按 NCHW 排列，权重沿用 PyTorch 顺序。
  *  转换器根据精度选择累加类型和输出缩放方式。
  */
 
@@ -46,7 +46,7 @@ static void graph_pointwise_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
 #if NN_GRAPH_WIDE_POINTWISE
         /* 大平面在外部存储器中可能超出数据缓存。固定一段空间位置后，
          * 依次计算各输出通道，以便重用刚读入的输入缓存行。 */
-        enum { lanes = @INT8@ ? 8 : 16 };
+        enum { lanes = @QUANT@ ? 8 : 16 };
 
         if (channels >= 16 && plane >= 32u) {
             first_scalar = plane - plane % lanes;
@@ -92,17 +92,17 @@ static void graph_pointwise_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
 
             output += first_scalar;
 
-#if @INT8@
+#if @QUANT@
             /* 全局池化后的通道门控只有一个空间位置，可直接做连续点积。 */
             if (plane == 1u) {
-                const int32_t sum = graph_dot_s8(group, filter, (size_t)channels);
+                const @ACC@ sum = graph_dot_codes(group, filter, (size_t)channels);
                 const float value = @VALUE@ + offset;
 
                 *output++ = graph_postprocess(value, params->post, oc);
                 continue;
             }
 
-#if GRAPH_USE_NEON
+#if GRAPH_USE_NEON && !GRAPH_INT16
             /* 同一通道的八个连续位置共享权重，乘法扩展到 32 位后累加。 */
             for (; plane - pos >= 8u; pos += 8u) {
                 int32x4_t low = vdupq_n_s32(0);
@@ -225,8 +225,8 @@ static void graph_conv_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
 
 #if NN_GRAPH_USE_POINTWISE && !defined(__OPTIMIZE_SIZE__)
     if (kernel == 1 && s->stride_x == 1 && s->stride_y == 1 && s->pad_x == 0 && s->pad_y == 0) {
-#if @INT8@
-        graph_pointwise_int8(cfg, input, params, input_scale, output);
+#if @QUANT@
+        graph_pointwise_@KIND@(cfg, input, params, input_scale, output);
 #else
         graph_pointwise_fp32(cfg, input, params, output);
 #endif
@@ -247,7 +247,7 @@ static void graph_conv_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
                 for (int32_t ox = 0; ox < s->output_width;) {
                     const int32_t origin = ox * s->stride_x - s->pad_x;
                     const int32_t full_tile = GRAPH_TILE_WIDTH > 1
-                        && s->kernel_width >= (@INT8@ && !NN_GRAPH_USE_POINTWISE ? 2 : 1)
+                        && s->kernel_width >= (@QUANT@ && !NN_GRAPH_USE_POINTWISE ? 2 : 1)
                         && s->stride_x == 1 && s->dilation_x == 1 && origin >= 0
                         && s->output_width - ox >= GRAPH_TILE_WIDTH
                         && s->width - origin - s->kernel_width >= GRAPH_TILE_WIDTH - 1;
@@ -285,8 +285,8 @@ static void graph_linear_@KIND@(const graph_dense_t *cfg, const @TYPE@ *input,
 
         for (int32_t oc = 0; oc < cfg->outputs; oc++) {
             const @TYPE@ *filter = params->weights + oc * cfg->inputs;
-#if @INT8@
-            const int32_t sum = graph_dot_s8(source, filter, (size_t)cfg->inputs);
+#if @QUANT@
+            const @ACC@ sum = graph_dot_codes(source, filter, (size_t)cfg->inputs);
 #else
             @ACC@ sum = 0;
 

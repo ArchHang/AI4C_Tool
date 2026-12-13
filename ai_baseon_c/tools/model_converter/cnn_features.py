@@ -5,7 +5,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .schema import (ConversionError, fold_cnn_branch, positive_dimension, store_folded_branch,
+from .model_types import (ConversionError, fold_cnn_branch, positive_dimension, store_folded_branch,
                      tensor_array)
 
 

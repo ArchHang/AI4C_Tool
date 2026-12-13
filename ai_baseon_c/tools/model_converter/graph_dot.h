@@ -1,13 +1,11 @@
 /**
- * @file graph_int8_backend.h
- * @brief 独立计算图中的有符号 INT8 点积。按目标编译选项选择实现。
- *
- * 调用方已检查点积长度。每项的绝对值至多为 127 × 127，任意次序的
- * 部分和都能由 int32_t 表示。输入连续，无对齐或尾部补零要求。
+ * @file graph_dot.h
+ * @brief 量化点积。按目标能力选择指令，尾部无需补零或额外对齐。
+ * 转换器以项数乘最大单项绝对值校验累加范围，任意部分和均可表示。
  */
 
-#ifndef AI4C_GRAPH_INT8_BACKEND_H_
-#define AI4C_GRAPH_INT8_BACKEND_H_
+#ifndef AI4C_GRAPH_DOT_H_
+#define AI4C_GRAPH_DOT_H_
 
 #include <stddef.h>
 #include <stdint.h>
@@ -50,6 +48,59 @@
 #else
 #define GRAPH_USE_ARM_DSP 0
 #endif
+
+#if GRAPH_INT16
+#if GRAPH_USE_ARM_DSP
+/* 两个半字组成一个寄存器。严格对齐的目标只对半字做直接访问。 */
+static inline int16x2_t graph_load_pair(const int16_t *source)
+{
+#if defined(__ARM_FEATURE_UNALIGNED) && __ARM_FEATURE_UNALIGNED
+    int16x2_t pair;
+
+    memcpy(&pair, source, sizeof(pair));
+
+    return pair;
+#else
+    const uint32_t low = (uint16_t)source[0];
+    const uint32_t high = (uint32_t)(uint16_t)source[1] << 16;
+
+    return (int16x2_t)(low | high);
+#endif
+}
+#endif
+
+/* 满幅输入只需三项就可能超出 int32_t，先扩展再做跨项累加。 */
+static inline int64_t graph_dot_s16(const int16_t *input, const int16_t *weights, size_t count)
+{
+    int64_t sum = 0;
+    size_t i = 0;
+
+#if GRAPH_USE_NEON
+    int64x2_t lanes = vdupq_n_s64(0);
+
+    for (; count - i >= 4u; i += 4u) {
+        const int32x4_t product = vmull_s16(vld1_s16(input + i), vld1_s16(weights + i));
+
+        lanes = vpadalq_s32(lanes, product);
+    }
+
+    sum = vgetq_lane_s64(lanes, 0) + vgetq_lane_s64(lanes, 1);
+#elif GRAPH_USE_ARM_DSP
+    for (; count - i >= 2u; i += 2u) {
+        sum = __smlald(graph_load_pair(input + i), graph_load_pair(weights + i), sum);
+    }
+
+#endif
+    for (; i < count; i++) {
+        sum += (int32_t)input[i] * weights[i];
+    }
+
+    return sum;
+}
+
+#define graph_dot_codes graph_dot_s16
+#else
+#define graph_dot_codes graph_dot_s8
 
 #if GRAPH_USE_ARM_DSP
 /* 保持严格别名安全。严格对齐配置直接拼接四个字节，避免在内层调用 memcpy。 */
@@ -111,4 +162,5 @@ static inline int32_t graph_dot_s8(const int8_t *input, const int8_t *weights, s
     return sum;
 }
 
+#endif
 #endif

@@ -17,7 +17,7 @@ from torch.nn import functional as F
 from test_model_converter import LIBRARY, ExportedModel
 from test_model_general_graph import _affine, compiled
 from model_converter import ConversionError, convert_checkpoint, save_graph_checkpoint
-from model_converter.graph_emit import graph_resources
+from model_converter.graph_resources import graph_resources
 from model_converter.loaders import load_checkpoint
 from model_converter.graph_ir import capture_graph, parse_graph
 
@@ -210,6 +210,21 @@ class AbsSiluTests(unittest.TestCase):
                                      output.ctypes.data, count, ct.byref(binary.workspace))
                             self.assertNotEqual(result, 0)
                             self.assertTrue(np.all(output == 42))
+
+    def test_fast_gelu_segment_boundaries_and_tail(self):
+        edges = np.arange(-6, 7, dtype=np.float32)
+        values = np.concatenate((np.linspace(-9, 9, 131073, dtype=np.float32),
+                                 np.nextafter(edges, -np.inf), edges, np.nextafter(edges, np.inf),
+                                 [-0.0, -np.finfo('f').max, np.finfo('f').max])).astype(np.float32)
+        x = torch.from_numpy(values).reshape(1, -1)
+        reference = F.gelu(x.double()).numpy().ravel()
+        with tempfile.TemporaryDirectory() as tmp:
+            with compiled(nn.GELU(), x, Path(tmp), "fp32",
+                          extra_flags=("-DNN_FAST_ACTIVATIONS=1",)) as binary:
+                actual = binary.run(values, "run_fp32")
+        self.assertTrue(np.isfinite(actual).all())
+        self.assertTrue(np.signbit(actual[-3]))
+        np.testing.assert_allclose(actual, reference, atol=5e-7, rtol=0)
 
     def test_dense_signed_interval_against_pytorch(self):
         values = torch.linspace(-18, 18, 8193).reshape(1, -1)

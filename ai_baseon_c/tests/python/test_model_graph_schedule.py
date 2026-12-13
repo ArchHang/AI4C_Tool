@@ -17,7 +17,7 @@ from test_model_converter import ExportedModel
 from model_converter import convert_checkpoint, save_graph_checkpoint, ConversionError
 from model_converter.graph_ir import capture_graph, parse_graph
 from model_converter.graph_plan import compact_intervals, make_plan
-from model_converter.graph_emit import graph_resources
+from model_converter.graph_resources import graph_resources
 
 
 @contextmanager
@@ -133,7 +133,7 @@ class ScheduleTests(unittest.TestCase):
         model = Branches().eval()
         with package(model, x) as (c, report):
             self.assertEqual(len(report["graph_optimizations"]["shared_input_codes"]), 1)
-            with patch("model_converter.graph_emit.make_plan", unoptimized), package(model, x) as (base, _):
+            with patch("model_converter.graph_resources.make_plan", unoptimized), package(model, x) as (base, _):
                 for values in (x, 127 * x, -x, x * 0, x):
                     np.testing.assert_array_equal(c.run(values.numpy(), "run_quantized"),
                                                   base.run(values.numpy(), "run_quantized"))
@@ -151,7 +151,7 @@ class ScheduleTests(unittest.TestCase):
             self.assertEqual(len(schedule["conv_epilogues"]), 1)
             self.assertEqual(len(schedule["contiguous_post_passes"]), 1)
             self.assertEqual(len(schedule["producer_scales"]), 2)
-            with patch("model_converter.graph_emit.make_plan", unoptimized), package(model, x, **opts) as (base, _):
+            with patch("model_converter.graph_resources.make_plan", unoptimized), package(model, x, **opts) as (base, _):
                 for values in (x, -x, x * 0, x * 19):
                     for entry in ("run_fp32", "run_quantized"):
                         np.testing.assert_array_equal(c.run(values.numpy(), entry), base.run(values.numpy(), entry))

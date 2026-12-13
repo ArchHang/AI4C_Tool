@@ -10,6 +10,16 @@ def recurrent_source(ops):
     return ""
 
 
+def recurrent_code_count(node, input_shape):
+    """Size one direction's input and previous hidden codes, reused across layers."""
+    if node["op"] not in ("rnn", "lstm"):
+        return 0
+    a = node["attrs"]
+    hidden = a["hidden_size"]
+    widest = (2 if a["bidirectional"] else 1) * hidden if a["num_layers"] > 1 else 0
+    return max(input_shape[-1], widest) + hidden
+
+
 def recurrent_scratch(node, input_shape, quantized=True):
     """Shared peak scratch in float slots. Include byte codes only for INT8 builds."""
     if node["op"] not in ("rnn", "lstm"):
@@ -18,8 +28,7 @@ def recurrent_scratch(node, input_shape, quantized=True):
     hidden = a["hidden_size"]
     width = (2 if a["bidirectional"] else 1) * hidden
     intermediate = a["steps"] * width if a["num_layers"] > 1 else 0
-    max_input = max(input_shape[-1], width) if intermediate else input_shape[-1]
-    code_slots = (max_input + hidden + 3) // 4 if quantized else 0
+    code_slots = (recurrent_code_count(node, input_shape) + 3) // 4 if quantized else 0
     return intermediate + (4 if node["op"] == "lstm" else 1) * hidden + code_slots
 
 
@@ -52,7 +61,7 @@ def _matrix(params, part, suffix):
     return f"{{{params[name]}, NULL, NULL, {bias}}}"
 
 
-def recurrent_stages(node, inputs, out, params, scratch):
+def recurrent_stages(node, inputs, out, params, scratch, *, halfwords=False):
     """Keep both directions of a layer together. Only workspace data crosses layers."""
     op, a, source = node["op"], node["attrs"], inputs[0]
     if op == "tensor_slice":
@@ -66,6 +75,7 @@ def recurrent_stages(node, inputs, out, params, scratch):
     seq_size = steps * hidden * directions
     all_hidden = hidden * directions * layers
     gate_ptr = f"({scratch} + {seq_size if layers > 1 else 0}u)"
+    codes = ", workspace->codes" if halfwords else ""
     stages = []
     # Four direction descriptors fit in one helper. Keep their common scope
     # so the compiler can reuse addresses across consecutive layer calls.
@@ -92,7 +102,7 @@ def recurrent_stages(node, inputs, out, params, scratch):
                 f"        {steps}u, {width}u, {hidden}u, {directions}u, {d}u, {gates}u, {relu}",
                 "    };",
                 f"    const graph_state_t state_{layer}_{d} = {{",
-                f"        {out} + {h_start}u, {cell}, {gate_ptr}",
+                f"        {out} + {h_start}u, {cell}, {gate_ptr}{codes}",
                 "    };",
                 "",
                 f"    if (graph_run_direction(&{name}, {source}, {dest}, state_{layer}_{d}) != CNN_NORMAL) {{",

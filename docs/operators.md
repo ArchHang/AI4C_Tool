@@ -14,7 +14,9 @@
 
 **激活步长**　默认按输入动态计算。对于不含 RNN / LSTM 的图，可用[训练样本静态校准](guide.md#static-calibration)固定 Conv1d、Conv2d、Linear、Abs 和 SiLU 的输入步长。该选项不改变下表的算子精度，节点间仍可传递 FP32 张量。
 
-**启用 [Q28 整数直传](guide.md#q28) 后的变化**　按连接关系自动选择可用片段。默认列为 FP32 的操作也可能并入整数路径。请在导出清单的 `q28.paths` 和 `q28.lookup_entries` 中核对。
+**INT16 包**　`nn.Conv1d`、`nn.Conv2d`、`nn.Linear` 及各自的函数写法采用 INT16 点积。`nn.RNN`、`nn.LSTM` 的输入投影和隐藏状态投影也支持 INT16。累加器为 INT64，其余计算保留 FP32，包括 Abs、SiLU 和循环状态。图中须至少保留一个量化投影。输入形状和算子参数限制与下表相同。[查看精度选择和动态定标](guide.md#int16)。
+
+**INT8 启用 [Q28 定点重定标](guide.md#q28) 后的变化**　按连接关系自动选择可用片段。默认列为 FP32 的操作也可能并入整数路径。请在导出清单的 `q28.paths` 和 `q28.lookup_entries` 中核对。
 
 | 可选模式 | 能并入整数路径的 PyTorch 操作 |
 |---|---|

@@ -3,7 +3,7 @@
 from math import prod
 import struct
 
-from .schema import ConversionError
+from .model_types import ConversionError
 
 
 # Exported FP32 tensors and their byte counts must fit a signed 32-bit C object.

@@ -10,7 +10,7 @@ from torch.fx import Node
 import torch.nn.functional as F
 
 from .recurrent_graph import capture_recurrent
-from .schema import ConversionError
+from .model_types import ConversionError
 
 
 def _bind(node, names, defaults=None, aliases=None):

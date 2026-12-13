@@ -22,6 +22,35 @@ def entry_signature(prefix, suffix, input_type="float", *, private=False):
             f"float *logits, size_t logits_capacity, {prefix}_workspace_t *workspace)")
 
 
+def _write_c_array(stream, name, array):
+    """Write bounded chunks so a large weight matrix never becomes a list of Python strings."""
+    array = np.asarray(array)
+    if array.dtype == np.int64:
+        ctype = "int64_t"
+    elif array.dtype == np.int16:
+        ctype = "int16_t"
+    elif array.dtype == np.float32:
+        ctype = "float"
+    else:
+        ctype = "int8_t" if array.dtype == np.int8 else "int32_t"
+    stream.write(f"static const {ctype} {name}[{array.size}] = {{\n")
+    # Bound the line width even for the longest signed literal of each type.
+    # Keep fixed groups so export never needs a second pass over the weights.
+    columns = {"float": 5, "int8_t": 16, "int16_t": 12, "int32_t": 7, "int64_t": 4}[ctype]
+    flat = array.reshape(-1)
+    chunk_size = columns * (1024 // columns)
+    for begin in range(0, flat.size, chunk_size):
+        chunk = flat[begin:begin + chunk_size].tolist()
+        if ctype == "float":
+            values = list(map(format_float_literal, chunk))
+        else:
+            values = list(map(str, chunk)) if array.dtype.kind in "iu" else [str(int(v)) for v in chunk]
+        lines = ["    " + ", ".join(values[i:i + columns]) + ",\n"
+                 for i in range(0, len(values), columns)]
+        stream.writelines(lines)
+    stream.write("};\n\n")
+
+
 def emit_header(spec, prefix, precision, members):
     upper = prefix.upper()
     declarations = []
@@ -41,7 +70,7 @@ def emit_header(spec, prefix, precision, members):
     declarations.append(entry("run", "对固定形状的输入执行推理，浮点输入和输出均须为有限值。"))
     if precision in ("fp32", "both"):
         declarations.append(entry("run_fp32", "执行 FP32 推理，输入和输出均须为有限值。"))
-    if precision in ("int8", "both"):
+    if precision in ("int8", "int16", "both"):
         declarations.append(entry("run_int8", "使用已按模型清单中的步长和零点量化的 uint8_t 输入执行推理。", "uint8_t"))
         declarations.append(entry("run_quantized", "使用有限的浮点输入执行量化推理。"))
     fields = "\n".join(f"    {ctype} {name}[{count}];" for ctype, name, count in members)

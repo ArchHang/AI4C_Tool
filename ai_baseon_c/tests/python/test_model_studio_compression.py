@@ -28,7 +28,7 @@ from model_converter.schema import ConversionError, parse_spec
 from model_studio.analysis import ModelSession
 from model_studio.compression import prune_session, save_checkpoint
 from model_studio.validation import build_model, evaluate_sessions
-from model_studio.validation import _evaluation_plan, _inspect_numpy_header, _numpy_data
+from model_converter.input_data import _evaluation_plan, _inspect_numpy_header, _numpy_data
 
 
 def make_session(kind="cnn", recurrent_prefix="rnn.", head_prefix="head."):
@@ -336,7 +336,7 @@ class CompressionTests(unittest.TestCase):
                     with self.subTest(dtype=str(inputs.dtype), batch_size=batch_size):
                         seen["reference"].clear()
                         seen["candidate"].clear()
-                        with patch("model_studio.validation.BATCH_SIZE", batch_size), \
+                        with patch("model_converter.input_data.BATCH_SIZE", batch_size), \
                                 patch("model_studio.validation.build_model", side_effect=known_builder):
                             report = evaluate_sessions(session, candidate, path,
                                 input_scale=0.25 if inputs.dtype == np.uint8 else 123,
@@ -407,7 +407,7 @@ class CompressionTests(unittest.TestCase):
                            {"max_samples": 0}, {"max_samples": 100001}, {"max_samples": 1.5}):
                 with self.subTest(kwargs=kwargs), self.assertRaises(ConversionError):
                     evaluate_sessions(session, session, dataset, **kwargs)
-            with patch("model_studio.validation.MAX_INPUT_ELEMENTS", 10), self.assertRaises(ConversionError):
+            with patch("model_converter.input_data.MAX_INPUT_ELEMENTS", 10), self.assertRaises(ConversionError):
                 evaluate_sessions(session, session, dataset)
 
     def test_huge_numpy_headers_rejected_before_loading(self):
@@ -434,7 +434,7 @@ class CompressionTests(unittest.TestCase):
             dataset = Path(directory) / "compressed.npz"
             np.savez_compressed(dataset, inputs=np.zeros((50, 15), np.float32))
             self.assertLess(dataset.stat().st_size, 1000)
-            with patch("model_studio.validation.MAX_DATA_BYTES", 1000), patch("model_studio.validation.np.load") as loader:
+            with patch("model_converter.input_data.MAX_DATA_BYTES", 1000), patch("model_studio.validation.np.load") as loader:
                 with self.assertRaisesRegex(ConversionError, "Decompressed"):
                     evaluate_sessions(session, session, dataset)
                 loader.assert_not_called()
@@ -557,7 +557,7 @@ class CompressionTests(unittest.TestCase):
                 with self.subTest(version=version, dtype=dtype), self.assertRaises(ConversionError):
                     _inspect_numpy_header(io.BytesIO(content), len(content), session.spec)
             content = self._npy_bytes(np.zeros((2, 15), np.float64), version)
-            with patch("model_studio.validation.MAX_DATA_BYTES", 200):
+            with patch("model_converter.input_data.MAX_DATA_BYTES", 200):
                 with self.subTest(version=version), self.assertRaisesRegex(ConversionError, "byte capacity"):
                     _inspect_numpy_header(io.BytesIO(content), len(content), session.spec)
         # A real UTF-8 descriptor is decoded correctly as 3.0, then rejected by
@@ -608,7 +608,7 @@ class CompressionTests(unittest.TestCase):
             with self.subTest(diagnostic=diagnostic, architecture=spec.architecture), ExitStack() as stack:
                 stack.enter_context(patch("model_studio.validation._validated_spec", return_value=spec))
                 for name, value in overrides.items():
-                    stack.enter_context(patch("model_studio.validation." + name, value))
+                    stack.enter_context(patch("model_converter.input_data." + name, value))
                 builder = stack.enter_context(patch("model_studio.validation.build_model"))
                 numpy_reader = stack.enter_context(patch("model_studio.validation._numpy_data"))
                 manifest_reader = stack.enter_context(patch("model_studio.validation._manifest_data"))
@@ -635,7 +635,7 @@ class CompressionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix=".studio-test-", dir=LIBRARY) as directory:
             path = Path(directory) / "small.npy"
             np.save(path, np.zeros((7, 64), np.float32))
-            with patch("model_studio.validation.MAX_CPU_WORKING_BYTES", 3 * per_sample):
+            with patch("model_converter.input_data.MAX_CPU_WORKING_BYTES", 3 * per_sample):
                 with patch("model_studio.validation.build_model", side_effect=recording_builder):
                     result = evaluate_sessions(session, session, path)
         self.assertEqual(result["batch_size"], 3)
@@ -658,7 +658,7 @@ class CompressionTests(unittest.TestCase):
             data.tofile(base / "input.bin")
             (base / "manifest.csv").write_text("feat_bin,label_id,frames\ninput.bin,0,2\n", encoding="utf-8")
             for name in ("input.npy", "input.npz", "manifest.csv"):
-                with self.subTest(name=name), patch("model_studio.validation.MAX_CPU_TOTAL_MACS", per_sample):
+                with self.subTest(name=name), patch("model_converter.input_data.MAX_CPU_TOTAL_MACS", per_sample):
                     with patch("model_studio.validation.np.load") as loader, patch("model_studio.validation.np.fromfile") as reader:
                         with patch("model_studio.validation.build_model") as builder:
                             with self.assertRaisesRegex(ConversionError, "total budget"):
@@ -667,7 +667,7 @@ class CompressionTests(unittest.TestCase):
                             reader.assert_not_called()
                             builder.assert_not_called()
             # A smaller selected prefix stays within the same total-MAC budget.
-            with patch("model_studio.validation.MAX_CPU_TOTAL_MACS", per_sample):
+            with patch("model_converter.input_data.MAX_CPU_TOTAL_MACS", per_sample):
                 report = evaluate_sessions(session, session, base / "input.npz", max_samples=1)
             self.assertEqual(report["samples"], 1)
             self.assertEqual(report["cpu_evaluation_budget"]["estimated_total_macs"], per_sample)

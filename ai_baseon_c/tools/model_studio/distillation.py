@@ -7,7 +7,8 @@ from torch.nn import functional as F
 
 from model_converter.schema import ConversionError
 from .advanced_pruning import _calibration, _prefixes
-from .validation import MAX_CPU_TOTAL_MACS, _evaluation_plan, _graph_cpu_cost, build_model
+from model_converter.input_data import MAX_CPU_TOTAL_MACS, _evaluation_plan, _graph_cpu_cost
+from .validation import build_model
 
 
 TEMPERATURE = 4.0

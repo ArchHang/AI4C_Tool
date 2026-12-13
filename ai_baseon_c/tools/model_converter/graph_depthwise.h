@@ -8,8 +8,9 @@
 
 /* 仅用于每组一个输入通道的卷积。一个输入通道可对应多个输出通道。
  * 临时切片只移动只读指针，保持核内累加次序及每个输出通道的独立缩放。 */
-static void graph_depthwise_int8(const graph_conv_t *cfg, const float *input,
-                                 const graph_filter_int8_t *params, int8_t *codes, float *output)
+static void graph_depthwise_@KIND@(const graph_conv_t *cfg, const float *input,
+                                  const graph_filter_@KIND@_t *params, graph_code_t *codes,
+                                  float *output)
 {
     const graph_spatial_t *s = &cfg->spatial;
     const int32_t plane = s->height * s->width;
@@ -23,7 +24,7 @@ static void graph_depthwise_int8(const graph_conv_t *cfg, const float *input,
             const int32_t oc = ic * multiplier;
             const float *x = input + (batch * cfg->inputs + ic) * plane;
             float *y = output + (batch * cfg->outputs + oc) * output_plane;
-            graph_filter_int8_t filter = *params;
+            graph_filter_@KIND@_t filter = *params;
             graph_post_t post;
 
 #if GRAPH_STATIC_PLANES
@@ -51,7 +52,7 @@ static void graph_depthwise_int8(const graph_conv_t *cfg, const float *input,
                 filter.post = &post;
             }
 
-            graph_conv_int8(&single, codes, &filter, step, y);
+            graph_conv_@KIND@(&single, codes, &filter, step, y);
         }
     }
 }

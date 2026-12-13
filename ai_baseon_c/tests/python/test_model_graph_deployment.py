@@ -54,6 +54,112 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(place_scratch(base, [Scratch("codes", 0, 0, 1)],
                                        {0: 0}, {0: 1}, {0: 0}, {0: 10}), (base, {}))
 
+    def test_int16_rejects_missing_projection_and_unsupported_formats(self):
+        session = self.capture(nn.SiLU(), torch.randn(1, 4))
+        for precision in ("int16", "int4"):
+            with self.assertRaises(ConversionError):
+                convert_checkpoint(self.file, self.package, precision=precision)
+            with self.assertRaises(ConversionError):
+                analyze_session(session, precision=precision)
+            self.assertFalse(self.package.exists())
+
+    @torch.no_grad()
+    def test_int16_full_scale_signed_dot_and_byte_entry(self):
+        # A three-term sum already exceeds INT32_MAX. The odd width tests the tail.
+        model = nn.Linear(513, 3, bias=False)
+        model.weight[0].fill_(1.0)
+        model.weight[1].fill_(-1.0)
+        model.weight[2].zero_()
+        x = torch.ones(1, 513)
+        session = self.capture(model, x)
+        manifest = convert_checkpoint(self.file, self.package, precision="int16",
+                                      input_scale=0.125, input_zero_point=128)
+        self.assertEqual(manifest["weight_quantization"]["range"], [-32767, 32767])
+        self.assertEqual(manifest["parameter_bytes"], 2 * 513 * 3 + 4 * 3)
+        self.assertEqual(manifest["quantized_projection"]["accumulator_bits"], 64)
+        self.assertEqual(manifest["workspace_members"][-1]["type"], "int16_t")
+        lib = self.native(self.package, session, "int16")
+        for code in (0, 127, 128, 136, 255):
+            values = np.full(513, code, dtype=np.uint8)
+            decoded = (values.astype("float32") - 128) * 0.125
+            result = lib.run(values)
+            np.testing.assert_array_equal(result, lib.run(decoded, "run"))
+            np.testing.assert_array_equal(result, lib.run(decoded, "run_quantized"))
+            np.testing.assert_allclose(result, decoded @ model.weight.numpy().T, rtol=2e-7)
+        for bad in (np.nan, np.inf, -np.inf):
+            decoded[-1] = bad
+            with self.assertRaisesRegex(AssertionError, "status 3"):
+                lib.run(decoded, "run")
+
+    @torch.no_grad()
+    def test_int16_static_half_steps_clipping_and_admission(self):
+        model = nn.Linear(7, 7, bias=False)
+        model.weight.copy_(torch.eye(7))
+        session = self.capture(model, torch.zeros(1, 7))
+        np.save(self.data, np.full((1, 7), 32767.0, np.float32))
+        opts = dict(precision="int16", activation_policy="static")
+        forecast = analyze_session(session, **opts)["summary"]
+        info = convert_checkpoint(self.file, self.package, calibration_data=self.data, **opts)
+        self.assertEqual(info["parameter_bytes"], forecast["deployed_parameter_bytes"])
+        self.assertEqual(info["workspace_bytes_lower_bound"], forecast["workspace_bytes_lower_bound"])
+        self.assertEqual(list(info["activation_calibration"]["input_scales"].values()), [[1.]])
+        lib = self.native(self.package, session, "int16")
+        vector = np.array([-1e25, -2.5, -1.5, 0.5, 1.5, 2.5, 1e25], np.float32)
+        expected = np.array([-32767, -2, -2, 0, 2, 2, 32767])
+        np.testing.assert_allclose(lib.run(vector, "run"), expected, rtol=1e-7)
+        for extra in ({"q28": True}, {"activation_policy": "static"}, {"ram_budget_bytes": 1}):
+            dest = self.root / "invalid"
+            with self.assertRaises(ConversionError):
+                convert_checkpoint(self.file, dest, precision="int16", **extra)
+            self.assertFalse(dest.exists())
+
+    @torch.no_grad()
+    def test_int16_depthwise_and_float_activations(self):
+        model = nn.Sequential(nn.Conv1d(2, 4, 3, groups=2), nn.SiLU(), nn.Conv1d(4, 3, 1),
+                              nn.Tanh(), nn.Flatten(), nn.Linear(15, 2)).eval()
+        x = torch.randn(1, 2, 7)
+        session = self.capture(model, x)
+        np.save(self.data, x.numpy())
+        for index, options in enumerate((dict(depthwise_per_channel=True),
+                                         dict(fp32_depthwise=True))):
+            dest = self.root / str(index)
+            opts = dict(precision="int16", activation_policy="static", weight_scaling="mse", **options)
+            forecast = analyze_session(session, **opts)["summary"]
+            info = convert_checkpoint(self.file, dest, calibration_data=self.data, **opts)
+            self.assertEqual(info["parameter_bytes"], forecast["deployed_parameter_bytes"])
+            self.assertNotIn("silu_table", str(info["workspace_members"]))
+            lib = self.native(dest, session, "int16", "-Os" if index else "-O3")
+            np.testing.assert_allclose(lib.run(x.numpy(), "run"), model(x).numpy()[0], atol=1e-4)
+
+    @torch.no_grad()
+    def test_int16_recurrent_two_layers_and_both_directions(self):
+        class Classifier(nn.Module):
+            def __init__(self, layer):
+                super().__init__()
+                self.layer = layer(3, 5, batch_first=True, bidirectional=True, num_layers=2)
+                self.head = nn.Linear(10, 3)
+
+            def forward(self, x):
+                sequence, _ = self.layer(x)
+                return self.head(sequence[:, -1, :])
+
+        for kind in (nn.RNN, nn.LSTM):
+            model = Classifier(kind).eval()
+            x = torch.randn(1, 6, 3)
+            session = self.capture(model, x)
+            dest = self.root / kind.__name__
+            opts = dict(precision="int16")
+            manifest = convert_checkpoint(self.file, dest, **opts)
+            fields = {m["name"]: m for m in manifest["workspace_members"]}
+            self.assertEqual(fields["codes"]["elements"], 15)
+            lib = self.native(dest, session, "int16")
+            expected = lib.run(x.numpy(), "run")
+            np.testing.assert_allclose(expected, model(x).numpy()[0], atol=1e-4)
+            lib.run(-x.numpy(), "run")
+            np.testing.assert_array_equal(expected, lib.run(x.numpy(), "run"))
+            with self.assertRaisesRegex(ConversionError, "dynamic"):
+                analyze_session(session, activation_policy="static", **opts)
+
     @torch.no_grad()
     def test_reused_storage_is_bit_exact_at_two_optimization_levels(self):
         class Branch(nn.Module):
@@ -73,7 +179,7 @@ class DeploymentTests(unittest.TestCase):
         x = torch.randn(1, 1, 12, 12)
         session = self.capture(Branch(), x)
         base = self.root / "base"
-        with patch("model_converter.graph_emit.place_scratch",
+        with patch("model_converter.graph_resources.place_scratch",
                    side_effect=lambda members, *args: (members, {})):
             old = convert_checkpoint(self.file, base, precision="both")
         new = convert_checkpoint(self.file, self.package, precision="both")

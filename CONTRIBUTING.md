@@ -17,6 +17,14 @@
 | 回归和兼容性验证 | [tests/](ai_baseon_c/tests) 下的 `test_*.c` 覆盖算子，`python/` 覆盖转换和桌面服务，`verify_*.py` 覆盖跨模块功能。目标专用程序按目录隔离 |
 | 固定测试输入 | [tests/fixtures/](ai_baseon_c/tests/fixtures) 中的 `recurrent/` 同时保存 C 头文件及 Python 的 NPZ 参考。`benchmark-summary.json` 用于检验报告计算与绘图，`studio_packaged_factory.py` 用于打包流程检查 |
 
+### 转换器分层
+
+1. `model_types.py` 放通用模型类型和张量检查。`schema.py` 选择模型解析器，图捕获与各模型前端依赖基础类型，不回调入口。
+2. `input_data.py` 负责校准和验证文件的格式、容量与安全检查。转换器可以独立于桌面程序使用，禁止从转换器导入 `model_studio` 或 Tk。
+3. `quantization.py` 定义编码范围、点积上限和权重编码。`graph_plan.py` 选择融合及复用策略，`graph_resources.py` 的 `plan_layout` 统一计算工作区布局和常量字节。资源估算和 C 渲染共用该结果，估算阶段不读取校准样本。
+4. `graph_emit.py` 按执行计划生成 C 调用。`graph_quantization.h` 负责输入编码及浮点重定标，`graph_dot.h` 选择量化点积内核，`graph_q28.h` 处理可直接换算为 INT8 的连接。修改模板后须检查单文件打包清单和独立编译。
+5. `src/cnn.c` 维护公开算子、参数检查和调度，`src/kernels/nn_fir_f32.h` 处理连续一维浮点卷积和融合池化。内部头文件新增后同时检查 `tools/library_sources.py` 的独立部署清单。
+
 ### 文件如何归类
 
 | 内容 | 存放与保留方式 |

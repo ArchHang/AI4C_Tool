@@ -12,18 +12,7 @@ import torch
 
 from model_converter.schema import ConversionError, parse_spec
 
-
-def _validated_spec(session):
-    if session.spec is None:
-        raise ConversionError("Pruning/evaluation requires a supported CNN/RNN/LSTM graph")
-    if session.spec.architecture == "graph":
-        raise ConversionError("Studio candidate pruning and FP32 candidate comparison do not support operator graphs. "
-                              "Prune in PyTorch and compare the exported C outputs "
-                              "against the original model on the same inputs.")
-    dimensions = session.spec.dimensions
-    return parse_spec(session.state, session.metadata, session.spec.architecture,
-                      input_length=dimensions.get("input_length"),
-                      seq_length=dimensions.get("seq_length"))
+from .validation import _validated_spec
 
 
 def _metadata(session, spec):

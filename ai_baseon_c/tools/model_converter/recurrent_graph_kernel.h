@@ -9,7 +9,7 @@
 
 typedef struct graph_projection {
     const float *weights;
-    const int8_t *codes;
+    const graph_code_t *codes;
     const float *scales;
     const float *bias;
 } graph_projection_t;
@@ -23,7 +23,7 @@ typedef struct graph_direction {
 
 typedef struct graph_vector {
     const float *values;
-    const int8_t *codes;
+    const graph_code_t *codes;
     float scale;
     size_t count;
 } graph_vector_t;
@@ -31,7 +31,10 @@ typedef struct graph_vector {
 typedef struct graph_state {
     float *hidden;
     float *cell;  /* RNN 传 NULL，LSTM 每个隐藏单元占一个 float。 */
-    float *gates; /* INT8 模式下，后面紧接本帧输入和上一帧隐藏状态的量化数组。 */
+    float *gates;
+#if GRAPH_INT16
+    graph_code_t *codes; /* 半字使用独立的对齐数组，不能覆盖 float 对象。 */
+#endif
 } graph_state_t;
 
 static float graph_project(const graph_projection_t *matrix, size_t row, graph_vector_t vector)
@@ -41,7 +44,7 @@ static float graph_project(const graph_projection_t *matrix, size_t row, graph_v
 
 #if GRAPH_QUANTIZE
     if (matrix->codes != NULL) {
-        const int32_t sum = graph_dot_s8(vector.codes, matrix->codes + start, vector.count);
+        const graph_acc_t sum = graph_dot_codes(vector.codes, matrix->codes + start, vector.count);
 
         return graph_rescale(sum, matrix->scales[row], vector.scale) + bias;
     }
@@ -117,7 +120,12 @@ static int32_t graph_run_direction(const graph_direction_t *cfg, const float *in
 
 #if GRAPH_QUANTIZE
         if (cfg->input.codes != NULL) {
-            int8_t *codes = (int8_t *)(void *)(gates + rows);
+#if GRAPH_INT16
+            graph_code_t *codes = state.codes;
+#else
+            /* 字节编码区紧跟门值，先存当前输入，再存上一步的隐藏状态。 */
+            graph_code_t *codes = (graph_code_t *)(void *)(gates + rows);
+#endif
 
             x.codes = codes;
             x.scale = graph_quantize(x.values, x.count, codes);

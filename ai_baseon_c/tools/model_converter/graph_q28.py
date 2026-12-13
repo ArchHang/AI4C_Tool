@@ -85,7 +85,7 @@ def available(spec: ModelSpec, static: bool, depthwise: str) -> bool:
 
 def select(spec: ModelSpec, plan: GraphPlan, enabled: bool, precision: str) -> GraphPlan:
     """Preserve the original FP32 schedule and change only safe INT8 edges."""
-    if type(enabled) is not bool or (enabled and precision == "fp32"):
+    if type(enabled) is not bool or (enabled and precision not in ("int8", "both")):
         raise ConversionError("q28 requires a boolean switch and an INT8 graph")
     if not enabled:
         return plan

@@ -10,37 +10,10 @@ import numpy as np
 
 from library_sources import LIBRARY, RUNTIME_TARGETS, bundled_build_notes, export_runtime
 from .c_graph import (eca_workspace_member, emit_cnn, emit_common, emit_entry_points, emit_header, emit_int8_entry,
-                      emit_recurrent, float_literal, format_float_literal)
+                      emit_recurrent, float_literal, _write_c_array)
 from .c_layout import render_c
 from .quantization import quantize_rows
-from .schema import CNN_FEATURE_SCHEMAS, CNN_REP_SCHEMAS, ConversionError, validate_portable_storage
-
-
-def _write_c_array(stream, name, array):
-    """Write bounded chunks so a large weight matrix never becomes a list of Python strings."""
-    array = np.asarray(array)
-    if array.dtype == np.int64:
-        ctype = "int64_t"
-    elif array.dtype == np.float32:
-        ctype = "float"
-    else:
-        ctype = "int8_t" if array.dtype == np.int8 else "int32_t"
-    stream.write(f"static const {ctype} {name}[{array.size}] = {{\n")
-    # Bound the line width even for the longest signed literal of each type.
-    # Keep fixed groups so export never needs a second pass over the weights.
-    columns = {"float": 5, "int8_t": 16, "int32_t": 7, "int64_t": 4}[ctype]
-    flat = array.reshape(-1)
-    chunk_size = columns * (1024 // columns)
-    for begin in range(0, flat.size, chunk_size):
-        chunk = flat[begin:begin + chunk_size].tolist()
-        if ctype == "float":
-            values = list(map(format_float_literal, chunk))
-        else:
-            values = list(map(str, chunk)) if array.dtype.kind in "iu" else [str(int(v)) for v in chunk]
-        lines = ["    " + ", ".join(values[i:i + columns]) + ",\n"
-                 for i in range(0, len(values), columns)]
-        stream.writelines(lines)
-    stream.write("};\n\n")
+from .schema import CNN_FEATURE_SCHEMAS, CNN_REP_SCHEMAS, ConversionError, validate_portable_storage, validate_precision
 
 
 def c_array(name, array):
@@ -245,8 +218,7 @@ def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scal
         raise ConversionError("DSP-packed weights require the automatic target.")
     if not re.fullmatch(r"[a-z][a-z0-9_]*", prefix):
         raise ConversionError("prefix must be a lowercase C identifier beginning with a letter")
-    if precision not in ("int8", "fp32", "both"):
-        raise ConversionError("precision must be int8, fp32 or both")
+    validate_precision(spec, precision)
     if activation_policy == "dynamic" and calibration_data is not None:
         raise ConversionError("Calibration data requires activation_policy=static")
     if calibration_method not in ("minmax", "balanced") or ((calibration_method == "balanced" or calibration_protected_classes) and activation_policy != "static"):

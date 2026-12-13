@@ -169,7 +169,7 @@ class PointwiseBackendTests(unittest.TestCase):
     def test_signed_dot_extremes_unaligned_and_capacity_limit(self):
         # Keep this probe independent of Torch so the helper's exact overflow contract is visible.
         source = r"""
-#include "graph_int8_backend.h"
+#include "graph_dot.h"
 
 enum { MAX_TERMS = INT32_MAX / (127 * 127) };
 

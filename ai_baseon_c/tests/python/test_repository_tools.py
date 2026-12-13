@@ -1,5 +1,6 @@
 """Portable release-check and untrained-example contracts; no corpus or hardware."""
 
+import ast
 import contextlib
 import hashlib
 import io
@@ -20,6 +21,33 @@ from check_repository import _print_failed_process, _python_tests
 import configure_make
 from generate_example_models import generate_examples
 from verification_output import fresh_run_directory
+
+
+class LayeringTests(unittest.TestCase):
+    def test_converter_and_studio_import_direction(self):
+        """Include lazy imports in cycle checks without loading Torch or Tk."""
+        from graphlib import TopologicalSorter
+
+        dependencies = TopologicalSorter()
+        for package in ("model_converter", "model_studio"):
+            for path in (TOOLS / package).glob("*.py"):
+                name = package + "." + path.stem
+                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+                modules = set()
+                for entry in ast.walk(tree):
+                    if isinstance(entry, ast.Import):
+                        modules.update(item.name for item in entry.names)
+                    elif isinstance(entry, ast.ImportFrom):
+                        prefix = package + "." if entry.level else ""
+                        if entry.module:
+                            modules.add(prefix + entry.module)
+                        else:
+                            modules.update(prefix + item.name for item in entry.names)
+                if package == "model_converter":
+                    for module in modules:
+                        self.assertNotIn(module.split(".")[0], ("model_studio", "tkinter"), name)
+                dependencies.add(name, *modules)
+        dependencies.prepare()
 
 
 class DocumentationTests(unittest.TestCase):

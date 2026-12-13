@@ -7,7 +7,7 @@ import random
 import numpy as np
 import torch
 
-from .schema import ConversionError
+from .model_types import ConversionError
 
 
 def _numpy_state_changed(before):

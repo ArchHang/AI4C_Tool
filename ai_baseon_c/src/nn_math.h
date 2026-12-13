@@ -137,10 +137,56 @@ static inline float nn_math_leaky_relu(float value, float negative_slope)
     return value > 0.0f ? value : value * negative_slope;
 }
 
+#if NN_FAST_ACTIVATIONS
+/* 近似标准正态右尾概率 P(Z > x)，输入为非负数。每个单位区间取八个
+ * 切比雪夫节点 t_j = cos((2j+1)π/16)/2，在中心 k+0.5 处展开。
+ * 表中各行按升幂排列，目标值为 erfc((k+0.5+t_j)/sqrt(2))/2。 */
+static inline float nn_math_normal_tail(float magnitude)
+{
+    static const float coefficients[6][8] = {
+        {3.085375428e-01f, -3.520653248e-01f, 8.801502734e-02f, 4.400811717e-02f,
+         -2.014419250e-02f, -4.583208356e-03f, 2.901991596e-03f, 3.201253421e-04f},
+        {6.680719554e-02f, -1.295175999e-01f, 9.713884443e-02f, -2.698273398e-02f,
+         -6.084149238e-03f, 5.866790656e-03f, -5.734359147e-04f, -5.451102043e-04f},
+        {6.209665909e-03f, -1.752829924e-02f, 2.191028185e-02f, -1.533733308e-02f,
+         5.935939029e-03f, -6.650305004e-04f, -5.259045283e-04f, 2.537181135e-04f},
+        {2.326294052e-04f, -8.726828964e-04f, 1.527153538e-03f, -1.636256929e-03f,
+         1.178033417e-03f, -5.790686700e-04f, 1.753668912e-04f, -1.843570863e-05f},
+        {3.397580031e-06f, -1.598372364e-05f, 3.597533214e-05f, -5.128336852e-05f,
+         5.145903560e-05f, -3.879134965e-05f, 2.376003613e-05f, -9.955082533e-06f},
+        {1.898401258e-08f, -1.076953140e-07f, 2.968779995e-07f, -5.253183417e-07f,
+         6.584392622e-07f, -6.552200489e-07f, 6.052718504e-07f, -3.639357544e-07f},
+    };
+
+    /* 超过 6 时，舍去尾部对 GELU 的绝对影响小于 6e-9。先拦截 NaN 再转整数。 */
+    if (!(magnitude < 6.0f)) {
+        return 0.0f;
+    }
+
+    const uint32_t segment = (uint32_t)magnitude;
+    const float t = magnitude - ((float)segment + 0.5f);
+    const float *row = coefficients[segment];
+    float probability = row[7];
+
+    /* 用局部坐标做霍纳求值，避免在负半轴用两个接近 1 的数相减。 */
+    for (int i = 6; i >= 0; i--) {
+        probability = row[i] + t * probability;
+    }
+
+    return probability;
+}
+#endif
+
 static inline float nn_math_gelu(float value)
 {
+#if NN_FAST_ACTIVATIONS
+    const float tail = nn_math_normal_tail(fabsf(value));
+
+    return value * (value < 0.0f ? tail : 1.0f - tail);
+#else
     /* 先缩小输入，有限输入乘以误差函数的饱和值时也不会溢出。 */
     return (0.5f * value) * (1.0f + erff(0.7071067811865475f * value));
+#endif
 }
 
 static inline float nn_math_gelu_tanh(float value)

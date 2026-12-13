@@ -5,7 +5,7 @@ import torch
 from torch import nn
 
 from .cnn_features import apply_eca, feature_options, validate_feature_values
-from .schema import (CNN_FEATURE_SCHEMAS, ConversionError, fold_cnn_branch, positive_dimension, require_keys,
+from .model_types import (CNN_FEATURE_SCHEMAS, ConversionError, fold_cnn_branch, positive_dimension, require_keys,
                      store_folded_branch, tensor_array)
 
 

@@ -364,8 +364,8 @@ def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_po
     The maximum is over logical layer outputs (including logits), omitting input.
     Neither value is a peak-liveness or exact ABI memory measurement.
     """
-    if precision not in ("int8", "fp32", "both"):
-        raise ConversionError("precision must be int8, fp32 or both")
+    from model_converter.model_types import validate_precision
+    validate_precision(session.spec, precision)
     if weight_scaling not in ("maxabs", "mse"):
         raise ConversionError("weight_scaling must be maxabs or mse")
     if cache_policy not in ("none", "packed", "copy"):
@@ -397,7 +397,7 @@ def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_po
                               "calibration_method": calibration_method if activation_policy == "static" else None}
     if session.spec is not None:
         if graph:
-            from model_converter.graph_emit import graph_resources
+            from model_converter.graph_resources import graph_resources
             validate_graph_options(cache_policy, cache_budget_bytes, recurrent_block, activation_policy, calibration_method)
             payload, memory = graph_resources(session.spec, precision, fp32_depthwise=fp32_depthwise,
                                               depthwise_per_channel=depthwise_per_channel,
@@ -426,8 +426,8 @@ def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_po
                 selected = [layers[i] for i in sorted(depthwise_indices(session.spec))]
                 key = "fp32_depthwise_nodes" if fp32_depthwise else "depthwise_per_channel_nodes"
                 deployment[key] = [layer["name"] for layer in selected]
-                note = ("在 INT8 路径中，此深度卷积的输入和权重保留 FP32。" if fp32_depthwise else
-                        "在 INT8 路径中，此深度卷积的每个输入通道独立计算量化步长。")
+                note = ("此深度卷积的输入和权重保留 FP32。" if fp32_depthwise else
+                        "此深度卷积的每个输入通道独立计算量化步长。")
                 for layer in selected:
                     layer["notes"].append(note)
         else:

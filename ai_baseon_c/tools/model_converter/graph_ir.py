@@ -12,7 +12,7 @@ from torch import nn
 from torch.fx import GraphModule, Node, Proxy, Tracer
 
 from .graph_ir_ops import checked_shape, infer_shape
-from .schema import ConversionError, ModelSpec, tensor_array
+from .model_types import ConversionError, ModelSpec, tensor_array
 
 
 SCHEMA = "torch_graph_v1"

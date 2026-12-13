@@ -11,25 +11,27 @@ import torch
 from torch.nn import functional as F
 
 from .graph_plan import AFFINE, VIEWS, GraphPlan
+from .quantization import INT8, QuantizationFormat
 from .schema import ConversionError, GRAPH_INT8_POINTWISE, ModelSpec
 
 
 def scale_counts(spec: ModelSpec, plan: GraphPlan, precision: str) -> dict[int, int]:
     """Determine the exact constant payload without reading calibration data."""
     if precision == "fp32":
-        raise ConversionError("Static calibration requires an INT8 entry")
+        raise ConversionError("Static calibration requires a quantized entry")
+    targets = AFFINE if precision == "int16" else AFFINE | GRAPH_INT8_POINTWISE
     counts = {}
     for i, node in enumerate(spec.metadata["nodes"]):
         op = node["op"]
         if op in ("rnn", "lstm", "recurrent_view"):
             raise ConversionError("Recurrent graphs require dynamic activation quantization")
-        if op in AFFINE | GRAPH_INT8_POINTWISE and i not in plan.floating:
+        if op in targets and i not in plan.floating:
             counts[i] = node["attrs"]["groups"] if i in plan.per_channel else 1
     return counts
 
 
 def _samples(spec, path, limit):
-    from model_studio.validation import MAX_SAMPLES, _numpy_data
+    from .input_data import MAX_SAMPLES, _numpy_data
 
     if type(limit) is not int or not 1 <= limit <= MAX_SAMPLES:
         raise ConversionError(f"calibration_samples must be in [1, {MAX_SAMPLES}]")
@@ -110,7 +112,8 @@ _FUNCTIONS = {
 def calibrate_graph(spec: ModelSpec, counts: dict[int, int], path: Path | str,
                     limit: int, scale: float, zero_point: int,
                     output_peaks: dict[int, float] | None = None,
-                    lookup_inputs: dict[int, list] | None = None) -> tuple[dict, dict]:
+                    lookup_inputs: dict[int, list] | None = None, *,
+                    numeric: QuantizationFormat = INT8) -> tuple[dict, dict]:
     """Track node inputs and optional integer-region peaks in the same pass."""
     frames = _samples(spec, path, limit)
     nodes = spec.metadata["nodes"]
@@ -152,12 +155,12 @@ def calibrate_graph(spec: ModelSpec, counts: dict[int, int], path: Path | str,
                     del live[j]
     if not np.any(frames != (zero_point if frames.dtype == np.uint8 else 0)):
         raise ConversionError("All calibration inputs decode to zero")
-    steps = {i: (peak / 127).clamp_min(1e-12).numpy() for i, peak in peaks.items()}
+    steps = {i: (peak / numeric.limit).clamp_min(1e-12).numpy() for i, peak in peaks.items()}
     return steps, {
         "method": "minmax", "samples": len(frames),
         "input_dtype": str(frames.dtype),
         "selected_input_sha256": hashlib.sha256(memoryview(frames).cast("B")).hexdigest(),
         "input_scales": {nodes[i]["name"]: v.tolist() for i, v in steps.items()},
         "zero_range_channels": sum(int((p == 0).sum()) for p in peaks.values()),
-        "reference": "FP32 graph, symmetric signed INT8, nearest even, saturation",
+        "reference": f"FP32 graph, symmetric signed {numeric.name.upper()}, nearest even, saturation",
     }

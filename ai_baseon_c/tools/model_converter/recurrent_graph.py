@@ -6,7 +6,7 @@ import operator
 
 import torch
 
-from .schema import ConversionError
+from .model_types import ConversionError
 
 
 @dataclass(frozen=True)

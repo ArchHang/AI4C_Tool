@@ -60,10 +60,11 @@ def main(argv=None):
     parser.add_argument("--architecture", choices=("auto", "graph", "cnn", "rnn", "lstm"), default="auto",
                         help="Detect the model automatically (default), or require a specific weight layout. "
                              "Use rnn to confirm tanh for a matching state_dict that omits the activation.")
-    parser.add_argument("--precision", choices=("int8", "fp32", "both"), default="int8")
+    parser.add_argument("--precision", choices=("int8", "int16", "fp32", "both"), default="int8",
+                        help="int16: W16A16 operator graph with int64 sums. both: FP32 and INT8.")
     depthwise = parser.add_mutually_exclusive_group()
     depthwise.add_argument("--depthwise-per-channel", action="store_true",
-                           help="Compute a separate dynamic INT8 input scale for each channel "
+                           help="Compute a separate activation scale for each channel "
                                 "of a depthwise Conv1d/Conv2d in an operator graph.")
     depthwise.add_argument("--fp32-depthwise", action="store_true",
                            help="Keep depthwise convolutions in FP32 in the quantized operator graph.")
@@ -75,7 +76,7 @@ def main(argv=None):
     parser.add_argument("--input-scale", type=float, default=1 / 255)
     parser.add_argument("--input-zero-point", type=int, default=0)
     parser.add_argument("--q28", action="store_true",
-                        help="Use Q28 integer edges between compatible graph operators. "
+                        help="Use fixed-point rescaling between compatible INT8 operators. "
                              "Requires int8 or both. Check accuracy after export.")
     parser.add_argument("--activation-policy", choices=("dynamic", "static"), default="dynamic",
                         help="Static PTQ requires representative inputs for a feed-forward graph or CNN")

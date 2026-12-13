@@ -276,7 +276,7 @@ class AdvancedCompressionTests(unittest.TestCase):
     def test_taylor_budget_rejects_before_dataset_or_model_allocation(self):
         session, _ = make_session("rnn")
         with patch("model_studio.advanced_pruning.MAX_FIT_OPERATIONS", 1):
-            with patch("model_studio.validation._numpy_data") as reader:
+            with patch("model_converter.input_data._numpy_data") as reader:
                 with patch("model_studio.validation.build_model") as builder:
                     with self.assertRaisesRegex(ConversionError, "budget"):
                         prune_session(session, 0.3, "taylor", data_path="nonexistent.npy", max_samples=2)
