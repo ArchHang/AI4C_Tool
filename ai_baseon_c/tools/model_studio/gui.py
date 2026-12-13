@@ -954,11 +954,18 @@ class ModelStudio:
             options["calibration_method"] = self.calibration_method.get()
         if self.requantization.get() == "q28":
             options["q28"] = True
+            if self._dynamic_q28() and "ram_budget_bytes" in self.export_limits:
+                options["ram_budget_bytes"] = self.export_limits["ram_budget_bytes"]
         if self.depthwise_mode.get() == "fp32":
             options["fp32_depthwise"] = True
         elif self.depthwise_mode.get() == "channel":
             options["depthwise_per_channel"] = True
         return options
+
+    def _dynamic_q28(self):
+        """A shared FP32 workspace cannot shrink to byte-only activations."""
+        return (self.requantization.get() == "q28" and self.precision.get() == "int8"
+                and self.activation_policy.get() == "dynamic")
 
     def _sync_ptq_options(self, *args):
         arch = self.current.spec.architecture if self.current and self.current.spec else None
@@ -1193,6 +1200,7 @@ class ModelStudio:
         settings.pop("fp32_depthwise", None)
         settings.pop("depthwise_per_channel", None)
         settings.pop("q28", None)
+        settings.pop("ram_budget_bytes", None)
         from model_converter.model_types import supports_int16
         if settings["precision"] == "int16" and not supports_int16(session.spec):
             settings["precision"] = "int8"
@@ -1472,7 +1480,7 @@ class ModelStudio:
             destination = Path(parent) / name
             candidate, reference, validation = self.current, self.original, self.validation
             prefix, scale, zp = self.prefix.get(), float(self.scale.get()), int(self.zero_point.get())
-            limits = self.export_limits.copy()
+            limits = {k: v for k, v in self.export_limits.items() if k not in options}
             def work():
                 from .analysis import analyze_session
                 from .services import export_session
@@ -1491,7 +1499,12 @@ class ModelStudio:
                 self._select_step("export")
                 summary = "已生成 model.c、model.h 和编译说明 README.txt。"
                 if "q28" in manifest:
-                    summary += f" {len(manifest['q28']['paths'])} 段使用 Q28。请核对验证集输出。"
+                    summary += f" {len(manifest['q28']['paths'])} 段使用 Q28。"
+                    buffers = manifest["q28"].get("dynamic_buffers", {})
+                    replay = sum(item["dot_passes"] == 2 for item in buffers.values())
+                    if replay:
+                        summary += f"为满足工作区预算，{replay} 层会重算点积。"
+                    summary += "请核对验证集输出。"
                 if manifest.get("depthwise_per_channel_nodes"):
                     summary += f" {len(manifest['depthwise_per_channel_nodes'])} 个深度卷积的输入逐通道定标。"
                 elif manifest.get("fp32_depthwise_nodes"):
@@ -1554,6 +1567,8 @@ class ModelStudio:
         changed |= str(deployment.get("recurrent_block", 1)) != self.recurrent_block.get()
         changed |= deployment.get("activation_policy", "dynamic") != self.activation_policy.get()
         changed |= bool(deployment.get("q28")) != (self.requantization.get() == "q28")
+        if self._dynamic_q28():
+            changed |= deployment.get("ram_budget_bytes") != self.export_limits.get("ram_budget_bytes")
         if self.activation_policy.get() == "static":
             changed |= deployment.get("calibration_method") != self.calibration_method.get()
         return changed
@@ -1908,6 +1923,8 @@ class ModelStudio:
             fields.append(entry)
         description = ("请预留代码、栈、输入输出等空间。仅核对参数数组和一个按自然对齐估算的工作区。"
                        "应用后，本次会话每次导出都将重新检查，超限时停止导出。")
+        if self._dynamic_q28():
+            description += " 动态 Q28 将优先保留累加值，预算不足时尝试重算部分层。"
         ttk.Label(window, text=description, foreground=MUTED, wraplength=470).pack(fill="x")
         actions = ttk.Frame(window)
         actions.pack(side="bottom", fill="x", pady=(8, 0))
@@ -1922,7 +1939,14 @@ class ModelStudio:
         def calculate(event=None, *, apply=False):
             values = tuple(entry.get() for entry in fields)
             try:
-                text, exceeded = deployment_budget(self.analysis, *values)
+                report = self.analysis
+                limits = export_limits(*values)
+                if self._dynamic_q28():
+                    from .analysis import analyze_session
+                    options = self._report_options()
+                    options["ram_budget_bytes"] = limits["ram_budget_bytes"]
+                    report = analyze_session(self.current, **options)
+                text, exceeded = deployment_budget(report, *values)
             except ValueError as error:
                 self._set_text(output, str(error))
                 status.configure(text="请检查输入", foreground="#b04b22")
@@ -1931,9 +1955,11 @@ class ModelStudio:
             if apply or not self.export_limits:
                 self.budget_values = values
             if apply:
-                self.export_limits = export_limits(*values)
+                self.export_limits = limits
                 self.limit_button.configure(text="部署预算已启用 · 修改…")
                 window.destroy()
+                if self._dynamic_q28():
+                    self.reanalyze()
                 return
             self._set_text(output, text)
             status.configure(text="下界已超出预算" if exceeded else "下界未超限，仍需核对整机",
@@ -1952,6 +1978,8 @@ class ModelStudio:
             self.export_limits = {}
             self.limit_button.configure(text="检查部署预算…")
             window.destroy()
+            if self._dynamic_q28():
+                self.reanalyze()
 
         ttk.Button(actions, text="应用到导出", command=lambda: calculate(apply=True)).pack(side="right")
         if self.export_limits:

@@ -50,7 +50,8 @@ def export_session(session, output_dir, prefix="ai_model", precision="int8",
     deployment = dict(precision=precision, weight_scaling=weight_scaling, cache_policy=cache_policy,
                       cache_budget_bytes=cache_budget_bytes, recurrent_block=recurrent_block,
                       activation_policy=activation_policy, fp32_depthwise=fp32_depthwise,
-                      depthwise_per_channel=depthwise_per_channel, q28=q28)
+                      depthwise_per_channel=depthwise_per_channel, q28=q28,
+                      ram_budget_bytes=ram_budget_bytes)
     with staged_export(destination) as staging:
         analysis = analyze_session(session, calibration_method=calibration_method, **deployment)
         manifest = emit_model(session.spec, staging, prefix=prefix,

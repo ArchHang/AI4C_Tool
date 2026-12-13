@@ -159,6 +159,47 @@ app.close()
         press(dialog, "解除限制")
         self.assertFalse(self.app.export_limits)
 
+    def test_dynamic_q28_budget_preview_matches_export(self):
+        """Checking the budget is reversible and does not alter the selected graph."""
+        from model_converter import save_graph_checkpoint
+        nn = torch.nn
+        graph = nn.Sequential(nn.Linear(8, 64), nn.ReLU(), nn.Linear(64, 2)).eval()
+
+        def press(dialog, label):
+            next(w for group in dialog.winfo_children() for w in group.winfo_children()
+                 if w.winfo_class() == "TButton" and w.cget("text") == label).invoke()
+            self.wait_idle()
+
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "dense.pth"
+            save_graph_checkpoint(graph, torch.ones(1, 8), source)
+            self.app.model_path.set(str(source))
+            self.app.import_model()
+            self.wait_idle()
+            self.app.requantization.set("q28")
+            self.app.reanalyze()
+            self.wait_idle()
+            self.app.budget_values = ("32", "0.125", "0", "0")
+            dialog = self.app._open_budget()
+            body = next(w for w in dialog.winfo_children() if isinstance(w, tk.Text))
+            self.assertIn("重算点积 1 层", body.get("1.0", "end"))
+            self.assertNotIn("ram_budget_bytes", self.app._report_options())
+            press(dialog, "应用到导出")
+            self.assertFalse(self.app._estimate_changed())
+            self.assertEqual(self.app._report_options()["ram_budget_bytes"], 128)
+            with patch("model_studio.gui.filedialog.askdirectory", return_value=temp):
+                self.app._export_shortcut()
+                self.wait_idle()
+            self.assertFalse(self.errors)
+            path = Path(self.app.export_location.get()) / "manifest.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(self.app.analysis["deployment"]["q28"], manifest["q28"])
+            self.assertIn("重算点积", self.app.export_summary.get())
+            press(self.app._open_budget(), "解除限制")
+            self.assertNotIn("ram_budget_bytes", self.app._report_options())
+            buffers = self.app.analysis["deployment"]["q28"]["dynamic_buffers"]
+            self.assertEqual(next(iter(buffers.values()))["dot_passes"], 1)
+
     def test_q28_controls_follow_real_graph_and_export(self):
         from model_converter import save_graph_checkpoint
         nn = torch.nn

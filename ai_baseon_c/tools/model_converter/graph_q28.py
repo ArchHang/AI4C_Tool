@@ -19,6 +19,7 @@ class Edge:
     batchnorm: int | None
     relu: bool
     pool: int | None
+    activation: str = "identity"
 
 
 def _supported_pool(node, source):
@@ -28,9 +29,8 @@ def _supported_pool(node, source):
             and not any(attrs["padding"]) and not attrs.get("ceil_mode")
             and all(d == 1 for d in attrs.get("dilation", (1,)))):
         return False
-    # Dynamic peak detection precedes pooling. An ignored odd tail must
-    # never determine the scale of the next layer.
-    return all(n % 2 == 0 for n in source["shape"][-dims:])
+    # Only completed windows feed the dynamic range. Odd tails are ignored.
+    return len(source["shape"]) == dims + 2
 
 
 def _dynamic_edge(nodes, index, uses, plan):
@@ -40,7 +40,7 @@ def _dynamic_edge(nodes, index, uses, plan):
         return None, "model output"
     cursor = index
     bn = pool = None
-    relu = False
+    activation = "identity"
     while True:
         if uses[cursor] != 1:
             return None, "multiple readers"
@@ -54,16 +54,19 @@ def _dynamic_edge(nodes, index, uses, plan):
         if op in AFFINE:
             if cursor in plan.floating or cursor in plan.per_channel:
                 return None, "next layer requires float or per-channel inputs"
-            return Edge(cursor, bn, relu, pool), ""
+            positive = activation in ("relu", "relu6", "hardsigmoid")
+            return Edge(cursor, bn, positive, pool, activation), ""
         if op == "batchnorm" and cursor == index + 1 and nodes[index]["op"] != "linear":
             bn = cursor
-        elif op == "relu" and not relu and pool is None:
-            relu = True
+        elif (op in ("relu", "relu6", "abs", "silu", "hardsigmoid", "hardswish")
+              and activation == "identity" and pool is None):
+            activation = op
         elif op in ("maxpool1d", "maxpool2d") and pool is None:
             if nodes[index]["op"] == "linear":
                 return None, "pool axes differ from the projection"
-            if not relu or not _supported_pool(node, nodes[cursor - 1]):
-                return None, "pool geometry or signed dynamic peak"
+            if (activation not in ("identity", "relu", "relu6", "hardsigmoid")
+                    or not _supported_pool(node, nodes[cursor - 1])):
+                return None, "pool geometry or non-monotonic activation"
             if nodes[cursor - 1]["shape"] != nodes[index]["shape"]:
                 return None, "pool axes differ from the convolution"
             pool = cursor
@@ -136,6 +139,7 @@ def describe(spec: ModelSpec, plan: GraphPlan) -> dict:
     return {"q28": {
         "mode": "static" if plan.scales else "dynamic",
         "fraction_bits": 28,
+        **({"dynamic_buffers": dynamic_buffers(spec, plan)} if not plan.scales else {}),
         "range": [-127, 127],
         "fused_residuals": [nodes[i]["name"] for i in plan.merged_sums],
         "paths": paths,
@@ -202,7 +206,7 @@ def static_rows(spec: ModelSpec, plan: GraphPlan, index: int, weights: np.ndarra
 
 
 def compact_counts(plan: GraphPlan, counts: dict, precision: str) -> None:
-    """Store a byte per code, retaining int32 space for dynamic accumulators."""
+    """Size the live byte prefix. The planner reserves wider INT32 writes separately."""
     if precision != "int8":
         return
     if plan.integer_units:
@@ -211,13 +215,40 @@ def compact_counts(plan: GraphPlan, counts: dict, precision: str) -> None:
                 counts[i] = (counts[i] + 3) // 4
         return
     for index, edge in plan.q28.items():
-        if edge.pool is not None:
-            # The rolling maximum needs one int32 per pooled cell. It is
-            # compacted in place before the pool's byte output is copied.
-            for i in range(index, edge.pool):
-                counts[i] = counts[edge.pool]
-            for i in range(edge.pool, edge.consumer):
-                counts[i] = (counts[i] + 3) // 4
+        # Each dynamic producer owns one byte tensor, including its fused tail.
+        words = (counts[edge.consumer - 1] + 3) // 4
+        for i in range(index, edge.consumer):
+            counts[i] = words
+
+
+def projection_macs(spec, index, edge):
+    """Count dense MACs for one pass, excluding any discarded pooling tail."""
+    nodes = spec.metadata["nodes"]
+    node = nodes[index]
+    weights = spec.arrays[node["params"]["weight"]]
+    points = prod(node["shape"])
+    if edge.pool is not None:
+        pool = nodes[edge.pool]
+        points = prod(pool["shape"]) * prod(pool["attrs"]["kernel_size"])
+    return prod(weights.shape[1:]) * points
+
+
+def dynamic_buffers(spec, plan):
+    """Expose transient INT32 occupancy separately from live downstream bytes."""
+    nodes = spec.metadata["nodes"]
+    buffers = {}
+    for i, edge in plan.q28.items():
+        length = prod(nodes[edge.consumer - 1]["shape"])
+        keep = i not in plan.recompute
+        buffers[nodes[i]["name"]] = {
+            "mode": "retain" if keep else "recompute",
+            "dot_passes": 1 if keep else 2,
+            "extra_macs": 0 if keep else projection_macs(spec, i, edge),
+            "accumulator_bytes": length * 4 if keep else 0,
+            "output_bytes": length,
+            "activation": edge.activation,
+        }
+    return buffers
 
 
 def codes(offset: int) -> str:
@@ -246,7 +277,8 @@ def stage(nodes, index, plan, names, weights, src, offsets, step) -> str:
         if edge.pool is not None:
             height = 2 if nodes[edge.pool]["op"] == "maxpool2d" else 1
         fields = (f"{weights}, {names[params['weight']]}_scale, {bias}, "
-                  f"{scale}, {offset}, {height}, {relu}")
+                  f"{scale}, {offset}, {height}, GRAPH_DYN_{edge.activation.upper()}, "
+                  f"{int(index in plan.recompute)}, {relu}")
     config = f"static const graph_q28_filter_t fixed_{index} = {{\n    {fields}\n}};\n\n"
     dst = codes(offsets[index])
     if plan.scales:

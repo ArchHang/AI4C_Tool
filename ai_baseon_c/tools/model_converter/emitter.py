@@ -205,7 +205,7 @@ def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scal
                activation_policy="dynamic", calibration_data=None, calibration_samples=256,
                recurrent_block=1, calibration_method="minmax", calibration_protected_classes=None,
                bundled_target=None, static_head_profile=None, fp32_depthwise=False,
-               depthwise_per_channel=False, q28=False):
+               depthwise_per_channel=False, q28=False, ram_budget_bytes=None):
     validate_depthwise_options(spec, fp32_depthwise, depthwise_per_channel)
     if type(q28) is not bool or (q28 and spec.architecture != "graph"):
         raise ConversionError("q28 is a boolean option for INT8 operator graphs")
@@ -234,6 +234,7 @@ def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scal
                           weight_scaling=weight_scaling, mse_min_ratio=mse_min_ratio, mse_steps=mse_steps,
                           runtime_target=bundled_target or "auto", fp32_depthwise=fp32_depthwise,
                           depthwise_per_channel=depthwise_per_channel, activation_policy=activation_policy, q28=q28,
+                          ram_budget_bytes=ram_budget_bytes,
                           calibration_data=calibration_data, calibration_samples=calibration_samples)
     validate_portable_storage(spec)
     scale = np.float32(input_scale)

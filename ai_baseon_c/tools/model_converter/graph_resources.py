@@ -4,6 +4,7 @@ import math
 from dataclasses import dataclass, replace
 
 from . import graph_integer, graph_q28
+from .budget import aligned_workspace
 from .graph_memory import Scratch, place_scratch
 from .graph_plan import (AFFINE as _SPATIAL_AFFINE, VIEWS as _VIEWS,
                          GraphPlan, compact_intervals, make_plan)
@@ -80,13 +81,20 @@ def _workspace(spec, precision, plan):
     quant_scratch_node = None
     requests = []
     last_reader = {producer: i for i, producer in plan.reused.items()}
+    # In a dual package FP32 still needs the full tensors and pool outputs.
+    tails, writes = {}, {}
+    if precision == "int8" and not plan.scales:
+        for i, edge in plan.q28.items():
+            tails.update((j, i) for j in range(i + 1, edge.consumer))
+            if i not in plan.recompute:
+                writes[i] = _elements(nodes[edge.consumer - 1]["shape"])
     silu_table = False
     for index, node in enumerate(nodes):
         op, sources = node["op"], node["inputs"]
         counts[index] = _elements(node["shape"])
         if op in _VIEWS and counts[index] != counts[sources[0]]:
             raise ConversionError(f"View at node {index} changes the number of elements")
-        roots[index] = roots[sources[0]] if op in _VIEWS else index
+        roots[index] = roots[sources[0]] if op in _VIEWS else tails.get(index, index)
         ends[index] = index
         for source in sources:
             ends[roots[source]] = index
@@ -134,7 +142,7 @@ def _workspace(spec, precision, plan):
             offsets[index] = offsets[roots[index]]
             aliases[index] = aliases[roots[index]]
             continue
-        size = counts[index]
+        size = writes.get(index, counts[index])
         active = {root: offset for root, offset in active.items() if ends[root] >= index}
         reuse = None
         if index >= 0 and nodes[index]["op"] in _IN_PLACE:
@@ -163,7 +171,10 @@ def _workspace(spec, precision, plan):
         offsets[index] = active[index] = offset
         aliases[index] = index if reuse is None else aliases[reuse]
         capacity = max(capacity, offset + size)
-    offsets, capacity = compact_intervals(offsets, aliases, ends, counts, capacity)
+    # A stored dot product is four times wider while the kernel is running.
+    # The usual size-ordered compaction is also safe with full write widths.
+    allocation = {**counts, **writes}
+    offsets, capacity = compact_intervals(offsets, aliases, ends, allocation, capacity)
     members = [("float", "arena", capacity)]
     if plan.q28 and not plan.scales:
         members.append(("float", "q28_step", 1))
@@ -176,12 +187,13 @@ def _workspace(spec, precision, plan):
     if silu_table:
         members.append(("int8_t", "silu_table", 256))
     original_bytes = _workspace_bytes(members)
-    members, scratch = place_scratch(members, requests, aliases, ends, offsets, counts)
+    members, scratch = place_scratch(members, requests, aliases, ends, offsets, counts,
+                                     **({"writes": writes} if writes else {}))
     if _workspace_bytes(members) > 0x7fffff00:
         raise ConversionError("Combined graph workspace exceeds the portable 32-bit object limit")
     # The high-water mark is a property of the final placement. The largest
     # single output need not reach it when residual inputs are still live.
-    peak = next(i for i in aliases if offsets[i] + counts[i] == capacity)
+    peak = next(i for i in aliases if offsets[i] + allocation[i] == capacity)
     locations = {
         "workspace_peak_node": nodes[peak]["name"] if peak >= 0 else "input",
         "quant_scratch_node": quant_scratch_node,
@@ -243,7 +255,7 @@ class GraphLayout:
 
 
 def plan_layout(spec, precision, fp32_depthwise=False, depthwise_per_channel=False,
-                    activation_policy="dynamic", q28=False) -> GraphLayout:
+                activation_policy="dynamic", q28=False, ram_budget_bytes=None) -> GraphLayout:
     """Resolve lifetimes and types before allocating calibration or weight buffers."""
     validate_precision(spec, precision)
     plan = make_plan(spec, precision, fp32_depthwise, depthwise_per_channel)
@@ -256,13 +268,58 @@ def plan_layout(spec, precision, fp32_depthwise=False, depthwise_per_channel=Fal
         raise ConversionError("Unknown activation policy")
     plan = graph_q28.select(spec, plan, q28, precision)
     kinds = _parameter_kinds(spec, precision, plan)
+    if (plan.q28 and not plan.scales and precision == "int8"
+            and type(ram_budget_bytes) is int and 0 <= ram_budget_bytes < 2**63):
+        return _fit_dynamic(spec, plan, kinds, ram_budget_bytes)
     offsets, members, locations, plan = _workspace(spec, precision, plan)
     payload, memory = _resources(spec, kinds, members, counts, plan)
     return GraphLayout(plan, kinds, offsets, members, locations, payload, memory)
 
 
+def _fit_dynamic(spec, plan, kinds, budget):
+    """Spend RAM on expensive projections first. Never change graph arithmetic."""
+    def candidate(replay):
+        trial = replace(plan, recompute=frozenset(replay))
+        offsets, fields, locations, trial = _workspace(spec, "int8", trial)
+        payload, memory = _resources(spec, kinds, fields, {}, trial)
+        return GraphLayout(trial, kinds, offsets, fields, locations, payload, memory)
+
+    def size(layout):
+        return aligned_workspace(layout.memory["workspace_members"])
+
+    full = candidate(())
+    if size(full) <= budget:
+        return full
+
+    # Keep the policy bounded for very deep graphs. A prefix search trades
+    # only complete layers. No runtime allocation or partial retry is needed.
+    def priority(i):
+        return -graph_q28.projection_macs(spec, i, plan.q28[i]), i
+
+    order = sorted(plan.q28, key=priority)
+    best = candidate(order)
+    if len(order) <= 32:
+        replay = set(order)
+        for i in order:
+            trial = candidate(replay - {i})
+            if size(trial) <= budget or size(trial) <= size(best):
+                best = trial
+                replay.remove(i)
+    else:
+        lo, hi = 0, len(order)
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            trial = candidate(order[mid:])
+            if size(trial) <= budget:
+                best, lo = trial, mid
+            else:
+                hi = mid
+    return best if size(best) < size(full) else full
+
+
 def graph_resources(spec, precision, fp32_depthwise=False, depthwise_per_channel=False,
-                    activation_policy="dynamic", q28=False):
+                    activation_policy="dynamic", q28=False, ram_budget_bytes=None):
     """Return Studio's per-array payload and workspace accounting without reading samples."""
-    layout = plan_layout(spec, precision, fp32_depthwise, depthwise_per_channel, activation_policy, q28)
+    layout = plan_layout(spec, precision, fp32_depthwise, depthwise_per_channel,
+                         activation_policy, q28, ram_budget_bytes)
     return layout.payload, {**layout.memory, **layout.locations}

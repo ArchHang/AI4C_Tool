@@ -39,7 +39,7 @@ python ai_baseon_c/tools/convert_model.py build/examples/image.pth --output-dir 
 
 打开 `build/image/README.txt` 查看编译命令。该示例接收 `[1,3,16,24]` 的连续浮点图像，返回 4 个分数。用自己的模型部署时，务必复用训练预处理，并用真实输入[核对输出和内存预算](docs/guide.md#validation)。
 
-通用图会自动规划工作区。默认使用动态 INT8，无需校准集。对分数误差敏感时，可用 `--precision int16` 导出 [16 位权重和输入、64 位累加](docs/guide.md#int16)的模型。INT8 可选用 [Q28 定点重定标](docs/guide.md#q28) 连接卷积和全连接。前馈模型使用[代表性训练样本静态校准](docs/guide.md#static-calibration)后，符合条件的残差、门控、平均池化和非线性激活也能在整数域执行。目标设备内存紧张时，可在[部署预算](docs/guide.md#deployment-budget)中限制参数数组和工作区的大小。
+通用图会自动规划工作区。默认使用动态 INT8，无需校准集。对分数误差敏感时，可用 `--precision int16` 导出 [16 位权重和输入、64 位累加](docs/guide.md#int16)的模型。INT8 可选用 [Q28 定点重定标](docs/guide.md#q28) 连接卷积和全连接。动态 Q28 默认保留点积结果并原地压缩。单独导出 INT8 时，可用 `--ram-budget-bytes` 限制工作区，让部分层重算以节省 RAM。前馈模型使用[代表性训练样本静态校准](docs/guide.md#static-calibration)后，符合条件的残差、门控、平均池化和非线性激活也能在整数域执行。目标设备内存紧张时，可在[部署预算](docs/guide.md#deployment-budget)中限制参数数组和工作区的大小。
 
 ## 许可和反馈
 

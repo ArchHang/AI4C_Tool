@@ -47,7 +47,7 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
                           calibration_protected_classes=calibration_protected_classes,
                           static_head_profile=static_head_profile, bundled_target=bundled_target,
                           fp32_depthwise=fp32_depthwise, depthwise_per_channel=depthwise_per_channel,
-                          q28=q28)
+                          q28=q28, ram_budget_bytes=ram_budget_bytes)
         enforce_budget(staging, manifest, flash_budget_bytes, ram_budget_bytes)
         return manifest
 
@@ -109,7 +109,9 @@ def main(argv=None):
     parser.add_argument("--runtime-target", choices=RUNTIME_TARGETS, default="auto",
                         help="Embedded backend policy. Selecting a portable target includes the runtime and compiler instructions.")
     parser.add_argument("--flash-budget-bytes", type=int, help="Available bytes for constant parameter arrays only")
-    parser.add_argument("--ram-budget-bytes", type=int, help="Available bytes for one aligned workspace")
+    parser.add_argument("--ram-budget-bytes", type=int,
+                        help="Bytes for one aligned workspace. Dynamic INT8 Q28 can recompute "
+                             "selected dot products to fit this limit.")
     args = parser.parse_args(argv)
     try:
         manifest = convert_checkpoint(**vars(args))

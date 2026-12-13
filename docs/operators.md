@@ -21,6 +21,7 @@
 | 可选模式 | 能并入整数路径的 PyTorch 操作 |
 |---|---|
 | 动态、静态 | `Conv1d`、`Conv2d`、`Linear`、紧邻卷积的 `BatchNorm1d/2d`、`ReLU`、指定窗口的 `MaxPool1d/2d` 和保持顺序的视图 |
+| 动态定点计算 | `ReLU6`、`Hardsigmoid`、`abs`、`SiLU`、`Hardswish`。后两者使用激活前的有符号步长，逐点在整数域计算门控 |
 | 静态定点计算 | `ReLU6`、`Hardsigmoid`、非重叠 `AvgPool1d/2d`、输出空间为 1 的 `AdaptiveAvgPool1d/2d`、等形状或逐通道广播的张量加乘 |
 | 静态查表 | 紧接投影的 `SiLU`、`GELU`、`Sigmoid`、`Tanh`、`Hardswish`、`Softplus`、`LeakyReLU`、`abs`。也支持下文列出的等价函数写法 |
 

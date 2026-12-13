@@ -26,7 +26,7 @@ def _first_gap(spans, request):
     return offset
 
 
-def place_scratch(members, requests, aliases, ends, offsets, counts):
+def place_scratch(members, requests, aliases, ends, offsets, counts, *, writes=None):
     """Reuse dead tensor storage only when the whole workspace gets smaller.
 
     Keep each original array as a fallback. A scratch buffer can outlive the
@@ -43,6 +43,10 @@ def place_scratch(members, requests, aliases, ends, offsets, counts):
         (i, last, offsets[i] * 4, (offsets[i] + counts[i]) * 4)
         for i, last in last_read.items()
     ]
+    # An in-place INT32 -> INT8 conversion needs the full span only at
+    # its producer. A later kernel may borrow the released suffix.
+    for i, words in (writes or {}).items():
+        spans.append((i, i, offsets[i] * 4, (offsets[i] + words) * 4))
     fields = list(members)
     capacity = fields[0][2] * 4
     placements = {}

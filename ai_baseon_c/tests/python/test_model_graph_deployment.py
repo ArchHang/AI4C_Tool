@@ -402,6 +402,121 @@ class DeploymentTests(unittest.TestCase):
                                        model(v).numpy().ravel(), atol=.025, rtol=.02)
 
     @torch.no_grad()
+    def test_dynamic_q28_budget_preserves_every_score(self):
+        """The first layer has the largest buffer, the second has the most MACs."""
+        model = nn.Sequential(nn.Conv2d(1, 8, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
+                              nn.Conv2d(8, 12, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
+                              nn.Flatten(), nn.Linear(48, 10)).eval()
+        x = torch.randn(1, 1, 8, 8)
+        session = self.capture(model, x)
+        source = np.random.default_rng(25).integers(256, size=(16, 64), dtype=np.uint8)
+        source[0].fill(0)
+        source[1].fill(255)
+        baseline = None
+        for size, passes in ((580, [1, 1]), (324, [2, 1]), (196, [2, 2])):
+            directory = self.root / str(size)
+            opts = {"precision": "int8", "q28": True, "ram_budget_bytes": size}
+            report = export_session(session, directory, **opts)
+            manifest = report["manifest"]
+            self.assertEqual(report["analysis"]["deployment"]["q28"], manifest["q28"])
+            self.assertEqual(manifest["deployment_budget"]["workspace_bytes_aligned"], size)
+            buffers = list(manifest["q28"]["dynamic_buffers"].values())
+            self.assertEqual([entry["dot_passes"] for entry in buffers], passes)
+            self.assertEqual([entry["output_bytes"] for entry in buffers], [128, 48])
+            self.assertEqual([entry["extra_macs"] for entry in buffers],
+                             [(passes[0] - 1) * 4608, (passes[1] - 1) * 13824])
+            native = self.native(directory, session)
+            self.assertEqual(native.library.ai_model_workspace_size(), size)
+            scores = np.stack([native.run(row) for row in source])
+            floating = native.run(x.numpy(), "run_quantized")
+            if baseline is None:
+                baseline = scores, floating
+            self.assertEqual(scores.tobytes(), baseline[0].tobytes())
+            self.assertEqual(floating.tobytes(), baseline[1].tobytes())
+            np.testing.assert_allclose(floating, model(x).numpy()[0], atol=.025, rtol=.02)
+
+        with self.assertRaisesRegex(ConversionError, "196 B"):
+            convert_checkpoint(self.file, self.package, q28=True, ram_budget_bytes=195)
+        self.assertFalse(self.package.exists())
+
+    @torch.no_grad()
+    def test_dynamic_q28_pool_ignores_odd_tail(self):
+        """After a negative BN the retained signed magnitude must come from a winning cell."""
+        bn = nn.BatchNorm1d(1)
+        bn.weight.fill_(-1.)
+        model = nn.Sequential(nn.Conv1d(1, 1, 1, bias=False), bn, nn.MaxPool1d(2),
+                              nn.Conv1d(1, 1, 1, bias=False))
+        model[0].weight.fill_(1.)
+        model[3].weight.fill_(1.)
+        x = torch.tensor([[[1., 127., -2., 126., 3., 4., -127.]]])
+        session = self.capture(model, x)
+        for mode in ("int8", "both"):
+            path = self.root / mode
+            convert_checkpoint(self.file, path, q28=True, precision=mode)
+            c = self.native(path, session, mode, "-Os")
+            np.testing.assert_allclose(c.run(x.numpy(), "run_quantized"),
+                                       model(x).numpy().ravel(), atol=.011)
+
+    @torch.no_grad()
+    def test_dynamic_q28_odd_grouped_pool_with_live_skip(self):
+        """A float skip remains live across compacted sums and a fused signed pool."""
+        class Skip(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.body = nn.Sequential(nn.Conv2d(2, 6, 3, padding=2, dilation=2, groups=2),
+                                          nn.BatchNorm2d(6), nn.MaxPool2d(2),
+                                          nn.Conv2d(6, 2, 1))
+                self.body[1].weight[::2].fill_(-1.25)
+                self.skip = nn.AvgPool2d(2)
+
+            def forward(self, x):
+                return self.skip(x) + self.body(x)
+
+        model = Skip().eval()
+        x = torch.randn(1, 2, 7, 11)
+        session = self.capture(model, x)
+        ref = analyze_session(session, precision="int8", q28=True, ram_budget_bytes=0)
+        cap = aligned_workspace(ref["deployment"]["workspace_members"])
+        convert_checkpoint(self.file, self.package, q28=True)
+        low = self.root / "low"
+        m = convert_checkpoint(self.file, low, q28=True, ram_budget_bytes=cap,
+                               runtime_target="portable")
+        buffers = m["q28"]["dynamic_buffers"]
+        self.assertEqual(next(iter(buffers.values()))["output_bytes"], 90)
+        a, b = self.native(self.package, session), self.native(low, session, opt="-Os")
+        for frame in (x, -x, x * 0, torch.randn_like(x)):
+            expected = model(frame).numpy().ravel()
+            result = a.run(frame.numpy(), "run_quantized")
+            np.testing.assert_allclose(result, expected, atol=.04, rtol=.02)
+            self.assertEqual(result.tobytes(), b.run(frame.numpy(), "run_quantized").tobytes())
+
+    @torch.no_grad()
+    def test_dynamic_q28_gates_and_dense_replay(self):
+        """Large signed hidden layers force a second multirow projection in a small arena."""
+        class Absolute(nn.Module):
+            def forward(self, x):
+                return x.abs()
+
+        x = torch.randn(1, 3, 7)
+        for i, act in enumerate((nn.Hardswish(), nn.SiLU(), nn.ReLU6(), nn.Hardsigmoid(), Absolute())):
+            model = nn.Sequential(nn.Linear(7, 64), act, nn.Linear(64, 4))
+            session = self.capture(model, x)
+            baseline = self.root / f"retained{i}"
+            replay = self.root / f"replayed{i}"
+            convert_checkpoint(self.file, baseline, q28=True)
+            budget = analyze_session(session, precision="int8", q28=True, ram_budget_bytes=0)
+            limit = aligned_workspace(budget["deployment"]["workspace_members"])
+            m = convert_checkpoint(self.file, replay, q28=True, ram_budget_bytes=limit)
+            first = next(iter(m["q28"]["dynamic_buffers"].values()))
+            self.assertEqual(first["dot_passes"], 2)
+            a, b = self.native(baseline, session), self.native(replay, session)
+            for sample in (x, -x, x * 0, x * 10):
+                out = a.run(sample.numpy(), "run_quantized")
+                self.assertEqual(out.tobytes(), b.run(sample.numpy(), "run_quantized").tobytes())
+                np.testing.assert_allclose(out, model(sample).numpy().ravel(),
+                                           atol=.025 * max(1, sample.abs().max().item()), rtol=.02)
+
+    @torch.no_grad()
     def test_q28_dynamic_multirow_projection_and_static_branch_barrier(self):
         x = torch.randn(1, 3, 7)
         model = nn.Sequential(nn.Linear(7, 9), nn.ReLU(), nn.Linear(9, 4))
@@ -480,7 +595,7 @@ class DeploymentTests(unittest.TestCase):
 
         x = torch.ones(1, 1, 7)
         for model in (FanOut(), nn.Sequential(nn.Conv1d(1, 2, 1), nn.ReLU(),
-                                              nn.MaxPool1d(2), nn.Conv1d(2, 1, 1))):
+                                              nn.MaxPool1d(2, stride=1), nn.Conv1d(2, 1, 1))):
             self.capture(model, x)
             with self.assertRaisesRegex(ConversionError, "Q28"):
                 convert_checkpoint(self.file, self.package, q28=True)

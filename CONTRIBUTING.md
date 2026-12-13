@@ -22,7 +22,7 @@
 1. `model_types.py` 放通用模型类型和张量检查。`schema.py` 选择模型解析器，图捕获与各模型前端依赖基础类型，不回调入口。
 2. `input_data.py` 负责校准和验证文件的格式、容量与安全检查。转换器可以独立于桌面程序使用，禁止从转换器导入 `model_studio` 或 Tk。
 3. `quantization.py` 定义编码范围、点积上限和权重编码。`graph_plan.py` 选择融合及复用策略，`graph_resources.py` 的 `plan_layout` 统一计算工作区布局和常量字节。资源估算和 C 渲染共用该结果，估算阶段不读取校准样本。
-4. `graph_emit.py` 按执行计划生成 C 调用。`graph_quantization.h` 负责输入编码及浮点重定标，`graph_dot.h` 选择量化点积内核，`graph_q28.h` 处理可直接换算为 INT8 的连接。修改模板后须检查单文件打包清单和独立编译。
+4. `graph_emit.py` 按执行计划生成 C 调用。`graph_quantization.h` 负责输入编码及浮点重定标，`graph_dot.h` 选择量化点积内核，`graph_q28.h` 定义共用的编码规则及静态内核，`graph_dynamic.h` 实现动态 Q28。修改模板后须检查单文件打包清单和独立编译。
 5. `src/cnn.c` 维护公开算子、参数检查和调度，`src/kernels/nn_fir_f32.h` 处理连续一维浮点卷积和融合池化。内部头文件新增后同时检查 `tools/library_sources.py` 的独立部署清单。
 
 ### 文件如何归类
@@ -50,7 +50,7 @@ python ai_baseon_c/tools/check_repository.py --build-system cmake
 - 新增算子时，先确认 `graph_ir_capture.py` 支持的 PyTorch 写法，在 `graph_ir_ops.py` 中独立复核形状、属性和参数。循环层另见 `recurrent_graph.py`。
 - 通用图用 `graph_plan.py` 规划融合与张量复用，`graph_memory.py` 为临时数组寻找空闲区间。参考 [TFLite Micro 离线内存规划](https://github.com/tensorflow/tflite-micro/blob/main/docs/memory_management.md)，偏移在导出时确定。新增算子需核对最后一次读取、视图、原位写入和共享分支，读写发生在同一步时按冲突处理。
 - `graph_calibration.py` 在 CPU 上按白名单重放前馈图。新增前馈算子需同步验证校准语义。`graph_emit.py` 与同目录 C 模板生成通用图，专用结构使用 `schema.py`、`c_graph.py` 和 `emitter.py`。两条路径共用 `budget.py`，均需检查工作台估算与实际导出的一致性。
-- `graph_q28.py` 处理动态连接和定点投影，`graph_integer.py` 规划静态整数分支并生成常量和激活表，`graph_q28.h` 执行定点计算。修改连接规则时需验证步长传递、累加上界、负 BN 缩放、分支共享、广播别名、浮点回退、工作区生命周期和双版本包中的 FP32 入口。
+- `graph_q28.py` 处理动态连接和定点投影，`graph_integer.py` 规划静态整数分支并生成常量和激活表，`graph_resources.py` 按预算选择保留或重算。动态路径需分别保护首遍写入的 INT32 区和压缩后仍在使用的 INT8 前缀，并验证两种模式的逐位一致性。修改连接规则时需验证步长传递、累加上界、负 BN 缩放、分支共享、广播别名、浮点回退、工作区生命周期和双版本包中的 FP32 入口。
 - 同步更新[算子速查](docs/operators.md)中的模块、函数、精度和限制。检查捕获、检查点加载、GUI 分析、导出、独立编译及数值结果。加入不兼容参数或形状的失败用例，避免把仅含权重的文件误识别为完整推理图。
 - 内核与量化变更应使用独立参考，覆盖边界、溢出、对齐、缓冲重叠、异常后恢复、重复调用及不同优化级别。性能对照须固定模型、输入、编译参数和计时范围，分别记录参数量、常量字节、固件和运行内存。区分实际运行、编译检查和模拟结果。
 

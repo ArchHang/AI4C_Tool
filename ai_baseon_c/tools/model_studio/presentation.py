@@ -32,7 +32,8 @@ METHOD_HINTS = {
 
 HELP = {
     "q28": "两个选项的权重、输入编码都是 INT8。浮点方案先恢复实数值。Q28 用带 28 位小数的定点系数直接换算整数码。\n"
-           "动态模式无需样本。静态校准还可覆盖残差、门控、平均池化和非线性激活。\n"
+           "动态模式根据当前输入求步长。单独导出 INT8 时可在“检查部署预算”限制工作区，"
+           "空间紧张时会重算部分层的点积。静态校准还可覆盖残差、门控、平均池化和非线性激活。\n"
            "每个查表激活额外使用 1,023 字节。未覆盖的连接仍可使用浮点。"
            "请用独立数据比较准确率。",
     "static_head_profile": "选择训练时保存的静态输出层 JSON，并沿用拟合时的权重定标方式。导出时核对模型、激活量程、校准样本及分类头量化。留空使用普通均衡校准。",
@@ -140,6 +141,13 @@ def deployment_budget(report: dict, flash: str, sram: str, flash_reserve: str,
     constants, flash_exceeded = _budget_line("Flash", flash, flash_reserve, parameters)
     memory, sram_exceeded = _budget_line("SRAM", sram, sram_reserve, workspace)
     lines = [constants, memory, ""]
+    buffers = info.get("q28", {}).get("dynamic_buffers", {})
+    if buffers:
+        replay = sum(item["dot_passes"] == 2 for item in buffers.values())
+        lines.append(f"动态 Q28    保留累加值 {len(buffers) - replay} 层，重算点积 {replay} 层")
+        if replay:
+            extra = sum(item["extra_macs"] for item in buffers.values())
+            lines.append(f"重算开销    约增加 {extra:,} 次乘加（按稠密卷积或全连接估算）")
     if info.get("scratch_reuse_bytes"):
         lines.append(f"临时缓冲复用    已节省 {info['scratch_reuse_bytes']:,} B")
     arrays = info.get("array_payload_by_parameter", {})

@@ -28,6 +28,7 @@ class GraphPlan:
     scratch: dict = field(default_factory=dict)
     scales: dict = field(default_factory=dict)
     q28: dict = field(default_factory=dict)
+    recompute: frozenset = frozenset()
     q28_skips: dict = field(default_factory=dict)
     integer_units: dict = field(default_factory=dict)
 

@@ -355,7 +355,7 @@ def _json_safe(value):
 def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_policy="none",
                     cache_budget_bytes=None, recurrent_block=1, activation_policy="dynamic",
                     calibration_method="minmax", fp32_depthwise=False, depthwise_per_channel=False,
-                    q28: bool = False):
+                    q28: bool = False, ram_budget_bytes: int | None = None):
     """Return JSON-safe graph/inventory data without exporting or running inference.
 
     ``weight_bytes`` is deployed constant-array payload assigned to a logical
@@ -401,11 +401,15 @@ def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_po
             validate_graph_options(cache_policy, cache_budget_bytes, recurrent_block, activation_policy, calibration_method)
             payload, memory = graph_resources(session.spec, precision, fp32_depthwise=fp32_depthwise,
                                               depthwise_per_channel=depthwise_per_channel,
-                                              activation_policy=activation_policy, q28=q28)
+                                              activation_policy=activation_policy, q28=q28,
+                                              ram_budget_bytes=ram_budget_bytes)
             deployment["fp32_depthwise"] = fp32_depthwise
             deployment["depthwise_per_channel"] = depthwise_per_channel
             layers, weight_names = _operator_layers(session.spec, payload)
             if q28:
+                buffers = memory["q28"].get("dynamic_buffers", {})
+                if buffers and ram_budget_bytes is not None and precision == "int8":
+                    deployment["ram_budget_bytes"] = ram_budget_bytes
                 paths = memory["q28"]["paths"]
                 by_name = {}
                 for path in paths:
@@ -417,6 +421,13 @@ def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_po
                     if name in by_name:
                         targets = "、".join(dict.fromkeys(by_name[name]))
                         layer["notes"].append(f"从这里到 {targets} 使用 Q28 整数路径。")
+                    if name in buffers:
+                        item = buffers[name]
+                        if item["dot_passes"] == 1:
+                            detail = f"保留 {item['accumulator_bytes']:,} B 累加值，原地压缩"
+                        else:
+                            detail = "为满足工作区预算，首遍求范围，第二遍重算点积"
+                        layer["notes"].append(f"{detail}，输出 {item['output_bytes']:,} B。")
                     if name in tables:
                         layer["notes"].append(f"离线生成 {tables[name]} 字节激活表。")
                     if name in merged:

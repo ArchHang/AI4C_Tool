@@ -133,6 +133,10 @@ def _kernel_source(spec, precision, wide_rescale, plan, target):
         flags["Q28_RESIDUAL"] = bool(plan.merged_sums)
         if flags["Q28_LUT"]:
             flags["Q28_RADIUS"] = graph_integer.LUT_RADIUS
+        if not plan.scales:
+            flags["Q28_REPLAY"] = bool(plan.recompute)
+            for op in ("silu", "hardswish", "hardsigmoid", "abs", "relu6"):
+                flags["Q28_" + op.upper()] = any(e.activation == op for e in plan.q28.values())
         flags.update(Q28_STATIC=bool(plan.scales), Q28_POOL=bool(plan.encoded_pools),
                      Q28_RELU=all(edge.relu for edge in plan.q28.values())
                      and not any(i not in plan.q28 and not u.relu and not u.maximum
@@ -168,6 +172,8 @@ def _kernel_source(spec, precision, wide_rescale, plan, target):
         code.append(depthwise.replace("@KIND@", plan.numeric.name))
     if plan.q28:
         code.append((_TEMPLATES / "graph_q28.h").read_text(encoding="utf-8"))
+        if not plan.scales:
+            code.append((_TEMPLATES / "graph_dynamic.h").read_text(encoding="utf-8"))
     if ops & _RECURRENT:
         from .recurrent_graph_c import recurrent_source
         code.append(recurrent_source(ops))
@@ -686,7 +692,7 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
                input_zero_point=0, checkpoint_sha256=None, weight_scaling="maxabs",
                mse_min_ratio=0.5, mse_steps=101, runtime_target=None, fp32_depthwise=False,
                depthwise_per_channel=False, activation_policy="dynamic", calibration_data=None,
-               calibration_samples=256, q28=False):
+               calibration_samples=256, q28=False, ram_budget_bytes=None):
     """Write a standalone export into the caller's staging directory and return its manifest."""
     if not re.fullmatch(r"[a-z][a-z0-9_]*", prefix):
         raise ConversionError("prefix must be a lowercase C identifier beginning with a letter")
@@ -703,7 +709,7 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
             or type(input_zero_point) is not int or not 0 <= input_zero_point <= 255):
         raise ConversionError("uint8 input requires positive finite float32 scale and zero point in [0,255]")
     layout = plan_layout(spec, precision, fp32_depthwise, depthwise_per_channel,
-                         activation_policy, q28)
+                         activation_policy, q28, ram_budget_bytes)
     plan = layout.plan
     calibration, output_peaks = None, None
     if activation_policy == "static":
@@ -860,6 +866,9 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
             "q28.lookup_entries for calibrated activation tables, and q28.fused_residuals "
             "for projections with one rounding after addition. Final scores and unsupported "
             "boundaries use FP32. Dynamic channels outside the safe Q28 range use FP32.")
+        if not plan.scales:
+            manifest["activation_quantization"] += (
+                " See q28.dynamic_buffers for retained sums or a second dot-product pass.")
     if precision == "fp32":
         for field in ("weight_quantization", "activation_quantization", "input_quantization"):
             manifest[field] = None

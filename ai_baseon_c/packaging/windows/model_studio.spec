@@ -50,7 +50,7 @@ for name in studio_modules:
 for path in sorted((tools_dir / "model_converter").glob("*.py")):
     add_file(path, source_tree / "tools/model_converter")
 for name in ("graph_conv.c.in", "graph_spatial.h", "graph_dot.h", "graph_quantization.h",
-             "graph_depthwise.h", "graph_q28.h",
+             "graph_depthwise.h", "graph_q28.h", "graph_dynamic.h",
              "recurrent_graph_kernel.h"):
     path = tools_dir / "model_converter" / name
     add_file(path, "model_converter")
