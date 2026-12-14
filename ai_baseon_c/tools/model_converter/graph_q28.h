@@ -70,6 +70,27 @@ static inline int8_t graph_q28_code(int64_t value, int32_t relu)
     return (int8_t)(value < 0 ? -code : code);
 }
 
+#if GRAPH_Q28_CONV || GRAPH_Q28_FUSED_MAX
+/* 必须保证每个卷积核列对应的四个输入中，中间两列都在行内。 */
+static inline int32_t graph_q28_columns(const graph_spatial_t *s, int32_t left,
+                                         int32_t remaining)
+{
+#if defined(GRAPH_Q28_PAD4) && !defined(__OPTIMIZE_SIZE__)
+    _Static_assert(GRAPH_TILE_WIDTH == 4, "Padded tiles require four adjacent columns");
+
+    /* 最右核位置为 left + kernel_width - 1，第三列再加 2。移项避免下标溢出。 */
+    const int32_t full = s->stride_x == 1 && s->dilation_x == 1 && left >= -1
+        && remaining >= GRAPH_TILE_WIDTH && s->width - s->kernel_width - 2 >= left;
+#else
+    const int32_t full = s->stride_x == 1 && s->dilation_x == 1 && left >= 0
+        && remaining >= GRAPH_TILE_WIDTH
+        && s->width - left - s->kernel_width >= GRAPH_TILE_WIDTH - 1;
+#endif
+
+    return full ? GRAPH_TILE_WIDTH : 1;
+}
+#endif
+
 #if GRAPH_Q28_STATIC
 typedef struct graph_q28_target {
     int8_t *data;
@@ -111,6 +132,80 @@ static inline void graph_q28_write(const graph_q28_filter_t *filter,
 #endif
     *target->data++ = graph_q28_store(filter, value);
 }
+
+#if GRAPH_Q28_FUSED_MAX
+/* 静态重定标对累加值单调。乘数为负时，较小的累加值产生较大的输出码。
+ * 直接比较整数，避免对 INT32_MIN 取负。乘数为零时任意输入都映射到同一偏置。 */
+static inline int32_t graph_q28_pick(int32_t a, int32_t b, int32_t is_reversed)
+{
+    return is_reversed ? (a < b ? a : b) : (a > b ? a : b);
+}
+
+/* 无重叠最大池化。相邻两行共用卷积核，只对完整窗口的胜出值重定标。
+ * 步幅、膨胀和补零仍由通用卷积窗口处理，池化窗口自身不补零。 */
+static void graph_q28_conv_max(const graph_conv_t *cfg, const int8_t *input,
+                                const graph_q28_filter_t *filter, int32_t rows, int8_t *output)
+{
+    const graph_spatial_t *s = &cfg->spatial;
+    const int32_t inputs = cfg->inputs / cfg->groups;
+    const int32_t outputs = cfg->outputs / cfg->groups;
+    const int32_t terms = inputs * s->kernel_height * s->kernel_width;
+    const int32_t plane = s->height * s->width;
+    const int32_t end_y = s->output_height / rows * rows;
+    const int32_t end_x = s->output_width / 2 * 2;
+
+    for (int32_t batch = 0; batch < cfg->batches; batch++) {
+        for (int32_t oc = 0; oc < cfg->outputs; oc++) {
+            const int32_t first = (oc / outputs) * inputs;
+            const int8_t *group = input + (batch * cfg->inputs + first) * plane;
+            const int8_t *weights = filter->weights + oc * terms;
+            const int64_t *row = filter->rows + 2 * oc;
+            const int64_t gain = row[0];
+            const int64_t bias = row[1];
+            const int32_t is_reversed = gain < 0;
+
+            for (int32_t y = 0; y < end_y; y += rows) {
+                const int32_t top = y * s->stride_y - s->pad_y;
+                int32_t previous = 0;
+
+                for (int32_t x = 0; x < end_x;) {
+                    const int32_t left = x * s->stride_x - s->pad_x;
+                    const int32_t columns = graph_q28_columns(s, left, end_x - x);
+                    const graph_window_t win = {top, left, columns};
+                    int32_t sums[GRAPH_TILE_WIDTH] = {0};
+
+                    graph_window_int8(cfg, group, weights, win, sums);
+
+                    if (rows == 2) {
+                        const graph_window_t below = {top + s->stride_y, left, win.outputs};
+                        int32_t other[GRAPH_TILE_WIDTH] = {0};
+
+                        graph_window_int8(cfg, group, weights, below, other);
+
+                        for (int32_t i = 0; i < win.outputs; i++) {
+                            sums[i] = graph_q28_pick(sums[i], other[i], is_reversed);
+                        }
+                    }
+
+                    /* 首列可能是单点边界。跨分块保留左列，按全局列号配对。 */
+                    for (int32_t i = 0; i < win.outputs; i++) {
+                        if (((x + i) & 1) == 0) {
+                            previous = sums[i];
+                            continue;
+                        }
+
+                        const int32_t best = graph_q28_pick(previous, sums[i], is_reversed);
+
+                        *output++ = graph_q28_code(best * gain + bias, filter->relu);
+                    }
+
+                    x += win.outputs;
+                }
+            }
+        }
+    }
+}
+#endif
 
 #if GRAPH_Q28_CONV
 #if GRAPH_Q28_POINTWISE && NN_GRAPH_USE_POINTWISE && !defined(__OPTIMIZE_SIZE__)
@@ -204,10 +299,8 @@ static void graph_q28_conv(const graph_conv_t *cfg, const int8_t *input,
 
                 for (int32_t x = 0; x < s->output_width;) {
                     const int32_t left = x * s->stride_x - s->pad_x;
-                    const int32_t full = s->stride_x == 1 && s->dilation_x == 1 && left >= 0
-                        && s->output_width - x >= GRAPH_TILE_WIDTH
-                        && s->width - left - s->kernel_width >= GRAPH_TILE_WIDTH - 1;
-                    const graph_window_t window = {top, left, full ? GRAPH_TILE_WIDTH : 1};
+                    const int32_t columns = graph_q28_columns(s, left, s->output_width - x);
+                    const graph_window_t window = {top, left, columns};
                     int32_t sums[GRAPH_TILE_WIDTH] = {0};
 
                     graph_window_int8(cfg, group, weights, window, sums);

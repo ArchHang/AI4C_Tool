@@ -169,7 +169,7 @@ static void graph_pointwise_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
 #endif
 
 /* 步幅为 1 时，相邻窗口共用卷积核。每个输出仍按通道、行、列的顺序累加。
- * 遇到补零边界或行尾不足一组时，逐点计算，避免跨行读取。 */
+ * Q28 可在首尾各补一列零。其他边界或行尾不足一组时逐点处理。 */
 static inline void graph_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *group,
                                        const @TYPE@ *filter, graph_window_t window,
                                        @ACC@ sums[GRAPH_TILE_WIDTH])
@@ -191,6 +191,29 @@ static inline void graph_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *gr
             const @TYPE@ *weights = filter + ic * kernel + y * s->kernel_width;
 
             if (GRAPH_TILE_WIDTH > 1 && window.outputs == GRAPH_TILE_WIDTH) {
+#if @QUANT@ && defined(GRAPH_Q28_PAD4) && !defined(__OPTIMIZE_SIZE__)
+                /* 四列中仅首尾各允许越界一格。先检查再取数，禁止构造行首之前的指针。 */
+                if (window.x < 0 || s->width - window.x - s->kernel_width < 3) {
+                    for (int32_t x = 0; x < s->kernel_width; x++) {
+                        const int32_t ix = window.x + x;
+                        const int32_t weight = weights[x];
+
+                        if (ix >= 0) {
+                            sums[0] += row[ix] * weight;
+                        }
+
+                        sums[1] += row[ix + 1] * weight;
+                        sums[2] += row[ix + 2] * weight;
+
+                        if (ix + 3 < s->width) {
+                            sums[3] += row[ix + 3] * weight;
+                        }
+                    }
+
+                    continue;
+                }
+
+#endif
                 row += window.x;
 
                 for (int32_t x = 0; x < s->kernel_width; x++) {

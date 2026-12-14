@@ -83,7 +83,10 @@ def _workspace(spec, precision, plan):
     last_reader = {producer: i for i, producer in plan.reused.items()}
     # In a dual package FP32 still needs the full tensors and pool outputs.
     tails, writes = {}, {}
-    if precision == "int8" and not plan.scales:
+    if precision == "int8" and plan.scales:
+        for pool, i in plan.fused_max_pools.items():
+            tails.update((j, i) for j in range(i + 1, pool + 1))
+    elif precision == "int8":
         for i, edge in plan.q28.items():
             tails.update((j, i) for j in range(i + 1, edge.consumer))
             if i not in plan.recompute:

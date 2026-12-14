@@ -402,6 +402,82 @@ class DeploymentTests(unittest.TestCase):
                                        model(v).numpy().ravel(), atol=.025, rtol=.02)
 
     @torch.no_grad()
+    def test_static_q28_fused_max_matches_materialized_codes(self):
+        """Compare the unchanged calibration and exact codes on both sides of a pool."""
+        cases = (
+            (nn.Conv1d, nn.BatchNorm1d, nn.MaxPool1d, (1, 2, 17), 1, 1, nn.Identity()),
+            (nn.Conv2d, nn.BatchNorm2d, nn.MaxPool2d, (1, 2, 7, 9), 1, 1, nn.ReLU6()),
+            (nn.Conv2d, nn.BatchNorm2d, nn.MaxPool2d, (1, 2, 5, 6), 2, 1, nn.Hardsigmoid()),
+            (nn.Conv1d, nn.BatchNorm1d, nn.MaxPool1d, (1, 2, 15), 1, 2, nn.ReLU()),
+        )
+        for i, (conv, norm, pool, shape, dilation, stride, gate) in enumerate(cases):
+            bn = norm(4)
+            bn.weight.copy_(torch.tensor([-2., 0., 1., -.5]))
+            bn.bias.copy_(torch.tensor([.1, .2, -.3, 0.]))
+            model = nn.Sequential(
+                conv(2, 4, 3, stride=stride, padding=dilation, dilation=dilation, groups=2),
+                bn, gate, pool(2), conv(4, 5, 1), pool(2), nn.Flatten())
+            x = torch.randn(shape)
+            # A final projection keeps both maxima on integer edges.
+            model.append(nn.Linear(model.eval()(x).numel(), 3))
+            session = self.capture(model, x)
+            np.save(self.data, torch.cat([x, -x]).numpy())
+            args = dict(activation_policy="static", q28=True, calibration_data=self.data)
+            base = self.root / f"unfused{i}"
+            with patch("model_converter.graph_q28._static_pool", return_value=None):
+                ref = convert_checkpoint(self.file, base, **args)
+            expected = self.native(base, session, opt="-Os")
+            for precision in ("int8", "both"):
+                dest = self.root / f"pool{i}{precision}"
+                result = export_session(session, dest, precision=precision,
+                                        runtime_target="portable", **args)
+                info = result["manifest"]
+                self.assertEqual(len(info["q28"]["fused_max_pools"]), 2)
+                self.assertEqual(info["activation_calibration"]["input_scales"],
+                                 ref["activation_calibration"]["input_scales"])
+                self.assertEqual(result["analysis"]["deployment"]["q28"], info["q28"])
+                native = self.native(dest, session, precision)
+                for frame in (x, -x, x * 0, x * 1e3, torch.randn_like(x)):
+                    v = frame.numpy()
+                    self.assertEqual(native.run(v, "run_quantized").tobytes(),
+                                     expected.run(v, "run_quantized").tobytes())
+                    if precision == "both":
+                        np.testing.assert_allclose(native.run(v, "run_fp32"),
+                                                   model(frame).numpy().ravel(),
+                                                   rtol=2e-5, atol=2e-5)
+                raw = np.random.default_rng(i).integers(256, size=shape, dtype=np.uint8)
+                self.assertEqual(native.run(raw).tobytes(), expected.run(raw).tobytes())
+
+    @torch.no_grad()
+    def test_static_q28_fusion_requires_private_monotone_projection(self):
+        class Fork(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj = nn.Conv2d(1, 3, 3, padding=1)
+                self.maximum = nn.MaxPool2d(2)
+                self.mean = nn.AvgPool2d(2)
+                self.head = nn.Conv2d(3, 2, 1)
+
+            def forward(self, x):
+                y = self.proj(x)
+                return self.head(self.maximum(y) + self.mean(y))
+
+        models = (Fork(), nn.Sequential(nn.Conv2d(1, 3, 3, padding=1), nn.SiLU(),
+                                        nn.MaxPool2d(2), nn.Conv2d(3, 2, 1)))
+        x = torch.randn(1, 1, 9, 11)
+        np.save(self.data, torch.cat([x, -x]).numpy())
+        for i, model in enumerate(models):
+            session = self.capture(model, x)
+            dest = self.root / f"separate{i}"
+            info = convert_checkpoint(self.file, dest, q28=True,
+                                      activation_policy="static", calibration_data=self.data)
+            self.assertFalse(info["q28"]["fused_max_pools"])
+            self.assertGreater(len(info["q28"]["integer_operators"]), 1)
+            native = self.native(dest, session)
+            np.testing.assert_allclose(native.run(x.numpy(), "run_quantized"),
+                                       model(x).numpy().ravel(), rtol=.02, atol=.04)
+
+    @torch.no_grad()
     def test_dynamic_q28_budget_preserves_every_score(self):
         """The first layer has the largest buffer, the second has the most MACs."""
         model = nn.Sequential(nn.Conv2d(1, 8, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),

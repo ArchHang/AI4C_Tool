@@ -50,6 +50,13 @@ class GraphPlan:
         return frozenset(edge.pool for edge in self.q28.values() if edge.pool is not None)
 
     @cached_property
+    def fused_max_pools(self):
+        """Static MaxPool nodes whose producer writes the reduced codes."""
+        if not self.scales:
+            return {}
+        return {edge.pool: i for i, edge in self.q28.items() if edge.pool is not None}
+
+    @cached_property
     def encoded_tail(self):
         if self.integer_units:
             return frozenset(j for i, unit in self.integer_units.items()

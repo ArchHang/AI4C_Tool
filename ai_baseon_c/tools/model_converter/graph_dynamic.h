@@ -289,10 +289,8 @@ static int32_t graph_q28_conv(const graph_conv_t *cfg, const int8_t *input,
 
                     for (int32_t x = 0; x < end_x;) {
                         const int32_t left = x * s->stride_x - s->pad_x;
-                        const int32_t full = s->stride_x == 1 && s->dilation_x == 1 && left >= 0
-                            && end_x - x >= GRAPH_TILE_WIDTH
-                            && s->width - left - s->kernel_width >= GRAPH_TILE_WIDTH - 1;
-                        const graph_window_t win = {top, left, full ? GRAPH_TILE_WIDTH : 1};
+                        const int32_t columns = graph_q28_columns(s, left, end_x - x);
+                        const graph_window_t win = {top, left, columns};
                         int32_t sums[GRAPH_TILE_WIDTH] = {0};
 
                         graph_window_int8(cfg, group, weights, win, sums);

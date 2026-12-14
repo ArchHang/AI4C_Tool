@@ -125,10 +125,20 @@ def _kernel_source(spec, precision, wide_rescale, plan, target):
             flags["ADAPTIVE"] = any(n["op"] in _ADAPTIVE and i not in plan.integer_units
                                     for i, n in enumerate(nodes))
         flags["Q28_MEAN"] = any(nodes[i]["op"] in graph_integer.MEAN for i in plan.integer_units)
+        regular_convs = [i for i, edge in plan.q28.items()
+                         if nodes[i]["op"] != "linear" and not (plan.scales and edge.pool is not None)]
         flags["Q28_POINTWISE"] = bool(plan.scales) and any(
-            nodes[i]["op"] != "linear"
-            and math.prod(spec.arrays[nodes[i]["params"]["weight"]].shape[2:]) == 1
-            for i in plan.q28)
+            math.prod(spec.arrays[nodes[i]["params"]["weight"]].shape[2:]) == 1
+            for i in regular_convs)
+        for i in plan.q28:
+            node = nodes[i]
+            if node["op"] == "linear" or node["shape"][-1] < 4:
+                continue
+            attrs = node["attrs"]
+            if (attrs["padding"][-1] and attrs["stride"][-1] == 1
+                    and attrs.get("dilation", (1,))[-1] == 1):
+                flags["Q28_PAD4"] = True
+                break
         flags["Q28_LUT"] = any(u.lookup is not None for u in plan.integer_units.values())
         flags["Q28_RESIDUAL"] = bool(plan.merged_sums)
         if flags["Q28_LUT"]:
@@ -137,11 +147,13 @@ def _kernel_source(spec, precision, wide_rescale, plan, target):
             flags["Q28_REPLAY"] = bool(plan.recompute)
             for op in ("silu", "hardswish", "hardsigmoid", "abs", "relu6"):
                 flags["Q28_" + op.upper()] = any(e.activation == op for e in plan.q28.values())
-        flags.update(Q28_STATIC=bool(plan.scales), Q28_POOL=bool(plan.encoded_pools),
+        flags.update(Q28_STATIC=bool(plan.scales),
+                     Q28_POOL=bool(plan.encoded_pools - plan.fused_max_pools.keys()),
+                     Q28_FUSED_MAX=bool(plan.fused_max_pools),
                      Q28_RELU=all(edge.relu for edge in plan.q28.values())
                      and not any(i not in plan.q28 and not u.relu and not u.maximum
                                  for i, u in plan.integer_units.items()),
-                     Q28_CONV=any(nodes[i]["op"] != "linear" for i in plan.q28),
+                     Q28_CONV=bool(regular_convs),
                      Q28_LINEAR=any(nodes[i]["op"] == "linear" for i in plan.q28))
     code = ["\n".join(f"#define GRAPH_{name} {int(value)}" for name, value in flags.items())]
     if plan.scratch or plan.q28:
@@ -398,6 +410,12 @@ def _stages(spec, index, node, offsets, names, quantized, plan):
         final = plan.fused.get(index, (index,))[-1]
         return [_affine_stage(spec, index, node, params, src, _pointer(offsets[final]),
                               quantized, plan, names, offsets)]
+    if quantized and index in plan.fused_max_pools:
+        # In a dual package the original FP32 input can share the future
+        # pool slot. Transfer the reduced bytes only at the pool's own turn.
+        source = offsets[plan.fused_max_pools[index]]
+        return [f"memcpy({graph_q28.codes(offsets[index])}, "
+                f"{graph_q28.codes(source)}, {count}u);"]
     if quantized and index in plan.encoded_pools:
         return [f"graph_q28_pool(&graph_cfg_{index}, {graph_q28.codes(offsets[inputs[0]])}, "
                 f"{graph_q28.codes(offsets[index])});"]
@@ -507,6 +525,7 @@ def _execution(spec, prefix, offsets, names, quantized, plan):
     skipped = {index for chain in plan.fused.values() for index in chain}
     if quantized:
         skipped.update(plan.encoded_tail)
+        skipped.update(i for i, src in plan.fused_max_pools.items() if offsets[i] == offsets[src])
         for i, projection in plan.merged_sums.items():
             if offsets[i] != offsets[projection]:
                 raise ConversionError("Fused residual must share its projection buffer")
@@ -536,6 +555,8 @@ def _execution(spec, prefix, offsets, names, quantized, plan):
         if quantized and index in plan.integer_units:
             unit = plan.integer_units[index]
             last = plan.integer_units[unit.readers[0]].end if unit.skip is not None else unit.end
+            if index in plan.q28 and plan.q28[index].pool is not None:
+                last = plan.q28[index].pool
             chain = range(index + 1, last + 1)
         for part, stage in enumerate(stages, 1):
             suffix = f"，第 {part}/{len(stages)} 段" if len(stages) > 1 else ""
@@ -733,7 +754,7 @@ def emit_graph(spec, output_dir, *, prefix="ai_model", precision="int8", input_s
     configurations = [_config_decl(spec, i, node) for i, node in enumerate(nodes)
                       if node["op"] in _SPATIAL_AFFINE | _POOL | _ADAPTIVE
                       and not (precision == "int8" and i in plan.integer_units
-                               and node["op"] in graph_integer.MEAN)]
+                               and (node["op"] in graph_integer.MEAN or i in plan.fused_max_pools))]
     # A MaxAbs (or clipped) row scale is at most max(|w|)/limit with a 1e-12
     # floor. The extra factor of two keeps the float32 rounding boundary clear.
     # Ordinary models compile out the exceptional rescale path altogether.

@@ -7,7 +7,7 @@ from math import prod
 import numpy as np
 
 from . import graph_integer
-from .graph_plan import AFFINE, VIEWS, GraphPlan, make_plan
+from .graph_plan import AFFINE, CONVOLUTIONS, VIEWS, GraphPlan, make_plan
 from .schema import ConversionError, ModelSpec
 
 
@@ -86,6 +86,24 @@ def available(spec: ModelSpec, static: bool, depthwise: str) -> bool:
                for i, node in enumerate(nodes) if node["op"] in AFFINE)
 
 
+def _static_pool(nodes, index, units):
+    """Find a private, monotone projection followed by a compatible maximum.
+
+    Keep both units in the calibration graph. MaxPool must preserve the
+    upstream scale, even when the generated kernel skips the full tensor.
+    """
+    unit = units[index]
+    if (nodes[index]["op"] not in CONVOLUTIONS or len(unit.readers) != 1
+            or unit.lookup is not None or unit.skip is not None):
+        return None
+    pool = unit.readers[0]
+    if pool != unit.end + 1 or pool not in units or not units[pool].maximum:
+        return None
+    if nodes[unit.end]["shape"] != nodes[index]["shape"]:
+        return None
+    return pool
+
+
 def select(spec: ModelSpec, plan: GraphPlan, enabled: bool, precision: str) -> GraphPlan:
     """Preserve the original FP32 schedule and change only safe INT8 edges."""
     if type(enabled) is not bool or (enabled and precision not in ("int8", "both")):
@@ -104,7 +122,8 @@ def select(spec: ModelSpec, plan: GraphPlan, enabled: bool, precision: str) -> G
             if i in units:
                 unit = units[i]
                 relu = units[unit.readers[0]].relu if unit.skip is not None else unit.relu
-                edges[i] = Edge(unit.readers[0], unit.bn, relu, None)
+                pool = _static_pool(nodes, i, units)
+                edges[i] = Edge(unit.readers[0], unit.bn, relu, pool)
             else:
                 skipped[i] = ("model output" if i == spec.metadata["output"] else
                               "float output or incompatible reader/scale")
@@ -142,6 +161,9 @@ def describe(spec: ModelSpec, plan: GraphPlan) -> dict:
         **({"dynamic_buffers": dynamic_buffers(spec, plan)} if not plan.scales else {}),
         "range": [-127, 127],
         "fused_residuals": [nodes[i]["name"] for i in plan.merged_sums],
+        **({"fused_max_pools": {nodes[i]["name"]: nodes[j]["name"]
+                                for i, j in plan.fused_max_pools.items()}}
+           if plan.scales else {}),
         "paths": paths,
         "lookup_entries": {nodes[u.lookup]["name"]: 2 * graph_integer.LUT_RADIUS + 1
                            for u in plan.integer_units.values() if u.lookup is not None},
@@ -211,8 +233,11 @@ def compact_counts(plan: GraphPlan, counts: dict, precision: str) -> None:
         return
     if plan.integer_units:
         for start, unit in plan.integer_units.items():
+            edge = plan.q28.get(start)
+            output = edge.pool if edge and edge.pool is not None else start
+            words = (counts[output] + 3) // 4
             for i in range(start, unit.end + 1):
-                counts[i] = (counts[i] + 3) // 4
+                counts[i] = words
         return
     for index, edge in plan.q28.items():
         # Each dynamic producer owns one byte tensor, including its fused tail.
@@ -281,6 +306,10 @@ def stage(nodes, index, plan, names, weights, src, offsets, step) -> str:
                   f"{int(index in plan.recompute)}, {relu}")
     config = f"static const graph_q28_filter_t fixed_{index} = {{\n    {fields}\n}};\n\n"
     dst = codes(offsets[index])
+    if plan.scales and edge.pool is not None:
+        rows = 2 if nodes[edge.pool]["op"] == "maxpool2d" else 1
+        args = f"&graph_cfg_{index}, {src}, &fixed_{index}, {rows}, {dst}"
+        return config + f"graph_q28_conv_max({args});"
     if plan.scales:
         fields = dst
         if plan.merged_sums:
