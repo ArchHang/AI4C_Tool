@@ -92,13 +92,41 @@ def parse_graph(state, metadata):
     output_elements = prod(shapes[output])
     dimensions = dict(input_shape=input_shape, output_shape=shapes[output], input_elements=prod(input_shape),
                       output_elements=output_elements, num_classes=output_elements)
+    if "ports" in metadata:
+        _validate_ports(metadata["ports"], dimensions)
     return ModelSpec("graph", SCHEMA, dimensions, arrays, metadata)
+
+
+def _validate_ports(ports, dimensions):
+    """Check all labels and element offsets before emitting C identifiers."""
+    if not isinstance(ports, dict) or set(ports) != {"inputs", "outputs"}:
+        raise ConversionError("Expected named input and output tables")
+    for direction in ("input", "output"):
+        rows = ports[direction + "s"]
+        if not isinstance(rows, list) or not rows:
+            raise ConversionError("Missing port table")
+        offset, seen = 0, set()
+        for row in rows:
+            if not isinstance(row, dict) or set(row) != {"name", "shape", "offset"}:
+                raise ConversionError("Invalid port record")
+            name = row["name"]
+            if (not _identifier(name) or len(name) > 48 or name.upper() in seen
+                    or type(row["offset"]) is not int or row["offset"] != offset):
+                raise ConversionError("Invalid port name, duplicate name or non-contiguous offset")
+            shape = checked_shape(row["shape"], name)
+            if shape[0] != 1:
+                raise ConversionError("Named tensors require batch axis 0 with size one")
+            seen.add(name.upper())
+            offset += prod(shape)
+        if list(dimensions[direction + "_shape"]) != [1, offset]:
+            raise ConversionError("Named ports do not cover the flat tensor")
 
 
 class _CaptureContext:
     def __init__(self, input_shape):
         self.input_shape = input_shape
         self.nodes, self.refs, self.constants = [], {}, {}
+        self.conditions = {}
         self.weights, self.weight_ids, self.names = {}, {}, set()
 
     def tensor(self, value):
@@ -198,17 +226,21 @@ def _verify_example(model, traced, example, output_shape):
                               "use a deterministic, traceable inference path") from exc
 
 
-def capture_graph(model, example_input):
-    """Trace forward connectivity in the trusted training process, for one fixed input shape."""
-    from .graph_ir_capture import capture_call
-    from .graph_ir_state import frozen_model
-
+def _check_model(model):
     if not isinstance(model, nn.Module) or any(m.training for m in model.modules()):
         raise ConversionError("Pass a PyTorch nn.Module in eval mode (model.eval())")
     global_hooks = nn.modules.module
     if (any(m._forward_hooks or m._forward_pre_hooks for m in model.modules()) or
             global_hooks._global_forward_pre_hooks or global_hooks._global_forward_hooks):
         raise ConversionError("Forward hooks may change graph semantics; remove them before capturing")
+
+
+def capture_graph(model, example_input):
+    """Trace forward connectivity in the trusted training process, for one fixed input shape."""
+    from .graph_ir_capture import capture_call
+    from .graph_ir_state import frozen_model
+
+    _check_model(model)
     shape = _input_shape(_tensor_shape(example_input, "example input"))
     ctx = _CaptureContext(shape)
     try:
@@ -239,6 +271,10 @@ def capture_graph(model, example_input):
 def save_graph_checkpoint(model, example_input, path):
     """Save one inference graph as tensors and primitive metadata, replacing the destination atomically."""
     weights, metadata = capture_graph(model, example_input)
+    return _save_graph(weights, metadata, path)
+
+
+def _save_graph(weights, metadata, path):
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = None

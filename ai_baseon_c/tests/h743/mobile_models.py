@@ -25,7 +25,7 @@ def _variants(
     name: str, model: nn.Module, x: torch.Tensor
 ) -> Iterator[_Case]:
     """Use the same parameters and input for each depthwise policy."""
-    yield name, model, x, {}
+    yield name, model, x, {"depthwise_per_channel": False}
     yield name + "_pc", model, x, {"depthwise_per_channel": True}
     yield name + "_mix", model, x, {"fp32_depthwise": True}
 

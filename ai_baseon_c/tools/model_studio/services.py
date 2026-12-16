@@ -8,12 +8,12 @@ from pathlib import Path
 
 import torch
 
-from model_converter.budget import enforce_budget
-from model_converter.emitter import emit_model
+from model_converter.deployment import DeploymentOptions, plan_deployment
+from model_converter.emitter import emit_deployment
 from model_converter.publication import staged_export
 from model_converter.schema import ConversionError
 
-from .analysis import analyze_session
+from .analysis import analyze_deployment
 
 
 def state_digest(session):
@@ -33,37 +33,38 @@ def export_session(session, output_dir, prefix="ai_model", precision="int8",
                    recurrent_block=1, activation_policy="dynamic", calibration_data=None,
                    calibration_samples=256, calibration_method="minmax", runtime_target="auto",
                    calibration_protected_classes=None, static_head_profile=None, fp32_depthwise=False,
-                   depthwise_per_channel=False, flash_budget_bytes: int | None = None,
-                   ram_budget_bytes: int | None = None, q28: bool = False) -> dict:
+                   depthwise_per_channel=None, flash_budget_bytes: int | None = None,
+                   ram_budget_bytes: int | None = None, q28: bool = False, resize_policy="auto",
+                   optimize: str = "manual", adaptive_q28: bool = False,
+                   verify_data: str | Path | None = None, usage: str = "once",
+                   instances: int = 1, ram_regions: tuple[int, ...] = ()) -> dict:
     """Publish a complete new directory; never reload the original checkpoint."""
     if session.spec is None:
         raise ConversionError("当前仅能查看张量；缺少受支持的计算图，不能生成 C。")
     if session.spec.architecture == "graph" and validation is not None:
         raise ConversionError("导出通用图时请省略 FP32 候选验证记录，并用相同输入对比 C 与原模型。")
-    from library_sources import RUNTIME_TARGETS
-    if runtime_target not in RUNTIME_TARGETS:
-        raise ConversionError("未知部署目标：" + str(runtime_target))
-    if runtime_target != "auto" and cache_policy == "packed":
-        raise ConversionError("当前目标使用可移植 C，请选择常量直读或复制到 RAM。")
-    bundle_runtime = bundle_runtime or runtime_target != "auto"
     destination = Path(output_dir).expanduser().absolute()
-    deployment = dict(precision=precision, weight_scaling=weight_scaling, cache_policy=cache_policy,
-                      cache_budget_bytes=cache_budget_bytes, recurrent_block=recurrent_block,
-                      activation_policy=activation_policy, fp32_depthwise=fp32_depthwise,
-                      depthwise_per_channel=depthwise_per_channel, q28=q28,
-                      ram_budget_bytes=ram_budget_bytes)
+    options = DeploymentOptions(
+        prefix=prefix, precision=precision, input_scale=input_scale, input_zero_point=input_zero_point,
+        weight_scaling=weight_scaling, cache_policy=cache_policy, cache_budget_bytes=cache_budget_bytes,
+        recurrent_block=recurrent_block, activation_policy=activation_policy,
+        calibration_method=calibration_method, fp32_depthwise=fp32_depthwise,
+        depthwise_per_channel=depthwise_per_channel, q28=q28, resize_policy=resize_policy,
+        ram_budget_bytes=ram_budget_bytes, flash_budget_bytes=flash_budget_bytes,
+        optimize=optimize, adaptive_q28=adaptive_q28,
+        usage=usage, instances=instances, ram_regions=ram_regions,
+        runtime_target=runtime_target, bundle_runtime=bundle_runtime,
+    )
     with staged_export(destination) as staging:
-        analysis = analyze_session(session, calibration_method=calibration_method, **deployment)
-        manifest = emit_model(session.spec, staging, prefix=prefix,
-                              input_scale=input_scale, input_zero_point=input_zero_point,
-                              checkpoint_sha256=session.sha256 if not session.changes else None,
-                              calibration_data=calibration_data, calibration_samples=calibration_samples,
-                              calibration_method=calibration_method,
-                              calibration_protected_classes=calibration_protected_classes,
-                              static_head_profile=static_head_profile,
-                              bundled_target=runtime_target if bundle_runtime else None,
-                              **deployment)
-        enforce_budget(staging, manifest, flash_budget_bytes, ram_budget_bytes)
+        plan = plan_deployment(session.spec, options)
+        analysis = analyze_deployment(session, plan)
+        manifest = emit_deployment(
+            plan, staging, checkpoint_sha256=session.sha256 if not session.changes else None,
+            calibration_data=calibration_data, calibration_samples=calibration_samples,
+            calibration_protected_classes=calibration_protected_classes,
+            static_head_profile=static_head_profile,
+            verify_data=verify_data,
+        )
         manifest["studio_provenance"] = {
             "source_checkpoint": str(session.source) if session.source else None,
             "source_checkpoint_sha256": session.sha256,
@@ -74,6 +75,8 @@ def export_session(session, output_dir, prefix="ai_model", precision="int8",
         manifest["studio_analysis"] = analysis["summary"]
         manifest["candidate_fp32_comparison"] = validation
         manifest["quality_status"] = ("sample_comparison_only" if validation else "not_evaluated")
+        if "host_check" in manifest:
+            manifest["quality_status"] = "host_c_replayed"
         manifest["target_performance"] = "not_measured"
         (staging / "manifest.json").write_text(
             json.dumps(manifest, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")

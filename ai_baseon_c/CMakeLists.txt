@@ -28,14 +28,14 @@ endif()
 
 include(GNUInstallDirs)
 
-set(NN_BACKEND "auto" CACHE STRING "Integer kernel backend: auto, portable, arm_dsp, neon, avx2")
-set_property(CACHE NN_BACKEND PROPERTY STRINGS auto portable arm_dsp neon avx2)
+set(NN_BACKEND "auto" CACHE STRING "Integer kernel backend selected for the target ISA")
+set_property(CACHE NN_BACKEND PROPERTY STRINGS auto portable arm_dsp neon avx2 rvv nuclei_dsp)
 option(NN_BUILD_TESTS "Build desktop validation programs" OFF)
 option(NN_WARNINGS_AS_ERRORS "Treat library and test warnings as errors" ON)
 option(NN_REPRODUCIBLE_FP "Disable floating point contraction and unsafe math" ON)
 option(NN_FAST_ACTIVATIONS "Use compact approximate sigmoid, tanh and softmax exponentials" OFF)
 
-if(NOT NN_BACKEND MATCHES "^(auto|portable|arm_dsp|neon|avx2)$")
+if(NOT NN_BACKEND MATCHES "^(auto|portable|arm_dsp|neon|avx2|rvv|nuclei_dsp)$")
     message(FATAL_ERROR "Unsupported NN_BACKEND=${NN_BACKEND}")
 endif()
 

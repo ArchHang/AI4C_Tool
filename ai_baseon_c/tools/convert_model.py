@@ -1,4 +1,4 @@
-"""Convert the supported project CNN/RNN/LSTM checkpoints into deployable C files."""
+"""Inspect a PyTorch checkpoint or convert it to a deployable C package."""
 
 from model_converter.cli import main
 

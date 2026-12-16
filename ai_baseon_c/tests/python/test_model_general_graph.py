@@ -237,7 +237,14 @@ class GeneralGraphTests(unittest.TestCase):
                 with compiled(model, sample, Path(tmp)) as binary:
                     if layers == 4:
                         source = (Path(tmp) / "package/model.c").read_text(encoding="utf-8")
-                        self.assertTrue("ai_model_int8_part_1(" in source, "Expected a split LSTM")
+                        self.assertIn("ai_model_advance_int8_part_1(", source)
+                        self.assertIn("ai_model_advance_int8_part_1(workspace, chunk)", source)
+                    frame = np.arange(14, dtype=np.uint8) * 19
+                    decoded = (frame.astype(np.float32) - 128) * np.float32(1 / 64)
+                    np.testing.assert_array_equal(
+                        binary.run(frame, "run_int8").view(np.uint32),
+                        binary.run(decoded, "run_quantized").view(np.uint32),
+                    )
                     expected = model(sample).numpy().reshape(-1)
                     np.testing.assert_allclose(binary.run(sample.numpy(), "run_fp32"), expected, atol=2e-6)
                     np.testing.assert_allclose(binary.run(sample.numpy(), "run_quantized"), expected, atol=.01)

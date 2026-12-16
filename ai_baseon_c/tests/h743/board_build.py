@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 
 
-def build(gcc: Path, project: Path, work: Path) -> list[Path]:
+def build(gcc: Path, project: Path, work: Path, *, external_workspace: bool = False) -> list[Path]:
     """Compile the board adapter and Cube support for a hard-float M7 image.
 
     The caller provides an isolated build directory, a reset entry and the
@@ -47,6 +47,13 @@ def build(gcc: Path, project: Path, work: Path) -> list[Path]:
     for source in sources:
         output = work / f"{source.stem}.o"
         checks = ["-Wall", "-Wextra", "-Werror"] if source == sources[0] else []
+        # Scope the board-specific clock hooks to the local test image. The Cube
+        # project, other HAL clients and the emitted model stay unchanged.
+        if external_workspace and source == sources[0]:
+            checks.append("-DBOARD_EXTERNAL_WORKSPACE=1")
+        if external_workspace and source == sources[1]:
+            checks.extend(("-DHAL_RCCEx_PeriphCLKConfig=board_fmc_clock",
+                           "-DHAL_SDRAM_ProgramRefreshRate=board_fmc_refresh"))
         subprocess.run(
             [gcc, *flags, *checks, "-c", source, "-o", output], check=True
         )

@@ -49,10 +49,10 @@ for name in studio_modules:
     add_file(tools_dir / "model_studio" / (name + ".py"), source_tree / "tools/model_studio")
 for path in sorted((tools_dir / "model_converter").glob("*.py")):
     add_file(path, source_tree / "tools/model_converter")
-for name in ("graph_conv.c.in", "graph_spatial.h", "graph_dot.h", "graph_quantization.h",
-             "graph_depthwise.h", "graph_q28.h", "graph_dynamic.h",
-             "recurrent_graph_kernel.h"):
-    path = tools_dir / "model_converter" / name
+# C templates are runtime data for both the frozen and external-interpreter paths.
+for path in sorted((tools_dir / "model_converter").iterdir()):
+    if not path.is_file() or not (path.suffix == ".h" or path.name.endswith(".c.in")):
+        continue
     add_file(path, "model_converter")
     add_file(path, source_tree / "tools/model_converter")
 for directory in ("include", "src"):

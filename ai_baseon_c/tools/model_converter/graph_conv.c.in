@@ -19,9 +19,11 @@ typedef struct graph_filter_@KIND@ {
 
 #if @NORMAL_CONV@ && NN_GRAPH_USE_POINTWISE && !defined(__OPTIMIZE_SIZE__)
 #ifndef NN_GRAPH_WIDE_POINTWISE
-/* 带双精度 FPU 的 Armv7E-M 使用较宽的连续读取。保留手动开关供其他
+/* M7 在未使用四列 DSP 内核时尝试较宽的连续读取。保留手动开关供其他
  * 缓存配置在目标板上配对测量。平台选择不影响输入数据布局。 */
-#if GRAPH_ALLOW_SIMD && defined(__ARM_ARCH_7EM__) && defined(__ARM_FP) && (__ARM_FP & 8)
+#if GRAPH_ALLOW_SIMD && defined(__ARM_ARCH_7EM__) && defined(NN_GRAPH_M_CORE)
+#define NN_GRAPH_WIDE_POINTWISE (NN_GRAPH_M_CORE == 7)
+#elif GRAPH_ALLOW_SIMD && defined(__ARM_ARCH_7EM__) && defined(__ARM_FP) && (__ARM_FP & 8)
 #define NN_GRAPH_WIDE_POINTWISE 1
 #else
 #define NN_GRAPH_WIDE_POINTWISE 0
@@ -43,7 +45,7 @@ static void graph_pointwise_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
     for (int32_t batch = 0; batch < cfg->batches; batch++) {
         size_t first_scalar = 0u;
 
-#if NN_GRAPH_WIDE_POINTWISE
+#if NN_GRAPH_WIDE_POINTWISE && !(@QUANT@ && GRAPH_DSP_POINTWISE)
         /* 大平面在外部存储器中可能超出数据缓存。固定一段空间位置后，
          * 依次计算各输出通道，以便重用刚读入的输入缓存行。 */
         enum { lanes = @QUANT@ ? 8 : 16 };
@@ -102,26 +104,32 @@ static void graph_pointwise_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
                 continue;
             }
 
-#if GRAPH_USE_NEON && !GRAPH_INT16
-            /* 同一通道的八个连续位置共享权重，乘法扩展到 32 位后累加。 */
-            for (; plane - pos >= 8u; pos += 8u) {
-                int32x4_t low = vdupq_n_s32(0);
-                int32x4_t high = vdupq_n_s32(0);
-                int32_t sums[8];
+#if GRAPH_USE_RVV && !GRAPH_INT16
+            /* 让向量长度适应尾部，避免为不同 VLEN 复制整套后处理代码。 */
+            while (pos < plane) {
+                int32_t sums[16];
+                const size_t count = plane - pos < 16u ? plane - pos : 16u;
 
-                for (int32_t ic = 0; ic < channels; ic++) {
-                    const int16x8_t x = vmovl_s8(vld1_s8(group + (size_t)ic * plane + pos));
-                    const int16_t w = (int16_t)filter[ic];
+                graph_rvv_pointwise(group + pos, filter, plane, channels, sums, count);
+                for (size_t lane = 0; lane < count; lane++) {
+                    const int32_t sum = sums[lane];
+                    const float value = @VALUE@ + offset;
 
-                    low = vmlal_n_s16(low, vget_low_s16(x), w);
-                    high = vmlal_n_s16(high, vget_high_s16(x), w);
+                    *output++ = graph_postprocess(value, params->post, oc);
                 }
 
-                vst1q_s32(sums, low);
-                vst1q_s32(sums + 4, high);
+                pos += count;
+            }
 
-                for (int32_t lane = 0; lane < 8; lane++) {
-                    const int32_t sum = sums[lane];
+            continue;
+#elif GRAPH_USE_NEON
+            for (; plane - pos >= GRAPH_TILE_WIDTH; pos += GRAPH_TILE_WIDTH) {
+                @ACC@ sums[GRAPH_TILE_WIDTH];
+
+                graph_neon_pointwise(group + pos, filter, plane, channels, sums);
+
+                for (int32_t lane = 0; lane < GRAPH_TILE_WIDTH; lane++) {
+                    const @ACC@ sum = sums[lane];
                     const float value = @VALUE@ + offset;
 
                     *output++ = graph_postprocess(value, params->post, oc);
@@ -134,6 +142,9 @@ static void graph_pointwise_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
             for (; plane - pos >= 4u; pos += 4u) {
                 @ACC@ sums[4] = {0};
 
+#if @QUANT@ && GRAPH_DSP_POINTWISE
+                graph_dsp_pointwise(group + pos, filter, plane, channels, sums);
+#else
                 for (int32_t ic = 0; ic < channels; ic++) {
                     const @TYPE@ *x = group + (size_t)ic * plane + pos;
                     const @ACC@ w = (@ACC@)filter[ic];
@@ -143,6 +154,7 @@ static void graph_pointwise_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
                     }
                 }
 
+#endif
                 for (int32_t lane = 0; lane < 4; lane++) {
                     const @ACC@ sum = sums[lane];
                     const float value = @VALUE@ + offset;
@@ -168,6 +180,153 @@ static void graph_pointwise_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
 }
 #endif
 
+#if GRAPH_RESIZE_WINDOW
+#ifndef __OPTIMIZE_SIZE__
+/* 二倍最近邻接三列卷积。六个相邻逻辑像素只跨三至四个原像素。
+ * 保持每列的三次加法顺序，避免将权重相加后再乘导致浮点结果变化。 */
+static inline void graph_repeat_four_@KIND@(const @TYPE@ *row, const @TYPE@ *weights,
+                                            int32_t start, int32_t width, @ACC@ *sums)
+{
+    const @ACC@ a = start < 0 ? 0 : row[start >> 1];
+    const @ACC@ b = row[(start + 1) >> 1];
+    const @ACC@ c = row[(start + 2) >> 1];
+    const @ACC@ d = row[(start + 3) >> 1];
+    const @ACC@ e = row[(start + 4) >> 1];
+    const @ACC@ f = start + 5 >= width ? 0 : row[(start + 5) >> 1];
+
+    sums[0] += a * weights[0];
+    sums[1] += b * weights[0];
+    sums[2] += c * weights[0];
+    sums[3] += d * weights[0];
+
+    sums[0] += b * weights[1];
+    sums[1] += c * weights[1];
+    sums[2] += d * weights[1];
+    sums[3] += e * weights[1];
+
+    sums[0] += c * weights[2];
+    sums[1] += d * weights[2];
+    sums[2] += e * weights[2];
+    sums[3] += f * weights[2];
+}
+#endif
+
+/* 原图行跨度与逻辑宽度不同，不能直接送入要求连续像素的 DSP / NEON 窗口。
+ * 先判定放大图边界，再映射到原图，保持逐通道、逐行、逐列的累加顺序。 */
+static void graph_resize_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *group,
+                                        const @TYPE@ *filter, graph_window_t window,
+                                        @ACC@ sums[GRAPH_TILE_WIDTH])
+{
+    const graph_spatial_t *s = &cfg->spatial;
+    const int32_t channels = cfg->inputs / cfg->groups;
+    const int32_t kernel = s->kernel_height * s->kernel_width;
+
+    for (int32_t ic = 0; ic < channels; ic++) {
+        for (int32_t y = 0; y < s->kernel_height; y++) {
+            const int32_t iy = window.y + y * s->dilation_y;
+
+            if ((uint32_t)iy >= (uint32_t)s->height) {
+                continue;
+            }
+
+            const @TYPE@ *row = group + ic * cfg->source_plane
+                                + (iy >> cfg->shift_y) * cfg->source_width;
+            const @TYPE@ *weights = filter + ic * kernel + y * s->kernel_width;
+
+#ifndef __OPTIMIZE_SIZE__
+            /* 连续四列最多只在首尾越界一个像素。中间两列无需逐点判断。 */
+            if (window.outputs == GRAPH_TILE_WIDTH) {
+                if (s->kernel_width == 3 && cfg->shift_x == 1) {
+                    for (int32_t lane = 0; lane < GRAPH_TILE_WIDTH; lane += 4) {
+                        graph_repeat_four_@KIND@(row, weights, window.x + lane,
+                                                 s->width, sums + lane);
+                    }
+
+                    continue;
+                }
+
+                for (int32_t x = 0; x < s->kernel_width; x++) {
+                    const @ACC@ weight = weights[x];
+
+                    for (int32_t lane = 0; lane < GRAPH_TILE_WIDTH; lane += 4) {
+                        const int32_t ix = window.x + x + lane;
+                        const int32_t shift = cfg->shift_x;
+
+                        if (ix >= 0) {
+                            sums[lane] += row[ix >> shift] * weight;
+                        }
+
+                        sums[lane + 1] += row[(ix + 1) >> shift] * weight;
+                        sums[lane + 2] += row[(ix + 2) >> shift] * weight;
+
+                        if (ix + 3 < s->width) {
+                            sums[lane + 3] += row[(ix + 3) >> shift] * weight;
+                        }
+                    }
+                }
+
+                continue;
+            }
+
+#endif
+            /* 其余窗口每次只计算一列，兼容任意步幅、空洞和补零。 */
+            for (int32_t x = 0; x < s->kernel_width; x++) {
+                const int32_t ix = window.x + x * s->dilation_x;
+
+                if ((uint32_t)ix < (uint32_t)s->width) {
+                    sums[0] += (@ACC@)row[ix >> cfg->shift_x] * (@ACC@)weights[x];
+                }
+            }
+        }
+    }
+}
+#endif
+
+#if @QUANT@ && GRAPH_USE_RVV && !GRAPH_INT16 && !defined(__OPTIMIZE_SIZE__) \
+    && (!defined(NN_GRAPH_USE_WINDOW) || NN_GRAPH_USE_WINDOW)
+/* 连续输出共用一个卷积核。完整窗口由调用者验证，垂直方向的补零按行跳过。 */
+static inline void graph_rvv_window(const graph_conv_t *cfg, const int8_t *group,
+                                     const int8_t *filter, graph_window_t window, int32_t *sums)
+{
+    const graph_spatial_t *s = &cfg->spatial;
+    const int32_t channels = cfg->inputs / cfg->groups;
+    const int32_t plane = graph_input_plane(cfg);
+    const int32_t kernel = s->kernel_height * s->kernel_width;
+    size_t pos = 0;
+
+    while (pos < GRAPH_TILE_WIDTH) {
+        const size_t vl = __riscv_vsetvl_e8m1(GRAPH_TILE_WIDTH - pos);
+        vint32m4_t sum = __riscv_vmv_v_x_i32m4(0, vl);
+
+        for (int32_t ic = 0; ic < channels; ic++) {
+            for (int32_t y = 0; y < s->kernel_height; y++) {
+                const int32_t iy = window.y + y * s->dilation_y;
+
+                if ((uint32_t)iy >= (uint32_t)s->height) {
+                    continue;
+                }
+
+                const int8_t *row = group + ic * plane + iy * s->width + window.x
+                    + pos * (size_t)s->stride_x;
+                const int8_t *weights = filter + ic * kernel + y * s->kernel_width;
+
+                for (int32_t x = 0; x < s->kernel_width; x++) {
+                    const vint8m1_t data = s->stride_x == 1
+                        ? __riscv_vle8_v_i8m1(row + x, vl)
+                        : __riscv_vlse8_v_i8m1(row + x, (ptrdiff_t)s->stride_x, vl);
+                    const vint16m2_t wide = __riscv_vsext_vf2_i16m2(data, vl);
+
+                    sum = __riscv_vwmacc_vx_i32m4(sum, weights[x], wide, vl);
+                }
+            }
+        }
+
+        __riscv_vse32_v_i32m4(sums + pos, sum, vl);
+        pos += vl;
+    }
+}
+#endif
+
 /* 步幅为 1 时，相邻窗口共用卷积核。每个输出仍按通道、行、列的顺序累加。
  * Q28 可在首尾各补一列零。其他边界或行尾不足一组时逐点处理。 */
 static inline void graph_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *group,
@@ -176,9 +335,31 @@ static inline void graph_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *gr
 {
     const graph_spatial_t *s = &cfg->spatial;
     const int32_t channels = cfg->inputs / cfg->groups;
-    const int32_t plane = s->height * s->width;
+    const int32_t plane = graph_input_plane(cfg);
     const int32_t kernel = s->kernel_height * s->kernel_width;
 
+#if GRAPH_RESIZE_WINDOW
+    if (cfg->source_width != 0) {
+        graph_resize_window_@KIND@(cfg, group, filter, window, sums);
+        return;
+    }
+
+#endif
+#if @QUANT@ && GRAPH_USE_RVV && !GRAPH_INT16 && !defined(__OPTIMIZE_SIZE__) \
+    && (!defined(NN_GRAPH_USE_WINDOW) || NN_GRAPH_USE_WINDOW)
+    if (window.outputs == GRAPH_TILE_WIDTH) {
+        graph_rvv_window(cfg, group, filter, window, sums);
+        return;
+    }
+
+#elif @QUANT@ && GRAPH_USE_NEON && !defined(__OPTIMIZE_SIZE__) && NN_GRAPH_USE_WINDOW
+    /* NEON 只接收完整窗口，行首、行尾有填充时调用方逐列处理。 */
+    if (window.outputs == GRAPH_TILE_WIDTH) {
+        graph_neon_window(cfg, group, filter, window, sums);
+        return;
+    }
+
+#endif
     for (int32_t ic = 0; ic < channels; ic++) {
         for (int32_t y = 0; y < s->kernel_height; y++) {
             const int32_t iy = window.y + y * s->dilation_y;
@@ -191,7 +372,8 @@ static inline void graph_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *gr
             const @TYPE@ *weights = filter + ic * kernel + y * s->kernel_width;
 
             if (GRAPH_TILE_WIDTH > 1 && window.outputs == GRAPH_TILE_WIDTH) {
-#if @QUANT@ && defined(GRAPH_Q28_PAD4) && !defined(__OPTIMIZE_SIZE__)
+#if @QUANT@ && defined(GRAPH_Q28_PAD4) && !defined(__OPTIMIZE_SIZE__) \
+    && !GRAPH_USE_NEON && !GRAPH_USE_RVV
                 /* 四列中仅首尾各允许越界一格。先检查再取数，禁止构造行首之前的指针。 */
                 if (window.x < 0 || s->width - window.x - s->kernel_width < 3) {
                     for (int32_t x = 0; x < s->kernel_width; x++) {
@@ -216,6 +398,17 @@ static inline void graph_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *gr
 #endif
                 row += window.x;
 
+#if @QUANT@ && defined(GRAPH_DSP_DIRECT) && GRAPH_DSP_DIRECT
+                graph_dsp_taps(row, weights, s->kernel_width, sums);
+#else
+#if @QUANT@ && defined(GRAPH_DSP_WINDOW) && GRAPH_DSP_WINDOW
+                /* 只有多种窗口策略并存的图需要检查当前层。 */
+                if (GRAPH_PREFER_TAPS(s->kernel_height, s->kernel_width, s->output_width)) {
+                    graph_dsp_taps(row, weights, s->kernel_width, sums);
+                    continue;
+                }
+
+#endif
                 for (int32_t x = 0; x < s->kernel_width; x++) {
                     const @ACC@ weight = (@ACC@)weights[x];
 
@@ -223,6 +416,7 @@ static inline void graph_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *gr
                         sums[lane] += (@ACC@)row[x + lane] * weight;
                     }
                 }
+#endif
             } else {
                 for (int32_t x = 0; x < s->kernel_width; x++) {
                     const int32_t ix = window.x + x * s->dilation_x;
@@ -243,7 +437,7 @@ static void graph_conv_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
     const graph_spatial_t *s = &cfg->spatial;
     const int32_t group_inputs = cfg->inputs / cfg->groups;
     const int32_t group_outputs = cfg->outputs / cfg->groups;
-    const int32_t plane = s->height * s->width;
+    const int32_t plane = graph_input_plane(cfg);
     const int32_t kernel = s->kernel_height * s->kernel_width;
 
 #if NN_GRAPH_USE_POINTWISE && !defined(__OPTIMIZE_SIZE__)
@@ -269,11 +463,16 @@ static void graph_conv_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
 
                 for (int32_t ox = 0; ox < s->output_width;) {
                     const int32_t origin = ox * s->stride_x - s->pad_x;
+#if GRAPH_RESIZE_WINDOW
+                    const int32_t border = cfg->source_width != 0;
+#else
+                    const int32_t border = 0;
+#endif
                     const int32_t full_tile = GRAPH_TILE_WIDTH > 1
                         && s->kernel_width >= (@QUANT@ && !NN_GRAPH_USE_POINTWISE ? 2 : 1)
-                        && s->stride_x == 1 && s->dilation_x == 1 && origin >= 0
+                        && s->stride_x == 1 && s->dilation_x == 1 && origin >= -border
                         && s->output_width - ox >= GRAPH_TILE_WIDTH
-                        && s->width - origin - s->kernel_width >= GRAPH_TILE_WIDTH - 1;
+                        && s->width - origin - s->kernel_width >= GRAPH_TILE_WIDTH - 1 - border;
                     const graph_window_t window = {
                         origin_y, origin, full_tile ? GRAPH_TILE_WIDTH : 1
                     };
@@ -305,8 +504,29 @@ static void graph_linear_@KIND@(const graph_dense_t *cfg, const @TYPE@ *input,
 {
     for (int32_t row = 0; row < cfg->rows; row++) {
         const @TYPE@ *source = input + row * cfg->inputs;
+        int32_t oc = 0;
 
-        for (int32_t oc = 0; oc < cfg->outputs; oc++) {
+#if @QUANT@ && !GRAPH_INT16 && GRAPH_USE_DUAL_ROW
+        /* 短分类头继续用单行，避免 DSP 内核展开后挤占指令空间。
+         * 两行各自缩放并加偏置，奇数尾行沿用单行点积。 */
+        if (cfg->inputs >= (GRAPH_USE_ARM_DSP ? 64 : 32) && cfg->outputs >= 4) {
+            for (; oc + 1 < cfg->outputs; oc += 2) {
+                int32_t sums[2];
+
+                graph_dense_pair(source, params->weights + oc * cfg->inputs, cfg->inputs, sums);
+
+                for (int32_t j = 0; j < 2; j++) {
+                    const float scale = params->scales[oc + j];
+                    const float value = graph_rescale(sums[j], scale, input_scale);
+                    const float bias = params->bias == NULL ? 0.0f : params->bias[oc + j];
+
+                    *output++ = value + bias;
+                }
+            }
+        }
+
+#endif
+        for (; oc < cfg->outputs; oc++) {
             const @TYPE@ *filter = params->weights + oc * cfg->inputs;
 #if @QUANT@
             const @ACC@ sum = graph_dot_codes(source, filter, (size_t)cfg->inputs);

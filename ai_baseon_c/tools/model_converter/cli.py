@@ -1,71 +1,71 @@
-"""Export PyTorch operator graphs and supported CNN/RNN/LSTM checkpoints to C."""
+"""Command-line adapter for the file-based export and read-only planning APIs."""
 
 import argparse
+from dataclasses import fields
+import json
 from pathlib import Path
 import sys
 
-from .budget import enforce_budget
-from .emitter import emit_model
-from .loaders import load_checkpoint
-from .publication import staged_export
-from .schema import ConversionError, parse_spec
 from library_sources import RUNTIME_TARGETS
+from .api import PLAN_FORMAT, convert_checkpoint, plan_checkpoint
+from .deployment import DeploymentOptions
+from .optimization import GOALS
+from .quantization import WEIGHT_SCALINGS
+from .schema import ConversionError
 
 
-def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="int8",
-                       prefix="ai_model", input_length=None, seq_length=None,
-                       input_scale=1 / 255, input_zero_point=0, trusted_module=False,
-                       bundle_runtime=False, weight_scaling="maxabs", mse_min_ratio=0.5,
-                       mse_steps=101, cache_policy="none", cache_budget_bytes=None,
-                       activation_policy="dynamic", calibration_data=None, calibration_samples=256,
-                       recurrent_block=1, calibration_method="minmax", runtime_target="auto",
-                       calibration_protected_classes=None, static_head_profile=None, fp32_depthwise=False,
-                       depthwise_per_channel=False, flash_budget_bytes: int | None = None,
-                       ram_budget_bytes: int | None = None, q28: bool = False) -> dict:
-    """Write a validated checkpoint's C package atomically and return its manifest.
+class _PlanParser(argparse.ArgumentParser):
+    """Keep machine-mode option errors on the same structured output channel."""
 
-    Use save_graph_checkpoint in the training environment to capture a custom
-    model's operators, parameters and fixed input shape. For a supported weight
-    layout without input dimensions, supply input_length or seq_length.
-    Depthwise convolutions in quantized graphs use one input scale by default.
-    Set depthwise_per_channel to scale each input channel independently, or
-    fp32_depthwise to keep these convolutions in floating point.
-    """
-    if runtime_target not in RUNTIME_TARGETS:
-        raise ConversionError("Unknown runtime target: " + str(runtime_target))
-    if runtime_target != "auto" and cache_policy == "packed":
-        raise ConversionError("DSP-packed weights require the automatic target. Select none or copy for portable C.")
-    state, metadata, digest = load_checkpoint(checkpoint, trusted_module)
-    spec = parse_spec(state, metadata, architecture, input_length, seq_length)
-    bundled_target = runtime_target if bundle_runtime or runtime_target != "auto" else None
-    with staged_export(output_dir, allow_existing=True) as staging:
-        manifest = emit_model(spec, staging, prefix, precision, input_scale, input_zero_point, digest,
-                          weight_scaling, mse_min_ratio, mse_steps, cache_policy=cache_policy,
-                          cache_budget_bytes=cache_budget_bytes, activation_policy=activation_policy,
-                          calibration_data=calibration_data, calibration_samples=calibration_samples,
-                          recurrent_block=recurrent_block, calibration_method=calibration_method,
-                          calibration_protected_classes=calibration_protected_classes,
-                          static_head_profile=static_head_profile, bundled_target=bundled_target,
-                          fp32_depthwise=fp32_depthwise, depthwise_per_channel=depthwise_per_channel,
-                          q28=q28, ram_budget_bytes=ram_budget_bytes)
-        enforce_budget(staging, manifest, flash_budget_bytes, ram_budget_bytes)
-        return manifest
+    def error(self, message):
+        raise ConversionError(message)
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description="Convert a PyTorch operator graph or supported "
-                                                 "CNN/RNN/LSTM checkpoint to heap-free C")
+def _inspect(args: argparse.Namespace) -> int:
+    checks = (args.verify_data, args.verify_max_abs, args.verify_min_accuracy)
+    if args.verify_protect or any(x is not None for x in checks):
+        raise ConversionError("Host verification requires --output-dir")
+    if (args.calibration_data is not None or args.calibration_samples != 256
+            or args.calibration_protected_classes is not None or args.static_head_profile is not None):
+        raise ConversionError("Omit calibration files, samples and class overrides for --plan. "
+                              "Use --activation-policy static to estimate calibrated storage.")
+    options = DeploymentOptions(**{f.name: getattr(args, f.name) for f in fields(DeploymentOptions)})
+    report = plan_checkpoint(
+        args.checkpoint, architecture=args.architecture, input_length=args.input_length,
+        seq_length=args.seq_length, trusted_module=args.trusted_module, options=options,
+    )
+    print(json.dumps(report, allow_nan=False, separators=(",", ":")))
+    return 0 if report["fits_budget"] else 3
+
+
+def _parser(planning: bool) -> argparse.ArgumentParser:
+    parser_class = _PlanParser if planning else argparse.ArgumentParser
+    parser = parser_class(description="Inspect or convert a PyTorch checkpoint to heap-free C",
+                          allow_abbrev=False)
     parser.add_argument("checkpoint", type=Path)
-    parser.add_argument("--output-dir", type=Path, required=True)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--output-dir", type=Path)
+    parser.add_argument("--verify-data", type=Path,
+                        help="Compile fresh C with host GCC and replay .npy/.npz/manifest.csv before publishing")
+    parser.add_argument("--verify-max-abs", type=float,
+                        help="Reject max error above this limit vs reference or FP32 C")
+    parser.add_argument("--verify-min-accuracy", type=float,
+                        help="Require labelled classification accuracy in [0,1]")
+    parser.add_argument("--verify-protect", action="append", type=int,
+                        help="Reject a recall loss for this labelled class index (repeatable)")
+    action.add_argument("--plan", action="store_true",
+                        help="Print a JSON deployment plan without generating files or calibrating")
     parser.add_argument("--architecture", choices=("auto", "graph", "cnn", "rnn", "lstm"), default="auto",
                         help="Detect the model automatically (default), or require a specific weight layout. "
                              "Use rnn to confirm tanh for a matching state_dict that omits the activation.")
     parser.add_argument("--precision", choices=("int8", "int16", "fp32", "both"), default="int8",
                         help="int16: W16A16 operator graph with int64 sums. both: FP32 and INT8.")
     depthwise = parser.add_mutually_exclusive_group()
-    depthwise.add_argument("--depthwise-per-channel", action="store_true",
-                           help="Compute a separate activation scale for each channel "
-                                "of a depthwise Conv1d/Conv2d in an operator graph.")
+    depthwise.add_argument("--depthwise-per-channel", action="store_true", default=None,
+                           help="Use separate input scales for depthwise convolutions (default).")
+    depthwise.add_argument("--depthwise-per-tensor", dest="depthwise_per_channel",
+                           action="store_false", default=None,
+                           help="Share one activation scale. Verify accuracy before deployment.")
     depthwise.add_argument("--fp32-depthwise", action="store_true",
                            help="Keep depthwise convolutions in FP32 in the quantized operator graph.")
     parser.add_argument("--prefix", default="ai_model")
@@ -75,6 +75,16 @@ def main(argv=None):
                         help="INT8 RNN/LSTM input-projection time steps per block (2 trades RAM for weight reuse)")
     parser.add_argument("--input-scale", type=float, default=1 / 255)
     parser.add_argument("--input-zero-point", type=int, default=0)
+    parser.add_argument("--resize-policy", choices=("auto", "compact", "off"), default="auto",
+                        help="Move safe 1x1 convolutions first (auto), also read larger windows "
+                             "from the original image (compact), or keep explicit resizes (off). "
+                             "Auto considers compact windows when the RAM budget is tight.")
+    parser.add_argument("--optimize", choices=GOALS, default="manual",
+                        help="Compare legal schedules at fixed precision. ram minimizes aligned "
+                             "workspace, flash minimizes constant arrays, balanced avoids replay.")
+    parser.add_argument("--adaptive-q28", action="store_true",
+                        help="Static INT8 graph: select 28 to 48 fractional bits for Conv/Linear "
+                             "during export. Implies --q28.")
     parser.add_argument("--q28", action="store_true",
                         help="Use fixed-point rescaling between compatible INT8 operators. "
                              "Requires int8 or both. Check accuracy after export.")
@@ -84,14 +94,16 @@ def main(argv=None):
                         help="Preprocessed training features in .npy, .npz or feat_bin manifest.csv")
     parser.add_argument("--calibration-samples", type=int, default=256,
                         help="Maximum calibration frames (default 256); minmax reads a prefix, balanced samples across classes")
-    parser.add_argument("--calibration-method", choices=("minmax", "balanced"), default="minmax",
-                        help="Static CNN: min/max coverage, or labeled class-balanced range and classifier calibration")
+    parser.add_argument("--calibration-method", choices=("minmax", "balanced", "reconstruct", "lp3"),
+                        default="minmax", help="Static calibration. Use lp3 for INT8 graph "
+                        "range search, reconstruct for INT8 "
+                        "operator graphs with 16+ training samples or balanced for labeled CNNs.")
     parser.add_argument("--calibration-protected-classes", type=int, nargs="+", metavar="CLASS",
                         help="Optional balanced PTQ margin protection for selected zero-based class IDs. Can increase false positives.")
     parser.add_argument("--static-head-profile", type=Path,
                         help="Optional fitted classifier JSON for the matching checkpoint and balanced static calibration")
-    parser.add_argument("--weight-scaling", choices=("maxabs", "mse"), default="maxabs",
-                        help="Per-row scale selection; mse may clip weights to reduce reconstruction MSE")
+    parser.add_argument("--weight-scaling", choices=WEIGHT_SCALINGS, default="maxabs",
+                        help="Per-row scale selection. refine improves the MSE grid by least squares on the host.")
     parser.add_argument("--mse-min-ratio", type=float, default=0.5,
                         help="Smallest maxabs scale multiplier searched by mse (default 0.5)")
     parser.add_argument("--mse-steps", type=int, default=101,
@@ -107,18 +119,44 @@ def main(argv=None):
     parser.add_argument("--bundle-runtime", action="store_true",
                         help="Copy the required C runtime into the export for a self-contained build")
     parser.add_argument("--runtime-target", choices=RUNTIME_TARGETS, default="auto",
-                        help="Embedded backend policy. Selecting a portable target includes the runtime and compiler instructions.")
+                        help="Select a deployment target. Explicit targets include build flags and runtime sources.")
     parser.add_argument("--flash-budget-bytes", type=int, help="Available bytes for constant parameter arrays only")
+    parser.add_argument("--usage", choices=("once", "stream"), default="once")
+    parser.add_argument("--instances", type=int, default=1)
+    parser.add_argument("--ram-region", dest="ram_regions", type=int, action="append",
+                        help="Usable contiguous region in bytes, repeat for independent regions")
     parser.add_argument("--ram-budget-bytes", type=int,
-                        help="Bytes for one aligned workspace. Dynamic INT8 Q28 can recompute "
+                        help="Total bytes for all contexts. Dynamic INT8 Q28 can recompute "
                              "selected dot products to fit this limit.")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    planning = "--plan" in argv
     try:
-        manifest = convert_checkpoint(**vars(args))
+        args = _parser(planning).parse_args(argv)
+        args.ram_regions = tuple(args.ram_regions or ())
+        args.verify_protect = tuple(args.verify_protect or ())
+        if args.plan:
+            return _inspect(args)
+        manifest = convert_checkpoint(**{k: v for k, v in vars(args).items() if k != "plan"})
     except (ConversionError, OSError) as error:
-        print(f"conversion failed: {error}", file=sys.stderr)
+        if planning:
+            print(json.dumps({"format": PLAN_FORMAT, "ok": False, "error": str(error)}))
+        else:
+            print(f"conversion failed: {error}", file=sys.stderr)
         return 2
     print(f"exported {manifest['schema']} ({manifest['precision']}) to {args.output_dir.absolute()}")
+    if "optimization" in manifest:
+        search = manifest["optimization"]
+        chosen = search["candidates"][search["selected"]]
+        print(f"{search['goal']}: {len(search['candidates'])} schedules, "
+              f"workspace={chosen['workspace_bytes']} bytes, Q28={chosen['q28']}, "
+              f"replayed MACs={chosen['replay_macs']}")
+    if manifest.get("depthwise_activation") == "per_tensor":
+        print("Depthwise inputs share a scale. Compare with per-channel and FP32 "
+              "on representative data before deployment.", file=sys.stderr)
     if manifest.get("graph_source") == "legacy_template_from_state_dict":
         print(f"Weights match {manifest['schema']}. Verify that the training model uses these connections, "
               "or capture its forward with save_graph_checkpoint.", file=sys.stderr)
@@ -126,7 +164,22 @@ def main(argv=None):
     output_elements = dimensions.get("output_elements", dimensions["num_classes"])
     print(f"input={dimensions['input_elements']}, output={output_elements}, "
           f"parameters={manifest['parameter_bytes']} bytes")
+    if "host_check" in manifest:
+        check = manifest["host_check"]
+        metrics = check["candidate"]
+        comparison = check.get("vs_reference", check.get("vs_fp32_c"))
+        summary = f"host_check={check['status']}, n={check['samples']}"
+        if "accuracy" in metrics:
+            summary += f", accuracy={metrics['accuracy']:.2%}, macro recall={metrics['macro_recall']:.2%}"
+        if comparison is not None:
+            reference = "reference" if "vs_reference" in check else "FP32 C"
+            summary += f", max_abs={comparison['max_abs']:.6g} vs {reference}"
+            if "lost" in comparison:
+                summary += f", lost={comparison['lost']}, recovered={comparison['recovered']}"
+        print(summary + " (details in manifest.json)")
     if "deployment_budget" in manifest:
         size = manifest["deployment_budget"]["workspace_bytes_aligned"]
-        print(f"workspace={size} bytes (estimated). Verify code, I/O and stack separately.")
+        total = manifest["deployment_budget"]["ram_required_bytes"]
+        print(f"workspace={size} bytes, all contexts={total} bytes (estimated). "
+              "Verify code, I/O and stack separately.")
     return 0

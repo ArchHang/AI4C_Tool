@@ -72,6 +72,38 @@ static uint32_t payload_checksum(void)
     return (high << 16) | low;
 }
 
+/* 片外区在链接时按 32 字节对齐。跨越数据缓存容量的两种图案有助于
+ * 区分外部存储读写失败与同一模型连续调用的数值变化。计时不含自检。 */
+static int32_t check_scratch(void)
+{
+    volatile uint32_t *words = (volatile uint32_t *)(void *)scratch_start;
+    const size_t count = ((uintptr_t)scratch_end - (uintptr_t)scratch_start) / sizeof(uint32_t);
+
+    for (uint32_t pass = 0u; pass < 2u; pass++) {
+        const uint32_t mask = pass == 0u ? UINT32_C(0xa55a55aa) : UINT32_C(0x5aa5aa55);
+
+        for (size_t i = 0u; i < count; i++) {
+            words[i] = ((uint32_t)i * UINT32_C(2654435761)) ^ mask;
+        }
+
+        board_sync();
+
+        for (size_t i = 0u; i < count; i++) {
+            const uint32_t actual = words[i];
+            const uint32_t expected = ((uint32_t)i * UINT32_C(2654435761)) ^ mask;
+
+            if (actual != expected) {
+                edge_put((uint32_t)i);
+                edge_put(expected);
+                edge_put(actual);
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
 /** 先完成片外 RAM 初始化和检查，等待主机传完权重再开始计时。 */
 int run_models(void)
 {
@@ -97,6 +129,11 @@ int run_models(void)
         return 1;
     }
 
+    if (check_scratch() != 0) {
+        publish(UINT32_C(0x42414433)); /* BAD3 */
+        return 1;
+    }
+
     (void)memset(scratch_start, 0, (uintptr_t)scratch_end - (uintptr_t)scratch_start);
 
     for (uint32_t i = 0; i < sizeof(edge_cases) / sizeof(edge_cases[0]); i++) {
@@ -106,6 +143,9 @@ int run_models(void)
         status = edge_cases[i]();
 
         if (status != 0) {
+            board_sync();
+            edge_put(payload_checksum());
+            edge_put(mailbox[H7_WORDS]);
             edge_put((uint32_t)status);
             publish(UINT32_C(0x4641494c));
             return status;

@@ -1,0 +1,238 @@
+/**
+ * @file graph_arm_conv.h
+ * @brief 通用图的 Arm 连续窗口。布局保持 NCHW，不需要额外对齐或工作区。
+ * 调用者先检查所有列都位于输入行内。量化范围保证每个部分和可表示。
+ */
+#ifndef AI4C_GRAPH_ARM_CONV_H_
+#define AI4C_GRAPH_ARM_CONV_H_
+
+#if GRAPH_CONV && !defined(__OPTIMIZE_SIZE__)
+#ifndef NN_GRAPH_USE_WINDOW
+#define NN_GRAPH_USE_WINDOW 2
+#endif
+#if NN_GRAPH_USE_WINDOW < 0 || NN_GRAPH_USE_WINDOW > 2
+#error "NN_GRAPH_USE_WINDOW must be 0, 1 or 2"
+#endif
+
+#if GRAPH_USE_NEON
+/* 每个向量元素对应一个空间位置。INT16 乘积先扩展到 64 位再跨通道相加。 */
+#if GRAPH_INT16
+typedef int64x2_t graph_neon_acc_t;
+#else
+typedef int32x4_t graph_neon_acc_t;
+#endif
+
+typedef struct graph_neon_tile {
+    graph_neon_acc_t low;
+    graph_neon_acc_t high;
+} graph_neon_tile_t;
+
+static inline void graph_neon_mac(graph_neon_tile_t *tile, const graph_code_t *x, graph_code_t w)
+{
+#if GRAPH_INT16
+    const int32x4_t products = vmull_n_s16(vld1_s16(x), w);
+
+    tile->low = vaddw_s32(tile->low, vget_low_s32(products));
+    tile->high = vaddw_s32(tile->high, vget_high_s32(products));
+#else
+    const int16x8_t values = vmovl_s8(vld1_s8(x));
+
+    tile->low = vmlal_n_s16(tile->low, vget_low_s16(values), w);
+    tile->high = vmlal_n_s16(tile->high, vget_high_s16(values), w);
+#endif
+}
+
+static inline void graph_neon_store(graph_acc_t *sums, const graph_neon_tile_t *tile)
+{
+#if GRAPH_INT16
+    vst1q_s64(sums, tile->low);
+    vst1q_s64(sums + 2, tile->high);
+#else
+    vst1q_s32(sums, tile->low);
+    vst1q_s32(sums + 4, tile->high);
+#endif
+}
+
+/* 同一输入通道内的横向窗口连续。上下补零只需逐核行判断一次。 */
+static inline void graph_neon_window(const graph_conv_t *cfg, const graph_code_t *group,
+                                     const graph_code_t *filter, graph_window_t window,
+                                     graph_acc_t *sums)
+{
+    const graph_spatial_t *s = &cfg->spatial;
+    const int32_t channels = cfg->inputs / cfg->groups;
+    const int32_t plane = s->height * s->width;
+    const int32_t kernel = s->kernel_height * s->kernel_width;
+    graph_neon_tile_t tile = {0};
+
+    for (int32_t ic = 0; ic < channels; ic++) {
+        for (int32_t y = 0; y < s->kernel_height; y++) {
+            const int32_t iy = window.y + y * s->dilation_y;
+
+            if ((uint32_t)iy >= (uint32_t)s->height) {
+                continue;
+            }
+
+            const graph_code_t *row = group + ic * plane + iy * s->width + window.x;
+            const graph_code_t *weights = filter + ic * kernel + y * s->kernel_width;
+
+            for (int32_t x = 0; x < s->kernel_width; x++) {
+                graph_neon_mac(&tile, row + x, weights[x]);
+            }
+        }
+    }
+
+    graph_neon_store(sums, &tile);
+}
+
+/* 逐点卷积按通道跨过一个输入平面。每个权重同时参与一整组位置的乘加。 */
+static inline void graph_neon_pointwise(const graph_code_t *input, const graph_code_t *weights,
+                                        size_t plane, int32_t channels, graph_acc_t *sums)
+{
+    graph_neon_tile_t tile = {0};
+
+    for (int32_t ic = 0; ic < channels; ic++) {
+        graph_neon_mac(&tile, input + (size_t)ic * plane, weights[ic]);
+    }
+
+    graph_neon_store(sums, &tile);
+}
+#elif GRAPH_USE_ARM_DSP
+/* 双半字乘加需要先扩展字节。小平面的长卷积核容易把收益消耗在寄存器
+ * 搬运上。默认优先三列核与单行五列核，其他形状可显式打开做对照。 */
+#if GRAPH_INT16
+#define GRAPH_PREFER_TAPS(h, w, out) ((w) >= 2)
+#else
+#define GRAPH_PREFER_TAPS(h, w, out) ((w) == 3 || ((h) == 1 && (w) == 5 && (out) >= 16))
+#endif
+
+/* 整个图都用不到的分支在预处理时移除，避免改变标量内核的内联决策。 */
+/* GRAPH_MODEL_WINDOWS */
+#ifndef GRAPH_HAS_DSP_TAPS
+#define GRAPH_HAS_DSP_TAPS 0
+#endif
+#ifndef GRAPH_HAS_SCALAR_TAPS
+#define GRAPH_HAS_SCALAR_TAPS 0
+#endif
+#define GRAPH_DSP_WINDOW \
+    (NN_GRAPH_USE_WINDOW == 1 || (NN_GRAPH_USE_WINDOW == 2 && GRAPH_HAS_DSP_TAPS))
+
+/* 同一图内的所有完整窗口都适用时，直接编译单一路径。 */
+#define GRAPH_DSP_DIRECT \
+    (GRAPH_DSP_WINDOW && (NN_GRAPH_USE_WINDOW == 1 || !GRAPH_HAS_SCALAR_TAPS))
+
+#if GRAPH_INT16
+#if GRAPH_DSP_WINDOW
+/* 四个输出共享一对系数，奇数核末项单独处理。 */
+static inline void graph_dsp_taps(const int16_t *row, const int16_t *weights,
+                                  int32_t width, int64_t sums[4])
+{
+    int32_t x = 0;
+
+    for (; width - x >= 2; x += 2) {
+        const int16x2_t pair = graph_load_pair(weights + x);
+
+        for (int32_t k = 0; k < 4; k++) {
+            sums[k] = __smlald(graph_load_pair(row + x + k), pair, sums[k]);
+        }
+    }
+
+    if (x < width) {
+        for (int32_t k = 0; k < 4; k++) {
+            sums[k] += (int32_t)row[x + k] * weights[x];
+        }
+    }
+}
+#endif
+#else
+#if GRAPH_DSP_POINTWISE
+/* 相邻两条通道各取四列。先交织低、高两个半字，再扩展奇偶字节。
+ * 这样每次 SMLAD 都更新同一空间位置，尾通道仍按单项处理。 */
+static inline void graph_dsp_pointwise(const int8_t *input, const int8_t *weights,
+                                       size_t plane, int32_t channels, int32_t sums[4])
+{
+    int32_t ic = 0;
+    int32_t a = 0, b = 0, c = 0, d = 0;
+
+    for (; channels - ic >= 2; ic += 2) {
+        const int8_t *x = input + (size_t)ic * plane;
+        const uint32_t first = graph_load_four(x);
+        const uint32_t second = graph_load_four(x + plane);
+        const uint32_t low = (first & 65535u) | (second << 16);
+        const uint32_t high = (first >> 16) | (second & 0xffff0000u);
+        const uint32_t w = (uint8_t)weights[ic] | ((uint32_t)(uint8_t)weights[ic + 1] << 16);
+        const int16x2_t pair = __sxtb16((int8x4_t)w);
+
+        a = __smlad(__sxtb16((int8x4_t)low), pair, a);
+        b = __smlad(__sxtb16((int8x4_t)(low >> 8)), pair, b);
+        c = __smlad(__sxtb16((int8x4_t)high), pair, c);
+        d = __smlad(__sxtb16((int8x4_t)(high >> 8)), pair, d);
+    }
+
+    if (ic < channels) {
+        const int8_t *x = input + (size_t)ic * plane;
+        const int32_t w = weights[ic];
+
+        a += x[0] * w;
+        b += x[1] * w;
+        c += x[2] * w;
+        d += x[3] * w;
+    }
+
+    sums[0] = a;
+    sums[1] = b;
+    sums[2] = c;
+    sums[3] = d;
+}
+#endif
+
+#if GRAPH_DSP_WINDOW || (GRAPH_Q28_TILES && NN_GRAPH_USE_WINDOW)
+/* 连续四个窗口需要 width + 3 个字节。每次只在至少还剩五个系数时
+ * 读取八个输入字节。相邻输出复用已经符号扩展的通道内数据。 */
+static inline void graph_dsp_taps(const int8_t *row, const int8_t *weights,
+                                  int32_t width, int32_t sums[4])
+{
+    int32_t x = 0;
+
+    for (; width - x >= 5; x += 4) {
+        const uint32_t w = graph_load_four(weights + x);
+        const uint32_t a = graph_load_four(row + x);
+        const uint32_t b = graph_load_four(row + x + 2);
+        const uint32_t c = graph_load_four(row + x + 4);
+        const int16x2_t even = __sxtb16((int8x4_t)w);
+        const int16x2_t odd = __sxtb16((int8x4_t)(w >> 8));
+        const int16x2_t v13 = __sxtb16((int8x4_t)(a >> 8));
+        const int16x2_t v24 = __sxtb16((int8x4_t)b);
+        const int16x2_t v35 = __sxtb16((int8x4_t)(b >> 8));
+
+        sums[0] = __smlad(v13, odd, __smlad(__sxtb16((int8x4_t)a), even, sums[0]));
+        sums[1] = __smlad(v24, odd, __smlad(v13, even, sums[1]));
+        sums[2] = __smlad(v35, odd, __smlad(v24, even, sums[2]));
+        sums[3] = __smlad(__sxtb16((int8x4_t)c), odd, __smlad(v35, even, sums[3]));
+    }
+
+    /* 三个核系数只剩六个有效输入，不能越过权重行尾读取第四个系数。 */
+    if (width - x >= 3) {
+        const uint32_t a = graph_load_four(row + x);
+        const uint32_t b = graph_load_four(row + x + 2);
+        const uint32_t w = (uint8_t)weights[x] | ((uint32_t)(uint8_t)weights[x + 2] << 16);
+        const int16x2_t pair = __sxtb16((int8x4_t)w);
+        const int32_t center = weights[x + 1];
+
+        sums[0] = __smlad(__sxtb16((int8x4_t)a), pair, sums[0]) + row[x + 1] * center;
+        sums[1] = __smlad(__sxtb16((int8x4_t)(a >> 8)), pair, sums[1]) + row[x + 2] * center;
+        sums[2] = __smlad(__sxtb16((int8x4_t)b), pair, sums[2]) + row[x + 3] * center;
+        sums[3] = __smlad(__sxtb16((int8x4_t)(b >> 8)), pair, sums[3]) + row[x + 4] * center;
+        x += 3;
+    }
+
+    for (; x < width; x++) {
+        for (int32_t k = 0; k < 4; k++) {
+            sums[k] += row[x + k] * weights[x];
+        }
+    }
+}
+#endif
+#endif
+#endif
+#endif
+#endif

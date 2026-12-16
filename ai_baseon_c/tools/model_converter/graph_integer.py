@@ -6,7 +6,8 @@ from math import prod
 
 import numpy as np
 
-from .graph_plan import AFFINE, VIEWS, GraphPlan
+from .graph_ops import AFFINE, VIEWS
+from .graph_plan import GraphPlan
 from .schema import ConversionError, ModelSpec
 
 
@@ -41,13 +42,16 @@ def _window(nodes, i):
     return node["attrs"]["kernel_size"]
 
 
-def _eligible(nodes, i, plan):
+def eligible(nodes, i, plan):
     node = nodes[i]
     op, inputs, attrs = node["op"], node["inputs"], node["attrs"]
     if op in AFFINE:
         return i not in plan.floating
     if -1 in inputs:
         return False
+    if op == "resize":
+        from .graph_resize import integer_eligible
+        return integer_eligible(node, nodes[inputs[0]]["shape"])
     if op in ("add", "mul") and len(inputs) == 2:
         # The second operand may be one scalar gate per contiguous plane.
         for source in inputs:
@@ -74,6 +78,8 @@ def _eligible(nodes, i, plan):
 
 def _unit(nodes, i, uses):
     op = nodes[i]["op"]
+    if op == "resize":
+        return Unit(i, tuple(uses[i]))
     end = i
 
     def follows(allowed):
@@ -112,7 +118,13 @@ def select_units(spec: ModelSpec, plan: GraphPlan) -> dict[int, Unit]:
     affine = {i for i, node in enumerate(nodes)
               if node["op"] in AFFINE and i not in plan.floating}
     live = {i: _unit(nodes, i, uses) for i in range(len(nodes))
-            if _eligible(nodes, i, plan)}
+            if eligible(nodes, i, plan)}
+    prune_units(nodes, live, affine, plan.per_channel)
+    return _merge_residuals(nodes, live, affine)
+
+
+def prune_units(nodes: list, live: dict, affine: set, per_channel: frozenset) -> None:
+    """Remove unsafe byte paths in both directions until all readers agree."""
     owners = {unit.end: i for i, unit in live.items()}
     pending = deque(live)
     while pending:
@@ -126,7 +138,7 @@ def select_units(spec: ModelSpec, plan: GraphPlan) -> dict[int, Unit]:
             valid &= all(p in live for p in parents)
         for target in unit.readers:
             valid &= target in live or target in affine
-            if target in plan.per_channel:
+            if target in per_channel:
                 # A per-plane tensor cannot be silently reused as per-tensor.
                 valid &= (target in live and i in affine and len(unit.readers) == 1
                           and unit.lookup is None and nodes[i]["op"] != "linear"
@@ -135,6 +147,9 @@ def select_units(spec: ModelSpec, plan: GraphPlan) -> dict[int, Unit]:
             del live[i]
             pending.extend(j for j in parents if j in live)
             pending.extend(j for j in unit.readers if j in live and j not in affine)
+
+
+def _merge_residuals(nodes, live, affine):
     # Consume the skip tensor while writing the projection. The projection
     # must have no other reader and no intervening nonlinear operation.
     for i, unit in list(live.items()):
@@ -155,13 +170,14 @@ def select_units(spec: ModelSpec, plan: GraphPlan) -> dict[int, Unit]:
 def paths(nodes: list, plan: GraphPlan) -> list[list[str]]:
     """Report actual edges, never insert unrelated nodes from another branch."""
     result = []
-    for i, unit in plan.integer_units.items():
+    units = plan.integer_units or plan.dynamic_units
+    for i, unit in units.items():
         for target in dict.fromkeys(unit.readers):
             path = list(range(i, unit.end + 1))
             if i not in plan.q28 and len(unit.readers) == 1:
                 continue
-            while target in plan.integer_units and target not in plan.q28:
-                tail = plan.integer_units[target]
+            while target in units and target not in plan.q28:
+                tail = units[target]
                 if len(tail.readers) != 1:
                     break
                 path.extend(range(target, tail.end + 1))
@@ -186,10 +202,11 @@ def extra_bytes(nodes: list, plan: GraphPlan) -> dict[int, int]:
     for i, unit in plan.integer_units.items():
         if unit.lookup is not None:
             sizes[unit.lookup] = LUT_RADIUS * 2 + 1
-        if i not in plan.q28 and not unit.maximum:
+        if i not in plan.q28 and not unit.maximum and nodes[i]["op"] != "resize":
             sizes[i] = 16 if nodes[i]["op"] == "add" and i not in plan.merged_sums else 8
     if plan.direct_input and plan.integer_units:
-        sizes[0] = sizes.get(0, 0) + 256
+        owner = plan.input_consumer
+        sizes[owner] = sizes.get(owner, 0) + 256
     return sizes
 
 
@@ -258,10 +275,49 @@ def _mix(nodes, i, steps, sy):
     return coeff.astype(np.int64), sy
 
 
-def constants(spec, plan, weights, calibration, peaks, samples, affine_rows):
+def _affine_precision(rows: np.ndarray, terms: int, skip: int) -> int:
+    """Choose a constant shift using the whole signed INT8 input envelope.
+
+    Work in Q28 units. An extra unit for each coefficient covers rounding
+    both at Q28 and at the higher precision. The initial bound has already
+    been checked, so none of these int64 products can reach INT64_MAX.
+    """
+    limit = 127 * 127 * terms
+    worst = int(np.max(np.abs(rows[:, 0]) * limit + np.abs(rows[:, 1])))
+    padded = worst + abs(skip) * 127 + limit + 128
+    headroom = 8_000_000_000_000_000_000 // padded
+    return min(48, 28 + max(0, headroom.bit_length() - 1))
+
+
+def _record_bounds(calibration: dict, rows: np.ndarray, terms: int,
+                   skip: int, bits: int) -> None:
+    """Prove both narrowing operations over all codes, including saturation.
+
+    static_rows already bounds every product and sum below 9e18. Convert
+    extrema to Python ints before testing the shifted signed 32-bit limit.
+    """
+    gain = np.abs(rows[:, 0])
+    worst = int(np.max(gain * (terms * 127**2) + np.abs(rows[:, 1])))
+    worst += abs(skip) * 127
+    half = 1 << (bits - 1)
+    limits = calibration.setdefault("affine_bounds", {
+        "max_gain": 0, "max_numerator": 0, "fraction_bits": bits,
+    })
+    limits["max_gain"] = max(limits["max_gain"], int(gain.max()))
+    limits["max_numerator"] = max(limits["max_numerator"], worst)
+    limits["gain_int32"] = limits["max_gain"] < 1 << 31
+    limits["rounded_int32"] = (
+        limits["max_numerator"] + half < min(1 << 63, 1 << (31 + bits))
+    )
+
+
+def constants(spec, plan, weights, calibration, peaks, samples, affine_rows, *,
+              adaptive=False):
     """Emit tables in graph order, propagating adjusted scales to all readers."""
     nodes = spec.metadata["nodes"]
     steps = {}
+    deferred = {}
+    bits = 48
     for i, unit in plan.integer_units.items():
         node = nodes[i]
         dest = unit.readers[0]
@@ -281,10 +337,18 @@ def constants(spec, plan, weights, calibration, peaks, samples, affine_rows):
                              samples[unit.lookup])
             weight = weights[node["params"]["weight"]]
             rows, actual = affine_rows(spec, plan, i, weight, step, residual)
-            yield f"q28_rows_{i}", rows
-            if unit.skip is not None:
-                value = round(residual * (1 << 28) / actual)
-                yield f"q28_mix_{dest}", np.array([value], dtype=np.int64)
+            terms = prod(spec.arrays[node["params"]["weight"]].shape[1:])
+            skip = round(residual * (1 << 28) / actual) if residual else 0
+            if adaptive:
+                # Keep only per-edge scale metadata. The second pass neither
+                # runs calibration again nor touches the original weight codes.
+                bits = min(bits, _affine_precision(rows, terms, skip))
+                deferred[i] = (actual, residual)
+            else:
+                _record_bounds(calibration, rows, terms, skip, 28)
+                yield f"q28_rows_{i}", rows
+                if unit.skip is not None:
+                    yield f"q28_mix_{dest}", np.array([skip], dtype=np.int64)
             if unit.lookup is None:
                 sy = actual
             else:
@@ -295,7 +359,7 @@ def constants(spec, plan, weights, calibration, peaks, samples, affine_rows):
                 yield f"q28_lut_{i}", _lookup(nodes[unit.lookup], actual, sy)
         else:
             inputs = [steps[j] for j in node["inputs"]]
-            if unit.maximum:
+            if unit.maximum or node["op"] == "resize":
                 sy = inputs[0]
             else:
                 coeff, sy = _mix(nodes, i, inputs, sy)
@@ -312,10 +376,25 @@ def constants(spec, plan, weights, calibration, peaks, samples, affine_rows):
                     calibration.setdefault("q28_step_adjustments", {})[key] = {
                         "observed": old.item() if old.size == 1 else old.tolist(),
                         "deployed": new.item() if new.size == 1 else new.tolist(),
-                        "reason": "shared pool scale" if unit.maximum else "INT64 bound",
+                        "reason": ("shared resize scale" if node["op"] == "resize" else
+                                   "shared pool scale" if unit.maximum else "INT64 bound"),
                     }
                 plan.scales[target] = new
                 calibration["input_scales"][key] = new.tolist()
+
+    if adaptive:
+        calibration["affine_fraction_bits"] = bits
+        for i, (step, residual) in deferred.items():
+            weight = weights[nodes[i]["params"]["weight"]]
+            rows, actual = affine_rows(spec, plan, i, weight, step, residual,
+                                       fraction_bits=bits)
+            terms = prod(spec.arrays[nodes[i]["params"]["weight"]].shape[1:])
+            skip = round(residual * (1 << bits) / actual) if residual else 0
+            _record_bounds(calibration, rows, terms, skip, bits)
+            yield f"q28_rows_{i}", rows
+            unit = plan.integer_units[i]
+            if unit.skip is not None:
+                yield f"q28_mix_{unit.readers[0]}", np.array([skip], dtype=np.int64)
 
 
 def stage(nodes: list, i: int, unit: Unit, buffers: dict[int, str]) -> str:

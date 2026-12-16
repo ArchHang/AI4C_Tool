@@ -22,8 +22,12 @@ BACKEND_DEFINE = NN_BACKEND_NEON
 else ifeq ($(BACKEND),avx2)
 BACKEND_DEFINE = NN_BACKEND_AVX2
 NN_ARCH_FLAGS += -mavx2
+else ifeq ($(BACKEND),rvv)
+BACKEND_DEFINE = NN_BACKEND_RVV
+else ifeq ($(BACKEND),nuclei_dsp)
+BACKEND_DEFINE = NN_BACKEND_NUCLEI_DSP
 else
-$(error BACKEND must be auto, portable, arm_dsp, neon or avx2)
+$(error BACKEND must be auto, portable, arm_dsp, neon, avx2, rvv or nuclei_dsp)
 endif
 NN_CPPFLAGS += -DNN_BACKEND=$(BACKEND_DEFINE)
 

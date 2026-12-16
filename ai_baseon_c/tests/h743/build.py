@@ -53,6 +53,7 @@ def _compile(args, root, item, index):
             f'sample:\n.incbin "{data.resolve().as_posix()}"\n'
             '.section .note.GNU-stack,"",%progbits\n', encoding="utf-8")
         sources = [HERE / "measure.c", source, f"-DBENCH_REPEATS={args.repeats}",
+                   f"-DBENCH_QUANTIZED={int(item['precision'] in ('int8', 'int16'))}",
                    f"-DBENCH_BOTH={int(item['precision'] == 'both')}"]
     _run(gcc, *FLAGS, *args.define, "-nostdlib", "-r", "-I", package,
          "-I", runtime, f"-DEDGE_ENTRY={entry}", package / "model.c", *sources, "-o", obj)
@@ -85,9 +86,18 @@ def _link(args, board, chunk, number):
         + "static int (*const edge_cases[])(void) = {" + ", ".join(entries) + "};\n",
         encoding="ascii")
     elf = out / "models.elf"
+    linker = HERE / "ram.ld"
+    if args.internal_workspace:
+        template = linker.read_text(encoding="utf-8")
+        marker = "scratch_end = .;\n    } > EXT"
+        if template.count(marker) != 1:
+            raise ValueError("Missing scratch placement")
+        linker = root / "internal.ld"
+        linker.write_text(template.replace(marker, marker.replace("EXT", "AXI")),
+                          encoding="utf-8")
     _run(args.gcc, *FLAGS, "-I", root, HERE / "start.S", HERE / "suite.c",
          *board, *objects, "-nostartfiles", "--specs=nosys.specs",
-         "-T", HERE / "ram.ld", "-Wl,--gc-sections,-z,noexecstack", "-lm", "-o", elf)
+         "-T", linker, "-Wl,--gc-sections,-z,noexecstack", "-lm", "-o", elf)
     objcopy = args.gcc.with_name(args.gcc.name.replace("gcc", "objcopy"))
     _run(objcopy, "-O", "binary", "-R", ".payload", elf, root / "boot.bin")
     _run(objcopy, "-O", "binary", "-j", ".payload", elf, root / "payload.bin")
@@ -99,6 +109,10 @@ def _link(args, board, chunk, number):
     record = {
         "suite_id": tag, "elf_sha256": digest(elf), "cases": chunk,
         "clock_hz": 480000000, "defines": args.define,
+        "workspace_memory": "AXI" if args.internal_workspace else "SDRAM",
+        "external_workspace_sdclk_hz": None if args.internal_workspace else 32_000_000,
+        "timer_check": None if args.edge else "TIM2 1 MHz, absolute difference <= 10 us",
+        "compiler": _run(args.gcc, "-dumpfullversion").strip(), "cflags": FLAGS,
         "repetitions": 16 if args.edge else args.repeats,
         "rejected_calls_per_pass": 9 if args.edge else 0,
         "edge": bool(args.edge), "words": words,
@@ -124,6 +138,8 @@ def main() -> None:
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--edge", type=Path, help="F446 build action's models.json")
     parser.add_argument("--repeats", type=int, default=31)
+    parser.add_argument("--internal-workspace", action="store_true",
+                        help="Link test workspace and results into internal AXI SRAM")
     parser.add_argument("--define", action="append", default=[])
     parser.add_argument("--case", action="append")
     args = parser.parse_args()
@@ -141,7 +157,8 @@ def main() -> None:
         parser.error("Empty test selection")
     args.out.mkdir(parents=True)
     args.work.mkdir(parents=True)
-    board = board_build.build(args.gcc, args.project, args.work / "board")
+    board = board_build.build(args.gcc, args.project, args.work / "board",
+                              external_workspace=not args.internal_workspace)
     chunks = [[]]
     words = 9
     for row in rows:

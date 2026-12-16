@@ -115,7 +115,14 @@ class ReferenceProjection(nn.Module):
         self.bias = projection.bias
 
     def forward(self, values):
-        x, xs = int_codes(values)
+        if self.kwargs and self.kwargs["groups"] == values.shape[1] > 1:
+            # One plane per input channel. Every multiplier of this channel
+            # sees the same code array and the same step.
+            xs = (values.abs().amax((2, 3), keepdim=True) / 127).clamp_min(1e-12)
+            x = (values / xs).round().clamp(-127, 127).double()
+            xs = xs.repeat_interleave(self.weight.shape[0] // values.shape[1], dim=1)
+        else:
+            x, xs = int_codes(values)
         if self.kwargs is None:
             dots = F.linear(x, self.weight).float()
             shape = (1, -1)

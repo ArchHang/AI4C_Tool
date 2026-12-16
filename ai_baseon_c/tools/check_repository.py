@@ -22,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[2]
 CORE_TEST_MODULES = (
     "test_model_graph_ir", "test_model_general_graph", "test_model_graph_layout", "test_model_pointwise",
     "test_model_graph_backends", "test_model_graph_schedule", "test_model_graph_deployment",
+    "test_model_deployment_plan", "test_model_auto_compiler", "test_model_graph_resize",
+    "test_model_graph_continuation", "test_model_acceptance", "test_model_ports",
     "test_model_cnn_features", "test_model_cnn_features_schema",
     "test_model_converter", "test_weight_cache_converter", "test_model_studio_analysis",
     "test_model_static_activation", "test_model_cnn_portable_workspace",
@@ -118,6 +120,10 @@ def check_repository(root=ROOT, *, build_system="cmake", compiler="gcc", cmake="
     environment["PYTHONPATH"] = os.pathsep.join((str(tools), str(library / "tests/python")))
     gcc = _executable(shutil.which("gcc", path=environment["PATH"]) or "gcc", "Native Python-test GCC")
     inputs = [path for directory in ("include", "src") for path in (library / directory).rglob("*") if path.is_file()]
+    # Python, templates and runner tests must be reproducible with the C tree.
+    inputs += [path for folder in (tools, library / "tests/python") for path in folder.rglob("*")
+               if path.is_file() and path.name.endswith((".py", ".h", ".c.in"))
+               and not any(p.startswith(".") for p in path.relative_to(folder).parts)]
     inputs += [library / relative for relative in ("CMakeLists.txt", "Makefile", *REQUIRED_FIXTURES)]
     input_hashes = {path.relative_to(library).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
                     for path in sorted(inputs)}

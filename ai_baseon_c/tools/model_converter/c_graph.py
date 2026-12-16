@@ -1,8 +1,11 @@
 """C declarations and checked inference graphs for the known deployment schemas."""
 
+import math
+
 import numpy as np
 
 from .c_layout import render_c
+from .template_resources import eca_workspace_member
 
 
 def format_float_literal(value):
@@ -51,7 +54,20 @@ def _write_c_array(stream, name, array):
     stream.write("};\n\n")
 
 
-def emit_header(spec, prefix, precision, members):
+def _port_defines(spec, upper):
+    """Named ports use element offsets in the original flat float ABI."""
+    if spec.architecture != "graph":
+        return ""
+    result = []
+    for direction, rows in spec.metadata.get("ports", {}).items():
+        for row in rows:
+            key = f"{upper}_{direction[:-1].upper()}_{row['name'].upper()}"
+            result.extend([f"#define {key}_OFFSET {row['offset']}u",
+                           f"#define {key}_ELEMENTS {math.prod(row['shape'])}u"])
+    return "\n" + "\n".join(result) if result else ""
+
+
+def emit_header(spec, prefix, precision, members, *, stream_api=""):
     upper = prefix.upper()
     declarations = []
     def entry(suffix, description, input_type="float"):
@@ -73,6 +89,8 @@ def emit_header(spec, prefix, precision, members):
     if precision in ("int8", "int16", "both"):
         declarations.append(entry("run_int8", "使用已按模型清单中的步长和零点量化的 uint8_t 输入执行推理。", "uint8_t"))
         declarations.append(entry("run_quantized", "使用有限的浮点输入执行量化推理。"))
+    if stream_api:
+        declarations.append(stream_api)
     fields = "\n".join(f"    {ctype} {name}[{count}];" for ctype, name, count in members)
     declarations_text = "\n\n".join(declarations)
     return render_c(f'''/**
@@ -91,7 +109,7 @@ extern "C" {{
 #endif
 
 #define {upper}_INPUT_ELEMENTS {spec.dimensions["input_elements"]}u
-#define {upper}_OUTPUT_ELEMENTS {spec.dimensions["num_classes"]}u
+#define {upper}_OUTPUT_ELEMENTS {spec.dimensions["num_classes"]}u{_port_defines(spec, upper)}
 
 typedef struct {prefix}_workspace {{
 {fields}
@@ -220,13 +238,6 @@ static int32_t {prefix}_finite(const float *values, size_t elements)
     return CNN_NORMAL;
 }}
 '''
-
-
-def eca_workspace_member(precision, static):
-    """Select a float buffer that is dead between the final pool and the head."""
-    if precision in ("fp32", "both"):
-        return "f_b"
-    return "eca_means" if static else "fc_hidden"
 
 
 def _emit_eca_call(prefix, scratch, quantized):

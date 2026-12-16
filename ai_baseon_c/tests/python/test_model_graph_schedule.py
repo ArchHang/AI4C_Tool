@@ -144,7 +144,7 @@ class ScheduleTests(unittest.TestCase):
                               nn.Conv2d(7, 7, 3, padding=1, groups=7), nn.BatchNorm2d(7),
                               nn.Hardswish(), nn.Conv2d(7, 3, 1)).eval()
         x = torch.randn(1, 3, 9, 13)
-        opts = dict(input_scale=.03125, input_zero_point=107)
+        opts = dict(input_scale=.03125, input_zero_point=107, depthwise_per_channel=False)
         with package(model, x, **opts) as (c, report):
             schedule = report["graph_optimizations"]
             self.assertTrue(schedule["direct_input"])
@@ -199,6 +199,32 @@ class ScheduleTests(unittest.TestCase):
                 for j in range(i + 1, ends[i] + 1):
                     self.assertTrue(offsets[i] + counts[i] <= offsets[j]
                                     or offsets[j] + counts[j] <= offsets[i])
+
+    def test_transient_write_lifetimes_and_aliases(self):
+        """Simulate every write and read, including aliases extending their owner's life."""
+        rng = np.random.default_rng(1215)
+        for _ in range(120):
+            n = int(rng.integers(3, 38))
+            aliases = {i: i for i in range(n)}
+            ends = {i: int(rng.integers(i, n)) for i in range(n)}
+            spans = dict(ends)
+            for i in range(1, n):
+                if rng.random() < .25:
+                    owner = aliases[i] = aliases[i - 1]
+                    spans[owner] = max(spans[owner], ends[i])
+                    del spans[i]
+            live = {i: int(rng.integers(1, 39)) for i in spans}
+            writes = {i: live[i] * int(rng.integers(1, 5)) for i in spans}
+            naive = {i: sum(writes[j] for j in spans if j < root)
+                     for i, root in aliases.items()}
+            offsets, size = compact_intervals(naive, aliases, ends, writes,
+                                              sum(writes.values()), live=live)
+            for i, root in aliases.items():
+                self.assertEqual(offsets[i], offsets[root])
+                ranges = sorted((offsets[j], offsets[j] + (writes[j] if j == i else live[j]))
+                                for j in spans if j <= i <= spans[j])
+                self.assertLessEqual(ranges[-1][1], size)
+                self.assertTrue(all(a[1] <= b[0] for a, b in zip(ranges, ranges[1:])))
 
     def test_invalid_channel_policy(self):
         x = torch.rand(1, 2, 4)

@@ -178,10 +178,21 @@ def _module(ctx, node, module):
         rank = 1 if kind is nn.Conv1d else 2
         attrs = _conv_attrs(rank, module.stride, module.padding, module.dilation, module.groups, module.weight)
         _weighted(ctx, node, f"conv{rank}d", source, module.weight, module.bias, attrs)
+    elif kind in (nn.Upsample, nn.UpsamplingNearest2d, nn.UpsamplingBilinear2d):
+        _resize(ctx, node, source, module.size, module.scale_factor, module.mode,
+                module.align_corners, getattr(module, "recompute_scale_factor", None))
     elif kind is nn.Linear:
         _weighted(ctx, node, "linear", source, module.weight, module.bias, {})
     elif kind in (nn.BatchNorm1d, nn.BatchNorm2d):
         _bn(ctx, node, module, source)
+    elif kind in (nn.GroupNorm, nn.LayerNorm):
+        layer = kind is nn.LayerNorm
+        attrs = (dict(normalized_shape=list(module.normalized_shape)) if layer
+                 else dict(num_groups=module.num_groups))
+        params = {k: getattr(module, k) for k in ("weight", "bias")
+                  if getattr(module, k) is not None}
+        ctx.add(node, "layernorm" if layer else "groupnorm", [ctx.tensor(source)],
+                dict(attrs, eps=module.eps), params)
     elif kind in _UNARY_TYPES:
         op = _UNARY_TYPES[kind]
         if op in _INPLACE_ACTIVATIONS and module.inplace:
@@ -210,7 +221,12 @@ def _shape_constant(ctx, node):
     elif (node.op == "call_function" and target is operator.getitem and len(node.args) == 2
           and node.args[0] in ctx.constants and isinstance(ctx.constants[node.args[0]], tuple)):
         shape, dim = ctx.constants[node.args[0]], node.args[1]
-        ctx.constants[node] = shape[_axis(dim, len(shape))]
+        if isinstance(dim, slice):
+            if any(v is not None and type(v) is not int for v in (dim.start, dim.stop, dim.step)):
+                raise ConversionError("Shape slice must be fixed")
+            ctx.constants[node] = shape[dim]
+        else:
+            ctx.constants[node] = shape[_axis(dim, len(shape))]
     else:
         return False
     return True
@@ -330,9 +346,59 @@ def _unary(ctx, node):
     ctx.add(node, op, [ctx.tensor(source)], args, {})
 
 
+def _resize(ctx, node, source, size, scale_factor, mode, align_corners,
+            recompute_scale_factor=None, antialias=False):
+    """Normalize module and functional calls without losing fractional scales."""
+    ref = ctx.tensor(source)
+    rank = len(ctx.shape(ref)) - 2
+
+    def axes(value):
+        value = _constant(ctx, value)
+        if value is None:
+            return None
+        return [_constant(ctx, axis) for axis in _axes(value, rank)]
+
+    attrs = dict(size=axes(size), scale_factor=axes(scale_factor), mode=mode,
+                 align_corners=align_corners, recompute_scale_factor=recompute_scale_factor,
+                 antialias=antialias)
+    ctx.add(node, "resize", [ref], attrs, {})
+
+
+_COMPARISONS = {fn: op for op in ("lt", "le", "gt", "ge", "eq", "ne")
+                for fn in (getattr(operator, op), getattr(torch, op), op)}
+
+
 def _function(ctx, node):
     target = node.target
-    if target in (operator.add, operator.iadd, torch.add, "add", "add_"):
+    if target in _COMPARISONS:
+        args = _bind(node, ("input", "other"))
+        if (type(args["other"]) not in (int, float) or not node.users
+                or any(u.target is not torch.where for u in node.users)):
+            raise ConversionError("Only tensor/scalar comparisons consumed by torch.where are supported")
+        ctx.conditions[node] = (ctx.tensor(args["input"]), _COMPARISONS[target], args["other"])
+    elif target is torch.where:
+        args = _bind(node, ("condition", "input", "other"))
+        condition = args["condition"]
+        if not isinstance(condition, Node) or condition not in ctx.conditions:
+            raise ConversionError("Use a direct tensor/scalar comparison for torch.where")
+        ref, comparison, threshold = ctx.conditions[condition]
+        ctx.add(node, "where", [ref, ctx.tensor(args["input"]), ctx.tensor(args["other"])],
+                dict(compare=comparison, threshold=threshold), {})
+    elif target in (F.layer_norm, F.group_norm):
+        layer = target is F.layer_norm
+        field = "normalized_shape" if layer else "num_groups"
+        args = _bind(node, ("input", field, "weight", "bias", "eps"),
+                     dict(weight=None, bias=None, eps=1e-5))
+        params = {k: _constant(ctx, args[k]) for k in ("weight", "bias") if args[k] is not None}
+        attrs = {field: _constant(ctx, args[field]), "eps": args["eps"]}
+        ctx.add(node, "layernorm" if layer else "groupnorm",
+                [ctx.tensor(args["input"])], attrs, params)
+    elif target is F.interpolate:
+        defaults = dict(size=None, scale_factor=None, mode="nearest", align_corners=None,
+                        recompute_scale_factor=None, antialias=False)
+        args = _bind(node, ("input", *defaults), defaults)
+        _resize(ctx, node, args.pop("input"), **args)
+    elif target in (operator.add, operator.iadd, torch.add, "add", "add_"):
         _binary(ctx, node, "add")
     elif target in (operator.mul, operator.imul, torch.mul, torch.multiply, "mul", "mul_",
                     "multiply", "multiply_"):

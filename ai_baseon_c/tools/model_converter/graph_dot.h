@@ -11,6 +11,13 @@
 #include <stdint.h>
 #include <string.h>
 
+#ifndef GRAPH_USE_RVV
+#define GRAPH_USE_RVV 0
+#endif
+#ifndef GRAPH_USE_NUCLEI
+#define GRAPH_USE_NUCLEI 0
+#endif
+
 /* 外部开关只能关闭已具备的能力，不能让便携包或不匹配的编译目标使用扩展。 */
 #if defined(GRAPH_ALLOW_SIMD) && GRAPH_ALLOW_SIMD                                                  \
     && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE)                                         \
@@ -24,7 +31,6 @@
 #endif
 
 #if GRAPH_ARM_ALLOWED && defined(__ARM_NEON) && __ARM_NEON                                         \
-    && (defined(__aarch64__) || defined(__ARM_PCS_VFP))                                            \
     && (!defined(NN_BACKEND) || NN_BACKEND != 2) && (!defined(NN_HAS_NEON) || NN_HAS_NEON)         \
     && (!defined(NN_USE_NEON) || NN_USE_NEON)                                                      \
     && (!defined(NN_GRAPH_USE_NEON) || NN_GRAPH_USE_NEON)
@@ -36,7 +42,7 @@
 #endif
 
 #if GRAPH_ARM_ALLOWED && defined(__ARM_ARCH_PROFILE) && (__ARM_ARCH_PROFILE == 'M')                \
-    && defined(__ARM_PCS_VFP) && defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP                   \
+    && defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP                                             \
     && defined(__ARM_FEATURE_SIMD32) && __ARM_FEATURE_SIMD32 && defined(__BYTE_ORDER__)            \
     && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && (!defined(NN_BACKEND) || NN_BACKEND != 3)      \
     && (!defined(NN_HAS_ARM_DSP) || NN_HAS_ARM_DSP)                                                \
@@ -48,6 +54,63 @@
 #else
 #define GRAPH_USE_ARM_DSP 0
 #endif
+
+/* 目标自身声明点积扩展后才允许生成 SDOT。普通 NEON 内核不依赖此指令。 */
+#if GRAPH_USE_NEON && defined(__ARM_FEATURE_DOTPROD) && __ARM_FEATURE_DOTPROD                    \
+    && (!defined(NN_GRAPH_USE_DOTPROD) || NN_GRAPH_USE_DOTPROD)
+#define GRAPH_USE_DOTPROD 1
+#else
+#define GRAPH_USE_DOTPROD 0
+#endif
+
+/* 主机对照仍使用标量，验证与板上相同的分块、尾部和地址。 */
+#if GRAPH_ARM_ALLOWED && defined(NN_GRAPH_PACKED_REFERENCE) && NN_GRAPH_PACKED_REFERENCE
+#define GRAPH_PACK_REFERENCE 1
+#else
+#define GRAPH_PACK_REFERENCE 0
+#endif
+
+#define GRAPH_PACK_WINDOW (GRAPH_USE_ARM_DSP || GRAPH_PACK_REFERENCE)
+
+/* 整数 DSP 与浮点调用约定相互独立。内核型号只影响调度，不授予指令集能力。
+ * 优先采用工程指定的内核，再读 CMSIS 宏。编译器未提供型号时按 FPU 配置估计。 */
+#ifndef NN_GRAPH_M_CORE
+#if defined(__CORTEX_M) && (__CORTEX_M == 4 || __CORTEX_M == 7)
+#define NN_GRAPH_M_CORE __CORTEX_M
+#elif GRAPH_USE_ARM_DSP && defined(__ARM_FP) && __ARM_FP == 4
+#define NN_GRAPH_M_CORE 4
+#elif GRAPH_USE_ARM_DSP && defined(__ARM_FP) && (__ARM_FP & 8)
+#define NN_GRAPH_M_CORE 7
+#else
+#define NN_GRAPH_M_CORE 0
+#endif
+#endif
+
+#if NN_GRAPH_M_CORE != 0 && NN_GRAPH_M_CORE != 4 && NN_GRAPH_M_CORE != 7
+#error "NN_GRAPH_M_CORE must be 0, 4 or 7"
+#endif
+
+#ifndef NN_GRAPH_DUAL_ROW
+#define NN_GRAPH_DUAL_ROW \
+    (GRAPH_USE_NEON || GRAPH_PACK_REFERENCE || NN_GRAPH_M_CORE == 4 || GRAPH_USE_NUCLEI \
+     || GRAPH_USE_RVV)
+#endif
+#if NN_GRAPH_DUAL_ROW != 0 && NN_GRAPH_DUAL_ROW != 1
+#error "NN_GRAPH_DUAL_ROW must be 0 or 1"
+#endif
+
+#define GRAPH_USE_DUAL_ROW \
+    ((GRAPH_PACK_WINDOW || GRAPH_USE_NEON || GRAPH_USE_RVV || GRAPH_USE_NUCLEI) \
+     && NN_GRAPH_DUAL_ROW)
+
+#ifndef NN_GRAPH_DSP_POINTWISE
+#define NN_GRAPH_DSP_POINTWISE 1
+#endif
+#if NN_GRAPH_DSP_POINTWISE != 0 && NN_GRAPH_DSP_POINTWISE != 1
+#error "NN_GRAPH_DSP_POINTWISE must be 0 or 1"
+#endif
+#define GRAPH_DSP_POINTWISE \
+    (GRAPH_USE_ARM_DSP && !GRAPH_INT16 && NN_GRAPH_DSP_POINTWISE && GRAPH_HAS_POINTWISE)
 
 #if GRAPH_INT16
 #if GRAPH_USE_ARM_DSP
@@ -75,7 +138,20 @@ static inline int64_t graph_dot_s16(const int16_t *input, const int16_t *weights
     int64_t sum = 0;
     size_t i = 0;
 
-#if GRAPH_USE_NEON
+#if GRAPH_USE_RVV && defined(__riscv_v_elen) && __riscv_v_elen >= 64
+    const vint64m1_t zero = __riscv_vmv_v_x_i64m1(0, 1);
+
+    while (i < count) {
+        const size_t vl = __riscv_vsetvl_e16m1(count - i);
+        const vint16m1_t x = __riscv_vle16_v_i16m1(input + i, vl);
+        const vint16m1_t w = __riscv_vle16_v_i16m1(weights + i, vl);
+        const vint32m2_t product = __riscv_vwmul_vv_i32m2(x, w, vl);
+        const vint64m1_t part = __riscv_vwredsum_vs_i32m2_i64m1(product, zero, vl);
+
+        sum += __riscv_vmv_x_s_i64m1_i64(part);
+        i += vl;
+    }
+#elif GRAPH_USE_NEON
     int64x2_t lanes = vdupq_n_s64(0);
 
     for (; count - i >= 4u; i += 4u) {
@@ -118,6 +194,23 @@ static inline uint32_t graph_load_four(const int8_t *source)
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 #endif
 }
+
+/* M4 的奇数字节与符号扩展可合为一条指令。只访问寄存器，不修改标志位。
+ * 其他内核沿用 ACLE 路径，让编译器按流水线调度移位和扩展。 */
+static inline int16x2_t graph_extend_odd(uint32_t word)
+{
+#if NN_GRAPH_M_CORE == 4 && defined(__ARM_ARCH_7EM__) && !defined(__OPTIMIZE_SIZE__)
+    int16x2_t pair;
+
+    __asm__ __volatile__("sxtb16 %[pair], %[word], ror #8"
+                         : [pair] "=r"(pair)
+                         : [word] "r"(word));
+
+    return pair;
+#else
+    return __sxtb16((int8x4_t)(word >> 8));
+#endif
+}
 #endif
 
 /* 全连接、循环层以及单空间位置的 1×1 卷积都可以逐行读取连续字节。 */
@@ -126,10 +219,31 @@ static inline int32_t graph_dot_s8(const int8_t *input, const int8_t *weights, s
     size_t i = 0u;
     int32_t sum = 0;
 
-#if GRAPH_USE_NEON
+#if GRAPH_USE_RVV
+    while (i < count) {
+        const size_t vl = __riscv_vsetvl_e8m1(count - i);
+        const vint8m1_t x = __riscv_vle8_v_i8m1(input + i, vl);
+
+        sum += graph_rvv_dot(x, weights + i, vl);
+        i += vl;
+    }
+#elif GRAPH_USE_NUCLEI
+    for (; count - i >= 4u; i += 4u) {
+        const uint32_t x = graph_nuclei_word(input + i);
+        const uint32_t w = graph_nuclei_word(weights + i);
+
+        sum = __rv__smaqa(sum, x, w);
+    }
+#elif GRAPH_USE_NEON
     /* 每次读八项，先将乘积扩展为半字，再配对累加到四个独立的 32 位和。 */
     int32x4_t partial = vdupq_n_s32(0);
 
+#if GRAPH_USE_DOTPROD
+    for (; count - i >= 16u; i += 16u) {
+        partial = vdotq_s32(partial, vld1q_s8(input + i), vld1q_s8(weights + i));
+    }
+
+#endif
     for (; count - i >= 8u; i += 8u) {
         const int16x8_t products = vmull_s8(vld1_s8(input + i), vld1_s8(weights + i));
 
@@ -150,7 +264,7 @@ static inline int32_t graph_dot_s8(const int8_t *input, const int8_t *weights, s
         const uint32_t w = graph_load_four(weights + i);
 
         sum = __smlad(__sxtb16((int8x4_t)x), __sxtb16((int8x4_t)w), sum);
-        sum = __smlad(__sxtb16((int8x4_t)(x >> 8)), __sxtb16((int8x4_t)(w >> 8)), sum);
+        sum = __smlad(graph_extend_odd(x), graph_extend_odd(w), sum);
     }
 
 #endif
@@ -162,5 +276,87 @@ static inline int32_t graph_dot_s8(const int8_t *input, const int8_t *weights, s
     return sum;
 }
 
+#if GRAPH_USE_DUAL_ROW && GRAPH_LINEAR
+/* 两条权重流各自连续。NEON 直接复用寄存器中的字节向量，无须展开到内存。 */
+static inline void graph_dense_pair(const int8_t *input, const int8_t *weights, int32_t size,
+                                    int32_t sums[2])
+{
+    const int8_t *next = weights + size;
+    int32_t i = 0;
+    int32_t a = 0, b = 0;
+
+#if GRAPH_USE_RVV
+    while (i < size) {
+        const size_t vl = __riscv_vsetvl_e8m1((size_t)(size - i));
+        const vint8m1_t x = __riscv_vle8_v_i8m1(input + i, vl);
+
+        a += graph_rvv_dot(x, weights + i, vl);
+        b += graph_rvv_dot(x, next + i, vl);
+        i += (int32_t)vl;
+    }
+#elif GRAPH_USE_NUCLEI
+    for (; size - i >= 4; i += 4) {
+        const uint32_t x = graph_nuclei_word(input + i);
+
+        a = __rv__smaqa(a, x, graph_nuclei_word(weights + i));
+        b = __rv__smaqa(b, x, graph_nuclei_word(next + i));
+    }
+#elif GRAPH_USE_NEON
+    int32x4_t first = vdupq_n_s32(0);
+    int32x4_t second = vdupq_n_s32(0);
+
+#if GRAPH_USE_DOTPROD
+    for (; size - i >= 16; i += 16) {
+        const int8x16_t x = vld1q_s8(input + i);
+
+        first = vdotq_s32(first, x, vld1q_s8(weights + i));
+        second = vdotq_s32(second, x, vld1q_s8(next + i));
+    }
+
+#endif
+    for (; size - i >= 8; i += 8) {
+        const int8x8_t x = vld1_s8(input + i);
+
+        first = vpadalq_s16(first, vmull_s8(x, vld1_s8(weights + i)));
+        second = vpadalq_s16(second, vmull_s8(x, vld1_s8(next + i)));
+    }
+
+    const int32x2_t left = vadd_s32(vget_low_s32(first), vget_high_s32(first));
+    const int32x2_t right = vadd_s32(vget_low_s32(second), vget_high_s32(second));
+    const int32x2_t reduced = vpadd_s32(left, right);
+
+    a = vget_lane_s32(reduced, 0);
+    b = vget_lane_s32(reduced, 1);
+#elif GRAPH_USE_ARM_DSP
+    for (; size - i >= 4; i += 4) {
+        const uint32_t x = graph_load_four(input + i);
+        const uint32_t w = graph_load_four(weights + i);
+        const uint32_t v = graph_load_four(next + i);
+        const int16x2_t even = __sxtb16((int8x4_t)x);
+        const int16x2_t odd = graph_extend_odd(x);
+
+        a = __smlad(even, __sxtb16((int8x4_t)w), a);
+        a = __smlad(odd, graph_extend_odd(w), a);
+        b = __smlad(even, __sxtb16((int8x4_t)v), b);
+        b = __smlad(odd, graph_extend_odd(v), b);
+    }
+#else
+    for (; size - i >= 4; i += 4) {
+        for (int32_t j = 0; j < 4; j++) {
+            a += input[i + j] * weights[i + j];
+            b += input[i + j] * next[i + j];
+        }
+    }
+#endif
+
+    for (; i < size; i++) {
+        a += input[i] * weights[i];
+        b += input[i] * next[i];
+    }
+
+    sums[0] = a;
+    sums[1] = b;
+}
+#endif
 #endif
 #endif

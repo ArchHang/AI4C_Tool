@@ -24,6 +24,13 @@ from verification_output import fresh_run_directory
 
 
 class LayeringTests(unittest.TestCase):
+    def test_new_model_test_modules_are_classified(self):
+        """Portable modules must be run, hardware-specific suites opted out explicitly."""
+        external = {"test_model_studio_board_matrix", "test_model_studio_windows_cpu_kernel"}
+        optional = {"test_model_studio_gui"}
+        modules = {p.stem for p in (TOOLS.parent / "tests/python").glob("test_model_*.py")}
+        self.assertFalse(modules - set(CORE_TEST_MODULES) - external - optional)
+
     def test_converter_and_studio_import_direction(self):
         """Include lazy imports in cycle checks without loading Torch or Tk."""
         from graphlib import TopologicalSorter
@@ -226,10 +233,15 @@ class RepositoryToolsTests(unittest.TestCase):
 
     def test_windows_launcher_has_no_personal_environment_default(self):
         text = (TOOLS.parent / "start_model_studio.cmd").read_text(encoding="utf-8")
-        self.assertNotIn("23350", text)
-        self.assertNotIn("pytorch212_p310", text)
-        self.assertLess(text.index("MODEL_STUDIO_PYTHON"), text.index(".venv"))
-        self.assertLess(text.index(".venv"), text.index('STUDIO_PYTHON=python'))
+        # Only the user's override, the repository venv and PATH can supply Python.
+        choices = re.findall(r'(?i)\bset\s+"STUDIO_PYTHON=([^"]+)"', text)
+        self.assertEqual(choices, [
+            "%MODEL_STUDIO_PYTHON%",
+            r"%~dp0..\.venv\Scripts\pythonw.exe",
+            r"%~dp0..\.venv\Scripts\python.exe",
+            "python",
+        ])
+        self.assertNotRegex(text, r"(?i)[a-z]:[\\/]")
 
     def test_environment_chooser_forwards_arguments_to_checked_interpreter(self):
         from model_studio_gui import main

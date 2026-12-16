@@ -10,7 +10,7 @@ import stat
 import tempfile
 import time
 
-from library_sources import LIBRARY
+from library_sources import LIBRARY, matches_runtime_sources
 from .schema import ConversionError
 
 
@@ -91,9 +91,9 @@ def _verify_runtime(destination, new_bundle):
                 old = None
             if old is not None:
                 arch = manifest["architecture"]
-                sources = ["cnn.c"] + ([] if arch == "cnn" else [f"{arch}.c"]) + ["platform.c"]
-                if (manifest.get("format_version") != 1 or arch not in ("cnn", "rnn", "lstm")
-                        or old["sources"] != sources or not isinstance(old["hashes"], dict)
+                sources = old["sources"]
+                if (manifest.get("format_version") != 1 or not matches_runtime_sources(arch, sources)
+                        or not isinstance(old["hashes"], dict)
                         or not set(sources).issubset(old["hashes"])):
                     raise ValueError("unexpected runtime inventory")
         except (ValueError, TypeError, KeyError, AttributeError) as error:

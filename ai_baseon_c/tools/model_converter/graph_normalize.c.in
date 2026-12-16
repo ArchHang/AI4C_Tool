@@ -1,0 +1,56 @@
+/** 归一化同一连续区间。组间独立，可在全部统计完成后原位覆盖该组。 */
+typedef struct {
+    size_t groups;
+    size_t width;
+    size_t plane;
+    size_t channels;
+    float epsilon;
+    const float *weight;
+    const float *bias;
+} graph_norm_t;
+
+/** 按总体方差归一化。LayerNorm 使用组内下标，GroupNorm 使用通道下标。 */
+static int32_t graph_normalize(const graph_norm_t *cfg, const float *src, float *dst)
+{
+    const float inverse_width = 1.0f / (float)cfg->width;
+
+    for (size_t group = 0u; group < cfg->groups; group++) {
+        const size_t start = group * cfg->width;
+        const float origin = src[start];
+        float sum = 0.0f;
+        float squares = 0.0f;
+
+        /* 先减去参考值，避免近似常数的输入在累加时丢掉小的差异。 */
+        for (size_t i = 0u; i < cfg->width; i++) {
+            sum += src[start + i] - origin;
+        }
+
+        const float mean = origin + sum * inverse_width;
+
+        /* 直接累加中心化平方，不使用两个大数的平方差。 */
+        for (size_t i = 0u; i < cfg->width; i++) {
+            const float centered = src[start + i] - mean;
+
+            squares += centered * centered;
+        }
+
+        const float denominator = squares * inverse_width + cfg->epsilon;
+
+        if (!isfinite(denominator) || denominator <= 0.0f) {
+            return CNN_DATA_EXCEPTION;
+        }
+
+        const float inverse = 1.0f / sqrtf(denominator);
+
+        /* 每个归一化组只计算一次平方根。仿射参数在量化图中也保持 FP32。 */
+        for (size_t i = 0u; i < cfg->width; i++) {
+            const size_t k = cfg->plane == 0u ? i : ((start + i) / cfg->plane) % cfg->channels;
+            const float scale = cfg->weight != NULL ? cfg->weight[k] : 1.0f;
+            const float shift = cfg->bias != NULL ? cfg->bias[k] : 0.0f;
+
+            dst[start + i] = (src[start + i] - mean) * inverse * scale + shift;
+        }
+    }
+
+    return CNN_NORMAL;
+}

@@ -1,6 +1,6 @@
 """Shape and parameter contracts shared by FX capture and checkpoint import."""
 
-from math import prod
+from math import floor, prod
 import struct
 
 from .model_types import ConversionError
@@ -144,6 +144,61 @@ def _binary_shape(op, inputs, attrs, params):
     return checked_shape([max(a, b) for a, b in zip(left, right)], op)
 
 
+def _resize(x, attrs):
+    """Validate the serialized attributes again before computing any index table."""
+    _fields(attrs, ("size", "scale_factor", "mode", "align_corners",
+                    "recompute_scale_factor", "antialias"))
+    rank = len(x) - 2
+    mode = attrs["mode"]
+    if rank not in (1, 2) or mode not in ("nearest", "nearest-exact",
+                                         "linear" if rank == 1 else "bilinear"):
+        raise ConversionError("Resize requires NCL or NCHW and a compatible nearest/linear mode")
+    if attrs["antialias"] is not False:
+        raise ConversionError("Resize with antialias=True is unsupported")
+    align, recompute = attrs["align_corners"], attrs["recompute_scale_factor"]
+    if any(v is not None and type(v) is not bool for v in (align, recompute)):
+        raise ConversionError("Resize flags must be booleans or None")
+    if mode.startswith("nearest") and align is not None:
+        raise ConversionError("align_corners is invalid for nearest modes")
+    size, scale = attrs["size"], attrs["scale_factor"]
+    if (size is None) == (scale is None):
+        raise ConversionError("Resize requires exactly one of size and scale_factor")
+    if size is not None:
+        if recompute:
+            raise ConversionError("recompute_scale_factor requires scale_factor")
+        size = _axes(attrs, "size", rank)
+    else:
+        if (not isinstance(scale, (list, tuple)) or len(scale) != rank
+                or any(type(s) not in (float, int) or not 0 < s <= MAX_ELEMENTS for s in scale)):
+            raise ConversionError("Resize requires one positive finite scale per spatial axis")
+        size = [floor(n * float(s)) for n, s in zip(x[2:], scale)]
+    if max(*x[2:], *size) > 1048576:
+        raise ConversionError("Resize axis exceeds the 1048576-element index planning limit")
+    return checked_shape([*x[:2], *size], "resize")
+
+
+def _normalization(op, x, attrs, params):
+    """Validate the contiguous reduction groups and their affine vectors."""
+    layer = op == "layernorm"
+    _fields(attrs, ("eps", "normalized_shape" if layer else "num_groups"))
+    _float_argument(attrs["eps"], "eps")
+    if attrs["eps"] <= 0 or not set(params) <= {"weight", "bias"}:
+        raise ConversionError("Normalization requires positive epsilon and optional weight/bias")
+    if layer:
+        expected = checked_shape(attrs["normalized_shape"], "normalized_shape")
+        if x[-len(expected):] != expected:
+            raise ConversionError("LayerNorm must match the trailing dimensions")
+    else:
+        groups = attrs["num_groups"]
+        if (len(x) < 2 or type(groups) is not int or groups <= 0 or x[1] % groups
+                or prod(x) // groups <= 1):
+            raise ConversionError("GroupNorm requires divisible channels and a valid group size")
+        expected = [x[1]]
+    if any(list(v.shape) != expected for v in params.values()):
+        raise ConversionError("Normalization affine parameter shape mismatch")
+    return x
+
+
 def infer_shape(op, inputs, attrs, params):
     """Infer dimensions from operands; never trust the recorded output dimensions."""
     if not inputs:
@@ -164,8 +219,19 @@ def infer_shape(op, inputs, attrs, params):
         return checked_shape([*x[:axis], sum(shape[axis] for shape in inputs), *x[axis + 1:]], op)
     if op in ("add", "mul"):
         return _binary_shape(op, inputs, attrs, params)
+    if op == "where":
+        _fields(params, ())
+        _fields(attrs, ("compare", "threshold"))
+        _float_argument(attrs["threshold"], "threshold")
+        if (type(attrs["compare"]) is not str
+                or attrs["compare"] not in ("gt", "ge", "lt", "le", "eq", "ne")
+                or len(inputs) != 3 or any(shape != x for shape in inputs[1:])):
+            raise ConversionError("where needs a scalar comparison and three equal tensor shapes")
+        return x
     if len(inputs) != 1:
         raise ConversionError(f"{op} has the wrong number of input tensors")
+    if op in ("layernorm", "groupnorm"):
+        return _normalization(op, x, attrs, params)
     if op in ("conv1d", "conv2d"):
         return checked_shape(_convolution(op, x, attrs, params), op)
     if op == "linear":
@@ -183,6 +249,8 @@ def infer_shape(op, inputs, attrs, params):
             raise ConversionError("BatchNorm affine vectors must match the channel axis")
         return x
     _fields(params, ())
+    if op == "resize":
+        return _resize(x, attrs)
     if op in ("maxpool1d", "maxpool2d", "avgpool1d", "avgpool2d",
               "adaptiveavgpool1d", "adaptiveavgpool2d"):
         return checked_shape(_pool(op, x, attrs), op)

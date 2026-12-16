@@ -111,14 +111,15 @@ def _spatial(image: torch.Tensor) -> Iterator[_Case]:
     gains = torch.tensor([1, 0.25, 0.125, 0.01, 0, 0.001, 0.5, 2])
     uneven = image * gains.view(1, 8, 1, 1)
     per_channel = {"depthwise_per_channel": True}
+    per_tensor = {"depthwise_per_channel": False}
     depth1d = nn.Conv1d(8, 16, 3, padding=1, groups=8)
-    yield "depth1d_x2", depth1d, uneven.view(1, 8, 64), {}
+    yield "depth1d_x2", depth1d, uneven.view(1, 8, 64), per_tensor
     yield "depth1d_x2_pc", depth1d, uneven.view(1, 8, 64), per_channel
     depth = nn.Conv2d(8, 8, 3, padding=1, groups=8)
-    yield "depthwise", depth, image, {}
+    yield "depthwise", depth, image, per_tensor
     yield "depthwise_pc", depth, image, per_channel
     pair = nn.Sequential(depth, nn.Conv2d(8, 8, 1))
-    yield "depth_point", pair, uneven, {}
+    yield "depth_point", pair, uneven, per_tensor
     yield "depth_point_pc", pair, uneven, per_channel
     yield "depth_point_mixed", pair, uneven, {"fp32_depthwise": True}
 

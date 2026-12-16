@@ -42,6 +42,15 @@ static inline uint8_t nn_quantize_u8_scalar(float value, float scale, int32_t ze
     return (uint8_t)(nn_round_bounded_i32(normalized) + zero_point);
 }
 
+/* 公开入口已验证参数，循环网络的步长和零点由当前隐藏状态计算得到。 */
+static inline void nn_quantize_u8_row(const float *input, uint32_t size, float scale,
+                                       int32_t zero_point, uint8_t *output)
+{
+    for (uint32_t index = 0; index < size; index++) {
+        output[index] = nn_quantize_u8_scalar(input[index], scale, zero_point);
+    }
+}
+
 /* 设为 0 可复现只依据隐藏状态极差定标的模型分数。 */
 #ifndef NN_RECURRENT_INCLUDE_ZERO
 #define NN_RECURRENT_INCLUDE_ZERO 1

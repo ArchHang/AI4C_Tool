@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "../include/ai_baseon_c/cnn.h"
+#include "kernels/nn_affine_u8.h"
 #include "kernels/nn_recurrent_projection.h"
 #include "quantization.h"
 
@@ -116,9 +116,21 @@ static inline void nn_recurrent_store_hidden(const float *values, uint32_t size,
     int32_t zero_point;
 
     nn_recurrent_quant_params(range.minimum, range.maximum, &scale, &zero_point);
-    quantize_u8(values, size, scale, zero_point, seq->hidden + (size_t)row * size);
+    nn_quantize_u8_row(values, size, scale, zero_point, seq->hidden + (size_t)row * size);
     seq->scales[row] = scale;
     seq->zero_points[row] = zero_point;
+}
+
+/* 分类始终使用最后一个有效隐藏行及对应的量化参数，兼容单行复用和完整序列。 */
+static inline int32_t nn_recurrent_classify_int8(const nn_sequence_int8_t *seq,
+                                                 const nn_affine_s8_t *head)
+{
+    const uint32_t last = (seq->frames - 1u) & seq->row_mask;
+    const nn_vector_u8_t input = {
+        seq->hidden + (size_t)last * head->width, seq->scales[last], seq->zero_points[last]
+    };
+
+    return nn_affine_u8_run(&input, head, seq->logits);
 }
 
 /* 先扩展到 64 位再乘，两个 32 位无符号维度的乘积不会溢出。 */

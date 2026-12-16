@@ -13,11 +13,16 @@ static void graph_depthwise_@KIND@(const graph_conv_t *cfg, const float *input,
                                   float *output)
 {
     const graph_spatial_t *s = &cfg->spatial;
-    const int32_t plane = s->height * s->width;
+    const int32_t plane = graph_input_plane(cfg);
     const int32_t output_plane = s->output_height * s->output_width;
     const int32_t kernel = s->kernel_height * s->kernel_width;
     const int32_t multiplier = cfg->outputs / cfg->groups;
-    const graph_conv_t single = {*s, 1, 1, multiplier, 1};
+    graph_conv_t single = *cfg;
+
+    single.batches = 1;
+    single.inputs = 1;
+    single.outputs = multiplier;
+    single.groups = 1;
 
     for (int32_t batch = 0; batch < cfg->batches; batch++) {
         for (int32_t ic = 0; ic < cfg->inputs; ic++) {

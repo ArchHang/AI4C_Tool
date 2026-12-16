@@ -11,7 +11,9 @@ add_subdirectory(ai_baseon_c)
 target_link_libraries(my_app PRIVATE ai_baseon_c::ai_baseon_c)
 ```
 
-手动集成时，将 `include/` 添加到头文件搜索路径，编译 `src/cnn.c`、`src/rnn.c`、`src/lstm.c` 和 `src/platform.c`，保留 `src/` 下的私有头文件和目录结构。使用 GCC 时链接数学库并保留 `-ffp-contract=off -fno-fast-math`。
+手动集成时，把 `include/` 加入头文件搜索路径，保留 `src/` 下的私有头文件和目录结构。编译 `src/platform.c` 和实际调用的组件。只使用 RNN 时加 `src/rnn.c`，只使用 LSTM 时加 `src/lstm.c`。两者均可独立完成隐藏状态量化、序列更新和分类。直接调用 `cnn.h` 的公开函数时加 `src/cnn.c`。使用 GCC 时链接数学库并保留 `-ffp-contract=off -fno-fast-math`。
+
+使用随包运行库时，按 `manifest.json` 的 `bundled_runtime.sources` 列表编译 `runtime/` 下的文件，避免再链接同一套静态库。通用算子图的该列表为空，直接编译 `model.c`。
 
 ## 选择接口
 
@@ -35,6 +37,8 @@ cmake -S ai_baseon_c -B build/library -DNN_BACKEND=portable -DCMAKE_BUILD_TYPE=R
 cmake --build build/library --config Release
 ```
 
-`NN_BACKEND` 默认值为 `auto`，按目标编译选项选取实现。还可指定 `portable`、`arm_dsp`、`neon` 或 `avx2`。指定扩展前应确认处理器与编译器支持。`NN_FAST_ACTIVATIONS=ON` 可启用部分激活的近似计算，使用前请核对任务精度。
+`NN_BACKEND` 默认值为 `auto`，按目标编译选项选取实现。还可指定 `portable`、`arm_dsp`、`neon`、`avx2`、`rvv` 或 `nuclei_dsp`。指定扩展前应确认处理器与编译器支持。`NN_FAST_ACTIVATIONS=ON` 可启用部分激活的近似计算，使用前请核对任务精度。
+
+RISC-V 交叉编译时，先在工具链文件或 SDK 中指定 [`-march` 和 `-mabi`](../docs/guide.md#riscv)。Make 使用 `BACKEND=rvv` 或 `BACKEND=nuclei_dsp`，CMake 使用 `-DNN_BACKEND=rvv` 或 `-DNN_BACKEND=nuclei_dsp`。手动指定后端时，指令集不满足要求会触发编译错误。可通过 `nn_get_platform_info()` 查询编译结果。RVV 的 `integer_vector_bits` 表示编译目标保证的最小向量位宽，实际运算每次按硬件返回的有效长度推进。
 
 [项目首页](../README.md) · [工程目录与开发](../CONTRIBUTING.md#layout) · [许可范围](../NOTICE.md)

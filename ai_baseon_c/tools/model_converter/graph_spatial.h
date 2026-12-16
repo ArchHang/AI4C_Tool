@@ -35,11 +35,30 @@ typedef struct graph_post {
 typedef struct graph_conv {
     graph_spatial_t spatial;
     int32_t batches, inputs, outputs, groups;
+#if GRAPH_RESIZE_WINDOW
+    /* 非零时，窗口坐标属于逻辑大图，行距和通道跨度属于实际小图。 */
+    int32_t source_width, source_plane, shift_y, shift_x;
+#endif
 } graph_conv_t;
 
-/* GCC 或 Clang 优先优化代码体积时，逐列计算，省去四列并行的卷积代码。 */
+/* 卷积的分组、批次和逐通道量化都必须使用真实存储跨度。 */
+static inline int32_t graph_input_plane(const graph_conv_t *cfg)
+{
+#if GRAPH_RESIZE_WINDOW
+    if (cfg->source_width != 0) {
+        return cfg->source_plane;
+    }
+
+#endif
+    return cfg->spatial.height * cfg->spatial.width;
+}
+
+/* 按目标选择完整窗口的列数。编译器优先优化体积时仍逐列计算。 */
 #ifdef __OPTIMIZE_SIZE__
 enum { GRAPH_TILE_WIDTH = 1 };
+#elif (defined(GRAPH_USE_NEON) && GRAPH_USE_NEON && !GRAPH_INT16) \
+    || (defined(GRAPH_USE_RVV) && GRAPH_USE_RVV && !GRAPH_INT16)
+enum { GRAPH_TILE_WIDTH = 8 };
 #else
 enum { GRAPH_TILE_WIDTH = 4 };
 #endif

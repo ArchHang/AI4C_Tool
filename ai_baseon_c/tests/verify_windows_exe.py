@@ -165,8 +165,8 @@ def check_bundle(directory, kind, checkpoint, graph_model):
     for name, identities in runtime["hashes"].items():
         if file_digest(directory / "runtime" / name) != identities["exported_sha256"]:
             raise AssertionError(f"Runtime checksum mismatch for {name}")
-    required = {"cnn.c", "platform.c", kind + ".c"} if kind != "graph" else set()
-    if not required.issubset(runtime["sources"]):
+    expected = [kind + ".c", "platform.c"] if kind != "graph" else []
+    if runtime["sources"] != expected:
         raise AssertionError(f"Runtime sources incomplete for {kind}")
     session = load_session(checkpoint, allow_inventory=False)
     model = graph_model if kind == "graph" else build_model(session)
@@ -289,6 +289,17 @@ def run_check(prepare, convert, directory, cwd, env, frozen=True):
                     detail.append(name.read_text(encoding="utf-8", errors="replace")[-6000:])
             raise RuntimeError("Studio worker failed: " + "\n".join(detail))
     result = json.loads((project / "workbench.json").read_text(encoding="utf-8"))
+    inspected = subprocess.run([*convert, str(staged), "--plan", "--precision", "both",
+                                "--runtime-target", "portable"], cwd=cwd, env=env,
+                               capture_output=True, check=True, timeout=180)
+    plan = json.loads(inspected.stdout)
+    exported = json.loads((project / "cli/manifest.json").read_text(encoding="utf-8"))
+    if (plan["format"] != "ai4c_plan_v1" or not plan["ok"] or not plan["fits_budget"]
+            or plan["checkpoint_sha256"] != exported["checkpoint_sha256"]
+            or plan["budget"]["parameter_bytes"] != exported["parameter_bytes"]
+            or plan["memory"]["workspace_members"] != exported["workspace_members"]):
+        raise AssertionError("The packaged CLI plan differs from the deployed graph")
+    result["plan_matches_export"] = True
     # Check both the exit status and the actual redirected message of a windowed executable.
     missing = project / "invalid.pth"
     rejected = subprocess.run([*prepare, str(weights), "--project-dir", str(project),

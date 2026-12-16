@@ -5,14 +5,11 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from math import prod
 
+from . import graph_stream
+from .graph_ops import AFFINE, CONVOLUTIONS, FUSED_ACTIVATIONS, VIEWS
+from .model_types import depthwise_default
 from .quantization import INT8, INT16, QuantizationFormat
 from .schema import ConversionError, can_keep_depthwise_fp32, depthwise_indices
-
-
-CONVOLUTIONS = {"conv1d", "conv2d"}
-AFFINE = CONVOLUTIONS | {"linear"}
-VIEWS = {"identity", "flatten", "reshape"}
-FUSED_ACTIVATIONS = {"relu", "relu6", "hardswish", "hardsigmoid"}
 
 
 @dataclass(frozen=True)
@@ -25,12 +22,57 @@ class GraphPlan:
     reused: dict
     peaks: dict
     numeric: QuantizationFormat = INT8
+    input_consumer: int = 0
+    sequence_input: bool = False
+    state_only: bool = False
     scratch: dict = field(default_factory=dict)
+    packed: dict = field(default_factory=dict)
     scales: dict = field(default_factory=dict)
     q28: dict = field(default_factory=dict)
-    recompute: frozenset = frozenset()
+    # Projection index -> number of trailing output channels to recompute.
+    recompute: dict[int, int] = field(default_factory=dict)
     q28_skips: dict = field(default_factory=dict)
     integer_units: dict = field(default_factory=dict)
+    # Floating post-processing with a directly encoded, channel-scaled output.
+    plane_outputs: dict[int, int] = field(default_factory=dict)
+    channel_tiles: dict = field(default_factory=dict)
+    dynamic_units: dict = field(default_factory=dict)
+    channel_offsets: dict[int, int] = field(default_factory=dict)
+    channel_capacity: int = 0
+    resizes: dict = field(default_factory=dict)
+
+    @cached_property
+    def resize_convs(self):
+        """Consumers that read the original low-resolution storage."""
+        return {i + 1: item for i, item in self.resizes.items() if item.virtual}
+
+    @cached_property
+    def has_resize_window(self):
+        return any(item.strategy == "fused_window" for item in self.resizes.values())
+
+    @cached_property
+    def channel_readers(self) -> frozenset[int]:
+        """Depthwise nodes using runtime input steps, including graph inputs."""
+        return self.per_channel.intersection(self.dynamic_units)
+
+    @cached_property
+    def channel_links(self) -> dict[int, int]:
+        """Private dynamic producers that pass one scale per input plane."""
+        return {i: unit.readers[0] for i, unit in self.dynamic_units.items()
+                if len(unit.readers) == 1 and unit.readers[0] in self.per_channel}
+
+    @cached_property
+    def scale_slots(self) -> dict[int, int]:
+        """Reuse a dynamic scale only once its final reader has loaded it."""
+        last = []
+        slots = {}
+        for index, unit in self.dynamic_units.items():
+            slot = next((j for j, end in enumerate(last) if end <= index), len(last))
+            if slot == len(last):
+                last.append(0)
+            last[slot] = max(unit.readers)
+            slots[index] = slot
+        return slots
 
     @cached_property
     def merged_sums(self):
@@ -39,9 +81,10 @@ class GraphPlan:
 
     @cached_property
     def encoded_inputs(self):
-        if self.integer_units:
-            return {j: i for i, unit in self.integer_units.items() for j in unit.readers}
-        return {edge.consumer: i for i, edge in self.q28.items()}
+        units = self.integer_units or self.dynamic_units
+        links = {j: i for i, unit in units.items() for j in unit.readers}
+        links.update((reader, i) for i, reader in self.plane_outputs.items())
+        return links
 
     @cached_property
     def encoded_pools(self):
@@ -61,8 +104,8 @@ class GraphPlan:
         if self.integer_units:
             return frozenset(j for i, unit in self.integer_units.items()
                              for j in range(i + 1, unit.end + 1))
-        return frozenset(j for i, edge in self.q28.items()
-                         for j in range(i + 1, edge.consumer) if j != edge.pool)
+        return frozenset(j for i, unit in self.dynamic_units.items()
+                         for j in range(i + 1, unit.end + 1) if j not in self.encoded_pools)
 
     def buffer(self, index, name="codes"):
         """Return a typed pointer, keeping shared codes alive through their last consumer."""
@@ -87,7 +130,11 @@ class GraphPlan:
             return [nodes[i]["name"] for i in indices]
 
         return {
-            "direct_input": self.direct_input,
+            "direct_input": self.direct_input or self.sequence_input,
+            "input_consumer": (nodes[self.input_consumer]["name"]
+                               if self.direct_input or self.sequence_input else None),
+            "sequence_input": self.sequence_input,
+            "state_only": self.state_only,
             "conv_epilogues": [names([i, *tail]) for i, tail in self.fused.items()
                                if i not in self.deferred],
             "contiguous_post_passes": [names([i, *tail]) for i, tail in self.fused.items()
@@ -123,7 +170,17 @@ def _fusions(spec, nodes, uses):
     return chains, frozenset(deferred)
 
 
-def make_plan(spec, precision, fp32_depthwise=False, depthwise_per_channel=False):
+def _input_consumer(nodes: list, uses: Counter) -> int | None:
+    """Follow private contiguous views, stopping at a branch or a value change."""
+    for i, node in enumerate(nodes):
+        if uses[i - 1] != 1 or node["inputs"] != [i - 1]:
+            return None
+        if node["op"] not in VIEWS:
+            return i
+    return None
+
+
+def make_plan(spec, precision, fp32_depthwise=False, depthwise_per_channel=None):
     """Separate numeric choices from always-safe scheduling decisions."""
     numeric = INT16 if precision == "int16" else INT8
     nodes = spec.metadata["nodes"]
@@ -134,6 +191,7 @@ def make_plan(spec, precision, fp32_depthwise=False, depthwise_per_channel=False
             raise ConversionError(f"Graph node {index} needs previously computed inputs")
         uses.update(sources)
     uses[spec.metadata["output"]] += 1
+    depthwise_per_channel = depthwise_default(spec, precision, fp32_depthwise, depthwise_per_channel)
     if type(fp32_depthwise) is not bool or type(depthwise_per_channel) is not bool:
         raise ConversionError("fp32_depthwise and depthwise_per_channel must be boolean")
     if fp32_depthwise and depthwise_per_channel:
@@ -148,8 +206,10 @@ def make_plan(spec, precision, fp32_depthwise=False, depthwise_per_channel=False
     per_channel = selected if depthwise_per_channel else frozenset()
 
     fused, deferred = _fusions(spec, nodes, uses)
-    direct = bool(nodes and nodes[0]["op"] in AFFINE and uses[-1] == 1
-                  and 0 not in floating and 0 not in per_channel)
+    consumer = _input_consumer(nodes, uses)
+    direct = (consumer is not None and nodes[consumer]["op"] in AFFINE
+              and consumer not in floating and consumer not in per_channel)
+    sequence = consumer is not None and nodes[consumer]["op"] in ("rnn", "lstm")
     # Only views preserve the exact physical values. A fresh write to codes
     # invalidates the previous owner, even if its source remains live in the arena.
     roots = {-1: -1}
@@ -181,14 +241,17 @@ def make_plan(spec, precision, fp32_depthwise=False, depthwise_per_channel=False
             # operation consumes this result. A view only changes its shape.
             if root >= 0 and root == previous:
                 peaks[root] = index
-    return GraphPlan(floating, per_channel, direct, fused, deferred, reused, peaks, numeric=numeric)
+    return GraphPlan(floating, per_channel, direct, fused, deferred, reused, peaks,
+                     numeric=numeric, input_consumer=consumer or 0, sequence_input=sequence,
+                     state_only=sequence and graph_stream.state_only(spec))
 
 
-def compact_intervals(offsets, aliases, ends, counts, capacity):
+def compact_intervals(offsets, aliases, ends, counts, capacity, *, live=None):
     """Try placing larger live ranges first. Keep the original plan on ties.
 
     An in-place chain occupies one span up to its last read. Inclusive end
     points prevent an output from overwriting an operand during a kernel.
+    With live widths, only the later producer needs its full write span.
     """
     spans = {}
     for index, owner in aliases.items():
@@ -199,13 +262,21 @@ def compact_intervals(offsets, aliases, ends, counts, capacity):
     placed = {}
     peak = 0
     for start in sorted(spans, key=lambda i: (-counts[i], i)):
-        conflicts = sorted((offset, counts[j]) for j, offset in placed.items()
-                           if j <= spans[start] and start <= spans[j])
+        # A write can be much wider than the live prefix. Consider forbidden
+        # starting offsets, not just other buffers' addresses: a later span
+        # may constrain this write more tightly than a lower-address span.
+        conflicts = []
+        for j, offset in placed.items():
+            if j > spans[start] or start > spans[j]:
+                continue
+            width = live[start] if live is not None and start < j else counts[start]
+            other = live[j] if live is not None and j < start else counts[j]
+            conflicts.append((offset - width + 1, offset + other))
         at = 0
-        for offset, size in conflicts:
-            if at + counts[start] <= offset:
+        for begin, end in sorted(conflicts):
+            if at < begin:
                 break
-            at = max(at, offset + size)
+            at = max(at, end)
         peak = max(peak, at + counts[start])
         if peak >= capacity:
             return offsets, capacity

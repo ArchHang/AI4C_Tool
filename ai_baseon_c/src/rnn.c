@@ -304,11 +304,9 @@ static int rnn_run_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out,
 
     /* 分类头使用最后一行的量化参数，不能沿用输入的步长和零点。 */
     if (out != NULL) {
-        const uint32_t last = (seq->frames - 1u) & seq->row_mask;
+        const nn_affine_s8_t head = {size, out->num_classes, out->w, out->w_scale, out->b};
 
-        return linear_int8(seq->hidden + (size_t)last * size, size, out->w, out->w_scale, out->b,
-                           out->num_classes, seq->scales[last], seq->zero_points[last],
-                           seq->logits);
+        return nn_recurrent_classify_int8(seq, &head);
     }
 
     return CNN_NORMAL;

@@ -15,12 +15,22 @@
 #elif NN_HAS_AVX2
 #define NN_PLATFORM_BACKEND_NAME "avx2"
 #define NN_PLATFORM_VECTOR_BITS 256U
+#elif NN_HAS_RVV
+#define NN_PLATFORM_BACKEND_NAME "rvv"
+#define NN_PLATFORM_VECTOR_BITS __riscv_v_min_vlen
+#elif NN_HAS_NUCLEI_DSP
+#define NN_PLATFORM_BACKEND_NAME "nuclei_dsp"
+#define NN_PLATFORM_VECTOR_BITS 32U
 #else
 #define NN_PLATFORM_BACKEND_NAME "portable"
 #define NN_PLATFORM_VECTOR_BITS 0U
 #endif
 
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__riscv) && __riscv_xlen == 32
+#define NN_PLATFORM_ARCHITECTURE_NAME "riscv32"
+#elif defined(__riscv) && __riscv_xlen == 64
+#define NN_PLATFORM_ARCHITECTURE_NAME "riscv64"
+#elif defined(__aarch64__) || defined(_M_ARM64)
 #define NN_PLATFORM_ARCHITECTURE_NAME "aarch64"
 #elif defined(__ARM_ARCH_PROFILE) && (__ARM_ARCH_PROFILE == 'M')
 #if defined(__ARM_ARCH_7EM__)

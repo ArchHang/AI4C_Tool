@@ -103,24 +103,76 @@ static inline float graph_quantize(const float *input, size_t count, graph_code_
     return scale;
 }
 
-/* 字节入口的仿射解码是单调的。只需解码两个端点就能求峰值。
- * 编码仍严格按先解码、再除以步长的顺序执行，避免半码误差。 */
+#if !GRAPH_INT16
+/* 满量程无符号输入恒有 round(127*x/255) = x/2 向下取整。每个字节
+ * 的最高位都被清除，因而字节序和输入地址对齐都不影响连续四项的结果。 */
+static inline void graph_encode_full(const uint8_t *input, size_t count, int8_t *codes)
+{
+    size_t i = 0;
+
+    for (; count - i >= 4u; i += 4u) {
+        uint32_t bytes;
+
+        memcpy(&bytes, input + i, sizeof(bytes));
+        bytes = (bytes >> 1) & UINT32_C(0x7f7f7f7f);
+        memcpy(codes + i, &bytes, sizeof(bytes));
+    }
+
+    for (; i < count; i++) {
+        codes[i] = (int8_t)(input[i] >> 1);
+    }
+}
+
+typedef struct graph_byte_ratio {
+    int32_t zero_point;
+    uint32_t peak;
+    uint32_t rounding;
+} graph_byte_ratio_t;
+
+/* 令 d 为峰值码距。非中点到半码至少相隔 1/(2d)，Q16 乘数的误差
+ * 至多 d/131072。偶数 d 的非中点间隔至少为 1/d，可再留 128 个低位
+ * 调节中点方向。除 d=254 外，偶数 d 只有 d/2 这一个正中点。 */
+static inline void graph_encode_ratio(const uint8_t *input, size_t count, int8_t *codes,
+                                       const graph_byte_ratio_t *ratio)
+{
+    const uint32_t peak = ratio->peak;
+    const uint32_t gain = ((127u << 16) + peak / 2u) / peak;
+
+    for (size_t i = 0; i < count; i++) {
+        const int32_t diff = (int32_t)input[i] - ratio->zero_point;
+        const uint32_t distance = (uint32_t)(diff < 0 ? -diff : diff);
+        const int32_t code = (int32_t)((distance * gain + ratio->rounding) >> 16);
+
+        codes[i] = (int8_t)(diff < 0 ? -code : code);
+    }
+}
+#endif
+
+/* 输入范围只有 256 种距离。找到可能的最大值后即可结束扫描。 */
+static inline int32_t graph_byte_peak(const uint8_t *input, size_t count, int32_t zero_point)
+{
+    const int32_t limit = zero_point > 127 ? zero_point : 255 - zero_point;
+    int32_t peak = 0;
+
+    for (size_t i = 0; i < count; i++) {
+        const int32_t delta = (int32_t)input[i] - zero_point;
+        const int32_t distance = delta < 0 ? -delta : delta;
+
+        peak = distance > peak ? distance : peak;
+        if (peak == limit) {
+            break;
+        }
+    }
+
+    return peak;
+}
+
+/* 步长沿用浮点参考的运算顺序。INT16、量程下限和多中点情形保留逐项编码。 */
 static inline float graph_encode_bytes(const uint8_t *input, size_t count, graph_code_t *codes,
                                        float input_scale, int32_t zero_point)
 {
-    uint8_t low = UINT8_MAX;
-    uint8_t high = 0;
-
-    for (size_t i = 0; i < count; i++) {
-        const uint8_t value = input[i];
-
-        low = value < low ? value : low;
-        high = value > high ? value : high;
-    }
-
-    const int32_t left = zero_point - low;
-    const int32_t right = high - zero_point;
-    const float peak = (float)(left > right ? left : right) * input_scale;
+    const int32_t distance = graph_byte_peak(input, count, zero_point);
+    const float peak = (float)distance * input_scale;
 
     if (!isfinite(peak)) {
         return 0.0f;
@@ -129,6 +181,34 @@ static inline float graph_encode_bytes(const uint8_t *input, size_t count, graph
     const float step = peak / GRAPH_CODE_LIMIT;
     const float scale = step > 1e-12f ? step : 1e-12f;
 
+#if !GRAPH_INT16
+    if (distance == 0) {
+        memset(codes, 0, count);
+        return scale;
+    }
+
+    if (step >= 1e-12f && distance != 254) {
+        if (distance == 255 && zero_point == 0) {
+            graph_encode_full(input, count, codes);
+            return scale;
+        }
+
+        /* 复现 binary32 在半码处的实际舍入方向，负值使用相反数。 */
+        uint32_t rounding = 32768u;
+
+        if ((distance & 1) == 0) {
+            const float middle = (float)(distance / 2) * input_scale;
+
+            rounding = graph_symmetric_code(middle, scale) == 64 ? 32896u : 32640u;
+        }
+
+        const graph_byte_ratio_t ratio = {zero_point, (uint32_t)distance, rounding};
+
+        graph_encode_ratio(input, count, codes, &ratio);
+        return scale;
+    }
+
+#endif
     for (size_t i = 0; i < count; i++) {
         const float value = (float)(input[i] - zero_point) * input_scale;
 

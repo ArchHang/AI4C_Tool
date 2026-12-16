@@ -36,6 +36,14 @@ def depthwise_indices(spec):
                      and spec.arrays[node["params"]["weight"]].shape[1] == 1)
 
 
+def depthwise_default(spec, precision: str, fp32_depthwise: bool, requested: bool | None) -> bool:
+    """Use channel scales unless the caller explicitly chooses another mode."""
+    if requested is not None:
+        return requested
+    return (spec is not None and precision != "fp32" and not fp32_depthwise
+            and bool(depthwise_indices(spec)))
+
+
 def supports_int16(spec):
     """Only offer wide codes when the graph contains a quantizable projection."""
     return (spec is not None and spec.architecture == "graph"

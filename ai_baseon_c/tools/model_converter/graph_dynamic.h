@@ -20,6 +20,10 @@ typedef struct graph_q28_scale {
     float output;
     float unit;
     int32_t terms;
+#if GRAPH_Q28_CHANNELS
+    const float *input_steps;
+    int32_t outputs_per_input;
+#endif
 #if GRAPH_Q28_SILU
     uint64_t silu_key;
 #endif
@@ -213,28 +217,334 @@ typedef struct graph_q28_layout {
     int32_t plane;
 } graph_q28_layout_t;
 
-/* 先读完四字节累加值，再写对应的单字节。写入位置不会越过下个未读元素。 */
-static void graph_q28_pack(const graph_q28_filter_t *filter, const graph_q28_scale_t *scale,
-                            int8_t *buffer, graph_q28_layout_t layout)
+#if GRAPH_PACK_WINDOW && ((-3 >> 1) == -2)
+typedef struct graph_q28_split {
+    int32_t gain_high;
+    int32_t gain_low;
+    int32_t bias_high;
+    int32_t bias_low;
+} graph_q28_split_t;
+
+/* 以 1024 为基数拆出低十位。每行只做一次宽位检查。128 项时，低部最多为
+ * 128 × 127² × 1023 + 1023，小于 INT32_MAX。高部还要预留半步和进位。 */
+static inline int32_t graph_q28_can_split(const graph_q28_row_t *row, int32_t terms)
+{
+    if (!row->fixed || terms <= 0 || terms > 128 || row->multiplier < INT32_MIN
+            || row->multiplier > INT32_MAX || row->offset == INT64_MIN) {
+        return 0;
+    }
+
+    /* fixed 由 graph_q28_prepare 对系数和偏置的绝对值作过上界检查。 */
+    const int64_t gain = row->multiplier < 0 ? -row->multiplier : row->multiplier;
+    const int64_t bias = row->offset < 0 ? -row->offset : row->offset;
+
+    return (gain / 1024 + 1) * terms * 16129 + bias / 1024 + 131074 < INT32_MAX;
+}
+
+/* 乘数按向零取整拆分，余数可以为负。偏置预加半步减一，再向下取整拆分。 */
+static inline graph_q28_split_t graph_q28_split(const graph_q28_row_t *row)
+{
+    const int64_t bias = row->offset + INT32_C(0x07ffffff);
+
+    return (graph_q28_split_t){
+        (int32_t)(row->multiplier / 1024), (int32_t)(row->multiplier % 1024),
+        (int32_t)(bias >> 10), (int32_t)((uint64_t)bias & 1023u)
+    };
+}
+
+/* 高部保留 18 位小数。只有低 28 位全为 1，且整数部分为奇数时才补进位。
+ * 使用算术右移得到向下取整的商，负数最终由 ReLU 归零。 */
+static inline int8_t graph_q28_split_relu(const graph_q28_split_t *parts, int32_t sum)
+{
+    const int32_t low = sum * parts->gain_low + parts->bias_low;
+    const int32_t high = sum * parts->gain_high + parts->bias_high + (low >> 10);
+    const int32_t carry = ((low & 1023) == 1023) && ((high & 524287) == 524287);
+    const int32_t code = (high >> 18) + carry;
+
+#if GRAPH_USE_ARM_DSP
+    return (int8_t)__usat(code, 7);
+#else
+    return (int8_t)(code < 0 ? 0 : (code > 127 ? 127 : code));
+#endif
+}
+#endif
+
+/* 每读一个 INT32 才写一个字节。原地压缩后，后一通道可紧接在有效前缀之后。 */
+static inline void graph_q28_pack_channel(const graph_q28_filter_t *filter,
+                                          const graph_q28_scale_t *scale, int32_t oc,
+                                          const int8_t *source, int8_t *buffer, int32_t area)
+{
+    const graph_q28_row_t row = graph_q28_prepare(filter, oc, scale);
+
+#if GRAPH_PACK_WINDOW && ((-3 >> 1) == -2)
+    if (filter->activation == GRAPH_DYN_RELU && area >= 16
+            && graph_q28_can_split(&row, scale->terms)) {
+        const graph_q28_split_t parts = graph_q28_split(&row);
+
+        for (int32_t i = 0; i < area; i++) {
+            int32_t sum;
+
+            memcpy(&sum, source, sizeof(sum));
+            source += sizeof(sum);
+            *buffer++ = graph_q28_split_relu(&parts, sum);
+        }
+
+        return;
+    }
+
+#endif
+#if GRAPH_USE_ARM_DSP
+    /* 累加值最多占 31 个幅度位。此范围内加偏置和半步后仍小于 2^59，
+     * 取高位后能用一个有符号字表示。只有 ReLU 可以直接饱和到 [0,127]。 */
+    if (row.fixed && filter->activation == GRAPH_DYN_RELU
+            && row.multiplier >= -67108864 && row.multiplier <= 67108864
+            && row.offset > -(INT64_C(1) << 58) && row.offset < (INT64_C(1) << 58)) {
+        const int32_t gain = (int32_t)row.multiplier;
+        const int64_t bias = row.offset + INT32_C(0x07ffffff);
+
+        for (int32_t i = 0; i < area; i++) {
+            int32_t sum;
+
+            memcpy(&sum, source, sizeof(sum));
+            source += sizeof(sum);
+
+            /* 加半步减一后，只有原值恰在中点时，补奇偶位才可能进位。
+             * 取补码中第 28 至 59 位，避免有符号负数右移。 */
+            const uint64_t mid = (uint64_t)((int64_t)sum * gain + bias);
+            const uint32_t bits = (uint32_t)((mid + ((mid >> 28) & 1u)) >> 28);
+            int32_t code;
+
+            memcpy(&code, &bits, sizeof(code));
+            *buffer++ = (int8_t)__usat(code, 7);
+        }
+
+        return;
+    }
+
+#endif
+    for (int32_t i = 0; i < area; i++) {
+        int32_t sum;
+
+        memcpy(&sum, source, sizeof(sum));
+        source += sizeof(sum);
+        *buffer++ = graph_q28_encode(filter, scale, &row, oc, sum);
+    }
+}
+
+static void graph_q28_pack(const graph_q28_filter_t *filter, graph_q28_scale_t *scale,
+                           int8_t *buffer, graph_q28_layout_t layout)
 {
     const int8_t *source = buffer;
 
     for (int32_t batch = 0; batch < layout.batches; batch++) {
         for (int32_t oc = 0; oc < layout.channels; oc++) {
-            const graph_q28_row_t row = graph_q28_prepare(filter, oc, scale);
-
-            for (int32_t i = 0; i < layout.plane; i++) {
-                int32_t sum;
-
-                memcpy(&sum, source, sizeof(sum));
-                source += sizeof(sum);
-                *buffer++ = graph_q28_encode(filter, scale, &row, oc, sum);
+#if GRAPH_Q28_CHANNELS
+            if (scale->input_steps != NULL) {
+                scale->input = scale->input_steps[oc / scale->outputs_per_input];
             }
+
+#endif
+            graph_q28_pack_channel(filter, scale, oc, source, buffer, layout.plane);
+            source += (size_t)layout.plane * sizeof(int32_t);
+            buffer += layout.plane;
         }
     }
 }
 
+#if GRAPH_Q28_JOIN
+enum graph_join_kind {
+    GRAPH_JOIN_ADD,
+    GRAPH_JOIN_MUL,
+    GRAPH_JOIN_MEAN
+};
+
+typedef struct graph_q28_join {
+    const int8_t *left;
+    const int8_t *right;
+    float left_step;
+    float right_step;
+    int32_t planes, height, width;
+    int32_t kernel_height, kernel_width;
+    int32_t left_gate, right_gate;
+    int32_t kind, relu;
+} graph_q28_join_t;
+
+/* 两路加法先对齐到较大的步长。预留 22 位小数，双路最大和为
+ * 2 × 127 × 2^22，仍能放入有符号 32 位整数。乘法和均值直接累加原码。 */
+static inline int32_t graph_q28_combine(const graph_q28_join_t *cfg,
+                                        const int8_t *left, const int8_t *right,
+                                        int32_t left_gain, int32_t right_gain)
+{
+    if (cfg->kind == GRAPH_JOIN_MUL) {
+        return (int32_t)*left * (int32_t)*right;
+    }
+
+    if (cfg->kind == GRAPH_JOIN_ADD) {
+        return (int32_t)*left * left_gain + (int32_t)*right * right_gain;
+    }
+
+    /* 转换器保证窗口面积乘以 127 不超过 INT32_MAX。 */
+    int32_t sum = 0;
+
+    for (int32_t y = 0; y < cfg->kernel_height; y++) {
+        for (int32_t x = 0; x < cfg->kernel_width; x++) {
+            sum += left[y * cfg->width + x];
+        }
+    }
+
+    return sum;
+}
+
+/* 首遍读取整数范围，第二遍直接写出编码。输入步长按值保留，输出可接管
+ * 最后一次读取的步长槽。同形状的输入允许原地覆盖，广播门值保持只读。 */
+static int32_t graph_q28_join(const graph_q28_join_t *cfg, int8_t *output, float *step)
+{
+    const int32_t plane = cfg->height * cfg->width;
+    const float larger = fmaxf(cfg->left_step, cfg->right_step);
+    int32_t left_gain = 0;
+    int32_t right_gain = 0;
+    int32_t peak = 0;
+    int64_t gain = 0;
+    double unit;
+
+    /* 每个节点只计算一次实值单位。两路步长相乘时防止中间量溢出。 */
+    if (cfg->kind == GRAPH_JOIN_ADD) {
+        left_gain = nn_round_bounded_i32((cfg->left_step / larger) * 4194304.0f);
+        right_gain = nn_round_bounded_i32((cfg->right_step / larger) * 4194304.0f);
+        unit = (double)larger / 4194304.0;
+    } else if (cfg->kind == GRAPH_JOIN_MUL) {
+        unit = (double)cfg->left_step * (double)cfg->right_step;
+    } else {
+        unit = (double)cfg->left_step / (cfg->kernel_height * cfg->kernel_width);
+    }
+
+    for (int32_t pass = 0; pass < 2; pass++) {
+        for (int32_t c = 0; c < cfg->planes; c++) {
+            for (int32_t y = 0; y <= cfg->height - cfg->kernel_height; y += cfg->kernel_height) {
+                for (int32_t x = 0; x <= cfg->width - cfg->kernel_width; x += cfg->kernel_width) {
+                    const int32_t i = c * plane + y * cfg->width + x;
+                    const int8_t *a = cfg->left + (cfg->left_gate ? c : i);
+                    const int8_t *b = cfg->right + (cfg->right_gate ? c : i);
+                    const int32_t raw = graph_q28_combine(cfg, a, b, left_gain, right_gain);
+                    const int32_t value = cfg->relu && raw < 0 ? 0 : raw;
+
+                    if (pass == 0) {
+                        const int32_t magnitude = value < 0 ? -value : value;
+
+                        peak = magnitude > peak ? magnitude : peak;
+                    } else {
+                        *output++ = graph_q28_code((int64_t)value * gain, cfg->relu);
+                    }
+                }
+            }
+        }
+
+        if (pass == 0) {
+            const double bound = unit * (double)peak;
+
+            if (!(bound <= (double)FLT_MAX)) {
+                return CNN_DATA_EXCEPTION;
+            }
+
+            *step = fmaxf((float)(bound / 127.0), 1e-12f);
+            /* 非零峰值下，乘积绝对值至多约 127 × 2^28 加上半个峰值。 */
+            if (peak > 0) {
+                gain = graph_q28_round((float)(unit / (double)*step * 268435456.0));
+            }
+        }
+    }
+
+    return CNN_NORMAL;
+}
+#endif
+
 #if GRAPH_Q28_CONV
+#if GRAPH_Q28_POINTWISE && NN_GRAPH_USE_POINTWISE && !defined(__OPTIMIZE_SIZE__)
+typedef struct graph_q28_plane {
+    const int8_t *input;
+    const int8_t *weights;
+    int8_t *output;
+    int32_t elements;
+    int32_t channel;
+    int32_t second_pass;
+} graph_q28_plane_t;
+
+/* 无补零、无下采样的 1×1 卷积沿连续平面取数。逐通道只还原两个端点，
+ * 第二遍若需要重算则直接写最终编码，不分配额外的累加数组。 */
+static inline int32_t graph_q28_plane_run(const graph_q28_plane_t *plane,
+                                          const graph_q28_filter_t *filter,
+                                          const graph_q28_scale_t *scale, float *peak)
+{
+    const int32_t terms = scale->terms;
+    const int32_t size = plane->elements;
+    const int32_t channel = plane->channel;
+    int32_t low = INT32_MAX;
+    int32_t high = INT32_MIN;
+    graph_q28_row_t row = {0};
+
+    if (plane->second_pass) {
+        row = graph_q28_prepare(filter, channel, scale);
+    }
+
+    for (int32_t pos = 0; pos < size;) {
+        int32_t sums[GRAPH_Q28_LANES] = {0};
+        const int32_t remaining = size - pos;
+        const int32_t count = remaining < GRAPH_Q28_LANES ? remaining : GRAPH_Q28_LANES;
+
+        if (count == GRAPH_Q28_LANES) {
+            graph_q28_pointwise_block(plane->input + pos, plane->weights, size, terms, sums);
+        } else if (size == 1) {
+            sums[0] = graph_dot_s8(plane->input, plane->weights, (size_t)terms);
+        } else if (remaining == 1) {
+            /* 奇数边长的图像常剩最后一个位置，沿通道做一次标量归约。 */
+            for (int32_t ic = 0; ic < terms; ic++) {
+                sums[0] += plane->input[ic * size + pos] * plane->weights[ic];
+            }
+        } else {
+            /* 短尾只读有效位置，避免跨入下一个通道。 */
+            for (int32_t c = 0; c < terms; c++) {
+                const int8_t *x = plane->input + c * size + pos;
+                const int32_t weight = plane->weights[c];
+
+                for (int32_t j = 0; j < count; j++) {
+                    sums[j] += x[j] * weight;
+                }
+            }
+        }
+
+        if (plane->second_pass) {
+            for (int32_t j = 0; j < count; j++) {
+                plane->output[pos + j] = graph_q28_encode(filter, scale, &row, channel, sums[j]);
+            }
+        } else {
+            for (int32_t j = 0; j < count; j++) {
+                low = sums[j] < low ? sums[j] : low;
+                high = sums[j] > high ? sums[j] : high;
+            }
+
+            if (plane->output != NULL) {
+                memcpy(plane->output + (size_t)pos * sizeof(int32_t), sums,
+                       (size_t)count * sizeof(int32_t));
+            }
+        }
+
+        pos += count;
+    }
+
+    if (!plane->second_pass) {
+        const float a = graph_q28_real(filter, channel, low, scale->input);
+        const float b = graph_q28_real(filter, channel, high, scale->input);
+
+        if (graph_q28_peak(filter, a, peak) != CNN_NORMAL
+                || graph_q28_peak(filter, b, peak) != CNN_NORMAL) {
+            return CNN_DATA_EXCEPTION;
+        }
+    }
+
+    return CNN_NORMAL;
+}
+#endif
+
 #if GRAPH_Q28_POOL
 /* 负 BN 反转顺序。池化前的激活均单调，故可以直接比较累加值。 */
 static inline int32_t graph_q28_pair(int32_t a, int32_t b, int32_t reverse)
@@ -243,28 +553,67 @@ static inline int32_t graph_q28_pair(int32_t a, int32_t b, int32_t reverse)
 }
 #endif
 
+#if GRAPH_Q28_CHANNELS
+/* 独立定标的通道可立刻压缩，下一平面从已编码的前缀之后开始写。 */
+static inline int8_t *graph_q28_finish_channel(const graph_q28_filter_t *filter,
+                                              graph_q28_scale_t *scale, int32_t oc,
+                                              int32_t area, int8_t *data, float *limit)
+{
+    graph_q28_scale(scale, *limit);
+    graph_q28_pack_channel(filter, scale, oc, data, data, area);
+    *limit = scale->output;
+
+    return data + area;
+}
+#endif
+
 /* 同一池化窗口的两行按列同步扫描。跨块只需暂存左列，奇数尾部不参与定标。 */
-static int32_t graph_q28_conv(const graph_conv_t *cfg, const int8_t *input,
-                              const graph_q28_filter_t *filter, int8_t *output, float *step)
+static inline int32_t graph_q28_conv(const graph_conv_t *cfg, const int8_t *input,
+                                     const graph_q28_filter_t *filter, int8_t *output,
+#if GRAPH_Q28_CHANNELS
+                                     float *step, float *channel_steps)
+#else
+                                     float *step)
+#endif
 {
     const graph_spatial_t *s = &cfg->spatial;
     const int32_t inputs = cfg->inputs / cfg->groups;
     const int32_t outputs = cfg->outputs / cfg->groups;
     const int32_t terms = inputs * s->kernel_height * s->kernel_width;
-    const int32_t plane = s->height * s->width;
+    const int32_t plane = graph_input_plane(cfg);
     const int32_t height = filter->pool_height == 2 ? 2 : 1;
     const int32_t width = filter->pool_height == 0 ? 1 : 2;
     const int32_t end_x = s->output_width / width * width;
     const int32_t end_y = s->output_height / height * height;
-    const int32_t replay = GRAPH_Q28_REPLAY && filter->recompute;
+    const int32_t replay = GRAPH_Q28_REPLAY && filter->replay_channels;
+    const int32_t saved = cfg->outputs - (replay ? filter->replay_channels : 0);
+    const int32_t area = (end_y / height) * (end_x / width);
+    const graph_q28_layout_t layout = {cfg->batches, saved, area};
     graph_q28_scale_t scale = {.input = *step, .terms = terms};
     float peak = 0.0f;
+#if GRAPH_Q28_CHANNELS
+    const int32_t write_steps = filter->write_steps >= 0;
+
+    if (filter->read_steps >= 0) {
+        scale.input_steps = channel_steps + filter->read_steps;
+        scale.outputs_per_input = outputs;
+    }
+
+    /* 先固定只读地址，再移动写指针。两者在通道倍增及重算期间都保持有效。 */
+    if (write_steps) {
+        channel_steps += filter->write_steps;
+    }
+
+#endif
 
     for (int32_t run = 0; run <= replay; run++) {
-        int8_t *cursor = output;
+        /* 仅单批卷积允许部分重算。第二遍跳过已压缩的前缀，直接追加编码。 */
+        const int32_t begin = run ? saved : 0;
+        int8_t *cursor = output + (size_t)begin * area;
 
         for (int32_t batch = 0; batch < cfg->batches; batch++) {
-            for (int32_t oc = 0; oc < cfg->outputs; oc++) {
+            for (int32_t oc = begin; oc < cfg->outputs; oc++) {
+                const int32_t keep = !replay || oc < saved;
                 const int32_t first = (oc / outputs) * inputs;
                 const int8_t *group = input + (batch * cfg->inputs + first) * plane;
                 const int8_t *weights = filter->weights + oc * terms;
@@ -273,6 +622,55 @@ static int32_t graph_q28_conv(const graph_conv_t *cfg, const int8_t *input,
 #endif
                 int32_t low = INT32_MAX;
                 int32_t high = INT32_MIN;
+#if GRAPH_Q28_CHANNELS
+                int8_t *start = cursor;
+
+                /* 每个深度卷积输出只使用一个输入通道，通道倍增时复用同一步长。 */
+                if (scale.input_steps != NULL) {
+                    scale.input = scale.input_steps[first];
+                }
+
+                if (write_steps) {
+                    peak = 0.0f;
+
+                    if (run) {
+                        graph_q28_scale(&scale, channel_steps[oc]);
+                        channel_steps[oc] = scale.output;
+                    }
+                }
+
+#endif
+#if GRAPH_Q28_POINTWISE && NN_GRAPH_USE_POINTWISE && !defined(__OPTIMIZE_SIZE__)
+                if (s->kernel_width == 1 && s->kernel_height == 1 && width == 1
+                        && s->stride_x == 1 && s->stride_y == 1 && !s->pad_x && !s->pad_y) {
+                    const graph_q28_plane_t block = {
+                        group, weights, (keep || run) ? cursor : NULL, plane, oc, run
+                    };
+
+                    if (graph_q28_plane_run(&block, filter, &scale, &peak) != CNN_NORMAL) {
+                        return CNN_DATA_EXCEPTION;
+                    }
+
+#if GRAPH_Q28_CHANNELS
+                    if (write_steps && !run) {
+                        channel_steps[oc] = peak;
+                        if (keep) {
+                            cursor = graph_q28_finish_channel(filter, &scale, oc, area, start,
+                                                              &channel_steps[oc]);
+                        }
+
+                        continue;
+                    }
+
+#endif
+                    if (keep || run) {
+                        cursor += (size_t)plane * (run ? 1u : sizeof(int32_t));
+                    }
+
+                    continue;
+                }
+
+#endif
 #if GRAPH_Q28_REPLAY
                 graph_q28_row_t row = {0};
 
@@ -289,17 +687,16 @@ static int32_t graph_q28_conv(const graph_conv_t *cfg, const int8_t *input,
 
                     for (int32_t x = 0; x < end_x;) {
                         const int32_t left = x * s->stride_x - s->pad_x;
-                        const int32_t columns = graph_q28_columns(s, left, end_x - x);
-                        const graph_window_t win = {top, left, columns};
+                        graph_window_t win = {top, left, end_x - x};
                         int32_t sums[GRAPH_TILE_WIDTH] = {0};
 
-                        graph_window_int8(cfg, group, weights, win, sums);
+                        win.outputs = graph_q28_scan(cfg, group, weights, win, sums);
 #if GRAPH_Q28_POOL
                         if (height == 2) {
                             const graph_window_t below = {top + s->stride_y, left, win.outputs};
                             int32_t other[GRAPH_TILE_WIDTH] = {0};
 
-                            graph_window_int8(cfg, group, weights, below, other);
+                            (void)graph_q28_scan(cfg, group, weights, below, other);
 
                             for (int32_t i = 0; i < win.outputs; i++) {
                                 sums[i] = graph_q28_pair(sums[i], other[i], reverse);
@@ -331,7 +728,7 @@ static int32_t graph_q28_conv(const graph_conv_t *cfg, const int8_t *input,
                             low = sum < low ? sum : low;
                             high = sum > high ? sum : high;
 
-                            if (!replay) {
+                            if (keep) {
                                 memcpy(cursor, &sum, sizeof(sum));
                                 cursor += sizeof(sum);
                             }
@@ -350,21 +747,36 @@ static int32_t graph_q28_conv(const graph_conv_t *cfg, const int8_t *input,
                             || graph_q28_peak(filter, b, &peak) != CNN_NORMAL) {
                         return CNN_DATA_EXCEPTION;
                     }
+
+#if GRAPH_Q28_CHANNELS
+                    if (write_steps) {
+                        channel_steps[oc] = peak;
+                        if (keep) {
+                            cursor = graph_q28_finish_channel(filter, &scale, oc, area, start,
+                                                              &channel_steps[oc]);
+                        }
+                    }
+
+#endif
                 }
             }
         }
 
+#if GRAPH_Q28_CHANNELS
+        if (write_steps) {
+            continue;
+        }
+
+#endif
         if (!run) {
             graph_q28_scale(&scale, peak);
             *step = scale.output;
+
+            /* 整层的范围已经确定。先压缩保存的连续平面，再复用其余空间。 */
+            if (saved) {
+                graph_q28_pack(filter, &scale, output, layout);
+            }
         }
-    }
-
-    if (!replay) {
-        const int32_t area = (end_y / height) * (end_x / width);
-        const graph_q28_layout_t layout = {cfg->batches, cfg->outputs, area};
-
-        graph_q28_pack(filter, &scale, output, layout);
     }
 
     return CNN_NORMAL;
@@ -376,15 +788,39 @@ static int32_t graph_q28_conv(const graph_conv_t *cfg, const int8_t *input,
 static int32_t graph_q28_linear(const graph_dense_t *cfg, const int8_t *input,
                                 const graph_q28_filter_t *filter, int8_t *output, float *step)
 {
-    const int32_t replay = GRAPH_Q28_REPLAY && filter->recompute;
+    const int32_t replay = GRAPH_Q28_REPLAY && filter->replay_channels;
     graph_q28_scale_t scale = {.input = *step, .terms = cfg->inputs};
     int8_t *cursor = output;
     float peak = 0.0f;
 
     for (int32_t i = 0; i < cfg->rows; i++) {
         const int8_t *src = input + i * cfg->inputs;
+        int32_t oc = 0;
 
-        for (int32_t oc = 0; oc < cfg->outputs; oc++) {
+#if GRAPH_USE_DUAL_ROW
+        /* 保留累加值时，每次复用同一个输入寄存器计算两行，奇数尾行单独处理。 */
+        if (!replay && cfg->inputs >= 32 && cfg->outputs >= 4) {
+            for (; oc + 1 < cfg->outputs; oc += 2) {
+                const int8_t *weights = filter->weights + oc * cfg->inputs;
+                int32_t sums[2];
+
+                graph_dense_pair(src, weights, cfg->inputs, sums);
+
+                for (int32_t j = 0; j < 2; j++) {
+                    const float value = graph_q28_real(filter, oc + j, sums[j], scale.input);
+
+                    if (graph_q28_peak(filter, value, &peak) != CNN_NORMAL) {
+                        return CNN_DATA_EXCEPTION;
+                    }
+                }
+
+                memcpy(cursor, sums, sizeof(sums));
+                cursor += sizeof(sums);
+            }
+        }
+
+#endif
+        for (; oc < cfg->outputs; oc++) {
             const int8_t *weights = filter->weights + oc * cfg->inputs;
             const int32_t sum = graph_dot_s8(src, weights, (size_t)cfg->inputs);
             const float value = graph_q28_real(filter, oc, sum, scale.input);

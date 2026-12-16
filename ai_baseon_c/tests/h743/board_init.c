@@ -128,6 +128,58 @@ static void board_clock_init(void)
     }
 }
 
+#if defined(BOARD_EXTERNAL_WORKSPACE)
+/* 仅适用于本板 25 MHz 晶振和 32 位 SDRAM 的独立 RAM 测试。
+ * 只修改测试副本中 FMC 的 PLL2R 分频，系统时钟和 APB 分频不变。 */
+#define BOARD_PLL2_R 3u
+#define BOARD_SDCLK_MHZ (192u / BOARD_PLL2_R / 2u)
+#define BOARD_REFRESH (BOARD_SDCLK_MHZ * 6u - 20u)
+
+/** 外部工程配置不匹配时中止，避免误改同一 PLL 的其他使用者。 */
+HAL_StatusTypeDef board_fmc_clock(RCC_PeriphCLKInitTypeDef *config)
+{
+    if (config->PeriphClockSelection != RCC_PERIPHCLK_FMC
+        || config->FmcClockSelection != RCC_FMCCLKSOURCE_PLL2
+        || config->PLL2.PLL2M != 25u || config->PLL2.PLL2N != 192u
+        || config->PLL2.PLL2FRACN != 0u) {
+        return HAL_ERROR;
+    }
+
+    config->PLL2.PLL2R = BOARD_PLL2_R;
+    return HAL_RCCEx_PeriphCLKConfig(config);
+}
+
+/** 与测试时钟同步更新刷新计数，保留原工程的 6 微秒预算和 20 周期裕量。 */
+HAL_StatusTypeDef board_fmc_refresh(SDRAM_HandleTypeDef *memory, uint32_t project_count)
+{
+    (void)project_count;
+
+    if (memory->Instance != FMC_SDRAM_DEVICE || memory->Init.SDBank != FMC_SDRAM_BANK2
+        || memory->Init.SDClockPeriod != FMC_SDRAM_CLOCK_PERIOD_2) {
+        return HAL_ERROR;
+    }
+
+    return HAL_SDRAM_ProgramRefreshRate(memory, BOARD_REFRESH);
+}
+
+/** 读取实际寄存器，拒绝未生效的重定向和时钟配置。 */
+static void board_verify_fmc(void)
+{
+    const uint32_t dividers = RCC->PLL2DIVR;
+    const uint32_t divisor = (dividers & RCC_PLL2DIVR_R2) >> RCC_PLL2DIVR_R2_Pos;
+    const uint32_t refresh = FMC_SDRAM_DEVICE->SDRTR & FMC_SDRTR_COUNT;
+
+    if ((RCC->D1CCIPR & RCC_D1CCIPR_FMCSEL) != RCC_FMCCLKSOURCE_PLL2
+        || ((RCC->PLLCKSELR & RCC_PLLCKSELR_DIVM2) >> RCC_PLLCKSELR_DIVM2_Pos) != 25u
+        || (dividers & RCC_PLL2DIVR_N2) != 191u || divisor + 1u != BOARD_PLL2_R
+        || (FMC_SDRAM_DEVICE->SDCR[0] & FMC_SDCRx_SDCLK) != FMC_SDRAM_CLOCK_PERIOD_2
+        || (refresh >> FMC_SDRTR_COUNT_Pos) != BOARD_REFRESH) {
+        board_fail(UINT32_C(0xe7430009));
+    }
+}
+#endif
+
+/** 先在未启用缓存的情况下检查 SDRAM，再配置普通回写内存。 */
 static void board_memory_init(void)
 {
     MPU_Region_InitTypeDef memory = {0};
@@ -143,6 +195,10 @@ static void board_memory_init(void)
     __HAL_RCC_GPIOH_CLK_ENABLE();
     __HAL_RCC_GPIOI_CLK_ENABLE();
     MX_FMC_Init();
+
+#if defined(BOARD_EXTERNAL_WORKSPACE)
+    board_verify_fmc();
+#endif
 
     /* 缓存关闭时写入相异的地址标记，检查地址线折返与刷新失效。 */
     sdram[0] = UINT32_C(0xa55a5aa5);
@@ -180,11 +236,32 @@ static void board_memory_init(void)
     HAL_MPU_Enable(MPU_PRIVILEGED_DEFAULT);
 }
 
+/** 用独立的 32 位定时器检查 DWT 回绕。APB1 为 120 MHz，TIM2 为 240 MHz。 */
+static void board_timer_init(void)
+{
+    __HAL_RCC_TIM2_CLK_ENABLE();
+    __HAL_RCC_TIM2_FORCE_RESET();
+    __HAL_RCC_TIM2_RELEASE_RESET();
+
+    TIM2->PSC = 239u;
+    TIM2->ARR = UINT32_MAX;
+    TIM2->EGR = TIM_EGR_UG;
+    TIM2->CR1 = TIM_CR1_CEN;
+    __DSB();
+}
+
+/** 读取微秒计数，调用方采用无符号差值。 */
+uint32_t board_time_us(void)
+{
+    return TIM2->CNT;
+}
+
 /** 初始化板级资源，失败时将错误码写入 DTCM 并停在原处。 */
 void board_init(void)
 {
     board_counter_start();
     board_clock_init();
+    board_timer_init();
     board_memory_init();
 
     SCB_EnableICache();

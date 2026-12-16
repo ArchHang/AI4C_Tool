@@ -1,0 +1,72 @@
+/**
+ * @file host_check.c
+ * @brief 在独立进程中核验刚生成的 C 模型。样本、分数均按本机字节序排列。
+ */
+
+#include "model.h"
+
+#include <stdio.h>
+
+static @prefix@_workspace_t workspace;
+static @input_type@ features[@UPPER@_INPUT_ELEMENTS];
+static float scores[@UPPER@_OUTPUT_ELEMENTS];
+
+/* 每帧使用同一份已初始化的工作区，检查连续调用是否成功。 */
+static int32_t run_frames(FILE *input, FILE *output)
+{
+    for (size_t frame = 0u; frame < @count@u; frame++) {
+        if (fread(features, sizeof(features), 1u, input) != 1u) {
+            return 2;
+        }
+
+        const int32_t status = @prefix@_@entry@(features, @UPPER@_INPUT_ELEMENTS,
+                                               scores, @UPPER@_OUTPUT_ELEMENTS, &workspace);
+
+        if (status != 0) {
+            fprintf(stderr, "frame %zu, status %ld\n", frame, (long)status);
+            return 3;
+        }
+
+        if (fwrite(scores, sizeof(scores), 1u, output) != 1u) {
+            return 4;
+        }
+    }
+
+    return 0;
+}
+
+int main(void)
+{
+    if (@prefix@_init(&workspace, sizeof(workspace)) != 0) {
+        return 1;
+    }
+
+    FILE *input = fopen("frames.bin", "rb");
+
+    if (input == NULL) {
+        return 2;
+    }
+
+    FILE *output = fopen("scores.bin", "wb");
+
+    if (output == NULL) {
+        (void)fclose(input);
+        return 4;
+    }
+
+    int32_t status = run_frames(input, output);
+
+    if (fclose(input) != 0) {
+        status = 2;
+    }
+
+    if (fclose(output) != 0) {
+        status = 4;
+    }
+
+    if (printf("%zu\n", sizeof(workspace)) < 0) {
+        return 4;
+    }
+
+    return (int)status;
+}

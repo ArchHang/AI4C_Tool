@@ -1,0 +1,50 @@
+/**
+ * @file graph_planes.c
+ * @brief 将卷积的浮点后处理结果直接写成下游深度卷积的逐通道输入码。
+ *        生产者只读输入，调用方保证输出与输入不重叠。
+ */
+
+typedef struct graph_plane_output {
+    int8_t *codes;
+    const float *steps;
+} graph_plane_output_t;
+
+/* 仅处理单批次、非分组、横向步幅大于一的卷积。沿用原窗口与后处理的顺序，
+ * 每完成一次标量激活即编码，避免写回整张浮点图后再扫描一次。 */
+static int32_t graph_write_planes(const graph_conv_t *cfg, const int8_t *input,
+                                  const graph_filter_int8_t *params, float input_step,
+                                  graph_plane_output_t output)
+{
+    const graph_spatial_t *s = &cfg->spatial;
+    const int32_t width = cfg->inputs * s->kernel_height * s->kernel_width;
+
+    for (int32_t channel = 0; channel < cfg->outputs; channel++) {
+        const int8_t *filter = params->weights + channel * width;
+        const float bias = params->bias == NULL ? 0.0f : params->bias[channel];
+        const float weight_step = params->scales[channel];
+
+        for (int32_t row = 0; row < s->output_height; row++) {
+            const int32_t y = row * s->stride_y - s->pad_y;
+
+            for (int32_t column = 0; column < s->output_width; column++) {
+                const int32_t x = column * s->stride_x - s->pad_x;
+                const graph_window_t window = {y, x, 1};
+                int32_t sums[GRAPH_TILE_WIDTH] = {0};
+
+                graph_window_int8(cfg, input, filter, window, sums);
+
+                const float value = graph_rescale(sums[0], weight_step, input_step) + bias;
+                const float result = graph_postprocess(value, params->post, channel);
+
+                /* 非有限值在舍入之前拒绝，不能被饱和操作掩盖。 */
+                if (!isfinite(result)) {
+                    return CNN_DATA_EXCEPTION;
+                }
+
+                *output.codes++ = graph_symmetric_code(result, output.steps[channel]);
+            }
+        }
+    }
+
+    return CNN_NORMAL;
+}

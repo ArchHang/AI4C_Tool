@@ -12,11 +12,15 @@
 
 #include <stdint.h>
 
+#include "nn_riscv_caps.h"
+
 #define NN_BACKEND_AUTO 0
 #define NN_BACKEND_PORTABLE 1
 #define NN_BACKEND_ARM_DSP 2
 #define NN_BACKEND_NEON 3
 #define NN_BACKEND_AVX2 4
+#define NN_BACKEND_RVV 5
+#define NN_BACKEND_NUCLEI_DSP 6
 
 #ifndef NN_BACKEND
 #define NN_BACKEND NN_BACKEND_AUTO
@@ -26,8 +30,8 @@
 #define NN_FORCE_PORTABLE 0
 #endif
 
-#if (NN_BACKEND < NN_BACKEND_AUTO) || (NN_BACKEND > NN_BACKEND_AVX2)
-#error "NN_BACKEND must be AUTO, PORTABLE, ARM_DSP, NEON, or AVX2"
+#if (NN_BACKEND < NN_BACKEND_AUTO) || (NN_BACKEND > NN_BACKEND_NUCLEI_DSP)
+#error "Unsupported integer dot backend"
 #endif
 #if (NN_FORCE_PORTABLE != 0) && (NN_FORCE_PORTABLE != 1)
 #error "NN_FORCE_PORTABLE must be 0 or 1"
@@ -114,6 +118,10 @@
 #define NN_SELECTED_BACKEND NN_BACKEND_AVX2
 #elif NN_BACKEND != NN_BACKEND_AUTO
 #define NN_SELECTED_BACKEND NN_BACKEND
+#elif NN_TARGET_HAS_RVV
+#define NN_SELECTED_BACKEND NN_BACKEND_RVV
+#elif NN_TARGET_HAS_NUCLEI_DSP
+#define NN_SELECTED_BACKEND NN_BACKEND_NUCLEI_DSP
 #elif NN_TARGET_HAS_NEON && (!defined(NN_USE_NEON) || (NN_USE_NEON != 0))
 #define NN_SELECTED_BACKEND NN_BACKEND_NEON
 #elif NN_TARGET_HAS_ARM_DSP && defined(__ARM_ARCH_PROFILE) && (__ARM_ARCH_PROFILE == 'M')          \
@@ -134,6 +142,12 @@
 #if (NN_SELECTED_BACKEND == NN_BACKEND_AVX2) && !NN_TARGET_HAS_AVX2
 #error "AVX2 requires compiling with AVX2 enabled"
 #endif
+#if (NN_SELECTED_BACKEND == NN_BACKEND_RVV) && !NN_TARGET_HAS_RVV
+#error "RVV requires Zve32x or V and the RISC-V vector intrinsic API 0.12 or newer"
+#endif
+#if (NN_SELECTED_BACKEND == NN_BACKEND_NUCLEI_DSP) && !NN_TARGET_HAS_NUCLEI_DSP
+#error "NUCLEI_DSP requires RV32 Xxldsp and rvp_intrinsic.h"
+#endif
 #if (NN_SELECTED_BACKEND == NN_BACKEND_ARM_DSP) && defined(NN_USE_ARM_DSP) && (NN_USE_ARM_DSP == 0)
 #error "NN_USE_ARM_DSP=0 conflicts with NN_BACKEND=ARM_DSP"
 #endif
@@ -147,20 +161,25 @@
 #define NN_HAS_ARM_DSP (NN_SELECTED_BACKEND == NN_BACKEND_ARM_DSP)
 #define NN_HAS_NEON (NN_SELECTED_BACKEND == NN_BACKEND_NEON)
 #define NN_HAS_AVX2 (NN_SELECTED_BACKEND == NN_BACKEND_AVX2)
-#define NN_HAS_VECTOR_DOT (NN_HAS_ARM_DSP || NN_HAS_NEON || NN_HAS_AVX2)
+#define NN_HAS_RVV (NN_SELECTED_BACKEND == NN_BACKEND_RVV)
+#define NN_HAS_NUCLEI_DSP (NN_SELECTED_BACKEND == NN_BACKEND_NUCLEI_DSP)
+#define NN_HAS_VECTOR_DOT \
+    (NN_HAS_ARM_DSP || NN_HAS_NEON || NN_HAS_AVX2 || NN_HAS_RVV || NN_HAS_NUCLEI_DSP)
 
 typedef enum nn_backend {
     NN_BACKEND_ID_PORTABLE = NN_BACKEND_PORTABLE,
     NN_BACKEND_ID_ARM_DSP = NN_BACKEND_ARM_DSP,
     NN_BACKEND_ID_NEON = NN_BACKEND_NEON,
-    NN_BACKEND_ID_AVX2 = NN_BACKEND_AVX2
+    NN_BACKEND_ID_AVX2 = NN_BACKEND_AVX2,
+    NN_BACKEND_ID_RVV = NN_BACKEND_RVV,
+    NN_BACKEND_ID_NUCLEI_DSP = NN_BACKEND_NUCLEI_DSP
 } nn_backend_t;
 
 typedef struct nn_platform_info {
     const char *backend_name;      /**< 整数点积后端名称，字符串具有静态存储期。 */
     const char *architecture_name; /**< 目标架构名称，字符串具有静态存储期。 */
     nn_backend_t backend;
-    uint32_t integer_vector_bits;       /**< 整数向量寄存器宽度，单位为位。标量后端为 0。 */
+    uint32_t integer_vector_bits;       /**< 位宽。RVV 为编译目标最小位宽，标量为 0。 */
     uint32_t required_buffer_alignment; /**< INT8 操作数数组的对齐要求，单位为字节。 */
 } nn_platform_info_t;
 

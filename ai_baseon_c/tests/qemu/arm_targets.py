@@ -29,9 +29,14 @@ def compiler_path(vitis, target):
     return vitis_binary(vitis, tool + "-gcc", [gccdir])
 
 
-def run_target(target, work, package, harness, *, vitis, timeout=120, extra_cflags=()):
+def run_target(target, work, package, harness, *, vitis, timeout=120, extra_cflags=(),
+               dotprod=False):
     """Return the guest's full output and the build identity for one exported model."""
     machine, cpu, bits, base = TARGETS[target]
+    if dotprod:
+        if bits != 64:
+            raise ValueError("The dot-product guest requires an AArch64 toolchain")
+        machine, cpu, base = "virt", "max", 0x40100000
     package = Path(package).resolve()
     work = Path(work).resolve()
     work.mkdir(parents=True, exist_ok=True)
@@ -42,7 +47,8 @@ def run_target(target, work, package, harness, *, vitis, timeout=120, extra_cfla
     manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
     runtime = manifest["bundled_runtime"]
     sources = [package / "runtime" / file for file in runtime["sources"]]
-    flags = ["-mcpu=" + cpu, "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror",
+    arch_flag = "-march=armv8.2-a+dotprod" if dotprod else "-mcpu=" + cpu
+    flags = [arch_flag, "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror",
              "-fno-fast-math", "-ffp-contract=off", "-ffunction-sections", "-fdata-sections", *extra_cflags]
     if bits == 32:
         flags.extend(["-marm", "-mfpu=neon", "-mfloat-abi=hard"])

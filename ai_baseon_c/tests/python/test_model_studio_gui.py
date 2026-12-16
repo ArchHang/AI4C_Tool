@@ -200,6 +200,90 @@ app.close()
             buffers = self.app.analysis["deployment"]["q28"]["dynamic_buffers"]
             self.assertEqual(next(iter(buffers.values()))["dot_passes"], 1)
 
+    def test_resize_budget_preview_and_export(self):
+        """The FP32 preview must reconsider a compact window under an SRAM cap."""
+        from model_converter import save_graph_checkpoint
+
+        nn = torch.nn
+        model = nn.Sequential(nn.Conv2d(3, 24, 1), nn.Upsample(scale_factor=2),
+                              nn.Conv2d(24, 8, 3, padding=1), nn.Conv2d(8, 4, 1)).eval()
+        with tempfile.TemporaryDirectory() as temp:
+            file = Path(temp) / "resize.pth"
+            save_graph_checkpoint(model, torch.zeros(1, 3, 12, 16), file)
+            self.app.model_path.set(str(file))
+            self.app.import_model()
+            self.wait_idle()
+            self.app.precision.set("fp32")
+            self.app.reanalyze()
+            self.wait_idle()
+
+            def strategy():
+                result = self.app.analysis["deployment"]["resize"]
+                return next(iter(result.values()))["strategy"]
+
+            self.assertEqual(strategy(), "materialize")
+            self.app.export_limits = {"ram_budget_bytes": 48 * 1024}
+            self.app.reanalyze()
+            self.wait_idle()
+            self.assertEqual(strategy(), "fused_window")
+            self.assertFalse(self.app._estimate_changed())
+            with patch("model_studio.gui.filedialog.askdirectory", return_value=temp):
+                self.app._export_shortcut()
+                self.wait_idle()
+            self.assertFalse(self.errors)
+            path = Path(self.app.export_location.get()) / "manifest.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(self.app.analysis["deployment"]["resize"], manifest["resize"])
+            self.assertIn("直接读取原图", self.app.export_summary.get())
+
+    def test_riscv_target_displays_isa_and_abi(self):
+        from library_sources import RISCV_TARGETS
+        from model_studio.gui import TARGETS
+
+        self.load_fixture()
+        self.app._select_step("export")
+        for name, profile in RISCV_TARGETS.items():
+            self.assertIn(name, TARGETS.values())
+            self.app.runtime_target.set(name)
+            self.assertIn(" ".join(profile.flags), self.app.deploy_guidance.get())
+        self.app.runtime_target.set("auto")
+        self.assertNotIn("-mabi=", self.app.deploy_guidance.get())
+
+    def test_automatic_plan_and_static_precision_follow_settings(self):
+        from model_converter import save_graph_checkpoint
+
+        nn = torch.nn
+        model = nn.Sequential(nn.Linear(8, 5), nn.ReLU(), nn.Linear(5, 2)).eval()
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "classifier.pth"
+            save_graph_checkpoint(model, torch.ones(1, 8), source)
+            self.app.model_path.set(str(source))
+            self.app.import_model()
+            self.wait_idle()
+            self.app._select_step("export")
+            self.app.requantization.set("ram")
+            self.app.scaling.set("refine")
+            self.app.reanalyze()
+            self.wait_idle()
+            self.assertFalse(self.errors)
+            self.assertFalse(self.app._estimate_changed())
+            search = self.app.analysis["deployment"]["optimization"]
+            self.assertIn("工作区", self.app.deploy_guidance.get())
+            with patch("model_studio.gui.filedialog.askdirectory", return_value=temp):
+                self.app._export_shortcut()
+                self.wait_idle()
+            package = Path(self.app.export_location.get())
+            manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(search, manifest["optimization"])
+            self.app.activation_policy.set("static")
+            self.app.requantization.set("adaptive")
+            self.app.reanalyze()
+            self.wait_idle()
+            self.assertFalse(self.errors)
+            self.assertFalse(self.app._estimate_changed())
+            self.app.activation_policy.set("dynamic")
+            self.assertEqual(self.app.requantization.get(), "q28")
+
     def test_q28_controls_follow_real_graph_and_export(self):
         from model_converter import save_graph_checkpoint
         nn = torch.nn
@@ -286,8 +370,20 @@ app.close()
             self.assertTrue(self.app.side_primary.instate(["!disabled"]))
             self.assertTrue(self.app.side_secondary.instate(["disabled"]))
             self.assertTrue(self.app.ptq_anchor.instate(["!disabled"]))
+            self.assertEqual(tuple(self.app.method_box.cget("values")),
+                             ("范围定标 · MinMax", "输出重建 · 免标签", "范围搜索 · LP3"))
+            self.app.method_box.current(1)
+            self.app.method_box.event_generate("<<ComboboxSelected>>")
+            self.assertEqual(self.app.calibration_method.get(), "reconstruct")
+            self.app.method_box.current(2)
+            self.app.method_box.event_generate("<<ComboboxSelected>>")
+            self.assertEqual(self.app.calibration_method.get(), "lp3")
+            self.app.precision.set("int16")
+            self.assertEqual(self.app.calibration_method.get(), "minmax")
             self.assertEqual(tuple(self.app.method_box.cget("values")), ("范围定标 · MinMax",))
-            self.assertFalse(self.app.q28_host.winfo_manager())
+            self.app.precision.set("int8")
+            # Global average pooling can now join the dynamic integer path.
+            self.assertEqual(self.app.q28_host.winfo_manager(), "pack")
             import numpy as np
             data = Path(temp) / "train.npy"
             np.save(data, np.ones((2, 3, 5, 7), dtype=np.float32))
@@ -343,10 +439,15 @@ app.close()
             self.assertFalse(self.errors)
             self.app._select_step("export")
             self.assertTrue(self.app.depthwise_host.winfo_manager())
-            self.assertEqual(self.app.depthwise_mode.get(), "tensor")
+            self.assertEqual(self.app.depthwise_mode.get(), "channel")
             choices = self.app.depthwise_box
             self.assertEqual(len(choices.cget("values")), 3)
-            self.assertIn("整张量", choices.get())
+            self.assertIn("逐通道", choices.get())
+            self.assertTrue(self.app.analysis["deployment"]["depthwise_per_channel"])
+            choices.current(0)
+            choices.event_generate("<<ComboboxSelected>>")
+            self.assertFalse(self.app._report_options()["depthwise_per_channel"])
+            self.assertIn("需验证精度", self.app.deploy_values["kernel"].get())
             default_bytes = self.app.analysis["summary"]["deployed_parameter_bytes"]
             for index, option, hint in ((2, "fp32_depthwise", "FP32"),
                                         (1, "depthwise_per_channel", "逐通道")):
@@ -397,9 +498,9 @@ app.close()
             self.app.import_model()
             self.wait_idle()
             self.assertFalse(self.errors)
-            self.assertEqual(self.app.depthwise_mode.get(), "tensor")
+            self.assertEqual(self.app.depthwise_mode.get(), "channel")
             self.assertFalse(self.app.analysis["deployment"]["fp32_depthwise"])
-            self.assertFalse(self.app.analysis["deployment"]["depthwise_per_channel"])
+            self.assertTrue(self.app.analysis["deployment"]["depthwise_per_channel"])
 
     def test_depthwise_only_graph_offers_quantization_without_invalid_float_override(self):
         from model_converter import save_graph_checkpoint
@@ -422,7 +523,7 @@ app.close()
             self.app.import_model()
             self.wait_idle()
             self.assertFalse(self.errors)
-            self.assertEqual(self.app.depthwise_mode.get(), "tensor")
+            self.assertEqual(self.app.depthwise_mode.get(), "channel")
 
     def test_parameter_free_graph_import_selects_fp32(self):
         from model_converter import save_graph_checkpoint

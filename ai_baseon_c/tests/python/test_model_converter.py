@@ -28,6 +28,7 @@ TEST_BUILD_DIR = Path(os.environ.get("AI4C_TEST_BUILD_DIR") or tempfile.gettempd
 REPOSITORY = LIBRARY.parent
 sys.path.insert(0, str(LIBRARY / "tools"))
 
+from library_sources import runtime_sources
 from model_converter import ConversionError, convert_checkpoint, save_graph_checkpoint
 from model_converter.emitter import c_array, quantize_parameters, workspace_members
 from model_converter.loaders import CNNVoiceClassifier, load_checkpoint
@@ -157,15 +158,16 @@ class ExportedModel:
             cmd.append("-fPIC")
         cmd.extend(extra_flags)
         cmd.append(str(directory / "model.c"))
-        if spec.architecture != "graph":
-            cmd.extend([str(LIBRARY / "src" / "cnn.c"), str(LIBRARY / "src" / "platform.c")])
-        if spec.architecture in ("rnn", "lstm"):
-            cmd.append(str(LIBRARY / "src" / (spec.architecture + ".c")))
+        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        runtime = manifest.get("bundled_runtime")
+        if runtime:
+            cmd.extend(str(directory / "runtime" / name) for name in runtime["sources"])
+        else:
+            cmd.extend(str(LIBRARY / "src" / name) for name in runtime_sources(spec.architecture))
         subprocess.run(cmd + ["-lm", "-o", str(destination)], check=True, capture_output=True, text=True)
         self.library = ct.CDLL(str(destination))
         types = {"uint8_t": ct.c_uint8, "int8_t": ct.c_int8, "int16_t": ct.c_int16, "int32_t": ct.c_int32,
                  "int": ct.c_int, "float": ct.c_float}
-        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
         members = [(item["type"], item["name"], item["elements"]) for item in manifest["workspace_members"]]
         self.workspace_type = type("Workspace", (ct.Structure,),
                                    {"_fields_": [(name, types[ctype] * size) for ctype, name, size in members]})
@@ -368,7 +370,7 @@ class ConverterTests(unittest.TestCase):
 
         original = snapshot()
         runtime = output / "runtime"
-        for name in ("lstm.c", "cnn.h", "board_local.c"):
+        for name in ("lstm.c", "lstm.h", "board_local.c"):
             changed = runtime / name
             changed.write_bytes(b"local customization")
             edited = snapshot()
@@ -435,14 +437,15 @@ class ConverterTests(unittest.TestCase):
             model.close()
         self.temp.cleanup()
 
-    def export(self, state, metadata, precision="both", **options):
+    def export(self, state, metadata, precision="both", *, oracle_sources=(), **options):
         checkpoint = self.directory / (str(len(self.native_models)) + ".pth")
         torch.save({"state_dict": state, "metadata": metadata}, checkpoint)
         destination = self.directory / ("export" + str(len(self.native_models)))
         manifest = convert_checkpoint(checkpoint, destination, precision=precision, **options)
         spec = parse_spec(state, metadata, options.get("architecture", "auto"),
                           options.get("input_length"), options.get("seq_length"))
-        native = ExportedModel(destination, spec, precision, recurrent_block=options.get("recurrent_block", 1))
+        native = ExportedModel(destination, spec, precision, extra_flags=oracle_sources,
+                               recurrent_block=options.get("recurrent_block", 1))
         self.native_models.append(native)
         return native, spec, manifest
 
@@ -620,7 +623,9 @@ class ConverterTests(unittest.TestCase):
         state, _, _ = make_recurrent("rnn", hidden=1, width=1025, classes=1)
         metadata = {"schema": "rnn_tanh_v1", "seq_length": 1}
         for scale, zero_point in ((0.125, 127), (1 / 255, 1), (1e-37, 255)):
+            # Only this comparison links the public quantize_u8 reference from cnn.c.
             native, _, _ = self.export(state, metadata, precision="int8",
+                                       oracle_sources=(str(LIBRARY / "src/cnn.c"),),
                                        input_scale=scale, input_zero_point=zero_point)
             scale = np.float32(scale)
             values = (np.arange(-512, 513, dtype=np.float32) + np.float32(0.5)) * scale

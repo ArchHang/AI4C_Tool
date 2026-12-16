@@ -91,7 +91,7 @@ class ServicesTests(unittest.TestCase):
         def broken(spec, directory, **options):
             (Path(directory) / "partial.c").write_text("partial", encoding="utf-8")
             raise RuntimeError("interrupted")
-        with patch("model_studio.services.emit_model", side_effect=broken):
+        with patch("model_studio.services.emit_deployment", side_effect=broken):
             with self.assertRaisesRegex(RuntimeError, "interrupted"):
                 export_session(self.session, self.directory / "incomplete")
         self.assertFalse((self.directory / "incomplete").exists())

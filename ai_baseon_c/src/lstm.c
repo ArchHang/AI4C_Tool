@@ -448,11 +448,9 @@ static int lstm_run_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out,
 
     /* 分类头读取最后一帧量化后的 h 和对应参数。 */
     if (out != NULL) {
-        const uint32_t last = (seq->frames - 1u) & seq->row_mask;
+        const nn_affine_s8_t head = {size, out->num_classes, out->w, out->w_scale, out->b};
 
-        return linear_int8(seq->hidden + (size_t)last * size, size, out->w, out->w_scale, out->b,
-                           out->num_classes, seq->scales[last], seq->zero_points[last],
-                           seq->logits);
+        return nn_recurrent_classify_int8(seq, &head);
     }
 
     return CNN_NORMAL;

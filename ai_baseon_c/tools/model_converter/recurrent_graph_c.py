@@ -1,12 +1,21 @@
 """Lower validated recurrent layers and fixed tensor selections to portable C."""
 
-from math import prod
+from math import prod, tanh
 from pathlib import Path
 
 
-def recurrent_source(ops):
+def recurrent_source(ops: set[str]) -> str:
+    """Generate Q20 samples on the host. The C compiler removes unused tables."""
     if ops & {"rnn", "lstm"}:
-        return Path(__file__).with_name("recurrent_graph_kernel.h").read_text(encoding="utf-8")
+        source = Path(__file__).with_name("recurrent_graph_kernel.h")
+        knots = [i / 64 for i in range(128)] + [i / 32 for i in range(64, 128)]
+        knots.extend(i / 16 for i in range(64, 129))
+        samples = [str(round(tanh(x) * (1 << 20))) for x in knots]
+        rows = ["        " + ", ".join(samples[i:i + 8]) + ","
+                for i in range(0, len(samples), 8)]
+        return source.read_text(encoding="utf-8").replace(
+            "/* GRAPH_TANH_SAMPLES */", "\n".join(rows)
+        )
     return ""
 
 
@@ -61,7 +70,8 @@ def _matrix(params, part, suffix):
     return f"{{{params[name]}, NULL, NULL, {bias}}}"
 
 
-def recurrent_stages(node, inputs, out, params, scratch, *, halfwords=False):
+def recurrent_stages(node, inputs, out, params, scratch, *, halfwords=False,
+                     streaming=False, external=False, state_only=False):
     """Keep both directions of a layer together. Only workspace data crosses layers."""
     op, a, source = node["op"], node["attrs"], inputs[0]
     if op == "tensor_slice":
@@ -73,10 +83,17 @@ def recurrent_stages(node, inputs, out, params, scratch, *, halfwords=False):
     directions = 2 if a["bidirectional"] else 1
     gates = 4 if op == "lstm" else 1
     seq_size = steps * hidden * directions
+    state_start = 0 if state_only else seq_size
     all_hidden = hidden * directions * layers
     gate_ptr = f"({scratch} + {seq_size if layers > 1 else 0}u)"
     codes = ", workspace->codes" if halfwords else ""
     stages = []
+    chunk = "chunk" if external else "NULL"
+    if external:
+        source = "NULL"
+    if not streaming:
+        size = all_hidden * (2 if op == "lstm" else 1)
+        stages.append(f"memset({out} + {state_start}u, 0, {size}u * sizeof(float));")
     # Four direction descriptors fit in one helper. Keep their common scope
     # so the compiler can reuse addresses across consecutive layer calls.
     layers_per_block = 4 // directions
@@ -86,11 +103,15 @@ def recurrent_stages(node, inputs, out, params, scratch, *, halfwords=False):
         if layer % layers_per_block == 0:
             body = ["{"]
         dest = out if (layers - 1 - layer) % 2 == 0 else scratch
+        if state_only:
+            # A unidirectional middle layer consumes every feature of t
+            # before replacing row t. Its input and output widths are equal.
+            dest = "NULL" if layer + 1 == layers else scratch
         width = a["input_size"] if layer == 0 else directions * hidden
         for d in range(directions):
             suffix = f"_l{layer}" + ("_reverse" if d else "")
             name = f"direction_{layer}_{d}"
-            h_start = seq_size + (layer * directions + d) * hidden
+            h_start = state_start + (layer * directions + d) * hidden
             cell = f"{out} + {h_start + all_hidden}u" if op == "lstm" else "NULL"
             relu = int(a.get("nonlinearity") == "relu")
             if layer % layers_per_block or d:
@@ -105,7 +126,8 @@ def recurrent_stages(node, inputs, out, params, scratch, *, halfwords=False):
                 f"        {out} + {h_start}u, {cell}, {gate_ptr}{codes}",
                 "    };",
                 "",
-                f"    if (graph_run_direction(&{name}, {source}, {dest}, state_{layer}_{d}) != CNN_NORMAL) {{",
+                f"    if (graph_run_direction(&{name}, {source}, {dest}, "
+                f"state_{layer}_{d}, {chunk}) != CNN_NORMAL) {{",
                 "        return CNN_DATA_EXCEPTION;",
                 "    }",
             ])

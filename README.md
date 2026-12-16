@@ -8,7 +8,7 @@
 
 ## 我的模型能转换吗？
 
-通用转换器读取 `forward` 中的实际运算和连接。模型需要固定形状、批量为 1、一个输入张量和一个输出张量。支持残差、拼接、深度卷积和多层双向循环网络。请按[具体函数和参数限制](docs/operators.md)核对模型。
+通用转换器读取 `forward` 中的实际运算和连接，要求固定形状、批量为 1。支持残差、拼接、深度卷积、LayerNorm、GroupNorm 和多层双向循环网络。多路输入和字典输出可通过[命名端口](docs/guide.md#named-ports)打包。请按[具体函数和参数限制](docs/operators.md)核对模型。
 
 | 你手上的文件 | 下一步 |
 |---|---|
@@ -16,6 +16,8 @@
 | 只有 `state_dict` 和训练代码 | [提供原模型构造函数与样例输入](docs/guide.md#custom-checkpoint) |
 | Python 中已经有训练好的 `nn.Module` | [在训练环境保存计算图](docs/guide.md#save-graph) |
 | 已有 `model.c` 和 `model.h` | [加入 C 工程并调用](docs/guide.md#c-api) |
+| 有独立验证样本，想确认生成代码的数值 | [导出前编译并验证 C](docs/guide.md#host-check)，可设误差、准确率和类别召回要求 |
+| 有多个并发任务、流状态或多块 SRAM | [按实际调用方式规划内存，链接后核对 ELF](docs/guide.md#deployment-budget) |
 
 ## 第一次使用
 
@@ -43,10 +45,25 @@ python ai_baseon_c/tools/convert_model.py build/examples/image.pth --output-dir 
 
 INT8 可选用 [Q28 定点重定标](docs/guide.md#q28) 连接卷积和全连接。符合条件的卷积与最大池化会合并，每个池化窗口只对选中的值做一次重定标。
 
-- **动态 Q28** 默认保留点积结果并原地压缩。单独导出 INT8 时，可用 `--ram-budget-bytes` 限制工作区，让部分层重算以节省 RAM。
-- **静态 Q28** 需要[代表性训练样本](docs/guide.md#static-calibration)。符合条件的层能直接写出 INT8，残差、门控、平均池化和部分非线性激活也能在整数域执行。
+- **动态 Q28** 默认保留点积并原地压缩。支持符合条件的共享分支、残差加法、门控乘法和平均池化。单独导出 INT8 时，可用 `--ram-budget-bytes` 限制工作区。转换器在 PC 上安排每个缓冲区的使用时间，空间紧张时可只重算卷积的部分输出通道。
+- **静态 Q28** 需要[代表性训练样本](docs/guide.md#static-calibration)。符合条件的层能直接写出 INT8，残差、门控、平均池化和部分非线性激活也能在整数域执行。通用前馈图可选[输出重建](docs/guide.md#output-reconstruction)，在导出时用样本调整 INT8 权重的舍入方向。
 
-可在[部署预算](docs/guide.md#deployment-budget)中分别限制参数数组和工作区的大小。
+**深度可分离卷积** 可用 PyTorch 的分组卷积和 1×1 卷积直接组合。深度卷积默认[逐通道定标](docs/guide.md#depthwise-quantization)，符合条件的连续深度卷积可直接传递 INT8 特征和步长。生成的 C 按编译目标选择可用内核，无需手工修改层连接。
+
+**选择处理器**　默认 `auto` 按目标编译器启用的扩展选择 Arm DSP、NEON、RISC-V 向量或芯来 RV32 DSP 等实现，无匹配扩展时使用通用 C。在 Model Studio 的“部署平台”中指定 [RISC-V 指令集和 ABI](docs/guide.md#riscv)，可随部署包获得对应的交叉编译参数。
+
+**上采样** 可使用 `nn.Upsample` 或 `F.interpolate`，支持一维和二维最近邻、一维线性、二维双线性插值。转换器能在原分辨率提前执行符合条件的 1×1 卷积。RAM 紧张时，还能让卷积从原图直接取数。[查看支持范围](docs/operators.md#resize) · [选择部署策略](docs/guide.md#resize)
+
+输入直接进入单向 RNN 或 LSTM 的通用图，可查看[流式推理接口](docs/guide.md#streaming)，每次只送入新增时间步。
+
+**按预算自动选择部署方案**　在 Model Studio 选择“自动 · 均衡”并更新资源估算，或用下列命令给一份工作区分配 64 KiB。先读 JSON 中的 `fits_budget`，满足预算后再导出。内存特别紧张时可将两条命令的 `balanced` 都改为 `ram`，允许用额外计算换取更小的工作区。
+
+```sh
+python ai_baseon_c/tools/convert_model.py build/examples/image.pth --plan --optimize balanced --ram-budget-bytes 65536
+python ai_baseon_c/tools/convert_model.py build/examples/image.pth --output-dir build/image-auto --optimize balanced --ram-budget-bytes 65536
+```
+
+规划在 PC 上完成，MCU 只执行选中的方案。不传 `--optimize` 时保留指定配置。选型依据是内存与运算量，耗时和精度需独立验证。[选择规划目标](docs/guide.md#auto-plan) · [权重步长细化](docs/guide.md#refine) · [静态定点精度](docs/guide.md#adaptive-q28)
 
 ## 许可和反馈
 

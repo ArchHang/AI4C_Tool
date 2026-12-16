@@ -44,6 +44,7 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "kernels/nn_affine_u8.h"
 #include "kernels/nn_dot.h"
 #include "kernels/nn_fir_f32.h"
 #include "kernels/nn_silu_s8.h"
@@ -630,17 +631,6 @@ static int32_t nn_conv_validate(const conv2d_data_i8_t *input, const conv2d_conf
                                 nn_conv_shape_t *shape)
 {
     return nn_conv_validate_params(input, config, shape, 1);
-}
-
-static int32_t nn_weight_sum(const int8_t *weights, uint32_t size)
-{
-    int32_t sum = 0;
-
-    for (uint32_t index = 0; index < size; index++) {
-        sum += (int32_t)weights[index];
-    }
-
-    return sum;
 }
 
 static int32_t nn_conv_point(const nn_conv_context_t *context, int32_t row, int32_t col)
@@ -1232,8 +1222,7 @@ static int32_t nn_conv_collect(const conv2d_data_i8_t *input, const conv2d_confi
     for (uint32_t channel = 0; channel < filter->filter_num; channel++) {
         const int8_t *weights = filter->data + (size_t)channel * shape->kernel_size;
         const int32_t correction =
-            config->in_act.zp == 0 ? 0
-                                   : config->in_act.zp * nn_weight_sum(weights, shape->kernel_size);
+            nn_dot_correction(weights, shape->kernel_size, config->in_act.zp);
         const nn_conv_context_t context = {input, config, weights, shape, correction};
         int32_t channel_maximum = INT32_MIN;
 
@@ -1295,8 +1284,7 @@ static void nn_conv_output(const conv2d_data_i8_t *input, const conv2d_config_i8
         }
 
         const int32_t correction =
-            config->in_act.zp == 0 ? 0
-                                   : config->in_act.zp * nn_weight_sum(weights, shape->kernel_size);
+            nn_dot_correction(weights, shape->kernel_size, config->in_act.zp);
         const nn_conv_context_t context = {input, config, weights, shape, correction};
 
         for (uint32_t row = 0; row < shape->output_row; row++) {
@@ -1507,8 +1495,7 @@ static int32_t nn_conv_pool2_collect(const conv2d_data_i8_t *input,
     for (uint32_t channel = 0; channel < filter->filter_num; channel++) {
         const int8_t *weights = filter->data + (size_t)channel * shape->kernel_size;
         const int32_t correction =
-            config->in_act.zp == 0 ? 0
-                                   : config->in_act.zp * nn_weight_sum(weights, shape->kernel_size);
+            nn_dot_correction(weights, shape->kernel_size, config->in_act.zp);
         const nn_conv_context_t context = {input, config, weights, shape, correction};
         int32_t channel_maximum = INT32_MIN;
         int32_t first = 0;
@@ -1580,8 +1567,7 @@ static void nn_conv_pool2_output(const conv2d_data_i8_t *input, const conv2d_con
 
         /* 省 RAM 的路径重新计算完整窗口，直接量化较大值，无需保存整层卷积结果。 */
         const int32_t correction =
-            config->in_act.zp == 0 ? 0
-                                   : config->in_act.zp * nn_weight_sum(weights, shape->kernel_size);
+            nn_dot_correction(weights, shape->kernel_size, config->in_act.zp);
         const nn_conv_context_t context = {input, config, weights, shape, correction};
         int32_t first = 0;
 
@@ -1640,8 +1626,7 @@ static void nn_q28_pool_output(const conv2d_data_i8_t *input, const conv2d_confi
     for (uint32_t channel = 0; channel < filter->filter_num; channel++) {
         const int8_t *weights = filter->data + (size_t)channel * shape->kernel_size;
         const int32_t correction =
-            config->in_act.zp == 0 ? 0
-                                   : config->in_act.zp * nn_weight_sum(weights, shape->kernel_size);
+            nn_dot_correction(weights, shape->kernel_size, config->in_act.zp);
         const nn_conv_context_t context = {input, config, weights, shape, correction};
         const cnn_requant_q28_t quant = coefficients[channel];
         uint8_t *destination = output + (size_t)channel * pooled;
@@ -2352,9 +2337,7 @@ void quantize_u8_run(const float *input, uint32_t size, const quant_param_t *qua
         return;
     }
 
-    for (uint32_t index = 0; index < size; index++) {
-        output[index] = nn_quantize_u8_scalar(input[index], quant->scale, quant->zp);
-    }
+    nn_quantize_u8_row(input, size, quant->scale, quant->zp, output);
 }
 
 void quantize_u8(const float *input, uint32_t size, float scale, int zp, uint8_t *output)
@@ -2624,97 +2607,16 @@ int maxpool_u8_run(const conv2d_data_i8_t *input, const max_pool_config_t *param
 int linear_int8_run(const uint8_t *input, const linear_param_i8_t *config,
                     const quant_param_t *in_act, float *output)
 {
-    uint32_t total;
-
-    if (input == NULL || config == NULL || config->weight == NULL || config->scale == NULL
-        || config->bias == NULL || in_act == NULL || output == NULL) {
+    if (config == NULL || in_act == NULL) {
         return CNN_POINTER_NULL;
     }
 
-    if (!nn_quant_valid(in_act) || config->inp_size > NN_MAX_MACS
-        || config->fea_size > (uint32_t)INT32_MAX / sizeof(float)
-        || !nn_shape_product(config->inp_size, config->fea_size, &total)) {
-        return CNN_DATA_EXCEPTION;
-    }
+    const nn_vector_u8_t vector = {input, in_act->scale, in_act->zp};
+    const nn_affine_s8_t head = {
+        config->inp_size, config->fea_size, config->weight, config->scale, config->bias
+    };
 
-    /* 先检查所有行的量化参数。即使两个量化步长分别有限，乘积仍可能溢出。 */
-    for (uint32_t row = 0; row < config->fea_size; row++) {
-        if (!isfinite(config->scale[row]) || config->scale[row] <= 0.0f
-            || !isfinite(config->scale[row] * in_act->scale) || !isfinite(config->bias[row])) {
-            return CNN_DATA_EXCEPTION;
-        }
-    }
-
-    /* 同一输入同时供四行点积使用。较长向量可交给平台内核一起处理零点修正。 */
-    uint32_t row = 0;
-
-    for (; config->fea_size - row >= 4; row += 4) {
-        const int8_t *weights = config->weight + (size_t)row * config->inp_size;
-        const int8_t *const weight_rows[4] = {weights, weights + config->inp_size,
-                                              weights + (size_t)2 * config->inp_size,
-                                              weights + (size_t)3 * config->inp_size};
-        int32_t sums[4];
-
-#if NN_HAS_VECTOR_DOT
-        if (config->inp_size >= 64) {
-            nn_dot4_u8_s8_centered(input, weight_rows, config->inp_size, in_act->zp, sums);
-        } else
-#endif
-        {
-            sums[0] = 0;
-            sums[1] = 0;
-            sums[2] = 0;
-            sums[3] = 0;
-            if (in_act->zp == 0) {
-                nn_dot4_u8_s8(input, weight_rows, config->inp_size, sums);
-            } else {
-                for (uint32_t index = 0; index < config->inp_size; index++) {
-                    const int32_t value = (int32_t)input[index] - in_act->zp;
-
-                    sums[0] += value * (int32_t)weights[index];
-                    sums[1] += value * (int32_t)weights[config->inp_size + index];
-                    sums[2] += value * (int32_t)weights[(size_t)2 * config->inp_size + index];
-                    sums[3] += value * (int32_t)weights[(size_t)3 * config->inp_size + index];
-                }
-            }
-        }
-
-        /* 点积始终在整数域完成。每行只做一次浮点缩放，再加上实数偏置。 */
-        for (uint32_t lane = 0; lane < 4; lane++) {
-            output[row + lane] = (float)sums[lane] * (config->scale[row + lane] * in_act->scale)
-                                 + config->bias[row + lane];
-            if (!isfinite(output[row + lane])) {
-                return CNN_DATA_EXCEPTION;
-            }
-        }
-    }
-
-    /* 剩余行单独计算。向量路径用 sum(x*w) - zp*sum(w) 实现与逐项减零点相同的结果。 */
-    for (; row < config->fea_size; row++) {
-        const int8_t *weights = config->weight + (size_t)row * config->inp_size;
-        int32_t sum = 0;
-
-#if NN_HAS_VECTOR_DOT
-        if (config->inp_size >= 64) {
-            sum = nn_dot_u8_s8(input, weights, config->inp_size);
-            if (in_act->zp != 0) {
-                sum -= in_act->zp * nn_weight_sum(weights, config->inp_size);
-            }
-        } else
-#endif
-        {
-            for (uint32_t index = 0; index < config->inp_size; index++) {
-                sum += (int32_t)weights[index] * ((int32_t)input[index] - in_act->zp);
-            }
-        }
-
-        output[row] = (float)sum * (config->scale[row] * in_act->scale) + config->bias[row];
-        if (!isfinite(output[row])) {
-            return CNN_DATA_EXCEPTION;
-        }
-    }
-
-    return CNN_NORMAL;
+    return nn_affine_u8_run(&vector, &head, output);
 }
 
 int linear_int8(const uint8_t *input, uint32_t in_size, const int8_t *weights,

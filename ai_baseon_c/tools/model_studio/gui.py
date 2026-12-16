@@ -11,9 +11,11 @@ import tkinter as tk
 from tkinter import filedialog, font, messagebox, ttk
 import traceback
 
+from library_sources import RISCV_TARGETS
 from .help_ui import help_icon
 from .preparation import PreparationDialog, prepared_checkpoint
-from .presentation import (CACHE_POLICIES, DEPTHWISE_MODES, GRAPH_CANDIDATE_HINT, HELP, METHODS, METHOD_HINTS,
+from .presentation import (CACHE_POLICIES, DEPTHWISE_MODES, GRAPH_CANDIDATE_HINT, GRAPH_SCHEDULES,
+                           HELP, METHODS, METHOD_HINTS,
                            PRECISIONS, SCALINGS, change_description, deployment_budget, export_limits,
                            reduction, validation_view)
 
@@ -26,6 +28,7 @@ SIDEBAR = "#172941"
 DIVIDER = "#dce4ef"
 TARGETS = {"自动选择后端": "auto", "通用 C · 标量内核": "portable",
            "STM32F407 · 严格无 DSP": "stm32f407-no-dsp"}
+TARGETS.update({f"RISC-V · {target.upper()}": target for target in RISCV_TARGETS})
 
 
 def number(value):
@@ -99,6 +102,7 @@ class ModelStudio:
         self.model_path.trace_add("write", self._reset_dimensions_on_file_change)
         self.precision = tk.StringVar(root, "int8")
         self.depthwise_mode = tk.StringVar(root, "tensor")
+        self._depthwise_active = False
         self.requantization = tk.StringVar(root, "float")
         self.scaling = tk.StringVar(root, "maxabs")
         self.cache_policy = tk.StringVar(root, "none")
@@ -118,6 +122,7 @@ class ModelStudio:
         self.pruning = tk.StringVar(root, "线性头 SVD（CNN）")
         self.amount = tk.StringVar(root, "20")
         self.dataset = tk.StringVar(root)
+        self.verify_c = tk.BooleanVar(root, value=False)
         self.samples = tk.StringVar(root, "256")
         self.calibration = tk.StringVar(root)
         self.calibration_samples = tk.StringVar(root, "128")
@@ -363,6 +368,12 @@ class ModelStudio:
         button = self.evaluate_button = ttk.Button(data, text="运行 FP32 对比", command=self.evaluate, style="Accent.TButton")
         button.grid(row=1, column=3)
         self.controls.append((button, "normal"))
+        check = ttk.Checkbutton(
+            data, variable=self.verify_c,
+            text="导出前用本机 GCC 验证生成的 C，使用上方文件的全部样本（可选）",
+        )
+        check.grid(row=2, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        self.controls.append((check, "normal"))
         self.verdict = tk.StringVar(self.root)
         self.verdict_label = ttk.Label(verify_tab, textvariable=self.verdict,
                                       font=("Microsoft YaHei UI", 12, "bold"), padding=10, wraplength=900)
@@ -569,15 +580,17 @@ class ModelStudio:
         self.depthwise_box = self._field(self.depthwise_host, "深度卷积", self.depthwise_mode,
                                         DEPTHWISE_MODES, help_text=HELP["depthwise"])
         self.q28_host = tk.Frame(deploy, bg=SIDEBAR)
-        self.q28_box = self._field(self.q28_host, "层间重定标", self.requantization,
-                                   {"浮点重定标 · FP32": "float", "定点重定标 · Q28": "q28"},
+        self.q28_box = self._field(self.q28_host, "层间计算与自动规划", self.requantization,
+                                   GRAPH_SCHEDULES,
                                    help_text=HELP["q28"])
         self.cnn_options = tk.Frame(deploy, bg=SIDEBAR)
         self.ptq_anchor = self._field(self.cnn_options, "激活量化", self.activation_policy,
             {"动态 · 逐样本": "dynamic", "静态 · 训练样本校准": "static"}, help_text=HELP["activations"])
         self.ptq_panel = tk.Frame(self.cnn_options, bg=SIDEBAR)
         self.method_box = self._field(self.ptq_panel, "校准方法", self.calibration_method,
-                    {"范围定标 · MinMax": "minmax", "均衡校准 · 需标签": "balanced"},
+                    {"范围定标 · MinMax": "minmax", "输出重建 · 免标签": "reconstruct",
+                     "范围搜索 · LP3": "lp3",
+                     "均衡校准 · 需标签": "balanced"},
                     help_text=HELP["calibration_method"])
         self.protection_panel = tk.Frame(self.ptq_panel, bg=SIDEBAR)
         self._field(self.protection_panel, "保护类别（可选，如 2,3）", self.protected_classes)
@@ -595,7 +608,8 @@ class ModelStudio:
         self.cache_box = self._field(self.cache_fields, "INT8 卷积权重读取", self.cache_policy, CACHE_POLICIES, help_text=HELP["cache"])
         self.cache_budget_box = self._field(self.cache_fields, "权重缓存预算（字节，留空用默认值）", self.cache_budget)
         self.recurrent_box = self._field(self.projection_fields, "INT8 循环层的输入投影", self.recurrent_block,
-                    {"逐步 · 最小工作区": "1", "两步 · 复用权重": "2"}, help_text=HELP["recurrent_block"])
+                    {"逐步 · 最小工作区": "1", "两步 · 复用权重": "2",
+                     "自动 · 按预算复用": "balanced"}, help_text=HELP["recurrent_block"])
         self.estimate_button = self._button(deploy, "更新资源估算", self.reanalyze)
         self.limit_button = self._button(deploy, "检查部署预算…", lambda: self._guard(self._open_budget))
         input_options = self._foldout(deploy, "export", "输入预处理与 C 接口")
@@ -774,26 +788,40 @@ class ModelStudio:
         files = "model.c、model.h、example.c"
         if arch != "graph":
             files += "、runtime/"
+        block = self.recurrent_block.get()
+        projection = "自动安排输入投影" if block == "balanced" else block + " 步输入投影"
         info = {"interface": f"{prefix}_init  /  {prefix}_run",
                 "input": "FP32" if precision == "fp32" else f"{prefix}_run 接收 FP32\n{byte_input}",
                 "target": display(TARGETS, target), "precision": display(PRECISIONS, precision),
                 "kernel": "FP32" if precision == "fp32" else
                           (("静态 " + self.calibration_method.get() if static else "动态定标") + " · " +
                            display(CACHE_POLICIES, cache) if arch == "cnn" else
-                           (self.recurrent_block.get() + " 步输入投影" if arch else "按模型结构选择")),
+                           (projection if arch else "按模型结构选择")),
                 "files": files + "\nREADME.txt、manifest.json、analysis.json"}
         if arch == "graph":
             backend = "编译时选择内核" if target == "auto" else "可移植标量"
+            if target in RISCV_TARGETS:
+                backend = {"portable": "RISC-V 标量", "rvv": "RVV 向量",
+                           "nuclei_dsp": "芯来 DSP"}[RISCV_TARGETS[target].backend]
             policy = "FP32"
             if precision != "fp32":
                 width = "INT16" if precision == "int16" else "INT8"
                 policy = ("静态 " if static else "动态 ") + width
+                if static and self.calibration_method.get() == "reconstruct":
+                    policy += " · 输出重建"
+                elif static and self.calibration_method.get() == "lp3":
+                    policy += " · LP3 范围搜索"
                 if self.depthwise_mode.get() == "fp32":
                     policy += " · 深度卷积 FP32"
                 elif self.depthwise_mode.get() == "channel":
                     policy += " · 深度卷积逐通道定标"
-                policy += (" · 定点重定标 Q28" if self.requantization.get() == "q28"
-                           else " · 浮点重定标 FP32")
+                elif self._depthwise_active:
+                    policy += " · 深度卷积整张量（需验证精度）"
+                schedule = self.requantization.get()
+                if schedule in ("q28", "float"):
+                    policy += (" · 定点重定标 Q28" if schedule == "q28" else " · 浮点重定标 FP32")
+                else:
+                    policy += " · " + display(GRAPH_SCHEDULES, schedule)
             info["kernel"] = f"{backend} · {policy}"
         for key, value in info.items():
             self.deploy_values[key].set(value)
@@ -801,6 +829,9 @@ class ModelStudio:
             note = "先导入具有已知计算图的模型，再选择目标平台和导出精度。"
         elif static and not self.ptq_data.get().strip():
             note = "请选择与推理预处理一致的训练输入。通用图使用 .npy 或 .npz 文件。"
+        elif target in RISCV_TARGETS:
+            flags = " ".join(RISCV_TARGETS[target].flags)
+            note = f"编译和链接使用 {flags}。请核对芯片扩展和启动配置，详见 README.txt。"
         elif arch == "graph" and target != "stm32f407-no-dsp":
             note = "按 README.txt 编译 model.c，并用训练时的输入布局和预处理核对输出。"
         elif target != "auto" and cache == "packed":
@@ -809,6 +840,17 @@ class ModelStudio:
             note = "F407 使用标量 Thumb-2。按导出 README 中的 CPU 和软浮点 ABI 参数编译、链接整个固件。"
         else:
             note = "导出后按 README 编译运行库，再用独立输入核对 C 模型输出。"
+        if self.analysis and arch and not self._estimate_changed():
+            search = self.analysis.get("deployment", {}).get("optimization")
+            if search:
+                choice = search["candidates"][search["selected"]]
+                summary = (f"工作区 {choice['workspace_bytes']:,} B，"
+                           f"参数数组 {choice['parameter_bytes']:,} B。")
+                if choice["replay_macs"]:
+                    summary += f"预计额外重算 {choice['replay_macs']:,} 次乘加。"
+                if not choice["fits_budget"]:
+                    summary = "全部候选均超出预算，已阻止导出。" + summary
+                note = summary + "\n" + note
         self.deploy_guidance.set(note)
 
     def _sync_method_options(self, *args):
@@ -943,29 +985,57 @@ class ModelStudio:
         if self.current.spec.architecture == "graph":
             raise ValueError(GRAPH_CANDIDATE_HINT)
 
+    def _auto_goal(self):
+        if self.recurrent_block.get() == "balanced":
+            return "balanced"
+        selected = self.requantization.get()
+        return selected if selected in ("balanced", "ram", "flash") else "manual"
+
     def _report_options(self):
         budget = self.cache_budget.get().strip()
         options = {
             "precision": self.precision.get(), "weight_scaling": self.scaling.get(),
             "cache_policy": self.cache_policy.get(), "cache_budget_bytes": int(budget) if budget else None,
-            "recurrent_block": int(self.recurrent_block.get()), "activation_policy": self.activation_policy.get(),
+            "recurrent_block": 2 if self.recurrent_block.get() == "2" else 1,
+            "activation_policy": self.activation_policy.get(),
         }
         if options["activation_policy"] == "static":
             options["calibration_method"] = self.calibration_method.get()
-        if self.requantization.get() == "q28":
+        if self.requantization.get() in ("q28", "adaptive"):
             options["q28"] = True
-            if self._dynamic_q28() and "ram_budget_bytes" in self.export_limits:
-                options["ram_budget_bytes"] = self.export_limits["ram_budget_bytes"]
+        if self.requantization.get() == "adaptive":
+            options["adaptive_q28"] = True
+        if self._auto_goal() != "manual":
+            options["optimize"] = self._auto_goal()
+            if "flash_budget_bytes" in self.export_limits:
+                options["flash_budget_bytes"] = self.export_limits["flash_budget_bytes"]
+        if self._plans_ram() and "ram_budget_bytes" in self.export_limits:
+            options["ram_budget_bytes"] = self.export_limits["ram_budget_bytes"]
+        for key in ("usage", "instances"):
+            if key in self.export_limits:
+                options[key] = self.export_limits[key]
         if self.depthwise_mode.get() == "fp32":
             options["fp32_depthwise"] = True
         elif self.depthwise_mode.get() == "channel":
             options["depthwise_per_channel"] = True
+        elif self._depthwise_active:
+            options["depthwise_per_channel"] = False
         return options
 
     def _dynamic_q28(self):
         """A shared FP32 workspace cannot shrink to byte-only activations."""
         return (self.requantization.get() == "q28" and self.precision.get() == "int8"
                 and self.activation_policy.get() == "dynamic")
+
+    def _has_resize(self):
+        spec = self.current.spec if self.current else None
+        return bool(spec and spec.architecture == "graph" and
+                    any(node["op"] == "resize" for node in spec.metadata["nodes"]))
+
+    def _plans_ram(self):
+        """A budget can change the resize schedule in any precision."""
+        fixed = self.requantization.get() in ("q28", "adaptive") and self.precision.get() == "int8"
+        return self._auto_goal() != "manual" or fixed or self._has_resize()
 
     def _sync_ptq_options(self, *args):
         arch = self.current.spec.architecture if self.current and self.current.spec else None
@@ -981,7 +1051,15 @@ class ModelStudio:
             except ConversionError:
                 # During import, the previous graph's depthwise mode can still be selected.
                 eligible = False
-        if eligible:
+        if eligible or (int8 and self._has_resize()):
+            static = self.activation_policy.get() == "static"
+            self.q28_box.configure(values=tuple(
+                title for title, code in GRAPH_SCHEDULES.items()
+                if (static or code != "adaptive") and (eligible or code not in ("q28", "adaptive"))))
+            if not eligible and self.requantization.get() in ("q28", "adaptive"):
+                self.requantization.set("float")
+            elif not static and self.requantization.get() == "adaptive":
+                self.requantization.set("q28")
             self.q28_host.pack(fill="x", before=self.estimate_button)
             self.q28_box.configure(state="disabled" if self.busy else "readonly")
         else:
@@ -1053,14 +1131,23 @@ class ModelStudio:
             self.depthwise_host.pack(fill="x", after=self.scaling_host)
         else:
             self.depthwise_host.pack_forget()
-        if self.depthwise_mode.get() != "tensor" and self.depthwise_box.get() not in modes:
+        was_active = self._depthwise_active
+        self._depthwise_active = bool(modes)
+        if modes and (not was_active or self.depthwise_box.get() not in modes):
+            self.depthwise_mode.set("channel")
+        elif not modes and self.depthwise_mode.get() != "tensor":
             self.depthwise_mode.set("tensor")
         convolution = quantized and arch in (None, "cnn")
         recurrent = quantized and arch in (None, "rnn", "lstm")
         graph_ptq = quantized and arch == "graph" and _static_graph(self.current.spec)
-        self.method_box.configure(values=("范围定标 · MinMax",) if graph_ptq else
-                                  ("范围定标 · MinMax", "均衡校准 · 需标签"))
-        if graph_ptq and self.calibration_method.get() != "minmax":
+        methods = {"范围定标 · MinMax": "minmax"}
+        if graph_ptq and weighted and self.precision.get() in ("int8", "both"):
+            methods["输出重建 · 免标签"] = "reconstruct"
+            methods["范围搜索 · LP3"] = "lp3"
+        elif convolution:
+            methods["均衡校准 · 需标签"] = "balanced"
+        self.method_box.configure(values=tuple(methods))
+        if self.calibration_method.get() not in methods.values():
             self.calibration_method.set("minmax")
         if not (convolution or graph_ptq) and self.activation_policy.get() != "dynamic":
             self.activation_policy.set("dynamic")
@@ -1197,10 +1284,11 @@ class ModelStudio:
         from .analysis import analyze_session, load_session
         session = load_session(path, **options)
         settings = dict(report_options)
+        settings.pop("usage", None)
         settings.pop("fp32_depthwise", None)
         settings.pop("depthwise_per_channel", None)
-        settings.pop("q28", None)
-        settings.pop("ram_budget_bytes", None)
+        for key in ("q28", "adaptive_q28", "optimize", "flash_budget_bytes", "ram_budget_bytes"):
+            settings.pop(key, None)
         from model_converter.model_types import supports_int16
         if settings["precision"] == "int16" and not supports_int16(session.spec):
             settings["precision"] = "int8"
@@ -1216,8 +1304,12 @@ class ModelStudio:
 
     def _accept_import(self, result, identity):
         session, analysis, settings = result
+        self.verify_c.set(False)
+        if not analysis["deployment"].get("streaming"):
+            self.export_limits.pop("usage", None)
         self.original = self.current = session
         self.analysis = self.baseline = analysis
+        self._depthwise_active = False
         self.requantization.set("float")
         self.precision.set(settings["precision"])
         self.activation_policy.set(settings["activation_policy"])
@@ -1275,6 +1367,7 @@ class ModelStudio:
 
     def _clear(self):
         self.loaded_input_fields = None
+        self._depthwise_active = False
         self.depthwise_mode.set("tensor")
         self.visible_layers.clear()
         self.selected_layer = None
@@ -1331,6 +1424,7 @@ class ModelStudio:
     def _mark_estimate_pending(self, *args):
         if self.analysis and not self.busy:
             self._update_estimate_label()
+            self._refresh_deployment()
 
     def reanalyze(self):
         def begin():
@@ -1460,6 +1554,8 @@ class ModelStudio:
                 if not path:
                     raise ValueError("静态激活量化需要显式提供代表性校准数据。")
                 calibration = dict(calibration_data=path, calibration_samples=int(self.ptq_samples.get()))
+                if options["calibration_method"] == "reconstruct" and calibration["calibration_samples"] < 16:
+                    raise ValueError("输出重建至少需要 16 个训练样本。样本较少时请选择范围定标。")
                 if options["calibration_method"] == "balanced":
                     profile = self.static_head_profile.get().strip()
                     if profile:
@@ -1481,6 +1577,11 @@ class ModelStudio:
             candidate, reference, validation = self.current, self.original, self.validation
             prefix, scale, zp = self.prefix.get(), float(self.scale.get()), int(self.zero_point.get())
             limits = {k: v for k, v in self.export_limits.items() if k not in options}
+            if self.verify_c.get():
+                path = self.dataset.get().strip()
+                if not path:
+                    raise ValueError("请在验证页面选择独立数据，或关闭导出前 C 验证。")
+                limits["verify_data"] = path
             def work():
                 from .analysis import analyze_session
                 from .services import export_session
@@ -1504,9 +1605,23 @@ class ModelStudio:
                     replay = sum(item["dot_passes"] == 2 for item in buffers.values())
                     if replay:
                         summary += f"为满足工作区预算，{replay} 层会重算点积。"
+                        partial = sum(item.get("mode") == "partial" for item in buffers.values())
+                        if partial:
+                            summary += f"其中 {partial} 层只需重算部分通道。"
                     summary += "请核对验证集输出。"
+                if "resize" in manifest:
+                    items = manifest["resize"].values()
+                    compact = sum(item["strategy"] == "fused_window" for item in items)
+                    saved = sum(item["saved_macs"] for item in items)
+                    summary += f" {len(items)} 个插值节点。"
+                    if saved:
+                        summary += f" 提前执行 1×1 卷积，减少 {saved:,} MAC。"
+                    if compact:
+                        summary += f" {compact} 处卷积直接读取原图以节省 RAM。"
                 if manifest.get("depthwise_per_channel_nodes"):
                     summary += f" {len(manifest['depthwise_per_channel_nodes'])} 个深度卷积的输入逐通道定标。"
+                elif manifest.get("depthwise_activation") == "per_tensor":
+                    summary += " 深度卷积使用整张量定标，部署前请核对逐通道与浮点预测。"
                 elif manifest.get("fp32_depthwise_nodes"):
                     summary += f" {len(manifest['fp32_depthwise_nodes'])} 个深度卷积保留 FP32。"
                 if "activation_calibration" in manifest:
@@ -1516,6 +1631,17 @@ class ModelStudio:
                         summary += " 为避免整数溢出，部分步长已增大，请检查校准覆盖范围。"
                     if record.get("warnings"):
                         summary += "\n" + "\n".join(record["warnings"])
+                if "host_check" in manifest:
+                    check = manifest["host_check"]
+                    metrics = check["candidate"]
+                    detail = f"主机 C 已运行 {check['samples']} 个样本"
+                    if "accuracy" in metrics:
+                        detail += f"，准确率 {metrics['accuracy']:.2%}"
+                    if "vs_reference" in check:
+                        detail += f"，与参考输出的最大绝对差 {check['vs_reference']['max_abs']:.4g}"
+                    elif "vs_fp32_c" in check:
+                        detail += f"，与浮点 C 的最大绝对差 {check['vs_fp32_c']['max_abs']:.4g}"
+                    summary = detail + "。完整数据见 manifest.json。\n" + summary
                 self.export_summary.set(summary)
                 self.export_receipt.pack(fill="x", pady=(0, 13), before=self.export_heading)
                 self.append_log("导出目录：" + result["directory"] + "\n候选质量：" + manifest["quality_status"],
@@ -1564,10 +1690,18 @@ class ModelStudio:
         changed |= deployment.get("depthwise_per_channel", False) != (self.depthwise_mode.get() == "channel")
         budget = self.cache_budget.get().strip()
         changed |= budget != ("" if deployment.get("cache_budget_bytes") is None else str(deployment["cache_budget_bytes"]))
-        changed |= str(deployment.get("recurrent_block", 1)) != self.recurrent_block.get()
+        search = deployment.get("optimization", {})
+        changed |= search.get("goal", "manual") != self._auto_goal()
+        if self.recurrent_block.get() != "balanced":
+            changed |= str(deployment.get("recurrent_block", 1)) != self.recurrent_block.get()
         changed |= deployment.get("activation_policy", "dynamic") != self.activation_policy.get()
-        changed |= bool(deployment.get("q28")) != (self.requantization.get() == "q28")
-        if self._dynamic_q28():
+        if self._auto_goal() == "manual":
+            selected = self.requantization.get()
+            changed |= bool(deployment.get("q28")) != (selected in ("q28", "adaptive"))
+            changed |= deployment.get("q28", {}).get("adaptive_affine_bits", False) != (selected == "adaptive")
+        else:
+            changed |= deployment.get("flash_budget_bytes") != self.export_limits.get("flash_budget_bytes")
+        if self._plans_ram():
             changed |= deployment.get("ram_budget_bytes") != self.export_limits.get("ram_budget_bytes")
         if self.activation_policy.get() == "static":
             changed |= deployment.get("calibration_method") != self.calibration_method.get()
@@ -1583,6 +1717,13 @@ class ModelStudio:
                     f"   ·   {len(report['layers'])} 个计算节点")
         if self.current.changes:
             subtitle += f"   ·   {len(self.current.changes)} 次优化"
+        search = report.get("deployment", {}).get("optimization")
+        if search and not changed:
+            row = search["candidates"][search["selected"]]
+            choice = ("Q28" if row["q28"] else "浮点重定标")
+            if row["input_projection_groups"]:
+                choice = f"{row['recurrent_block']} 步投影"
+            subtitle += f"   ·   {len(search['candidates'])} 个方案中选用 {choice}"
         self.subtitle.configure(text=subtitle)
         self.estimate_button.configure(style="Accent.TButton" if changed else "Side.TButton")
 
@@ -1630,6 +1771,13 @@ class ModelStudio:
                         "\n\n选择左侧节点查看参数和连接。" if report["supported"] else (
                             "当前为张量查看模式\n\n计算图语义尚未确认，暂不估算连接关系、计算量与部署内存。\n"
                             "点击“补充训练模型结构”，指定原模型构造函数和输入样例。生成的新图可直接分析与导出。"))
+        ports = report["deployment"].get("ports")
+        if ports:
+            explanations += "\n\n各路数据在连续数组中的起点（按元素计）"
+            for direction, label in (("inputs", "输入"), ("outputs", "输出")):
+                for row in ports[direction]:
+                    explanations += (f"\n{label} {row['name']}    {shape_text(row['shape'])}"
+                                     f"    偏移 {row['offset']}")
         if heavy:
             explanations += "\n\n理论计算量最大的层"
             for layer in heavy:
@@ -1904,7 +2052,7 @@ class ModelStudio:
         window = tk.Toplevel(self.root, background=BACKGROUND, padx=18, pady=14)
         window.title("检查部署预算")
         window.transient(self.root)
-        window.geometry("610x460")
+        window.geometry("640x540")
         window.minsize(520, 380)
         title = f"{Path(self.current.source).name if self.current.source else '当前模型'}  ·  {self.precision.get().upper()}"
         ttk.Label(window, text=title, foreground=INK, font=("Microsoft YaHei UI", 11, "bold")).pack(fill="x")
@@ -1921,10 +2069,23 @@ class ModelStudio:
             entry.insert(0, initial)
             entry.grid(row=1 + index % 2, column=1 + index // 2, padx=4, pady=3, sticky="ew")
             fields.append(entry)
-        description = ("请预留代码、栈、输入输出等空间。仅核对参数数组和一个按自然对齐估算的工作区。"
+        mode = tk.BooleanVar(window, self.export_limits.get("usage") == "stream")
+        count = tk.StringVar(window, str(self.export_limits.get("instances", 1)))
+        ttk.Label(form, text="并发数").grid(row=3, column=0, sticky="w", padx=4)
+        number = ttk.Spinbox(form, from_=1, to=2147483647, textvariable=count, width=14)
+        number.grid(row=3, column=1, sticky="ew", padx=4)
+        streamed = ttk.Checkbutton(form, text="连续流（包含状态）", variable=mode)
+        streamed.grid(row=3, column=2, sticky="w", padx=4)
+        if not self.analysis["deployment"].get("streaming") and not mode.get():
+            streamed.state(["disabled"])
+        description = ("请预留代码、栈、输入输出等空间。参数共享，每个并发实例单独计算工作区。"
                        "应用后，本次会话每次导出都将重新检查，超限时停止导出。")
-        if self._dynamic_q28():
+        if self._auto_goal() != "manual":
+            description += " 先排除超预算方案，再按当前目标比较，结果不代表实测耗时。"
+        elif self._dynamic_q28():
             description += " 动态 Q28 将优先保留累加值，预算不足时尝试重算部分层。"
+        if self._has_resize():
+            description += " 空间不足时尝试让卷积直接读取放大前的数据，耗时可能增加。"
         ttk.Label(window, text=description, foreground=MUTED, wraplength=470).pack(fill="x")
         actions = ttk.Frame(window)
         actions.pack(side="bottom", fill="x", pady=(8, 0))
@@ -1941,11 +2102,25 @@ class ModelStudio:
             try:
                 report = self.analysis
                 limits = export_limits(*values)
-                if self._dynamic_q28():
-                    from .analysis import analyze_session
+                from .analysis import analyze_session
+                if not count.get().isascii() or not count.get().isdecimal():
+                    raise ValueError("并发数必须为正整数。")
+                instances = int(count.get())
+                if not 1 <= instances <= 2147483647:
+                    raise ValueError("并发数超出范围。")
+                if instances != 1:
+                    limits["instances"] = instances
+                if mode.get():
+                    limits["usage"] = "stream"
+                context_changed = any(
+                    self.export_limits.get(key) != limits.get(key)
+                    for key in ("usage", "instances")
+                )
+                if self._plans_ram() or context_changed:
                     options = self._report_options()
-                    options["ram_budget_bytes"] = limits["ram_budget_bytes"]
-                    report = analyze_session(self.current, **options)
+                    for key in ("instances", "usage", "ram_budget_bytes", "flash_budget_bytes"):
+                        options.pop(key, None)
+                    report = analyze_session(self.current, **options | limits)
                 text, exceeded = deployment_budget(report, *values)
             except ValueError as error:
                 self._set_text(output, str(error))
@@ -1958,7 +2133,7 @@ class ModelStudio:
                 self.export_limits = limits
                 self.limit_button.configure(text="部署预算已启用 · 修改…")
                 window.destroy()
-                if self._dynamic_q28():
+                if self._plans_ram() or context_changed:
                     self.reanalyze()
                 return
             self._set_text(output, text)
@@ -1971,14 +2146,17 @@ class ModelStudio:
             return True
 
         validation = window.register(invalidate)
+        count.trace_add("write", lambda *_: invalidate())
+        mode.trace_add("write", lambda *_: invalidate())
         for entry in fields:
             entry.configure(validate="key", validatecommand=validation)
 
         def clear_limits():
+            replan = self._plans_ram() or any(k in self.export_limits for k in ("instances", "usage"))
             self.export_limits = {}
             self.limit_button.configure(text="检查部署预算…")
             window.destroy()
-            if self._dynamic_q28():
+            if replan:
                 self.reanalyze()
 
         ttk.Button(actions, text="应用到导出", command=lambda: calculate(apply=True)).pack(side="right")

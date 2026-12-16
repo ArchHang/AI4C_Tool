@@ -15,7 +15,16 @@ METHODS = {
 
 PRECISIONS = {"INT8 · 量化推理": "int8", "INT16 · 高精度量化": "int16",
               "FP32 · 浮点参考": "fp32", "INT8 + FP32 · 双版本": "both"}
-SCALINGS = {"最大绝对值 · MaxAbs": "maxabs", "最小重建误差 · MSE": "mse"}
+GRAPH_SCHEDULES = {
+    "浮点重定标 · FP32": "float",
+    "定点重定标 · Q28": "q28",
+    "自动 · 均衡": "balanced",
+    "自动 · RAM 优先": "ram",
+    "自动 · 参数空间优先": "flash",
+    "静态 · 自适应小数位": "adaptive",
+}
+SCALINGS = {"最大绝对值 · MaxAbs": "maxabs", "最小重建误差 · MSE": "mse",
+            "最小二乘细化 · Refine": "refine"}
 DEPTHWISE_MODES = {"整张量定标": "tensor", "逐通道定标": "channel", "保留 FP32": "fp32"}
 CACHE_POLICIES = {"常量直读": "none", "复制到工作区 RAM · 跨平台": "copy", "SRAM 预打包 · Cortex-M DSP": "packed"}
 GRAPH_CANDIDATE_HINT = ("此算子图可直接量化并导出 C。要剪枝，请在训练环境缩减网络后重新保存计算图，"
@@ -31,26 +40,40 @@ METHOD_HINTS = {
 }
 
 HELP = {
-    "q28": "两个选项的权重、输入编码都是 INT8。浮点方案先恢复实数值。Q28 用带 28 位小数的定点系数直接换算整数码。\n"
+    "q28": "自动模式在当前精度下比较浮点与定点重定标，优先满足已应用的部署预算。\n"
+           "均衡优先减少重算。RAM 优先允许重算更多点积。参数空间优先按常量数组大小比较。"
+           "选好后点击更新资源估算查看结果，速度和精度请用目标设备与验证集确认。\n"
+           "Q28 用带 28 位小数的定点系数换算整数码。静态自适应按安全范围选 28～48 位，"
+           "只提高卷积和全连接投影的系数精度。\n"
            "动态模式根据当前输入求步长。单独导出 INT8 时可在“检查部署预算”限制工作区，"
-           "空间紧张时会重算部分层的点积。静态校准还可覆盖残差、门控、平均池化和非线性激活。\n"
+           "空间紧张时会重算部分层的点积。动态和静态都支持符合条件的残差、门控和平均池化。\n"
            "每个查表激活额外使用 1,023 字节。未覆盖的连接仍可使用浮点。"
            "请用独立数据比较准确率。",
     "static_head_profile": "选择训练时保存的静态输出层 JSON，并沿用拟合时的权重定标方式。导出时核对模型、激活量程、校准样本及分类头量化。留空使用普通均衡校准。",
     "target": "自动模式按目标编译选项选择可用内核。需要跨平台标量实现时请选择通用 C。"
-              "F407 严格模式给出 Armv7-M 软浮点编译参数，请在整个固件工程使用相同 ABI。",
+              "F407 严格模式给出 Armv7-M 软浮点编译参数。\n"
+              "RISC-V 请按芯片指令集和 ABI 选择。IMC、IMAC 使用软浮点，IMAFC 使用单精度。"
+              "Xxldsp 只适用于支持该扩展的芯来 RV32。Zve32x 和 RV64GCV 需要启用向量状态。"
+              "使用导出包 README.txt 中的参数编译和链接整个固件。",
     "depthwise": "仅影响量化路径中的深度卷积。\n"
-                 "整张量定标让所有输入通道共用步长，单个峰值可能掩盖较弱通道。\n"
-                 "逐通道定标为每个输入通道单独计算步长，适合通道幅值相差大的网络。\n"
+                 "默认逐通道定标。每个输入通道有独立步长，适合幅度相差大的特征。\n"
+                 "整张量定标共用一个步长，较弱通道可能全部变为零。仅在验证集确认无损后选用。\n"
                  "保留 FP32 可避免该层量化误差，通常会增加参数占用。需要至少一个其他可量化算子。\n"
                  "建议用同一批验证输入比较精度和目标设备耗时。",
-    "calibration_method": "MinMax 按观测范围定标。均衡校准用带标签的训练数据逐层选择量程并拟合分类偏置。指定保护类别时，还会参考动态 INT8 的分数差补偿漏检，这可能增加误报。",
+    "calibration_method": "MinMax 按观测范围定标。LP3 用无标签校准数据搜索静态 INT8 激活范围，"
+                          "平衡舍入与截断误差，可能损失极端值。请用独立数据验证。"
+                          "输出重建用至少 16 个训练样本调整权重舍入，"
+                          "无需标签，不增加板端参数。导出耗时较长，请用独立数据核对任务精度。"
+                          "均衡校准使用带标签的训练数据拟合分类偏置，保护类别可能增加误报。",
     "precision": "INT8 对矩阵权重逐输出通道量化。通用图的绝对值和 SiLU 直接处理有符号整数码，也可独立导出。\n"
                  "INT16 用 16 位权重与输入编码做乘法，64 位累加。激活函数保留浮点。适合对误差敏感的通用图，可能更慢。\n"
                  "FP32 保留原始参数。双版本同时导出 INT8 与 FP32，便于对拍。\n"
                  "改变精度不会改变稠密图的理论 MAC。",
     "maxabs": "maxabs · 最大绝对值\n每行 s=max(max(|w|)/L, 1e−12)，q=clip(round(w/s),−L,L)。INT8 的 L=127，INT16 的 L=32767。\n"
               "优点：计算快，覆盖该通道的权重范围。\n缺点：少数异常大值可能使大多数小权重的量化步长过粗。",
+    "refine": "最小二乘细化 · Refine\n在 MSE 网格搜索后，逐行调整量化步长并重新编码。"
+              "只保留能降低该行权重误差的更新，最多迭代 8 次。\n"
+              "增加转换时间，不增加模型数组和推理计算。任务精度仍需验证。",
     "mse": "mse · 最小重建均方误差\n逐通道搜索 maxabs 范围的 50%～100%（101 个候选，含基线），"
            "选使 mean((w-q×s)²) 更小的尺度。\n优点：可降低权重重建误差。\n"
            "缺点：转换较慢，可能裁剪大权重；权重误差变小不保证分类准确率提高。",
@@ -81,7 +104,8 @@ HELP = {
     "activations": "动态模式按当前输入定标，不需要数据集。静态模式使用训练样本预先固定步长，"
                    "超出范围会饱和。INT8 可另选 Q28 减少层间浮点转换。循环图使用动态定标。",
     "recurrent_block": "1 步使用最小工作区。2 步让相邻输入共用一次权重读取，"
-                       "额外暂存两步输入投影。隐藏状态仍按时间顺序更新。",
+                       "额外暂存两步输入投影。隐藏状态仍按时间顺序更新。"
+                       "自动模式在预算允许且序列至少有两步时优先合并投影，否则使用 1 步。",
     "structure": "结构图展示逻辑节点。融合层或 Flatten 可以复用缓冲区。\n"
                  "理论 MAC 只统计乘加，不含偏置、激活、池化及量化开销。\n"
                  "未知 state_dict 不能仅凭权重形状可靠还原连接关系。",
@@ -139,15 +163,36 @@ def deployment_budget(report: dict, flash: str, sram: str, flash_reserve: str,
     if info.get("workspace_members"):
         workspace = max(workspace, aligned_workspace(info["workspace_members"]))
     constants, flash_exceeded = _budget_line("Flash", flash, flash_reserve, parameters)
-    memory, sram_exceeded = _budget_line("SRAM", sram, sram_reserve, workspace)
+    budget = info.get("context_budget", {})
+    required = budget.get("ram_required_bytes", workspace)
+    memory, sram_exceeded = _budget_line("SRAM", sram, sram_reserve, required)
     lines = [constants, memory, ""]
+    if budget:
+        mode = "连续流" if budget["usage"] == "stream" else "单次推理"
+        lines.append(f"{mode}    {budget['instances']} 份 × {budget['context_bytes']:,} B")
+    if info.get("streaming"):
+        stream = info["streaming"]
+        lines.append(f"可选流式上下文    {stream['total_bytes']:,} B（已含单次工作区，"
+                     f"另需预留状态 {stream['additional_bytes']:,} B）")
     buffers = info.get("q28", {}).get("dynamic_buffers", {})
     if buffers:
         replay = sum(item["dot_passes"] == 2 for item in buffers.values())
         lines.append(f"动态 Q28    保留累加值 {len(buffers) - replay} 层，重算点积 {replay} 层")
         if replay:
+            partial = [item for item in buffers.values() if item.get("mode") == "partial"]
+            if partial:
+                saved = sum(item["retained_channels"] for item in partial)
+                lines.append(f"部分重算    其中 {len(partial)} 层合计可复用 {saved:,} 个通道的结果")
             extra = sum(item["extra_macs"] for item in buffers.values())
             lines.append(f"重算开销    约增加 {extra:,} 次乘加（按稠密卷积或全连接估算）")
+    arena = info.get("arena", {})
+    largest = arena.get("largest_peak_buffers", [])
+    if largest:
+        items = "、".join(f"{v['owner']} 占 {v['bytes']:,} B" for v in largest[:2])
+        lines.append(f"峰值节点 {arena['peak_live_index']}    {items}")
+    tiles = info.get("q28", {}).get("channel_tiles")
+    if tiles:
+        lines.append(f"静态分块    {len(tiles)} 组卷积按通道分块，点积次数不变")
     if info.get("scratch_reuse_bytes"):
         lines.append(f"临时缓冲复用    已节省 {info['scratch_reuse_bytes']:,} B")
     arrays = info.get("array_payload_by_parameter", {})

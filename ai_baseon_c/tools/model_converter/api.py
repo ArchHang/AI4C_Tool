@@ -1,0 +1,106 @@
+"""File-based Python API. Planning never stages a directory or evaluates calibration samples."""
+
+from dataclasses import asdict
+from pathlib import Path
+
+from library_sources import runtime_sources, target_metadata
+from .deployment import DeploymentOptions, DeploymentPlan, plan_deployment
+from .loaders import load_checkpoint
+from .schema import ConversionError, parse_spec
+
+
+PLAN_FORMAT = "ai4c_plan_v1"
+
+
+def _prepare(checkpoint, architecture, input_length, seq_length, trusted_module, options):
+    if not isinstance(options, DeploymentOptions):
+        raise ConversionError("options must be DeploymentOptions")
+    state, metadata, digest = load_checkpoint(checkpoint, trusted_module)
+    spec = parse_spec(state, metadata, architecture, input_length, seq_length)
+    return plan_deployment(spec, options), digest
+
+
+def describe_plan(plan: DeploymentPlan, digest: str) -> dict:
+    """Return stable JSON fields without serializing tensor values or C source."""
+    spec, o, layout = plan.spec, plan.options, plan.layout
+    report = {
+        "format": PLAN_FORMAT, "ok": True, "fits_budget": plan.fits_budget,
+        "checkpoint_sha256": digest, "architecture": spec.architecture, "schema": spec.schema,
+        "dimensions": spec.dimensions, "options": asdict(o), "budget": plan.budget,
+        "calibration_required": o.activation_policy == "static",
+        "runtime_sources": runtime_sources(spec.architecture),
+        **target_metadata(o.runtime_target),
+        "runtime_bundled": o.bundled_target is not None and layout is None,
+        "memory": plan.memory, "array_payload_bytes": plan.payload,
+        "inferred_from_weights": not bool(spec.metadata.get("schema")),
+    }
+    if layout is not None:
+        nodes = spec.metadata["nodes"]
+        if "ports" in spec.metadata:
+            report["ports"] = spec.metadata["ports"]
+        report.update(nodes=nodes, output_node=spec.metadata["output"],
+                      graph_optimizations=layout.plan.describe(nodes),
+                      depthwise_per_channel_nodes=[nodes[i]["name"] for i in sorted(layout.plan.per_channel)],
+                      fp32_depthwise_nodes=[nodes[i]["name"] for i in sorted(layout.plan.floating)])
+    return report
+
+
+def plan_checkpoint(checkpoint: str | Path, *, architecture: str = "auto",
+                    input_length: int | None = None, seq_length: int | None = None,
+                    trusted_module: bool = False, options: DeploymentOptions = DeploymentOptions()) -> dict:
+    """Inspect one checkpoint. A valid but oversized plan returns fits_budget=False."""
+    plan, digest = _prepare(checkpoint, architecture, input_length, seq_length, trusted_module, options)
+    return describe_plan(plan, digest)
+
+
+def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="int8",
+                       prefix="ai_model", input_length=None, seq_length=None,
+                       input_scale=1 / 255, input_zero_point=0, trusted_module=False,
+                       bundle_runtime=False, weight_scaling="maxabs", mse_min_ratio=0.5,
+                       mse_steps=101, cache_policy="none", cache_budget_bytes=None,
+                       activation_policy="dynamic", calibration_data=None, calibration_samples=256,
+                       recurrent_block=1, calibration_method="minmax", runtime_target="auto",
+                       calibration_protected_classes=None, static_head_profile=None, fp32_depthwise=False,
+                       depthwise_per_channel=None, flash_budget_bytes: int | None = None,
+                       ram_budget_bytes: int | None = None, q28: bool = False,
+                       resize_policy: str = "auto", optimize: str = "manual",
+                       adaptive_q28: bool = False, verify_data: str | Path | None = None,
+                       verify_max_abs: float | None = None,
+                       verify_min_accuracy: float | None = None,
+                       verify_protect: tuple[int, ...] = (),
+                       usage: str = "once", instances: int = 1,
+                       ram_regions: tuple[int, ...] = ()) -> dict:
+    """Write a validated checkpoint's C package atomically and return its manifest.
+
+    Use save_graph_checkpoint in the training environment to capture a custom
+    model's operators, parameters and fixed input shape. For a supported weight
+    layout without input dimensions, supply input_length or seq_length.
+    Depthwise convolutions in quantized graphs use per-channel input scales.
+    Set depthwise_per_channel=False for a verified shared scale, or
+    fp32_depthwise to keep these convolutions in floating point.
+    """
+    from .emitter import emit_deployment
+    from .publication import staged_export
+
+    options = DeploymentOptions(
+        prefix=prefix, precision=precision, input_scale=input_scale, input_zero_point=input_zero_point,
+        weight_scaling=weight_scaling, mse_min_ratio=mse_min_ratio, mse_steps=mse_steps,
+        cache_policy=cache_policy, cache_budget_bytes=cache_budget_bytes, recurrent_block=recurrent_block,
+        activation_policy=activation_policy, calibration_method=calibration_method,
+        fp32_depthwise=fp32_depthwise, depthwise_per_channel=depthwise_per_channel,
+        optimize=optimize, adaptive_q28=adaptive_q28,
+        usage=usage, instances=instances, ram_regions=ram_regions,
+        q28=q28, ram_budget_bytes=ram_budget_bytes, flash_budget_bytes=flash_budget_bytes,
+        resize_policy=resize_policy, runtime_target=runtime_target, bundle_runtime=bundle_runtime,
+    )
+    plan, digest = _prepare(checkpoint, architecture, input_length, seq_length, trusted_module, options)
+    with staged_export(output_dir, allow_existing=True) as staging:
+        manifest = emit_deployment(
+            plan, staging, checkpoint_sha256=digest, calibration_data=calibration_data,
+            calibration_samples=calibration_samples, static_head_profile=static_head_profile,
+            calibration_protected_classes=calibration_protected_classes,
+            verify_data=verify_data, verify_max_abs=verify_max_abs,
+            verify_min_accuracy=verify_min_accuracy,
+            verify_protect=verify_protect,
+        )
+        return manifest

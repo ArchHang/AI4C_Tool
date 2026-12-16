@@ -28,6 +28,17 @@ typedef struct graph_vector {
     size_t count;
 } graph_vector_t;
 
+/* 一个外部序列只提供一种数据指针。短分块的首样本在调用方数组下标 0，
+ * 在内部序列中位于 first，避免构造指向数组起点之前的指针。 */
+typedef struct graph_chunk {
+    const float *values;
+    const uint8_t *bytes;
+    size_t first;
+    float scale;
+    int32_t zero_point;
+    int32_t fresh;
+} graph_chunk_t;
+
 typedef struct graph_state {
     float *hidden;
     float *cell;  /* RNN 传 NULL，LSTM 每个隐藏单元占一个 float。 */
@@ -97,26 +108,112 @@ static float graph_rnn_tanh(float value)
 #endif
 }
 
-/* 先用上一帧隐藏状态算完所有投影，再原地更新。各方向独立保存状态，
- * 写入输出序列时只更新当前方向对应的列。 */
-static int32_t graph_run_direction(const graph_direction_t *cfg, const float *input,
-                                   float *sequence, graph_state_t state)
+#ifndef NN_GRAPH_FIXED_GATES
+#define NN_GRAPH_FIXED_GATES 0
+#endif
+#if NN_GRAPH_FIXED_GATES != 0 && NN_GRAPH_FIXED_GATES != 1
+#error "NN_GRAPH_FIXED_GATES must be 0 or 1"
+#endif
+#if GRAPH_QUANTIZE && NN_GRAPH_FIXED_GATES
+/* 正半轴按曲率分配 256 段，表中的函数值为 Q20。分段线性插值保持单调。 */
+static inline int32_t graph_tanh_q20(float input)
 {
+    static const uint32_t samples[257] = {
+/* GRAPH_TANH_SAMPLES */
+    };
+    const float magnitude = fabsf(input);
+
+    if (!(magnitude < 8.0f)) {
+        return input < 0.0f ? -1048576 : 1048576;
+    }
+
+    /* [0, 2)、[2, 4)、[4, 8) 的间距分别为 1/64、1/32 和 1/16。
+     * 先截断坐标再选段，最后一个区间只会读取第 255 和 256 号节点。 */
+    const uint32_t pos = (uint32_t)(magnitude * 1048576.0f);
+    const uint32_t band = pos < (2u << 20) ? 0u : (pos < (4u << 20) ? 1u : 2u);
+    const uint32_t shift = 14u + band;
+    const uint32_t index = (pos >> shift) + band * 64u;
+    const uint32_t width = 1u << shift;
+    const uint32_t fraction = pos & (width - 1u);
+    const uint32_t delta = samples[index + 1u] - samples[index];
+
+    /* 相邻差值不超过 16384，段内偏移小于 65536，乘加不超过 32 位。 */
+    const uint32_t offset = (delta * fraction + width / 2u) >> shift;
+    const int32_t code = (int32_t)(samples[index] + offset);
+
+    return input < 0.0f ? -code : code;
+}
+
+static inline float graph_gate_tanh(float value)
+{
+    return (float)graph_tanh_q20(value) * (1.0f / 1048576.0f);
+}
+
+static inline float graph_gate_sigmoid(float value)
+{
+    return (float)(1048576 + graph_tanh_q20(value * 0.5f)) * (1.0f / 2097152.0f);
+}
+#endif
+
+/* 两个精度共用投影和状态区。只对量化权重启用可选的定点门函数。 */
+static inline void graph_update_state(const graph_direction_t *cfg, graph_state_t state)
+{
+    const size_t h = cfg->hidden;
     float *hidden = state.hidden;
     float *cell = state.cell;
+    const float *gates = state.gates;
+
+#if GRAPH_QUANTIZE && NN_GRAPH_FIXED_GATES
+    if (cfg->input.codes != NULL) {
+        /* 仅量化路径选择定点门函数，双模式包中的 FP32 参考值保持不变。 */
+        for (size_t i = 0; i < h; ++i) {
+            if (cell == NULL) {
+                hidden[i] = cfg->relu ? fmaxf(gates[i], 0.0f) : graph_gate_tanh(gates[i]);
+            } else {
+                cell[i] = graph_gate_sigmoid(gates[h + i]) * cell[i]
+                          + graph_gate_sigmoid(gates[i]) * graph_gate_tanh(gates[2u * h + i]);
+                hidden[i] = graph_gate_sigmoid(gates[3u * h + i]) * graph_gate_tanh(cell[i]);
+            }
+        }
+
+        return;
+    }
+#endif
+
+    for (size_t i = 0; i < h; ++i) {
+        if (cell == NULL) {
+            hidden[i] = cfg->relu ? fmaxf(gates[i], 0.0f) : graph_rnn_tanh(gates[i]);
+        } else {
+            /* PyTorch 按输入门、遗忘门、候选细胞值、输出门的顺序存放四组结果。 */
+            cell[i] = nn_math_sigmoid_stable(gates[h + i]) * cell[i]
+                      + nn_math_sigmoid_stable(gates[i]) * nn_math_tanh(gates[2u * h + i]);
+            hidden[i] = nn_math_sigmoid_stable(gates[3u * h + i]) * nn_math_tanh(cell[i]);
+        }
+    }
+}
+
+/* 调用方已清零或恢复各层状态。流式输入从 first 开始，跳过未使用的序列前缀。
+ * 每一步先用上一帧隐藏状态算完所有投影，再原地更新当前方向对应的列。 */
+static int32_t graph_run_direction(const graph_direction_t *cfg, const float *input,
+                                   float *sequence, graph_state_t state, const graph_chunk_t *chunk)
+{
+    float *hidden = state.hidden;
     float *gates = state.gates;
     const size_t h = cfg->hidden;
     const size_t rows = cfg->gates * h;
+    const size_t first = chunk == NULL ? 0u : chunk->first;
 
-    memset(hidden, 0, h * sizeof(*hidden));
-    if (cell != NULL) {
-        memset(cell, 0, h * sizeof(*cell));
-    }
-
-    for (size_t step = 0; step < cfg->steps; ++step) {
+    for (size_t step = first; step < cfg->steps; ++step) {
         const size_t t = cfg->reverse ? cfg->steps - 1u - step : step;
-        graph_vector_t x = {input + t * cfg->inputs, NULL, 1.0f, cfg->inputs};
+        const size_t index = input == NULL ? t - first : t;
+        const float *values = input == NULL ? chunk->values : input;
+        const int32_t zero_state = step == first && (chunk == NULL || chunk->fresh);
+        graph_vector_t x = {NULL, NULL, 1.0f, cfg->inputs};
         graph_vector_t previous = {hidden, NULL, 1.0f, h};
+
+        if (values != NULL) {
+            x.values = values + index * cfg->inputs;
+        }
 
 #if GRAPH_QUANTIZE
         if (cfg->input.codes != NULL) {
@@ -128,32 +225,47 @@ static int32_t graph_run_direction(const graph_direction_t *cfg, const float *in
 #endif
 
             x.codes = codes;
-            x.scale = graph_quantize(x.values, x.count, codes);
-            previous.codes = codes + x.count;
-            previous.scale = graph_quantize(hidden, h, codes + x.count);
+            /* 每步独立定标。后续层仍读取完整浮点序列，绝不复用首层的字节步长。 */
+            if (x.values == NULL) {
+                const uint8_t *bytes = chunk->bytes + index * cfg->inputs;
+
+                x.scale = graph_encode_bytes(bytes, x.count, codes,
+                                             chunk->scale, chunk->zero_point);
+                if (x.scale == 0.0f) {
+                    return CNN_DATA_EXCEPTION;
+                }
+            } else {
+                x.scale = graph_quantize(x.values, x.count, codes);
+            }
+
+            if (!zero_state) {
+                previous.codes = codes + x.count;
+                previous.scale = graph_quantize(hidden, h, codes + x.count);
+            }
         }
 #endif
 
+        /* 每层每方向的初始隐藏状态都已清零，只需保留循环投影的偏置。
+         * 延续上一个分块时，即使此次从第 0 行开始，也要计算完整投影。 */
         for (size_t row = 0; row < rows; ++row) {
-            gates[row] =
-                graph_project(&cfg->input, row, x) + graph_project(&cfg->recurrent, row, previous);
+            const float bias = cfg->recurrent.bias == NULL ? 0.0f : cfg->recurrent.bias[row];
+            const float feedback = zero_state ? bias + 0.0f
+                                               : graph_project(&cfg->recurrent, row, previous);
+
+            gates[row] = graph_project(&cfg->input, row, x) + feedback;
             if (!isfinite(gates[row])) {
                 return CNN_DATA_EXCEPTION;
             }
         }
 
-        for (size_t i = 0; i < h; ++i) {
-            if (cell == NULL) {
-                hidden[i] = cfg->relu ? fmaxf(gates[i], 0.0f) : graph_rnn_tanh(gates[i]);
-            } else {
-                /* PyTorch 按输入门、遗忘门、候选细胞值、输出门的顺序存放四组结果。 */
-                cell[i] = nn_math_sigmoid_stable(gates[h + i]) * cell[i]
-                          + nn_math_sigmoid_stable(gates[i]) * nn_math_tanh(gates[2u * h + i]);
-                hidden[i] = nn_math_sigmoid_stable(gates[3u * h + i]) * nn_math_tanh(cell[i]);
-            }
-        }
+        graph_update_state(cfg, state);
 
-        memcpy(sequence + (t * cfg->directions + cfg->reverse) * h, hidden, h * sizeof(*hidden));
+        /* 分类头仅读取末步时，末层的 hidden 已是结果。中间单向层在所有门
+         * 都读取完当前行后才可覆盖该行，双向层保持独立的输入输出。 */
+        if (sequence != NULL) {
+            memcpy(sequence + (t * cfg->directions + cfg->reverse) * h, hidden,
+                   h * sizeof(*hidden));
+        }
     }
 
     return CNN_NORMAL;

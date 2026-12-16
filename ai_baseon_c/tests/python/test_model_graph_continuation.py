@@ -1,0 +1,608 @@
+"""Numerical and storage regressions for dynamic DAGs and recurrent streams."""
+
+import ctypes as ct
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+import numpy as np
+import torch
+from torch import nn
+
+from test_model_converter import ExportedModel, TEST_BUILD_DIR
+from model_converter import ConversionError, convert_checkpoint, save_graph_checkpoint
+from model_converter.graph_replay import Projection, choose_channels, choose_replay
+from model_studio.analysis import load_session
+
+
+class _Fork(nn.Module):
+    """The gate reads a second scale while a third branch still needs x."""
+
+    def __init__(self):
+        super().__init__()
+        self.start = nn.Conv2d(3, 5, 1)
+        self.conv = nn.Conv2d(5, 5, 3, padding=1)
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        self.gate = nn.Sequential(nn.Conv2d(5, 5, 1), nn.Hardsigmoid())
+        self.last = nn.Conv2d(5, 4, 1)
+
+    def forward(self, sample):
+        x = self.start(sample)
+        y = self.conv(x)
+        gate = self.gate(self.pool(y))
+        return self.last(torch.relu(gate * y + x))
+
+
+class _Sequence(nn.Module):
+    def __init__(self, cell, *, batch=True, reverse=False, head="last"):
+        super().__init__()
+        self.rnn = cell(5, 7, 2, batch_first=batch, bidirectional=reverse)
+        self.out = nn.Linear(14 if reverse else 7, 4)
+        self.batch = batch
+        self.head = head
+
+    def forward(self, sample):
+        y, state = self.rnn(sample)
+        if self.head == "hidden":
+            return self.out(state[0][-1])
+        if self.head == "all":
+            return self.out(y)
+        return self.out(y[:, -1] if self.batch else y[-1])
+
+
+class ReplayTests(unittest.TestCase):
+    def test_channel_write_bound_and_alignment(self):
+        """Check byte packing independently of the arena's alignment and layer order."""
+        for n in range(1, 36):
+            for p in (1, 5, 16, 31):
+                for independent in (True, False):
+                    item = Projection(n, p, 3 * p, independent, True)
+                    tail = item.minimum_replay
+                    self.assertEqual(item.write_words(tail), (n * p + 3) // 4)
+                    for saved in range(n + 1):
+                        end = max([n * p] + [((j + 4) if independent else 4 * (j + 1)) * p
+                                             for j in range(saved)])
+                        self.assertEqual(item.write_words(n - saved), (end + 3) // 4)
+
+    def test_replay_spends_only_measured_slack(self):
+        item = Projection(13, 7, 35, False, True)
+
+        def layout(replay):
+            return item.write_words(replay.get(0, 0)) * 4
+
+        for cap in (92, 139, 140, 279, 280, 363, 364):
+            replay, result = choose_channels({0: item}, cap, layout)
+            self.assertLessEqual(layout(replay), cap)
+            self.assertEqual(result.workspace_bytes, layout(replay))
+            self.assertEqual(result.extra_macs, (13 - cap // 28) * 35)
+
+    def test_exact_non_additive_cost(self):
+        # Retaining the biggest projection alone is worse than keeping two.
+        costs = {0: 9, 1: 6, 2: 5}
+        sizes = [32, 19, 25, 14, 24, 12, 15, 10]
+
+        def measure(replay):
+            return sizes[sum(1 << i for i in replay)]
+
+        for limit in range(34):
+            result = choose_replay(costs, limit, measure)
+            self.assertTrue(result.optimal)
+            best = min(
+                (max(0, size - limit),
+                 sum(c for i, c in costs.items() if mask & (1 << i)), size)
+                for mask, size in enumerate(sizes)
+            )
+            self.assertEqual((max(0, result.workspace_bytes - limit),
+                              result.extra_macs, result.workspace_bytes), best)
+        self.assertEqual(choose_replay(costs, 19, measure).replay, {0})
+
+    def test_blocked_prefix_and_bounded_work(self):
+        for n in (31, 32, 33, 36, 256, 4096):
+            costs = {i: n - i for i in range(n)}
+            result = choose_replay(
+                costs, 16, lambda replay: 12 if 0 in replay else 20,
+            )
+            self.assertEqual(result.replay, {0})
+            self.assertLessEqual(result.layouts, 160)
+
+
+class GraphContinuationTests(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(1214)
+        directory = tempfile.TemporaryDirectory(dir=TEST_BUILD_DIR)
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.index = 0
+
+    def export(self, model, sample, precision, *, flags=(), **options):
+        self.index += 1
+        file = self.root / f"{self.index}.pth"
+        folder = self.root / f"case{self.index}"
+        save_graph_checkpoint(model.eval(), sample, file)
+        info = convert_checkpoint(file, folder, precision=precision, **options)
+        native = ExportedModel(folder, load_session(file).spec, precision,
+                               ("-std=c11", "-fno-fast-math", *flags))
+        self.addCleanup(native.close)
+        return native, info
+
+    @torch.no_grad()
+    def test_private_input_views_and_shared_reader(self):
+        """Static tables and dynamic byte codes must address the true consumer."""
+        sample = torch.randn(1, 2, 3, 5)
+        data = self.root / "calibration.npy"
+        np.save(data, sample.numpy())
+        model = nn.Sequential(nn.Flatten(), nn.Linear(30, 9), nn.ReLU(), nn.Linear(9, 3))
+        values = np.arange(30, dtype=np.uint8) * 8
+        decoded = (values.astype(np.float32) - 123) * np.float32(0.0037)
+        for opts in ({}, dict(activation_policy="static", calibration_data=data)):
+            binary, report = self.export(
+                model, sample, "both", input_scale=0.0037,
+                input_zero_point=123, q28=True, **opts,
+            )
+            plan = report["graph_optimizations"]
+            self.assertEqual(plan["input_consumer"], report["nodes"][1]["name"])
+            self.assertTrue(plan["direct_input"])
+            np.testing.assert_array_equal(
+                binary.run(values), binary.run(decoded, "run_quantized")
+            )
+            np.testing.assert_allclose(
+                binary.run(sample.numpy(), "run_fp32"),
+                model(sample).numpy().ravel(), atol=2e-6,
+            )
+
+        class Branch(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.left = nn.Linear(30, 4)
+                self.right = nn.Linear(30, 4)
+
+            def forward(self, x):
+                feature = x.flatten(1)
+                return self.left(feature) + self.right(feature)
+
+        branch = Branch().eval()
+        binary, report = self.export(branch, sample, "both")
+        self.assertFalse(report["graph_optimizations"]["direct_input"])
+        np.testing.assert_allclose(
+            binary.run(sample.numpy(), "run_fp32"), branch(sample).numpy().ravel(),
+            atol=2e-6,
+        )
+
+    @torch.no_grad()
+    def test_borrowed_sequence_preserves_each_step_and_bounds_ram(self):
+        """A long sequence must not require a second FP32 copy of the input."""
+        rng = np.random.default_rng(246)
+        frame = rng.integers(0, 256, (1, 53, 91), dtype=np.uint8)
+        frame[:, 1] = 127
+        frame[:, 2] = 126
+        decoded = (frame.astype(np.float32) - 127) * np.float32(0.0037)
+        for cell in (nn.RNN, nn.LSTM):
+            model = _Sequence(cell)
+            model.rnn = cell(91, 7, 2, batch_first=True)
+            binary, report = self.export(
+                model, torch.from_numpy(decoded), "both",
+                input_scale=0.0037, input_zero_point=127,
+            )
+            self.assertTrue(report["graph_optimizations"]["sequence_input"])
+            self.assertLess(report["workspace_bytes_lower_bound"], decoded.nbytes)
+            np.testing.assert_array_equal(
+                binary.run(frame).view(np.uint32),
+                binary.run(decoded, "run_quantized").view(np.uint32),
+            )
+
+    @torch.no_grad()
+    def test_channel_scales_preserve_weak_planes(self):
+        """Inverse filters restore identical signals despite a 16384:1 range."""
+        model = nn.Sequential(
+            nn.Conv1d(1, 3, 1, bias=False),
+            nn.Conv1d(3, 6, 1, groups=3, bias=False),
+            nn.Conv1d(6, 6, 1, bias=False),
+        ).eval()
+        gains = torch.tensor([1 / 128, 1, 128])
+        model[0].weight.copy_(gains[:, None, None])
+        inverse = gains.reciprocal().repeat_interleave(2)
+        inverse[1::2].neg_()
+        model[1].weight.copy_(inverse[:, None, None])
+        model[2].weight.copy_(torch.eye(6)[:, :, None])
+        x = torch.tensor([[[-127., -64., -2., 0., 1., 3., 53., 91., 127.]]])
+        expected = model(x).numpy().ravel()
+        for precision in ("int8", "both"):
+            c, info = self.export(model, x, precision, q28=True)
+            fixed = info["q28"]
+            self.assertEqual(len(fixed["channel_links"]), 1)
+            self.assertEqual(len(info["depthwise_per_channel_nodes"]), 1)
+            first = next(iter(fixed["dynamic_buffers"].values()))
+            self.assertEqual(first["accumulator_bytes"], 4 * x.numel())
+            self.assertEqual(first["output_bytes"], 3 * x.numel())
+            for frame in (x, x * 0, -x, x):
+                result = c.run(frame.numpy(), "run_quantized")
+                np.testing.assert_allclose(result, model(frame).numpy().ravel(),
+                                           rtol=2e-6, atol=2e-6)
+            if precision == "both":
+                np.testing.assert_array_equal(c.run(x.numpy(), "run_fp32"), expected)
+
+        shared, info = self.export(model, x, "int8", q28=True,
+                                   depthwise_per_channel=False)
+        self.assertNotIn("channel_links", info["q28"])
+        # The small plane is below half a shared step and cannot be recovered.
+        actual = shared.run(x.numpy(), "run_quantized")
+        self.assertTrue(np.all(actual[:x.numel()] == 0))
+        self.assertGreater(abs(float(expected[0])), 100)
+
+    @torch.no_grad()
+    def test_channel_replay_negative_bn_and_unaligned_tail(self):
+        """Wide writes stay in a single odd-sized plane even under replay."""
+        from model_converter.budget import aligned_workspace
+        from model_studio.analysis import analyze_session
+
+        for kernel in (1, 3):
+            bn = nn.BatchNorm2d(5)
+            bn.weight.copy_(torch.tensor([-2., 0., 0.1, 1., 3.]))
+            model = nn.Sequential(
+                nn.Conv2d(2, 5, kernel, padding=kernel // 2), bn,
+                nn.Hardswish(), nn.Conv2d(5, 10, 3, stride=4, groups=5),
+                nn.Conv2d(10, 3, 1),
+            ).eval()
+            x = torch.randn(1, 2, 13, 17)
+            c, normal = self.export(model, x, "int8", q28=True)
+            saved = self.root / f"{self.index}.pth"
+            report = analyze_session(load_session(saved), q28=True, ram_budget_bytes=0)
+            limit = aligned_workspace(report["deployment"]["workspace_members"])
+            low, info = self.export(model, x, "int8", q28=True,
+                                    runtime_target="portable", ram_budget_bytes=limit,
+                                    flags=("-Os",))
+            self.assertLess(limit, normal["workspace_bytes_lower_bound"])
+            first = next(iter(info["q28"]["dynamic_buffers"].values()))
+            self.assertEqual(first["dot_passes"], 2)
+            self.assertEqual(first["mode"], "partial")
+            self.assertEqual(first["retained_channels"], 2)
+            self.assertEqual(first["recomputed_channels"], 3)
+            self.assertEqual(first["accumulator_bytes"], 4 * 13 * 17)
+            self.assertEqual(first["peak_write_bytes"], 1108)
+            for frame in (x, x * 0, -x, torch.randn_like(x)):
+                coded = c.run(frame.numpy(), "run_quantized")
+                np.testing.assert_allclose(coded, model(frame).numpy().ravel(),
+                                           atol=.04, rtol=.02)
+                np.testing.assert_array_equal(low.run(frame.numpy(), "run_quantized"), coded)
+            u8 = np.arange(x.numel()).astype(np.uint8)
+            np.testing.assert_array_equal(low.run(u8, "run_int8"), c.run(u8, "run_int8"))
+
+    @torch.no_grad()
+    def test_depthwise_chain_keeps_read_and_write_steps_disjoint(self):
+        """Three readers reuse two ends of one scale vector, including during replay."""
+        from model_converter.budget import aligned_workspace
+        from model_studio.analysis import analyze_session
+
+        bn = nn.BatchNorm1d(10)
+        bn.weight[::2].fill_(-1.5)
+        net = nn.Sequential(
+            nn.Conv1d(5, 10, 3, groups=5, padding=1), bn, nn.Hardswish(),
+            nn.Conv1d(10, 10, 5, groups=10, padding=2), nn.ReLU6(),
+            nn.Conv1d(10, 20, 3, groups=10, padding=1, stride=2),
+            nn.Conv1d(20, 3, 1),
+        ).eval()
+        x = torch.randn(1, 5, 43)
+        ref, info = self.export(net, x, "int8", q28=True,
+                                flags=("-DNN_GRAPH_USE_Q28_TILES=0",))
+        layout = info["q28"]
+        self.assertEqual(len(layout["channel_links"]), 2)
+        self.assertEqual(layout["channel_step_bytes"], 80)
+        self.assertEqual(list(layout["channel_step_offsets_bytes"].values()), [0, 40, 0])
+        self.assertEqual(len(layout["depthwise_tile_candidates"]), 3)
+        session = load_session(self.root / "1.pth")
+        report = analyze_session(session, q28=True, ram_budget_bytes=0)
+        cap = aligned_workspace(report["deployment"]["workspace_members"])
+        small, limited = self.export(net, x, "int8", q28=True, ram_budget_bytes=cap)
+        self.assertTrue(any(b["mode"] == "partial"
+                            for b in limited["q28"]["dynamic_buffers"].values()))
+        for frame in (x, torch.zeros_like(x), -x, torch.randn_like(x)):
+            expected = ref.run(frame.numpy(), "run_quantized")
+            np.testing.assert_allclose(expected, net(frame).numpy().ravel(), atol=.025, rtol=.02)
+            self.assertEqual(small.run(frame.numpy(), "run_quantized").tobytes(),
+                             expected.tobytes())
+
+        for data in (np.arange(x.numel()).astype(np.uint8), np.full(x.numel(), 255, np.uint8)):
+            self.assertEqual(small.run(data).tobytes(), ref.run(data).tobytes())
+
+    @torch.no_grad()
+    def test_downsample_taps_and_pool_edges(self):
+        """Exercise complete tiles, last legal loads, odd tails and dilation fallbacks."""
+        for width, kernel, step, dilation, groups, candidate in (
+            (9, 3, 2, 1, 3, True), (19, 5, 2, 1, 3, True),
+            (17, 5, 1, 1, 3, True), (8, 3, 2, 1, 3, False),
+            (33, 3, 2, 2, 3, False), (23, 5, 2, 1, 1, True),
+        ):
+            with self.subTest(width=width, kernel=kernel, stride=step, dilation=dilation):
+                x = torch.randn(1, 3, 9, width)
+                net = nn.Sequential(
+                    nn.Conv2d(3, 6, (3, kernel), groups=groups, dilation=(2, dilation),
+                              stride=(1, step), padding=(2, 0)),
+                    nn.BatchNorm2d(6), nn.ReLU(), nn.MaxPool2d(2), nn.Conv2d(6, 4, 1),
+                ).eval()
+                net[1].weight[::2].fill_(-2)
+                ref, _ = self.export(net, x, "int8", q28=True,
+                                     flags=("-DNN_GRAPH_USE_Q28_TILES=0",))
+                fast, manifest = self.export(net, x, "int8", q28=True)
+                key = "stride2_tile_candidates" if groups == 1 else "depthwise_tile_candidates"
+                self.assertEqual(bool(manifest["q28"][key]), candidate)
+                for frame in (x, x * 0, -x):
+                    code = fast.run(frame.numpy(), "run_quantized")
+                    self.assertEqual(code.tobytes(), ref.run(frame.numpy(), "run_quantized").tobytes())
+                    np.testing.assert_allclose(code, net(frame).numpy().ravel(), atol=.05, rtol=.02)
+
+    @torch.no_grad()
+    def test_shared_branch_keeps_distinct_encodings(self):
+        """A depthwise reader and an ordinary reader cannot share the vector."""
+        class Mixed(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.start = nn.Conv1d(3, 5, 1)
+                self.dw = nn.Conv1d(5, 5, 3, padding=1, groups=5)
+                self.mid = nn.Conv1d(5, 5, 1)
+                self.end = nn.Conv1d(5, 2, 1)
+
+            def forward(self, frame):
+                values = self.start(frame)
+                return self.end(self.dw(values) + self.mid(values))
+
+        model = Mixed().eval()
+        x = torch.randn(1, 3, 19)
+        native, info = self.export(model, x, "int8", q28=True)
+        self.assertNotIn("channel_links", info["q28"])
+        self.assertIn("depthwise_per_channel_nodes", info)
+        for frame in (x, x * 0, -x):
+            np.testing.assert_allclose(native.run(frame.numpy(), "run_quantized"),
+                                       model(frame).numpy().ravel(), atol=.04, rtol=.03)
+
+    @torch.no_grad()
+    def test_fork_join_scale_lifetime_and_broadcast(self):
+        model = _Fork().eval()
+        sample = torch.randn(1, 3, 7, 9)
+        reference = None
+        for precision in ("int8", "both"):
+            native, info = self.export(model, sample, precision, q28=True)
+            nodes = info["nodes"]
+            integer = info["q28"]["integer_operators"]
+            self.assertCountEqual(integer, [n["name"] for n in nodes[:-1]])
+            slots = next(m for m in info["workspace_members"]
+                         if m["name"] == "q28_step")
+            self.assertGreaterEqual(slots["elements"], 3)
+            if precision == "both":
+                np.testing.assert_allclose(
+                    native.run(sample.numpy(), "run_fp32"),
+                    model(sample).numpy().ravel(), atol=2e-6,
+                )
+            result = native.run(sample.numpy(), "run_quantized")
+            np.testing.assert_allclose(result, model(sample).numpy().ravel(),
+                                       atol=.035, rtol=.02)
+            if reference is not None:
+                np.testing.assert_array_equal(reference, result)
+            reference = result
+
+    @torch.no_grad()
+    def test_mean_odd_tail_zero_and_signed(self):
+        for pool in (nn.AvgPool1d(3), nn.AdaptiveAvgPool1d(1)):
+            model = nn.Sequential(nn.Conv1d(1, 3, 3, padding=1, bias=False),
+                                  pool, nn.Conv1d(3, 2, 1, bias=False))
+            x = torch.randn(1, 1, 17)
+            native, info = self.export(model, x, "int8", q28=True)
+            self.assertEqual(len(info["q28"]["integer_operators"]), 2)
+            for frame in (x, -x, x * 0):
+                scores = native.run(frame.numpy(), "run_quantized")
+                np.testing.assert_allclose(scores, model(frame).numpy().ravel(),
+                                           atol=.012, rtol=.01)
+
+    @torch.no_grad()
+    def test_grouped_pointwise_tail_and_replay(self):
+        for width in (1, 3, 15, 16, 17, 35):
+            x = torch.randn(1, 6, width)
+            model = nn.Sequential(nn.Conv1d(6, 24, 1, groups=3),
+                                  nn.ReLU(), nn.Conv1d(24, 2, 1))
+            fast, info = self.export(model, x, "int8", q28=True)
+            ref, _ = self.export(model, x, "int8", q28=True,
+                                 flags=("-DNN_GRAPH_USE_POINTWISE=0",))
+            np.testing.assert_array_equal(
+                fast.run(x.numpy(), "run_quantized"),
+                ref.run(x.numpy(), "run_quantized"),
+            )
+            if width == 35:
+                small, limited = self.export(
+                    model, x, "int8", q28=True,
+                    ram_budget_bytes=info["workspace_bytes_lower_bound"] - 8,
+                )
+                self.assertGreater(limited["q28"]["planning"]["extra_macs"], 0)
+                np.testing.assert_array_equal(
+                    fast.run(x.numpy(), "run_quantized"),
+                    small.run(x.numpy(), "run_quantized"),
+                )
+
+    def test_mixed_fanout_keeps_incompatible_reader_in_float(self):
+        class Mixed(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.left = nn.Linear(4, 4)
+                self.right = nn.Linear(4, 4)
+
+            def forward(self, x):
+                v = self.left(x)
+                return self.right(v) + torch.sigmoid(v)
+
+        with self.assertRaisesRegex(ConversionError, "Q28"):
+            self.export(Mixed(), torch.randn(1, 4), "int8", q28=True)
+
+    @torch.no_grad()
+    def test_stream_chunks_reset_overlap_and_independent_contexts(self):
+        for cell, batch, head, precision in (
+            (nn.RNN, True, "last", "both"),
+            (nn.LSTM, False, "last", "int16"),
+            (nn.LSTM, True, "hidden", "both"),
+            (nn.RNN, False, "last", "fp32"),
+        ):
+            model = _Sequence(cell, batch=batch, head=head)
+            x = torch.randn((1, 6, 5) if batch else (6, 1, 5))
+            native, info = self.export(model, x, precision)
+            self.assertEqual(info["streaming"]["min_steps"], 1)
+            api = native.library
+            api.ai_model_stream_size.restype = ct.c_size_t
+            size = api.ai_model_stream_size()
+            self.assertEqual(size, ct.sizeof(native.workspace)
+                             + info["streaming"]["additional_bytes"])
+            self.assertEqual(size, info["streaming"]["total_bytes"])
+            reset = api.ai_model_stream_reset
+            reset.argtypes = [ct.c_void_p, ct.c_size_t]
+            states = [ct.create_string_buffer(size) for _ in range(2)]
+            self.assertNotEqual(reset(states[0], size - 1), 0)
+            self.assertNotEqual(reset(None, size), 0)
+            scores = np.zeros(4, np.float32)
+            ptr = scores.ctypes.data
+            for mode in ("run_fp32", "run_quantized", "run_int8"):
+                fn = getattr(api, "ai_model_stream_" + mode, None)
+                if fn is None:
+                    continue
+                fn.argtypes = [ct.c_void_p, ct.c_size_t, ct.c_void_p,
+                               ct.c_size_t, ct.c_void_p]
+                inputs = [x.numpy().ravel(), -x.numpy().ravel()]
+                if mode == "run_int8":
+                    inputs = [np.arange(30, dtype=np.uint8), np.full(30, 255, np.uint8)]
+                for state, frame in zip(states, inputs):
+                    self.assertEqual(reset(state, size), 0)
+                    self.assertEqual(fn(frame.ctypes.data, 5, None, 0, state), 0)
+                    if precision == "both" and mode == "run_quantized":
+                        other = api.ai_model_stream_run_fp32
+                        other.argtypes = fn.argtypes
+                        self.assertNotEqual(other(frame.ctypes.data, 5, ptr, 4, state), 0)
+                    self.assertNotEqual(fn(frame.ctypes.data, 6, ptr, 4, state), 0)
+                    self.assertNotEqual(fn(frame.ctypes.data, 5, ptr, 3, state), 0)
+                    self.assertNotEqual(fn(state, 5, ptr, 4, state), 0)
+                    self.assertNotEqual(fn(frame.ctypes.data, 5, state, 4, state), 0)
+                    if mode != "run_int8":
+                        bad = np.full(5, np.nan, np.float32)
+                        self.assertNotEqual(fn(bad.ctypes.data, 5, ptr, 4, state), 0)
+                    self.assertEqual(fn(frame[5:].ctypes.data, 10, ptr, 4, state), 0)
+                for state, frame in zip(states, inputs):
+                    self.assertEqual(fn(frame[15:].ctypes.data, 15, ptr, 4, state), 0)
+                    expected = native.run(frame, mode)
+                    np.testing.assert_array_equal(scores, expected)
+                    self.assertEqual(reset(state, size), 0)
+                    self.assertEqual(fn(frame.ctypes.data, 30, ptr, 4, state), 0)
+                    np.testing.assert_array_equal(scores, expected)
+
+    @torch.no_grad()
+    def test_deep_last_step_and_separate_state_readers(self):
+        """In-place intermediate rows must not overwrite any layer's final state."""
+        class ReadStates(nn.Module):
+            def __init__(self, cell):
+                super().__init__()
+                self.layer = cell(5, 7, 5, batch_first=True)
+                self.has_cell = cell is nn.LSTM
+
+            def forward(self, x):
+                y, state = self.layer(x)
+                if self.has_cell:
+                    return y[:, -1] + state[0][1] + state[1][-1]
+                return y[:, -1] + state[1]
+
+        frame = np.arange(45, dtype=np.uint8)
+        sample = torch.tensor((frame.astype(np.float32) - 21) / 32).reshape(1, 9, 5)
+        for cell in (nn.LSTM, nn.RNN):
+            model = ReadStates(cell).eval()
+            reference_fp32 = None
+            for fixed in (0, 1):
+                native, report = self.export(
+                    model, sample, "both", input_scale=1 / 32, input_zero_point=21,
+                    flags=(f"-DNN_GRAPH_FIXED_GATES={fixed}",),
+                )
+                self.assertTrue(report["graph_optimizations"]["state_only"])
+                self.assertEqual(report["streaming"]["materialized_output_steps"], 0)
+                expected = model(sample).numpy().ravel()
+                fp32 = native.run(sample.numpy(), "run_fp32")
+                np.testing.assert_allclose(fp32, expected, atol=2e-6)
+                if reference_fp32 is not None:
+                    np.testing.assert_array_equal(reference_fp32, fp32)
+                reference_fp32 = fp32.copy()
+                once = native.run(frame)
+                np.testing.assert_allclose(once, expected, atol=.03)
+                np.testing.assert_array_equal(once, native.run(sample.numpy(), "run_quantized"))
+
+                api = native.library
+                size = api.ai_model_stream_size()
+                state = ct.create_string_buffer(size)
+                output = np.empty_like(once)
+                self.assertEqual(api.ai_model_stream_reset(state, size), 0)
+                run = api.ai_model_stream_run_int8
+                run.argtypes = [ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t, ct.c_void_p]
+                for block in np.split(frame, [5, 20, 40]):
+                    self.assertEqual(run(block.ctypes.data, block.size, output.ctypes.data,
+                                         output.size, state), 0)
+                np.testing.assert_array_equal(output, once)
+
+            wide, _ = self.export(
+                model, sample, "int16", input_scale=1 / 32, input_zero_point=21,
+                flags=("-DNN_GRAPH_FIXED_GATES=1",),
+            )
+            np.testing.assert_allclose(wide.run(frame), expected, atol=.001)
+            np.testing.assert_array_equal(wide.run(frame), wide.run(sample.numpy(), "run_quantized"))
+
+    def test_fixed_gate_full_grid(self):
+        """Compile the exported table, including both changes of interpolation spacing."""
+        self.export(_Sequence(nn.LSTM), torch.randn(1, 3, 5), "int8")
+        probe = self.root / "gate.exe"
+        source = r"""
+#include "model.c"
+#include <stdio.h>
+
+int main(void)
+{
+    float previous = 0.0f;
+    double max_error = 0.0;
+
+    /* 遍历所有正向 Q20 坐标，并验证负半轴的奇对称性和 sigmoid 恒等式。 */
+    for (uint32_t i = 0; i <= (8u << 20); ++i) {
+        const float x = (float)i * (1.0f / 1048576.0f);
+        const float y = graph_gate_tanh(x);
+        const double error = fabs((double)y - tanh((double)x));
+
+        if (!(y >= previous && y <= 1.0f) || graph_gate_tanh(-x) != -y
+            || graph_gate_sigmoid(2.0f * x) != (1.0f + y) * 0.5f
+            || graph_gate_sigmoid(-2.0f * x) != (1.0f - y) * 0.5f) {
+            return 1;
+        }
+
+        previous = y;
+        max_error = error > max_error ? error : max_error;
+    }
+
+    printf("%.12g\n", max_error);
+
+    return max_error > 0.000025 || graph_gate_tanh(FLT_MAX) != 1.0f
+           || graph_gate_sigmoid(-FLT_MAX) != 0.0f;
+}
+"""
+        subprocess.run([
+            "gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+            "-DNN_GRAPH_FIXED_GATES=1", "-I", str(self.root / "case1"),
+            "-x", "c", "-", "-lm", "-o", str(probe),
+        ], input=source, text=True, check=True)
+        subprocess.run([str(probe)], capture_output=True, check=True)
+
+    @torch.no_grad()
+    def test_full_output_requires_blocks_and_reverse_is_not_streamed(self):
+        x = torch.randn(1, 6, 5)
+        net = _Sequence(nn.RNN, head="all")
+        native, info = self.export(net, x, "fp32")
+        self.assertEqual(info["streaming"]["min_steps"], 6)
+        api = native.library
+        size = api.ai_model_stream_size()
+        ctx = ct.create_string_buffer(size)
+        self.assertEqual(api.ai_model_stream_reset(ctx, size), 0)
+        run = api.ai_model_stream_run_fp32
+        run.argtypes = [ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_size_t, ct.c_void_p]
+        result = np.empty(24, np.float32)
+        self.assertNotEqual(run(x.data_ptr(), 5, result.ctypes.data, 24, ctx), 0)
+        self.assertEqual(run(x.data_ptr(), 30, None, 0, ctx), 0)
+        self.assertEqual(run(x.data_ptr(), 30, result.ctypes.data, 24, ctx), 0)
+        expected = net(torch.cat((x, x), dim=1))[:, 6:]
+        np.testing.assert_allclose(result, expected.numpy().ravel(), atol=1e-6)
+        _, info = self.export(_Sequence(nn.LSTM, reverse=True), x, "both")
+        self.assertNotIn("streaming", info)

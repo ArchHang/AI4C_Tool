@@ -44,6 +44,101 @@ def _run_variants(
         return variants[1]
 
 
+class ByteQuantizationTests(unittest.TestCase):
+    def test_all_byte_ranges_against_binary32(self):
+        """Cross every zero point and reachable radius with every contained code."""
+        source = r"""
+#include <float.h>
+#include <stddef.h>
+#include <string.h>
+
+#include "nn_round.h"
+
+enum { CNN_NORMAL = 0, CNN_DATA_EXCEPTION = 3 };
+
+#include "graph_quantization.h"
+
+/* 覆盖极小步长、半码、满量程、非对齐地址和解码溢出。 */
+static int32_t check_radius(int32_t zero, int32_t radius, float scale)
+{
+    const int32_t low = zero < radius ? 0 : zero - radius;
+    const int32_t high = zero + radius > 255 ? 255 : zero + radius;
+    const size_t count = (size_t)(high - low + 1);
+    uint8_t input[257];
+    graph_code_t codes[258];
+
+    for (size_t i = 0; i < count; i++) {
+        input[i + 1] = (uint8_t)(low + (int32_t)i);
+    }
+
+    codes[0] = -12;
+    codes[count + 1] = -19;
+    const float result = graph_encode_bytes(input + 1, count, codes + 1, scale, zero);
+    const float peak = (float)radius * scale;
+
+    if (codes[0] != -12 || codes[count + 1] != -19) {
+        return 1;
+    }
+
+    if (!isfinite(peak)) {
+        return result != 0.0f;
+    }
+
+    const float step = fmaxf(peak / GRAPH_CODE_LIMIT, 1e-12f);
+
+    if (step != result) {
+        return 2;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        const float value = (float)((int32_t)input[i + 1] - zero) * scale;
+        const float ratio = value / step;
+        const float bounded = fmaxf(-GRAPH_CODE_LIMIT, fminf(GRAPH_CODE_LIMIT, ratio));
+
+        if (codes[i + 1] != (graph_code_t)lrintf(bounded)) {
+            return 3;
+        }
+    }
+
+    return 0;
+}
+
+int main(void)
+{
+    const float scales[] = {1.0f / 255.0f, 0.0625f, 0.0037f, 0.1f, 1e-16f,
+                            1e-12f, 1e-10f, 4.2e25f, FLT_MAX / 128.0f};
+
+    for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); i++) {
+        for (int32_t zero = 0; zero <= 255; zero++) {
+            const int32_t limit = zero > 127 ? zero : 255 - zero;
+
+            for (int32_t radius = 0; radius <= limit; radius++) {
+                const int32_t status = check_radius(zero, radius, scales[i]);
+
+                if (status != 0) {
+                    return status;
+                }
+            }
+        }
+    }
+
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory(dir=TEST_BUILD_DIR) as tmp:
+            for width in (8, 16):
+                binary = Path(tmp) / f"encode{width}.exe"
+                subprocess.run([
+                    "gcc", "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror",
+                    "-fno-fast-math", "-ffp-contract=off", "-DGRAPH_QUANTIZE=1",
+                    f"-DGRAPH_INT16={int(width == 16)}",
+                    "-I", str(LIBRARY / "tools/model_converter"),
+                    "-I", str(LIBRARY / "src/kernels"),
+                    "-x", "c", "-", "-lm", "-o", str(binary),
+                ], input=source, text=True, check=True)
+                subprocess.run([str(binary)], check=True)
+
+
 class PoolingBackendTests(unittest.TestCase):
     @torch.no_grad()
     def _check_pool(self, pool: nn.Module, x: torch.Tensor) -> None:
@@ -112,6 +207,32 @@ class DepthwiseBackendTests(unittest.TestCase):
                     fp, model(x).numpy().ravel(), rtol=2e-6, atol=2e-6
                 )
                 self.assertTrue(np.isfinite(quant).all())
+
+
+class ArmDispatchTests(unittest.TestCase):
+    """Compare the generated portable path and the host mirror of paired rows."""
+
+    @torch.no_grad()
+    def test_paired_rows_preserve_per_channel_scales_and_odd_tail(self):
+        torch.manual_seed(4282)
+        for width, bias in ((31, False), (32, True), (65, False), (79, True)):
+            with self.subTest(width=width, bias=bias):
+                model = nn.Sequential(nn.Linear(width, 7, bias=bias)).eval()
+                model[0].weight.mul_(torch.arange(1, 8).reshape(7, 1))
+                values = torch.randn(1, 3, width)
+                _run_variants(
+                    model, values,
+                    flags_pair=("-DNN_FORCE_PORTABLE=1", "-DNN_GRAPH_PACKED_REFERENCE=1"),
+                )
+
+    @torch.no_grad()
+    def test_core_hint_never_grants_an_instruction_set(self):
+        torch.manual_seed(4283)
+        net = nn.Sequential(nn.Conv1d(3, 5, 5), nn.ReLU(), nn.Conv1d(5, 7, 1)).eval()
+        for target in ("auto", "portable"):
+            with self.subTest(target=target):
+                _run_variants(net, torch.randn(1, 3, 23), target=target,
+                              flags_pair=("-DNN_GRAPH_M_CORE=4", "-DNN_GRAPH_M_CORE=7"))
 
 
 class PointwiseBackendTests(unittest.TestCase):
