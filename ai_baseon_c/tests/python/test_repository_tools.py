@@ -17,7 +17,7 @@ from unittest.mock import patch
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
 sys.path.insert(0, str(TOOLS))
 from check_repository import CORE_TEST_MODULES, EXTERNAL_TESTS, REQUIRED_FIXTURES, core_suite, _flatten
-from check_repository import _print_failed_process, _python_tests
+from check_repository import _parallel_suite, _print_failed_process, _python_tests
 import configure_make
 from generate_example_models import generate_examples
 from verification_output import fresh_run_directory
@@ -321,6 +321,23 @@ class RepositoryToolsTests(unittest.TestCase):
         self.assertFalse(report["passed"])
         self.assertEqual(report["tests"], 1)
         self.assertEqual(len(report["skipped"]), 1)
+
+    def test_parallel_results_reject_skips_and_missing_tests(self):
+        suite = unittest.TestSuite([self])
+        success = dict(passed=True, tests=1, failures=0, errors=0, skipped=[], log="ok")
+        with patch("check_repository.ProcessPoolExecutor") as pool:
+            dispatch = pool.return_value.__enter__.return_value.map
+            dispatch.return_value = [success]
+            self.assertTrue(_parallel_suite(suite, 2)["passed"])
+            self.assertEqual(list(dispatch.call_args.args[1]), [[self.id()]])
+
+            dispatch.return_value = []
+            self.assertFalse(_parallel_suite(suite, 2)["passed"])
+            skipped = [(self.id(), "skipped fixture")]
+            dispatch.return_value = [dict(success, passed=False, skipped=skipped)]
+            report = _parallel_suite(suite, 2)
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["skipped"], skipped)
 
 
 if __name__ == "__main__":

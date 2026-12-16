@@ -7,9 +7,12 @@ All generated binaries/checkpoints live in one automatically cleaned build tree.
 """
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
+import faulthandler
 import hashlib
 import io
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import shutil
@@ -68,19 +71,65 @@ def core_suite(root, require_gui=False):
     return unittest.TestSuite(tests)
 
 
-def _python_tests(root, output, require_gui):
+class _WorkerResult(unittest.TextTestResult):
+    """Report a stuck test's Python stacks before the outer CI timeout erases the evidence."""
+
+    def startTest(self, test):
+        super().startTest(test)
+        faulthandler.dump_traceback_later(180, exit=True)
+
+    def stopTest(self, test):
+        faulthandler.cancel_dump_traceback_later()
+        super().stopTest(test)
+
+
+def _run_suite(suite, result_class=unittest.TextTestResult):
+    stream = io.StringIO()
+    result = unittest.TextTestRunner(stream=stream, verbosity=2, resultclass=result_class).run(suite)
+    return {"passed": result.wasSuccessful() and not result.skipped and result.testsRun > 0,
+            "tests": result.testsRun, "skipped": [(test.id(), reason) for test, reason in result.skipped],
+            "failures": len(result.failures), "errors": len(result.errors), "log": stream.getvalue()}
+
+
+def _run_module(identities):
+    """Keep class fixtures and Tk on the worker's main thread. Never fork a live PyTorch process."""
+    import torch
+    torch.set_num_threads(1)
+    suite = unittest.defaultTestLoader.loadTestsFromNames(identities)
+    if [test.id() for test in _flatten(suite)] != identities:
+        raise RuntimeError(f"Test discovery changed in worker for {identities[0]}")
+    module = identities[0].split(".")[0]
+    print(f"Running {module} ({len(identities)} tests)", flush=True)
+    result = _run_suite(suite, _WorkerResult)
+    print(f"Finished {module} ({result['tests']} tests)", flush=True)
+    return result
+
+
+def _parallel_suite(suite, workers):
+    """Run each module once and retain the serial runner's strict test-count and skip checks."""
+    groups = {}
+    for test in _flatten(suite):
+        groups.setdefault(test.id().split(".")[0], []).append(test.id())
+    if not groups:
+        raise RuntimeError("Empty portable test suite")
+    with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as pool:
+        parts = list(pool.map(_run_module, groups.values()))
+    totals = {field: sum(part[field] for part in parts) for field in ("tests", "failures", "errors")}
+    complete = totals["tests"] == suite.countTestCases()
+    return {**totals, "passed": complete and all(part["passed"] for part in parts),
+            "skipped": [item for part in parts for item in part["skipped"]],
+            "log": "".join(part["log"] for part in parts)}
+
+
+def _python_tests(root, output, require_gui, workers=1):
     import torch
     torch.set_num_threads(1)
     suite = core_suite(root, require_gui)
-    stream = io.StringIO()
-    result = unittest.TextTestRunner(stream=stream, verbosity=2).run(suite)
-    record = {"passed": result.wasSuccessful() and not result.skipped and result.testsRun > 0,
-              "tests": result.testsRun, "skipped": [(test.id(), reason) for test, reason in result.skipped],
-              "failures": len(result.failures), "errors": len(result.errors),
-              "external_tests_intentionally_excluded": sorted(EXTERNAL_TESTS),
-              "gui_controller_tests_requested": require_gui, "log": stream.getvalue()}
+    record = _parallel_suite(suite, workers) if workers > 1 else _run_suite(suite)
+    record["external_tests_intentionally_excluded"] = sorted(EXTERNAL_TESTS)
+    record["gui_controller_tests_requested"] = require_gui
     Path(output).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-    print(stream.getvalue(), end="")
+    print(record["log"], end="")
     return 0 if record["passed"] else 1
 
 
@@ -115,6 +164,8 @@ def check_repository(root=ROOT, *, build_system="cmake", compiler="gcc", cmake="
     executable = _executable(cmake if build_system == "cmake" else make, build_system)
     environment = dict(os.environ, PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1",
                        PYTHONHASHSEED="0", CUDA_VISIBLE_DEVICES="")
+    # Worker processes and GUI threads share the runner's small CPU allocation.
+    environment.update(OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
     environment["PATH"] = os.pathsep.join((str(compiler.parent), str(Path(sys.executable).parent), environment.get("PATH", "")))
     # Do not let a parent checkout's PYTHONPATH hide a missing public dependency.
     environment["PYTHONPATH"] = os.pathsep.join((str(tools), str(library / "tests/python")))
@@ -138,8 +189,14 @@ def check_repository(root=ROOT, *, build_system="cmake", compiler="gcc", cmake="
     python = [sys.executable, "-s", "-B", "-X", "utf8"]
 
     def checked(name, arguments, timeout=300, allow_failure=False):
-        result = subprocess.run([str(argument) for argument in arguments], cwd=root, env=environment,
-                                text=True, capture_output=True, timeout=timeout)
+        try:
+            result = subprocess.run([str(argument) for argument in arguments], cwd=root, env=environment,
+                                    text=True, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            for output in (error.stdout, error.stderr):
+                if output:
+                    print(output.decode("utf-8", errors="replace")[-4096:], file=sys.stderr, flush=True)
+            raise
         report["steps"].append({"name": name, "argv": [str(argument) for argument in arguments],
             "returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr})
         _print_failed_process(result, name)
@@ -237,7 +294,10 @@ def main(argv=None):
     parser.add_argument("--internal-python-tests", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.internal_python_tests:
-        return _python_tests(args.root, args.internal_python_tests, args.require_gui)
+        # Bound memory on developer machines. Linux CI can use independent compiler processes.
+        parallel = sys.platform == "linux" and os.environ.get("GITHUB_ACTIONS") == "true"
+        workers = min(4, os.cpu_count() or 1) if parallel else 1
+        return _python_tests(args.root, args.internal_python_tests, args.require_gui, workers)
     output = args.output
     if output is not None and output.exists():
         parser.error("Output already exists; preserve earlier check evidence")
