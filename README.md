@@ -4,7 +4,7 @@
 
 把 PyTorch 训练的 CNN、RNN 和 LSTM 转成可在嵌入式设备上运行的 **C11 源码**。模型可以用于图像分类、时序预测、回归或特征提取。转换在电脑上完成，设备端不需要 Python、GPU、操作系统或动态堆。
 
-[使用手册](docs/guide.md) · [PyTorch 算子速查](docs/operators.md) · [C 算子库](ai_baseon_c/README.md) · [工程目录与开发](CONTRIBUTING.md#layout)
+[使用手册](docs/guide.md) · [PyTorch 算子速查](docs/operators.md) · [C 算子库](ai_baseon_c/README.md) · [实板性能与精度报告](results/README.md) · [工程目录与开发](CONTRIBUTING.md#layout)
 
 ## 我的模型能转换吗？
 

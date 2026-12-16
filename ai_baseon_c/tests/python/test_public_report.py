@@ -1,9 +1,11 @@
 """Public aggregate parser, tampering rejection and real PNG metadata tests."""
 
 from copy import deepcopy
+import csv
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -13,6 +15,52 @@ import unittest
 LIBRARY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(LIBRARY / "tools"))
 import plot_benchmark_report as plot
+
+
+class BoardSummaryTests(unittest.TestCase):
+    """Check published aggregates without requiring private models or a debug probe."""
+
+    def test_measurements_and_kernel_pairs(self):
+        source = LIBRARY.parent / "results/benchmarks.csv"
+        groups = {}
+        conditions = ("board", "core_mhz", "model", "input_shape", "quantization",
+                      "workspace_memory", "latency_set")
+        with source.open(encoding="utf-8", newline="") as stream:
+            for row in csv.DictReader(stream):
+                key = tuple(row[field] for field in conditions)
+                variants = groups.setdefault(key, {})
+                self.assertNotIn(row["panel"], variants, key)
+                variants[row["panel"]] = row
+
+                self.assertRegex(row["model_c_sha256"], r"^[a-f0-9]{64}$")
+                for field in ("parameters", "workspace_bytes", "parameter_bytes", "latency_samples"):
+                    self.assertGreater(int(row[field]), 0, key)
+                p50, p95 = float(row["p50_ms"]), float(row["p95_ms"])
+                self.assertTrue(0 < p50 <= p95 < math.inf, key)
+                self.assertEqual(bool(row["correct"]), bool(row["labeled_samples"]), key)
+                if row["labeled_samples"]:
+                    self.assertEqual(row["latency_set"], "varied", key)
+                    self.assertEqual(row["latency_samples"], row["labeled_samples"], key)
+                    self.assertTrue(0 <= int(row["correct"]) <= int(row["labeled_samples"]), key)
+                self.assertEqual(bool(row["rmse_reference"]), bool(row["score_rmse"]), key)
+                if row["score_rmse"]:
+                    self.assertTrue(0 <= float(row["score_rmse"]) < math.inf, key)
+
+        paired = set()
+        for key, variants in groups.items():
+            for base, candidate in (("disabled", "enabled"), ("fallback_default", "fallback_requested")):
+                if base not in variants and candidate not in variants:
+                    continue
+                if base not in variants and candidate == "enabled":
+                    continue  # One-sided measurements are valid for resource and accuracy reports.
+                self.assertIn(base, variants, key)
+                self.assertIn(candidate, variants, key)
+                for field in ("model_c_sha256", "parameters", "workspace_bytes", "parameter_bytes",
+                              "latency_samples", "correct", "labeled_samples", "score_rmse"):
+                    self.assertEqual(variants[base][field], variants[candidate][field], (key, field))
+                if candidate == "enabled":
+                    paired.add(key[0])
+        self.assertEqual(paired, {"F446RE", "H743"})
 
 
 class PublicReportTests(unittest.TestCase):

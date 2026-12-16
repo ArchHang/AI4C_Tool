@@ -65,6 +65,7 @@ class DocumentationTests(unittest.TestCase):
         pages = [
             root / "README.md",
             root / "CONTRIBUTING.md",
+            root / "results/README.md",
             TOOLS.parent / "README.md",
             *sorted((root / "docs").glob("*.md")),
         ]

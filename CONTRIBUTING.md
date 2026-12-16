@@ -60,7 +60,8 @@ else:
 |---|---|
 | 部署包、编译和打包结果 | `build/` 或 `ai_baseon_c/build/`。GNU Make 的 `BUILD_DIR` 必须在后者内。Windows 桌面成品在 `ai_baseon_c/build/windows-x64/` |
 | 一次性文件 | `.work/<任务>/`。确认交付物和复核流程不再使用后清理 |
-| 实验报告、指标、原始输出、固件与恢复备份 | 本地 `results/<项目>_<日期>/`，同组材料放在一起。按需保留原始数据、版本、方法、限制和复现命令，不放入用户手册 |
+| 公开测试结果 | [实板验证报告](results/README.md)记录适用条件、测量方法、取舍和已知风险。[汇总表](results/benchmarks.csv)只包含脱敏的配置和聚合指标 |
+| 原始输出、固件、恢复备份和详细实验记录 | 本地 `results/<项目>_<日期>/`，同组材料放在一起。保留原始数据、版本、限制和复现命令，不放入用户手册 |
 | 训练数据、业务模型及开发环境 | 本地 `datasets/`、`speech/`、`vision/`、`integration/`、`environment_migration/` 等独立目录。公开源码检出不依赖这些内容 |
 
 `tools/train_models.py` 默认在 `ai_baseon_c/build/marker-training/run-*/model/` 生成合成模型的参考数组、头文件、检查点和 C 部署包。只有显式指定 `--refresh-fixtures` 才更新四个固定参考文件。`tools/test_platform_matrix.py` 和 `tools/verify_cnn_model.py` 的默认结果分别位于库内 `build/platform-matrix/` 和 `build/cnn-verification/`。可用 `--output-dir` 指定新目录。

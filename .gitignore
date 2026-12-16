@@ -109,6 +109,10 @@
 !/ai_baseon_c/tests/fixtures/recurrent/lstm_params.npz
 
 # Documentation is for users. Reports and measurements go in results/.
+!/results/
+/results/*
+!/results/README.md
+!/results/benchmarks.csv
 /docs/*
 !/docs/guide.md
 !/docs/operators.md
