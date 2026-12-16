@@ -201,7 +201,9 @@ def check_repository(root=ROOT, *, build_system="cmake", compiler="gcc", cmake="
             arguments = python + [tools / "check_repository.py", "--internal-python-tests", test_report, "--root", root]
             if require_gui:
                 arguments.append("--require-gui")
-            child = checked("portable_python_test_whitelist", arguments, timeout=600, allow_failure=True)
+            # The full suite compiles hundreds of model variants on a single runner.
+            # Reserve five minutes of the 25-minute CI job for setup, examples and diagnostics.
+            child = checked("portable_python_test_whitelist", arguments, timeout=20 * 60, allow_failure=True)
             report["python_tests"] = json.loads(test_report.read_text(encoding="utf-8"))
             report["passed"] = child.returncode == 0 and report["python_tests"]["passed"]
             if not report["passed"]:

@@ -218,8 +218,11 @@ class AbsSiluTests(unittest.TestCase):
                                  [-0.0, -np.finfo('f').max, np.finfo('f').max])).astype(np.float32)
         x = torch.from_numpy(values).reshape(1, -1)
         reference = F.gelu(x.double()).numpy().ravel()
+        # Some FP32 host GELU kernels overflow near FLT_MAX during FX validation.
+        # Bound only the tracing sample. Exercise the full range in C against FP64.
+        example = x.clamp(-9, 9)
         with tempfile.TemporaryDirectory() as tmp:
-            with compiled(nn.GELU(), x, Path(tmp), "fp32",
+            with compiled(nn.GELU(), example, Path(tmp), "fp32",
                           extra_flags=("-DNN_FAST_ACTIVATIONS=1",)) as binary:
                 actual = binary.run(values, "run_fp32")
         self.assertTrue(np.isfinite(actual).all())
