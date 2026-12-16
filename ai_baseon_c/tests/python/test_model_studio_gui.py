@@ -1,5 +1,6 @@
 """Tk controller tests for model inspection, conversion, and deployment feedback."""
 
+from collections import deque
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ import tkinter as tk
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from _tkinter import DONT_WAIT
 
 import torch
 
@@ -66,6 +68,9 @@ app.close()
         self.error_patch = patch("model_studio.gui.messagebox.showerror", side_effect=lambda *a, **k: self.errors.append(a))
         self.error_patch.start()
         self.app = ModelStudio(self.root)
+        self.recent_sizes = deque(maxlen=5)
+        self.root.bind("<Configure>", lambda e: self.recent_sizes.append(
+            (str(e.widget), e.width, e.height)), add="+")
 
     def tearDown(self):
         if hasattr(self, "app"):
@@ -75,12 +80,31 @@ app.close()
             self.error_patch.stop()
 
     def wait_idle(self, timeout=10):
+        # update() can keep draining geometry events indefinitely. Check the
+        # deadline between events and require both the worker and Tk to go idle.
         deadline = time.monotonic() + timeout
-        while self.app.busy and time.monotonic() < deadline:
-            self.root.update()
+        while time.monotonic() < deadline:
+            if self.root.tk.dooneevent(DONT_WAIT):
+                continue
+            if not self.app.busy:
+                return
             time.sleep(0.01)
-        self.root.update()
-        self.assertFalse(self.app.busy, "Worker failed to return to idle")
+        self.fail(f"Worker busy={self.app.busy}, recent widget sizes={list(self.recent_sizes)}")
+
+    def test_hidden_scroll_frame_width_is_independent_of_wrapped_text(self):
+        canvas = tk.Canvas(self.root, width=360, highlightthickness=0)
+        body = tk.Frame(canvas)
+        self.app._mount_scroll_frame(canvas, body)
+        window, = canvas.find_all()
+        width = int(canvas.itemcget(window, "width"))
+        self.assertEqual(width, canvas.winfo_reqwidth())
+        label = tk.Label(body, text="short")
+        label.pack(fill="x")
+        body.bind("<Configure>", lambda e: label.configure(wraplength=max(80, e.width - 4)), add="+")
+        for text in ("model.c " * 100, "ok", "长文本 " * 200):
+            label.configure(text=text)
+            self.wait_idle()
+            self.assertEqual(int(canvas.itemcget(window, "width")), width)
 
     def load_fixture(self):
         self.app.model_path.set("fixture.pth")
@@ -567,7 +591,7 @@ app.close()
         rows.extend(dict(rows[0], name=f"encoder.{index}") for index in range(1, 501))
         self.app.analysis["summary"]["macs"] = 100000
         self.app._render()
-        self.root.update()
+        self.wait_idle()
         self.assertLess(len(self.app.graph.find_all()), 150)
         self.assertIn("<0.1%", self.app.details.get("1.0", "end"))
         self.app.layer_query.set("ENCODER.49")
@@ -898,7 +922,7 @@ app.close()
         self.assertIn("最小重建误差", scaling.get())
         scaling.display_variable.set("最大绝对值 · MaxAbs")
         scaling.event_generate("<<ComboboxSelected>>")
-        self.root.update()
+        self.wait_idle()
         self.assertEqual(self.app.scaling.get(), "maxabs")
 
     def test_data_driven_methods_reveal_calibration_only_when_needed(self):

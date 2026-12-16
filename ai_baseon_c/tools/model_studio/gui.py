@@ -539,9 +539,7 @@ class ModelStudio:
         self.side_canvas.configure(yscrollcommand=show_scrollbar)
         self.side_canvas.pack(side="left", fill="both", expand=True)
         side = tk.Frame(self.side_canvas, bg=SIDEBAR, padx=16, pady=4)
-        side_window = self.side_canvas.create_window((0, 0), window=side, anchor="nw")
-        side.bind("<Configure>", lambda event: self.side_canvas.configure(scrollregion=self.side_canvas.bbox("all")))
-        self.side_canvas.bind("<Configure>", lambda event: self.side_canvas.itemconfigure(side_window, width=event.width))
+        self._mount_scroll_frame(self.side_canvas, side)
         self.side_pages = {key: tk.Frame(side, bg=SIDEBAR) for key in self.step_buttons}
         self.advanced_sections = {}
         source = self.side_pages["import"]
@@ -698,6 +696,31 @@ class ModelStudio:
         self.side_primary.configure(text=text, command=command)
         self.step_action_hint.set(hint)
 
+    @staticmethod
+    def _mount_scroll_frame(canvas, body):
+        """Let the viewport determine width and the content determine scroll height."""
+        # Before a tab is mapped, Tk gives a canvas window its child's requested
+        # width by default. Wrapped labels would then resize their own container.
+        width = max(1, canvas.winfo_reqwidth())
+        window = canvas.create_window(0, 0, window=body, anchor="nw", width=width)
+        region = None
+
+        def resize(event):
+            nonlocal width
+            if event.width != width and event.width > 1:
+                width = event.width
+                canvas.itemconfigure(window, width=width)
+
+        def update_region(event):
+            nonlocal region
+            bounds = (0, 0, event.width, event.height)
+            if bounds != region:
+                region = bounds
+                canvas.configure(scrollregion=bounds)
+
+        canvas.bind("<Configure>", resize)
+        body.bind("<Configure>", update_region)
+
     def _scroll_body(self, tab):
         canvas = tk.Canvas(tab, bg="white", highlightthickness=0, height=1)
         scrollbar = ttk.Scrollbar(tab, orient="vertical", command=canvas.yview)
@@ -705,9 +728,7 @@ class ModelStudio:
         canvas.pack(fill="both", expand=True)
         canvas.configure(yscrollcommand=scrollbar.set)
         body = tk.Frame(canvas, bg="white")
-        window = canvas.create_window(0, 0, window=body, anchor="nw")
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(window, width=e.width))
-        body.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox(window)))
+        self._mount_scroll_frame(canvas, body)
         tag = f"StudioPageWheel{tab.winfo_id()}"
         def wheel(event):
             if canvas.yview() != (0.0, 1.0):
