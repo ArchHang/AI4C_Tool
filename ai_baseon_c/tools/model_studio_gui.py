@@ -37,6 +37,16 @@ def external_environment():
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--joint"]:
+        from model_converter import joint_schedule
+
+        with external_environment():
+            return joint_schedule.main(argv[1:])
+    if argv[:1] == ["--schedule"]:
+        from model_converter import compiler_schedule
+
+        with external_environment():
+            return compiler_schedule.main(argv[1:])
     if argv[:1] == ["--prepare-graph"]:
         from prepare_graph import main as prepare
         return prepare(argv[1:])

@@ -6,6 +6,7 @@ import os
 import platform
 from pathlib import Path
 import sys
+import zipfile
 import zstandard
 
 if sys.platform != "win32" or platform.machine().upper() not in {"AMD64", "X86_64"} or sys.maxsize <= 2**32:
@@ -42,8 +43,8 @@ for name in ("model_studio_gui.py", "prepare_graph.py", "library_sources.py"):
     add_file(tools_dir / name, source_tree / "tools")
 studio_modules = (
     "__init__", "advanced_pruning", "analysis", "calibration_data", "compatibility",
-    "compression", "distillation", "gui", "help_ui", "preparation", "presentation",
-    "reconstruction_pruning", "services", "validation",
+    "compression", "distillation", "gui", "help_ui", "joint", "preparation", "presentation",
+    "reconstruction_pruning", "scheduling", "services", "tables", "validation",
 )
 for name in studio_modules:
     add_file(tools_dir / "model_studio" / (name + ".py"), source_tree / "tools/model_studio")
@@ -129,6 +130,25 @@ a.binaries = checked_binaries
 # Less frequent torch features import their bundled sources on demand.
 a.pure = [(name, location, kind) for name, location, kind in a.pure
           if not name.startswith("torch.") or name in torch_startup_modules]
+# Keep sources for FX / TorchScript. Group infrequently used modules into one
+# file so the Windows bootloader need not create thousands of files at launch.
+archive = Path(workpath) / "torch_modules.zip"
+regular_data = []
+with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as bundle:
+    for name, location, kind in a.datas:
+        path = Path(name)
+        if path.parts[0] == "torch" and path.suffix == ".py":
+            parts = path.with_suffix("").parts
+            module = ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
+            if module not in torch_startup_modules and all(part.isidentifier() for part in parts):
+                # Use stable timestamps so rebuilding from the same wheel does
+                # not depend on when it was installed.
+                entry = zipfile.ZipInfo(path.as_posix())
+                bundle.writestr(entry, Path(location).read_bytes(), zipfile.ZIP_DEFLATED, compresslevel=9)
+                continue
+        regular_data.append((name, location, kind))
+regular_data.append((archive.name, str(archive), "DATA"))
+a.datas = regular_data
 pyz = PYZ(a.pure)
 exe = EXE(
     pyz, a.scripts, a.binaries, a.datas, [],

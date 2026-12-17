@@ -3,17 +3,46 @@ import hashlib
 from importlib.util import find_spec
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
+import zipfile
 
 HOOK = Path(__file__).resolve().parents[2] / "packaging/windows/cpu_kernel.py"
 RESTORE = (
     "import runpy,sys; sys._MEIPASS=sys.argv[2]; "
     "runpy.run_path(sys.argv[1])['CpuKernel'].restore()"
 )
+
+
+class DeferredSourceTests(unittest.TestCase):
+    def test_restore_only_requested_sources_and_keep_real_paths(self):
+        with tempfile.TemporaryDirectory() as name, patch.object(sys, "_MEIPASS", name, create=True):
+            root = Path(name)
+            archive = root / "torch_modules.zip"
+            with zipfile.ZipFile(archive, "w") as bundle:
+                bundle.writestr("torch/feature/__init__.py", "flag = 1")
+                bundle.writestr("torch/feature/model.py", "value = 42")
+                bundle.writestr("torch/unrelated.py", "unused = True")
+                bundle.writestr("torch/invalid/outside.py", "invalid = True")
+            with patch.object(sys, "meta_path", sys.meta_path.copy()):
+                finder = runpy.run_path(str(HOOK))["CpuKernel"]()
+            with zipfile.ZipFile(archive) as finder.sources:
+                self.assertIsNone(finder.find_spec("torch.unknown", None))
+                self.assertIsNone(finder.find_spec("torch.invalid/outside", None))
+                package = finder.find_spec("torch.feature", None)
+                self.assertEqual(package.submodule_search_locations, [str(root / "torch/feature")])
+                self.assertFalse((root / "torch/feature/model.py").exists())
+                spec = finder.find_spec("torch.feature.model", None)
+                self.assertEqual(spec.loader.get_source(spec.name), "value = 42")
+                self.assertEqual(finder.find_spec(spec.name, None).origin, spec.origin)
+                self.assertFalse((root / "torch/unrelated.py").exists())
+                self.assertFalse((root / "torch/invalid/outside.py").exists())
+                self.assertFalse(list(root.rglob("*.partial")))
 
 
 @unittest.skipUnless(os.name == "nt" and find_spec("zstandard"), "needs Windows and zstandard")

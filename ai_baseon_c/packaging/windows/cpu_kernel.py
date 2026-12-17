@@ -5,11 +5,51 @@ import sys
 
 
 class CpuKernel:
+    """Keep ordinary PyTorch imports on the stock loader and restore rare sources on demand."""
+
+    def __init__(self):
+        self.sources = None
+
     def find_spec(self, fullname, path, target=None):
-        if fullname != "torch":
+        if fullname == "torch" and self.sources is None:
+            self.restore()
+            from zipfile import ZipFile
+            self.sources = ZipFile(Path(sys._MEIPASS) / "torch_modules.zip")
+        elif fullname.startswith("torch.") and self.sources is not None:
+            return self._source_spec(fullname)
+        return None
+
+    def _source_spec(self, fullname):
+        """Preserve real source paths for inspection, relative imports and FX."""
+        base = fullname.replace(".", "/")
+        for name in (base + "/__init__.py", base + ".py"):
+            try:
+                entry = self.sources.getinfo(name)
+            except KeyError:
+                continue
+            break
+        else:
             return None
-        self.restore()
-        return None  # Let the standard torch loader import the original package.
+
+        if not all(part.isidentifier() for part in fullname.split(".")):
+            return None
+        from importlib.util import spec_from_file_location
+        source = Path(sys._MEIPASS) / name
+        if not source.is_file():
+            # Workers can share a directory. Only publish a complete, CRC-checked
+            # file and let the first writer win if two processes import it.
+            source.parent.mkdir(parents=True, exist_ok=True)
+            temporary = source.with_suffix(f".{os.getpid()}.partial")
+            try:
+                temporary.write_bytes(self.sources.read(entry))
+                try:
+                    temporary.rename(source)
+                except FileExistsError:
+                    if not source.is_file():
+                        raise
+            finally:
+                temporary.unlink(missing_ok=True)
+        return spec_from_file_location(fullname, source)
 
     @staticmethod
     def restore():

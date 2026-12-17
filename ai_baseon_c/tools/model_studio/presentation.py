@@ -15,13 +15,11 @@ METHODS = {
 
 PRECISIONS = {"INT8 · 量化推理": "int8", "INT16 · 高精度量化": "int16",
               "FP32 · 浮点参考": "fp32", "INT8 + FP32 · 双版本": "both"}
-GRAPH_SCHEDULES = {
-    "浮点重定标 · FP32": "float",
-    "定点重定标 · Q28": "q28",
-    "自动 · 均衡": "balanced",
-    "自动 · RAM 优先": "ram",
-    "自动 · 参数空间优先": "flash",
-    "静态 · 自适应小数位": "adaptive",
+DEPLOYMENT_GOALS = {
+    "自动均衡（推荐）": "balanced",
+    "推理速度优先": "speed",
+    "RAM 占用优先": "ram",
+    "Flash 参数空间优先": "flash",
 }
 SCALINGS = {"最大绝对值 · MaxAbs": "maxabs", "最小重建误差 · MSE": "mse",
             "最小二乘细化 · Refine": "refine"}
@@ -40,15 +38,14 @@ METHOD_HINTS = {
 }
 
 HELP = {
-    "q28": "自动模式在当前精度下比较浮点与定点重定标，优先满足已应用的部署预算。\n"
-           "均衡优先减少重算。RAM 优先允许重算更多点积。参数空间优先按常量数组大小比较。"
-           "选好后点击更新资源估算查看结果，速度和精度请用目标设备与验证集确认。\n"
-           "Q28 用带 28 位小数的定点系数换算整数码。静态自适应按安全范围选 28～48 位，"
-           "只提高卷积和全连接投影的系数精度。\n"
-           "动态模式根据当前输入求步长。单独导出 INT8 时可在“检查部署预算”限制工作区，"
-           "空间紧张时会重算部分层的点积。动态和静态都支持符合条件的残差、门控和平均池化。\n"
-           "每个查表激活额外使用 1,023 字节。未覆盖的连接仍可使用浮点。"
-           "请用独立数据比较准确率。",
+    "goal": "先满足已应用的预算，再比较同一精度的执行方案。\n"
+            "均衡模式尽量避免重算，在整数方案中优先节省 RAM。速度优先更看重"
+            "可直接传递整数的输出规模。两者均按计算图估算，不代表实测耗时。\n"
+            "RAM 优先允许重算部分点积。Flash 优先比较常量数组，不含程序代码。"
+            "导出后请用目标设备和独立数据验证。",
+    "adaptive": "仅用于静态 INT8。启用后要求图中存在可用的定点连接，"
+                "根据溢出边界为卷积、全连接选择 28 至 48 位小数。"
+                "请检查导出后的分数变化。",
     "static_head_profile": "选择训练时保存的静态输出层 JSON，并沿用拟合时的权重定标方式。导出时核对模型、激活量程、校准样本及分类头量化。留空使用普通均衡校准。",
     "target": "自动模式按目标编译选项选择可用内核。需要跨平台标量实现时请选择通用 C。"
               "F407 严格模式给出 Armv7-M 软浮点编译参数。\n"
@@ -103,9 +100,13 @@ HELP = {
              "速度取决于目标芯片与内存配置，必须分别实测；该选项不是所有平台的加速保证。",
     "activations": "动态模式按当前输入定标，不需要数据集。静态模式使用训练样本预先固定步长，"
                    "超出范围会饱和。INT8 可另选 Q28 减少层间浮点转换。循环图使用动态定标。",
-    "recurrent_block": "1 步使用最小工作区。2 步让相邻输入共用一次权重读取，"
-                       "额外暂存两步输入投影。隐藏状态仍按时间顺序更新。"
-                       "自动模式在预算允许且序列至少有两步时优先合并投影，否则使用 1 步。",
+    "recurrent_block": "1 步需要较少的工作区。2 步让相邻输入共享权重，"
+                       "增加投影暂存。隐藏状态始终按时间顺序更新。"
+                       "自动模式按形状、优化目标与预算选择，速度请在目标设备复核。",
+    "recurrent_policy": "建议使用逐步动态定标。实验选项适合比较独立短序列。\n"
+                        "固定步长按 1/127 编码隐藏状态，仅限 Tanh RNN 或标准 LSTM。"
+                        "Q28 合并两路点积，部分处理器会变慢。\n"
+                        "两种选项都可能改变预测，长时间连续输入请保留默认值。",
     "structure": "结构图展示逻辑节点。融合层或 Flatten 可以复用缓冲区。\n"
                  "理论 MAC 只统计乘加，不含偏置、激活、池化及量化开销。\n"
                  "未知 state_dict 不能仅凭权重形状可靠还原连接关系。",
@@ -148,6 +149,32 @@ def _budget_line(name: str, capacity: str, reserve: str, required: int) -> tuple
     status = "至少超出" if difference < 0 else "最多余下"
     return (f"{name}    可分配 {available:,} B    下界 {required:,} B    "
             f"{status} {abs(difference):,} B", difference < 0)
+
+
+def selection_summary(search: dict) -> str:
+    """Describe the resolved schedule without implying measured speed."""
+    decision = search["decision"]
+    row = search["candidates"][search["selected"]]
+    if decision == "native":
+        return ""
+    if decision == "budget_exceeded":
+        return "当前预算不足"
+    if decision == "projection_grouping":
+        return f"循环层使用 {row['recurrent_block']} 步输入投影"
+    if decision == "no_integer_path":
+        return "没有可直连的整数层，保留浮点后处理"
+    if decision == "integer_over_budget":
+        return "定点方案超出预算，使用浮点重定标"
+    if decision == "floating_ranked_first":
+        return "按当前目标选用浮点重定标"
+    outputs = search["projection_outputs"]
+    count = sum(value == "q28" for value in outputs.values())
+    text = f"{count} 个卷积或全连接输出直接传递整数"
+    if decision in ("without_tables", "fewer_tables"):
+        text += "，部分激活使用浮点以节省查表空间"
+    if decision == "without_replay_layers":
+        text += "，部分输出使用浮点以减少重算"
+    return text
 
 
 def deployment_budget(report: dict, flash: str, sram: str, flash_reserve: str,

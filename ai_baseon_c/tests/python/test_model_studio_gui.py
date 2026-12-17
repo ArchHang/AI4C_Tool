@@ -113,6 +113,96 @@ app.close()
             self.app.import_model()
             self.wait_idle()
 
+    def test_joint_dialog_uses_current_weights_and_two_capacities(self):
+        from model_converter import save_graph_checkpoint
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        source = Path(folder.name) / "joint.pth"
+        graph = torch.nn.Sequential(torch.nn.Conv1d(1, 4, 3), torch.nn.ReLU(),
+                                    torch.nn.Flatten(), torch.nn.Linear(24, 2))
+        save_graph_checkpoint(graph.eval(), torch.ones(1, 1, 8), source)
+        self.app.model_path.set(str(source))
+        self.app.import_model()
+        self.wait_idle()
+        self.assertFalse(self.errors)
+        self.app.current.changes.append("edited")
+        dialog = self.app._open_joint()
+        dialog.ram.set("24")
+        dialog.flash.set("144")
+        dialog.stack.set("-2")
+        dialog.submit()
+        self.assertTrue(self.errors)
+        self.errors.clear()
+        dialog.stack.set("")
+        fake = dict(
+            selected="m0_default", eligible_count=1, layouts={"m0": dict(extra_macs=0)},
+            candidates=[dict(id="m0_default", layout="m0", ram_bytes=4096,
+                             model_stack_bytes=128, workspace_bytes=2048,
+                             flash_bytes=5000)])
+        with tempfile.TemporaryDirectory() as tmp:
+            dialog.destination.set(str(Path(tmp) / "output"))
+            with patch.object(self.root, "report_callback_exception") as callback, \
+                    patch("model_converter.joint_schedule.schedule", return_value=fake) as schedule, \
+                    patch("model_studio.gui.messagebox.showinfo") as info:
+                dialog.submit()
+                self.wait_idle()
+                callback.assert_not_called()
+                self.assertFalse(self.errors)
+                schedule.assert_called_once()
+                args, kwargs = schedule.call_args
+                self.assertIs(args[0], self.app.current.spec)
+                self.assertEqual(len(kwargs["checkpoint_sha256"]), 64)
+                self.assertTrue(kwargs["emit_trials"])
+                self.assertEqual(kwargs["limits"].ram_bytes, 24576)
+                self.assertEqual(kwargs["limits"].flash_bytes, 147456)
+                self.assertIsNone(kwargs["limits"].stack_bytes)
+                self.assertIn("暂用", info.call_args.args[1])
+
+    def test_schedule_dialog_handles_an_existing_export_without_an_open_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp)
+            (package / "manifest.json").write_text("{}", encoding="utf-8")
+            self.app.export_location.set(tmp)
+            dialog = self.app._open_schedule()
+            self.assertEqual(dialog.package.get(), tmp)
+            self.assertFalse(dialog.mix_layers.get())
+            dialog.mix_layers.set(True)
+            self.assertTrue(dialog.evidence[0].instate(["disabled"]))
+            dialog.destination.set(tmp)
+            dialog.submit()
+            self.assertEqual(len(self.errors), 1)
+            self.assertFalse(self.app.busy)
+            dialog.destination.set(str(package / "dest"))
+            dialog.goal.set("按设备实测周期选择")
+            dialog.submit()
+            self.assertEqual(len(self.errors), 2)
+            self.assertFalse(dialog.evidence[0].instate(["disabled"]))
+            timing = package / "timings.json"
+            timing.write_bytes(b"{}")
+            dialog.timings.set(str(timing))
+            dialog.core.set("M7")
+            for text in ("0", "-1", "3.5", "１２", "4294967296", "1"*4096):
+                dialog.frame_limit.set(text)
+                dialog.submit()
+                self.assertFalse(self.app.busy)
+            self.assertEqual(len(self.errors), 8)
+            dialog.frame_limit.set(" 256 ")
+            dialog.load_limit.set("16384")
+            fake = dict(selected="default", compiler="GCC", core="m7", goal="measured",
+                        candidates=[dict(id="default", load_bytes=64, max_frame_bytes=16)],
+                        measurement=dict(samples=5, candidates=[dict(id="default", median_cycles=100)]))
+            with patch("model_converter.compiler_schedule.schedule", return_value=fake) as schedule, \
+                    patch("model_studio.gui.messagebox.showinfo") as info:
+                dialog.submit()
+                self.wait_idle()
+                schedule.assert_called_once_with(package, package / "dest", core="m7",
+                                                 compiler="arm-none-eabi-gcc", goal="measured",
+                                                 timings=timing, emit_trials=False, mix_layers=True,
+                                                 max_load_bytes=16384, max_frame_bytes=256)
+                self.assertIn("100 周期", info.call_args.args[1])
+                self.assertEqual(self.app.export_location.get(), tmp)
+
     def test_budget_detects_overflow_exact_fit_and_invalid_limits(self):
         report = report_fixture()
         report["deployment"].update(
@@ -159,6 +249,87 @@ app.close()
         self.app.show_layer(0)
         self.assertIn("Linear", self.app.layer_details.get("1.0", "end"))
 
+    def test_large_tables_pause_resume_and_discard_stale_rows(self):
+        self.load_fixture()
+        app = self.app
+        batch = app.report_tables.BATCH_SIZE
+        for key in ("layers", "tensors"):
+            row = app.analysis[key][0]
+            app.analysis[key] = [dict(row, name=f"{key}-{i}") for i in range(3 * batch + 1)]
+        app._render()
+        self.assertFalse(app.layers.get_children())
+        self.assertFalse(app.tensors.get_children())
+        _, layers, tensors = app.step_tabs["import"]
+        app.tabs.select(layers)
+        app.report_tables._resume()
+        self.assertEqual(len(app.layers.get_children()), batch)
+        app.tabs.select(tensors)
+        app.report_tables._resume()
+        self.assertEqual(len(app.tensors.get_children()), batch)
+        app.tabs.select(layers)
+        deadline = time.monotonic() + 3
+        while len(app.layers.get_children()) <= 3 * batch and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(.002)
+        self.assertEqual(len(app.layers.get_children()), 3 * batch + 1)
+        self.assertEqual(app.layers.item(str(3 * batch), "values")[0], f"layers-{3 * batch}")
+        self.assertEqual(len(app.tensors.get_children()), batch)
+        app.tabs.select(tensors)
+        app.report_tables._resume()
+        self.assertIsNotNone(app.report_tables.job)
+        self.load_fixture()
+        self.assertIsNone(app.report_tables.job)
+        self.assertEqual(app.tensors.get_children(), ("0",))
+        self.assertEqual(app.tensors.item("0", "values")[0], "weight")
+
+    def test_navigation_reuses_callbacks_and_hides_stale_metrics(self):
+        self.load_fixture()
+        app = self.app
+        buttons = (app.side_primary, app.side_secondary)
+        commands = [str(b.cget("command")) for b in buttons]
+        for _ in range(5):
+            app._select_step("import")
+            app.side_primary.invoke()
+            self.assertEqual(app.current_step, "export")
+        self.assertEqual([str(b.cget("command")) for b in buttons], commands)
+        toggle, panel = app.advanced_sections["quantization"]
+        self.assertFalse(panel.winfo_manager())
+        toggle.invoke()
+        app.scaling.set("mse")
+        toggle.invoke()
+        self.assertIn("MSE", app.deploy_values["precision"].get())
+        app.precision.set("fp32")
+        self.assertFalse(app.quantization_host.winfo_manager())
+        self.assertEqual(app.card_values["workspace_bytes_lower_bound"].get(), "待更新")
+        app.precision.set("int8")
+        app.scaling.set("maxabs")
+        self.assertEqual(app.card_values["workspace_bytes_lower_bound"].get(), "4 B")
+
+    def test_export_page_exposes_optional_c_check_and_requires_input(self):
+        self.load_fixture()
+        app = self.app
+        app._select_step("export")
+        app.advanced_sections["verification"][0].invoke()
+        self.assertFalse(app.verification_fields.winfo_manager())
+        app.verify_check.invoke()
+        self.assertTrue(app.verification_fields.winfo_manager())
+        self.assertIn("缺少验证数据", app.preview_status.cget("text"))
+        with patch("model_studio.gui.filedialog.askdirectory", return_value="") as choose:
+            app.export_c()
+        choose.assert_not_called()
+        self.assertIn("独立验证文件", self.errors[-1][1])
+        with patch("model_studio.gui.filedialog.askdirectory", return_value="") as choose:
+            app.activation_policy.set("static")
+            app.ptq_data.set("training.npz")
+            app.dataset.set("training.npz")
+            app.export_c()
+        choose.assert_not_called()
+        self.assertIn("两份独立数据", self.errors[-1][1])
+        app.dataset.set("samples.npz")
+        self.assertIn("samples.npz", app.deploy_values["check"].get())
+        app.verify_check.invoke()
+        self.assertEqual(app.deploy_values["check"].get(), "未开启")
+
     def test_budget_applies_only_when_requested(self):
         self.load_fixture()
         initial = ("512", "128", "100", "16")
@@ -200,7 +371,7 @@ app.close()
             self.app.model_path.set(str(source))
             self.app.import_model()
             self.wait_idle()
-            self.app.requantization.set("q28")
+            self.assertEqual(self.app.deployment_goal.get(), "balanced")
             self.app.reanalyze()
             self.wait_idle()
             self.app.budget_values = ("32", "0.125", "0", "0")
@@ -285,7 +456,7 @@ app.close()
             self.app.import_model()
             self.wait_idle()
             self.app._select_step("export")
-            self.app.requantization.set("ram")
+            self.app.deployment_goal.set("ram")
             self.app.scaling.set("refine")
             self.app.reanalyze()
             self.wait_idle()
@@ -300,13 +471,103 @@ app.close()
             manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(search, manifest["optimization"])
             self.app.activation_policy.set("static")
-            self.app.requantization.set("adaptive")
+            self.assertTrue(self.app.coefficient_fields.winfo_manager())
+            self.app.affine_bits.set("adaptive")
             self.app.reanalyze()
             self.wait_idle()
             self.assertFalse(self.errors)
             self.assertFalse(self.app._estimate_changed())
             self.app.activation_policy.set("dynamic")
-            self.assertEqual(self.app.requantization.get(), "q28")
+            self.assertEqual(self.app.affine_bits.get(), "standard")
+            self.assertEqual(self.app.deployment_goal.get(), "ram")
+
+    def test_sequence_controls_apply_to_captured_graph_and_clear_on_fp32(self):
+        from model_converter import save_graph_checkpoint
+
+        class Sequence(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layer = torch.nn.LSTM(5, 7, batch_first=True)
+                self.head = torch.nn.Linear(7, 2)
+
+            def forward(self, x):
+                y, _ = self.layer(x)
+                return self.head(y[:, -1])
+
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "sequence.pth"
+            save_graph_checkpoint(Sequence().eval(), torch.ones(1, 5, 5), source)
+            self.app.model_path.set(str(source))
+            self.app.import_model()
+            self.wait_idle()
+            self.app._select_step("export")
+            self.assertEqual(self.app.recurrent_block.get(), "auto")
+            self.assertEqual(self.app.feedback_fields.winfo_manager(), "pack")
+            self.app.recurrent_block.set("2")
+            self.app.recurrent_policy.set("bounded_q28")
+            self.assertTrue(self.app._estimate_changed())
+            with patch("model_studio.gui.filedialog.askdirectory", return_value=temp):
+                self.app._export_shortcut()
+                self.wait_idle()
+            self.assertFalse(self.errors)
+            package = Path(self.app.export_location.get())
+            saved = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["recurrent"]["block"], 2)
+            self.assertEqual(saved["recurrent"]["policy"], "bounded_q28")
+            self.app.precision.set("fp32")
+            self.assertFalse(self.app.feedback_fields.winfo_manager())
+            self.assertEqual(self.app.recurrent_policy.get(), "dynamic")
+            self.app.precision.set("int8")
+            self.assertEqual(self.app.recurrent_block.get(), "auto")
+
+    def test_gru_matching_uses_training_data_and_clears_on_precision_change(self):
+        import numpy as np
+        from model_converter import save_graph_checkpoint
+
+        class Sequence(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.cell = torch.nn.GRU(5, 7, batch_first=True)
+
+            def forward(self, x):
+                return self.cell(x)[0][:, -1]
+
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp) / "train.npy"
+            sample = torch.randn(16, 3, 5)
+            np.save(data, sample.numpy())
+            source = Path(temp) / "gru.pth"
+            save_graph_checkpoint(Sequence().eval(), sample[:1], source)
+            self.app.model_path.set(str(source))
+            self.app.import_model()
+            self.wait_idle()
+            self.app._select_step("export")
+            self.assertEqual(self.app.analysis["summary"]["macs"], 3 * 3 * 7 * (5 + 7))
+            self.assertEqual(self.app.match_check.winfo_manager(), "pack")
+            self.assertEqual(self.app.gate_check.winfo_manager(), "pack")
+            self.app.fixed_gates.set(True)
+            self.app.match_weights.set(True)
+            self.app.ptq_data.set(str(data))
+            self.assertTrue(self.app._estimate_changed())
+            with patch("model_studio.gui.filedialog.askdirectory", return_value=temp):
+                self.app._export_shortcut()
+                self.wait_idle(timeout=60)
+            self.assertFalse(self.errors)
+            path = Path(self.app.export_location.get()) / "manifest.json"
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["weight_matching"]["samples"], 16)
+            self.assertEqual(saved["fixed_gates"]["table_bytes"], 1028)
+            self.assertEqual(saved["parameter_bytes"], self.app.analysis["summary"]["deployed_parameter_bytes"])
+            self.assertIn("复核集 RMSE", self.app.export_summary.get())
+            self.assertFalse(self.app._estimate_changed())
+            self.app.precision.set("int16")
+            self.assertFalse(self.app.match_weights.get())
+            self.assertFalse(self.app.match_fields.winfo_manager())
+            self.assertNotIn("calibration_method", self.app._report_options())
+            self.assertTrue(self.app.fixed_gates.get())
+            self.app.precision.set("fp32")
+            self.assertFalse(self.app.fixed_gates.get())
+            self.assertFalse(self.app.gate_check.winfo_manager())
 
     def test_q28_controls_follow_real_graph_and_export(self):
         from model_converter import save_graph_checkpoint
@@ -320,8 +581,11 @@ app.close()
             self.app.import_model()
             self.wait_idle()
             self.app._select_step("export")
-            self.assertEqual(self.app.q28_host.winfo_manager(), "pack")
-            self.app.requantization.set("q28")
+            self.assertEqual(self.app.goal_host.winfo_manager(), "pack")
+            self.assertEqual(len(self.app.goal_box.cget("values")), 4)
+            self.assertNotIn("Q28", str(self.app.goal_box.cget("values")))
+            self.assertFalse(self.app._estimate_changed())
+            self.app.deployment_goal.set("speed")
             self.assertTrue(self.app._estimate_changed())
             with patch("model_studio.gui.filedialog.askdirectory", return_value=temp):
                 self.app._export_shortcut()
@@ -333,8 +597,8 @@ app.close()
             self.assertEqual(len(manifest["q28"]["paths"]), 1)
             self.assertIn("Q28", self.app.export_summary.get())
             self.app.precision.set("int16")
-            self.assertEqual(self.app.requantization.get(), "float")
-            self.assertFalse(self.app.q28_host.winfo_manager())
+            self.assertEqual(self.app.deployment_goal.get(), "balanced")
+            self.assertFalse(self.app.goal_host.winfo_manager())
             with patch("model_studio.gui.filedialog.askdirectory", return_value=temp):
                 self.app._export_shortcut()
                 self.wait_idle()
@@ -345,8 +609,8 @@ app.close()
             self.assertEqual(record["quantized_projection"]["accumulator_bits"], 64)
             self.assertNotIn("q28", record)
             self.app.precision.set("fp32")
-            self.assertEqual(self.app.requantization.get(), "float")
-            self.assertFalse(self.app.q28_host.winfo_manager())
+            self.assertEqual(self.app.deployment_goal.get(), "balanced")
+            self.assertFalse(self.app.goal_host.winfo_manager())
 
     def test_real_image_graph_import_options_and_export(self):
         from model_converter import save_graph_checkpoint
@@ -407,7 +671,7 @@ app.close()
             self.assertEqual(tuple(self.app.method_box.cget("values")), ("范围定标 · MinMax",))
             self.app.precision.set("int8")
             # Global average pooling can now join the dynamic integer path.
-            self.assertEqual(self.app.q28_host.winfo_manager(), "pack")
+            self.assertEqual(self.app.goal_host.winfo_manager(), "pack")
             import numpy as np
             data = Path(temp) / "train.npy"
             np.save(data, np.ones((2, 3, 5, 7), dtype=np.float32))
