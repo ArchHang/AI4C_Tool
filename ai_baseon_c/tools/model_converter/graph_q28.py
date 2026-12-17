@@ -7,10 +7,25 @@ import numpy as np
 
 from . import graph_integer
 from .graph_memory import Scratch
-from .graph_ops import AFFINE, CONVOLUTIONS, VIEWS
+from .graph_ops import ADAPTIVE_MAX, AFFINE, CONVOLUTIONS, VIEWS, tensor_shape
 from .graph_plan import GraphPlan, make_plan
 from .graph_replay import Projection
 from .schema import ConversionError, ModelSpec
+
+
+SMOOTH_GATES = frozenset({"sigmoid", "tanh"})
+GATE_ENTRIES = 193
+
+
+def gate_nodes(plan: GraphPlan) -> list[int]:
+    """Find projections sharing the same negative sigmoid table."""
+    return [i for i, edge in plan.q28.items() if edge.activation in SMOOTH_GATES]
+
+
+def gate_table() -> np.ndarray:
+    """Q16 samples at 0, -1/16, ..., -12, generated once on the host."""
+    x = np.arange(GATE_ENTRIES, dtype=np.float64) / 16
+    return np.rint(65536 / (1 + np.exp(x))).astype(np.uint16)
 
 
 @dataclass(frozen=True)
@@ -51,11 +66,12 @@ def _dynamic_tail(nodes, index, uses):
             bn = cursor + 1
         elif (activation == "identity" and pool is None
               and (op == "relu" or (affine and op in (
-                  "relu6", "abs", "silu", "hardsigmoid", "hardswish")))):
+                  "relu6", "abs", "silu", "hardsigmoid", "hardswish",
+                  "sigmoid", "tanh")))):
             activation = op
         elif (op in graph_integer.MAXIMUM and pool is None
               and nodes[index]["op"] in CONVOLUTIONS
-              and activation in ("identity", "relu", "relu6", "hardsigmoid")
+              and activation in ("identity", "relu", "relu6", "hardsigmoid", "sigmoid", "tanh")
               and _supported_pool(node, nodes[cursor])
               and nodes[cursor]["shape"] == nodes[index]["shape"]):
             pool = cursor + 1
@@ -64,13 +80,13 @@ def _dynamic_tail(nodes, index, uses):
         cursor += 1
 
     readers = tuple(uses[cursor])
-    positive = activation in ("relu", "relu6", "hardsigmoid")
+    positive = activation in ("relu", "relu6", "hardsigmoid", "sigmoid")
     unit = graph_integer.Unit(cursor, readers, bn=bn, relu=positive)
     edge = Edge(readers[0] if readers else -1, bn, positive, pool, activation)
     return unit, edge
 
 
-def _dynamic_units(spec, plan):
+def _dynamic_units(spec, plan, float_outputs=frozenset()):
     """Separate byte tensors from float-only readers, including model outputs."""
     nodes = spec.metadata["nodes"]
     uses = [[] for _ in nodes]
@@ -81,6 +97,7 @@ def _dynamic_units(spec, plan):
     uses[spec.metadata["output"]].append(len(nodes))
 
     live, edges, skipped = {}, {}, {}
+    nonnegative = set()
     for i, node in enumerate(nodes):
         if node["op"] in AFFINE:
             if i in plan.floating or (i in plan.per_channel and node["shape"][0] != 1):
@@ -89,15 +106,35 @@ def _dynamic_units(spec, plan):
         elif node["op"] in {"add", "mul", "resize"} | graph_integer.MEAN:
             if not graph_integer.eligible(nodes, i, plan):
                 continue
+        elif node["op"] in ADAPTIVE_MAX:
+            # All source pixels are covered. With a nonnegative producer
+            # the maximum and therefore the dynamic step cannot change.
+            source = node["inputs"][0]
+            if source not in nonnegative:
+                continue
+            unit, _ = _dynamic_tail(nodes, i, uses)
+            if any(t >= len(nodes) or nodes[t]["op"] not in AFFINE for t in unit.readers):
+                continue
+            live[i] = unit
+            continue
         else:
             continue
         if node["op"] == "resize":
             live[i] = graph_integer.Unit(i, tuple(uses[i]))
             continue
         unit, edge = _dynamic_tail(nodes, i, uses)
+        # Replace an existing input quantizer. Rounding two separate branches
+        # before a gate or residual would introduce a new error source.
+        if edge.activation in SMOOTH_GATES and any(
+                t < len(nodes) and nodes[t]["op"] not in AFFINE | ADAPTIVE_MAX
+                for t in unit.readers):
+            skipped[i] = "preserve gate precision before a non-affine reader"
+            continue
         live[i] = unit
         if node["op"] in AFFINE:
             edges[i] = edge
+            if edge.relu:
+                nonnegative.add(unit.end)
 
     # Keep a step vector live only across one private edge. Consecutive
     # depthwise layers receive non-overlapping slices of the same vector.
@@ -106,8 +143,10 @@ def _dynamic_units(spec, plan):
             if unit.readers != (unit.end + 1,):
                 del live[source]
 
-    # An affine may still consume bytes when its own output is floating.
-    # A join must have byte inputs on both sides and a compatible consumer.
+    # A floating projection output can still consume an encoded input.
+    # Keep its reader role, then propagate invalidations across joins.
+    for i in float_outputs:
+        live.pop(i, None)
     graph_integer.prune_units(nodes, live, set(edges), plan.per_channel)
     for i in list(edges):
         if i in live:
@@ -200,7 +239,12 @@ def _static_boundaries(spec, plan, skipped, units, precision):
     return bridges
 
 
-def select(spec: ModelSpec, plan: GraphPlan, enabled: bool, precision: str) -> GraphPlan:
+class NoIntegerPath(ConversionError):
+    """A valid graph has no usable integer connection for this candidate."""
+
+
+def select(spec: ModelSpec, plan: GraphPlan, enabled: bool, precision: str,
+           *, float_outputs: frozenset[int] = frozenset()) -> GraphPlan:
     """Preserve the original FP32 schedule and change only safe INT8 edges."""
     if type(enabled) is not bool or (enabled and precision not in ("int8", "both")):
         raise ConversionError("q28 requires a boolean switch and an INT8 graph")
@@ -208,9 +252,10 @@ def select(spec: ModelSpec, plan: GraphPlan, enabled: bool, precision: str) -> G
         return plan
     nodes = spec.metadata["nodes"]
     edges, skipped, dynamic = {}, {}, {}
-    units = graph_integer.select_units(spec, plan) if plan.scales else {}
+    units = graph_integer.select_units(
+        spec, plan, float_outputs=float_outputs) if plan.scales else {}
     if not plan.scales:
-        dynamic, edges, skipped = _dynamic_units(spec, plan)
+        dynamic, edges, skipped = _dynamic_units(spec, plan, float_outputs)
     else:
         for i, node in enumerate(nodes):
             if node["op"] not in AFFINE:
@@ -224,7 +269,9 @@ def select(spec: ModelSpec, plan: GraphPlan, enabled: bool, precision: str) -> G
                 skipped[i] = ("model output" if i == spec.metadata["output"] else
                               "float output or incompatible reader/scale")
     if not edges:
-        raise ConversionError("没有可用的 Q28 层间连接。请检查分支、激活与池化条件，或选择浮点重定标。")
+        raise NoIntegerPath("没有可用的 Q28 层间连接。请使用自动规划，或检查分支、激活与池化条件。")
+    for i in float_outputs:
+        skipped[i] = "floating rescale selected by the deployment planner"
     consumers = {j for u in (units or dynamic).values() for j in u.readers}
     peaks = {i: j for i, j in plan.peaks.items() if j not in consumers}
     # A byte input has its own arena lifetime. It cannot share the transient
@@ -267,6 +314,72 @@ def spatial_tiles(spec: ModelSpec, plan: GraphPlan) -> dict[str, list[str]]:
     return eligible
 
 
+def _direct_pool(spec: ModelSpec, index: int, plan: GraphPlan) -> bool:
+    """Prove that the fused kernel can read four windows without padding checks."""
+    node = spec.metadata["nodes"][index]
+    if (not plan.scales or node["op"] != "conv1d" or plan.q28[index].pool is None
+            or index in plan.resize_convs or index in plan.channel_tiles):
+        return False
+    attrs = node["attrs"]
+    width = spec.arrays[node["params"]["weight"]].shape[-1]
+    return (node["shape"][0] == 1 and node["shape"][-1] >= 16
+            and width in (3, 5) and not any(attrs["padding"])
+            and attrs["stride"][0] == 1 and attrs.get("dilation", (1,))[0] == 1)
+
+
+def pool3_eligible(spec: ModelSpec, plan: GraphPlan, index: int) -> bool:
+    """Prove storage, geometry and quantization equivalence before emitting the fast path."""
+    node = spec.metadata["nodes"][index]
+    pool = plan.q28[index].pool
+    if (plan.scales or pool is None or node["op"] != "conv2d" or node["shape"][0] != 1
+            or index in plan.recompute or index in plan.resize_convs
+            or index in plan.channel_links or index in plan.channel_offsets
+            or index in plan.per_channel or index in plan.packed):
+        return False
+    attrs = node["attrs"]
+    shape = spec.arrays[node["params"]["weight"]].shape
+    source = tensor_shape(spec, node["inputs"][0])
+    return (shape[2:] == (3, 3) and all(s == 1 for s in attrs["stride"])
+            and not (shape[1] == 1 and attrs["groups"] > 1)
+            and source[-1] >= 6 and node["shape"][-1] >= 4
+            and all(d == 1 for d in attrs.get("dilation", (1,)))
+            and all(p in (0, 1) for p in attrs["padding"])
+            and spec.metadata["nodes"][pool]["op"] == "maxpool2d")
+
+
+def _layer_windows(spec: ModelSpec, plan: GraphPlan) -> list[dict]:
+    """Describe switchable windows, never allocate storage or enable a new packed path."""
+    layers = []
+    nodes = spec.metadata["nodes"]
+    tiled = set(plan.channel_tiles)
+    tiled.update(tile.reader for tile in plan.channel_tiles.values())
+    for i, edge in plan.q28.items():
+        node = nodes[i]
+        if (node["op"] not in CONVOLUTIONS or i in tiled or i in plan.resize_convs
+                or i in plan.recompute or i in plan.channel_links):
+            continue
+        attrs = node["attrs"]
+        shape = spec.arrays[node["params"]["weight"]].shape
+        width = shape[-1]
+        if (width not in (3, 5, 7) or attrs["stride"][-1] != 1
+                or attrs.get("dilation", (1,))[-1] != 1
+                or (shape[1] == 1 and attrs["groups"] > 1)):
+            continue
+        output = node["shape"][-1]
+        columns = output - output % 2 if edge.pool is not None else output
+        padding = attrs["padding"][-1]
+        source = tensor_shape(spec, node["inputs"][0])
+        if columns < padding + 4 or source[-1] < width + 3:
+            continue
+        layers.append({
+            "index": i, "name": node["name"], "width": width,
+            "pool3": pool3_eligible(spec, plan, i),
+            "macs": int(prod(node["shape"]) * prod(shape[1:])),
+            "packed": i in plan.static_strips if plan.scales else i in plan.packed,
+        })
+    return layers
+
+
 def kernel_candidates(spec: ModelSpec, plan: GraphPlan) -> dict:
     """Report shape eligibility separately from compiler and ISA availability."""
     nodes = spec.metadata["nodes"]
@@ -296,6 +409,7 @@ def kernel_candidates(spec: ModelSpec, plan: GraphPlan) -> dict:
         elif name in depthwise and tuple(kernel) == (3, 3):
             families["depthwise_3x3"].append(name)
     contract = {
+        "layer_windows": _layer_windows(spec, plan),
         "scope": "Shape candidates only. Compiler ISA, flags and tails select actual instructions.",
         "families": families, "activation": "signed int8 [-127,127]",
         "accumulator": "int32", "weight_scale_axis": 0, "rounding": "nearest_even",
@@ -305,7 +419,26 @@ def kernel_candidates(spec: ModelSpec, plan: GraphPlan) -> dict:
     if panels:
         contract["dsp_panel"] = {
             "nodes": panels, "temporary_stack_arrays_bytes": 512,
-            "automatic_target": "Cortex-M7 with DSP", "control": "NN_GRAPH_DSP_PANEL",
+            "automatic_target": "Cortex-M4 or Cortex-M7 with DSP", "control": "NN_GRAPH_DSP_PANEL",
+        }
+    direct = [nodes[i]["name"] for i in plan.q28 if _direct_pool(spec, i, plan)]
+    if direct:
+        contract["direct_conv1d_max"] = {
+            "automatic_target": "Cortex-M4 with DSP, when strip packing is inactive",
+            "control": "NN_GRAPH_USE_WINDOW", "nodes": direct,
+        }
+    if plan.static_strips:
+        contract["static_conv1d"] = {
+            "automatic_target": "Cortex-M4 with DSP",
+            "control": "NN_GRAPH_STATIC_PACK",
+            "temporary_stack_arrays_bytes": _stack_bytes(plan),
+            "short_strip_stack_bytes": _stack_bytes(plan, short=True),
+            "nodes": {
+                nodes[i]["name"]: {
+                    "output_block": block.channels, "scratch_bytes": block.size,
+                    "arena_offset_bytes": 4 * plan.packed[i] if i in plan.packed else None,
+                } for i, block in plan.static_strips.items()
+            },
         }
     return {**spatial, "kernel_candidates": contract}
 
@@ -328,6 +461,11 @@ def describe(spec: ModelSpec, plan: GraphPlan) -> dict:
                               for i, j in plan.channel_links.items()}}
            if plan.channel_links else {}),
         "range": [-127, 127],
+        **({"dynamic_gates": {
+            "table_bytes": GATE_ENTRIES * 2,
+            "nodes": {nodes[i]["name"]: e.activation for i, e in plan.q28.items()
+                      if e.activation in SMOOTH_GATES},
+        }} if gate_nodes(plan) else {}),
         "fused_residuals": [nodes[i]["name"] for i in plan.merged_sums],
         **({"fused_max_pools": {nodes[i]["name"]: nodes[j]["name"]
                                 for i, j in plan.fused_max_pools.items()}}
@@ -486,8 +624,8 @@ def _packed_bytes(spec: ModelSpec, index: int) -> int:
     return 4 * pairs * (min(outputs // groups, 16) * width + 8 + width - 1)
 
 
-def packing_requests(spec: ModelSpec, plan: GraphPlan):
-    """Only a single-pass producer can use the buffered kernels."""
+def _strip_candidates(spec: ModelSpec, plan: GraphPlan):
+    """Only single-pass, contiguous input windows can share an eight-column strip."""
     nodes = spec.metadata["nodes"]
     for index, edge in plan.q28.items():
         if (index in plan.recompute or index in plan.channel_links or index in plan.resize_convs
@@ -495,11 +633,59 @@ def packing_requests(spec: ModelSpec, plan: GraphPlan):
             continue
         if nodes[index]["shape"][0] != 1:
             continue
+        if plan.scales:
+            if nodes[index]["op"] != "conv1d" or index in plan.channel_tiles:
+                continue
+            # With very few channels the input expansion costs more than it
+            # saves. Fused max pooling amortizes it with fewer output writes.
+            channels = spec.arrays[nodes[index]["params"]["weight"]].shape[1]
+            if channels < (3 if edge.pool is not None else 4):
+                continue
         if edge.pool is not None and nodes[edge.pool]["op"] != "maxpool1d":
             continue
         size = _packed_bytes(spec, index)
         if size:
-            yield Scratch("packed", index, index, size, optional=True)
+            yield index, size
+
+
+def packing_requests(spec: ModelSpec, plan: GraphPlan):
+    """Prefer dead arena bytes. A bounded pool move may retain an existing strip."""
+    for index, size in _strip_candidates(spec, plan):
+        yield Scratch("packed", index, index, size, optional=True)
+
+
+@dataclass(frozen=True)
+class StaticStrip:
+    """Packed weights and the input strip at either supported column count."""
+
+    channels: int
+    size: int
+    short_size: int
+
+
+def static_strips(spec: ModelSpec, plan: GraphPlan) -> dict[int, StaticStrip]:
+    """Fit a full block into a proven arena gap or a smaller block into 512 stack bytes."""
+    strips = {}
+    for index, size in _strip_candidates(spec, plan):
+        node = spec.metadata["nodes"][index]
+        outputs, channels, width = spec.arrays[node["params"]["weight"]].shape
+        block = min(outputs // node["attrs"]["groups"], 16)
+        pair_bytes = 4 * ((channels + 1) // 2)
+        if index not in plan.packed:
+            span = 8 + width - 1
+            block = min(block, (512 // pair_bytes - span) // width)
+            if block < 4:
+                continue
+            size = pair_bytes * (block * width + span)
+        # Changing from eight columns to four removes exactly four
+        # interleaved input pairs per channel pair, never any weights.
+        strips[index] = StaticStrip(block, size, size - 4 * pair_bytes)
+    return strips
+
+
+def _stack_bytes(plan: GraphPlan, *, short: bool = False) -> int:
+    buffers = (block for i, block in plan.static_strips.items() if i not in plan.packed)
+    return max((block.short_size if short else block.size for block in buffers), default=0)
 
 
 def dynamic_buffers(spec, plan):
@@ -543,6 +729,13 @@ def join_stage(nodes: list, index: int, plan: GraphPlan, offsets: dict) -> str:
     a = plan.scale_slots[owners[left]]
     b = plan.scale_slots[owners[right]]
     slot = plan.scale_slots[index]
+    if node["op"] in ADAPTIVE_MAX:
+        planes = prod(node["shape"][:2])
+        call = (f"graph_adaptive_max_s8(&graph_cfg_{index}, {planes}, "
+                f"{codes(offsets[left])}, {codes(offsets[index])});")
+        if slot != a:
+            call += f"\nworkspace->q28_step[{slot}] = workspace->q28_step[{a}];"
+        return call
     mean = node["op"] in graph_integer.MEAN
     if mean:
         source = nodes[left]["shape"]
@@ -570,8 +763,26 @@ def join_stage(nodes: list, index: int, plan: GraphPlan, offsets: dict) -> str:
     )
 
 
-def stage(nodes, index, plan, names, weights, src, offsets, step) -> str:
+def _static_call(plan, index, src, dst, fallback):
+    """Generate the same output target for the DSP and scalar implementations."""
+    block = plan.static_strips.get(index)
+    if block is None:
+        return fallback
+    pool = 2 if plan.q28[index].pool is not None else 1
+    output = f"{{.data = {dst}}}" if pool == 2 else dst
+    scratch = codes(plan.packed[index]) if index in plan.packed else "NULL"
+    return (
+        f"#if GRAPH_STATIC_PACK_ACTIVE && GRAPH_LAYER_AUTO({index})\n"
+        f"const graph_static_block_t strip_{index} = {{\n"
+        f"    {output}, {scratch}, {block.channels}, {pool}\n}};\n\n"
+        f"graph_static_conv1d(&graph_cfg_{index}, {src}, &fixed_{index}, &strip_{index});\n"
+        f"#else\n{fallback}\n#endif"
+    )
+
+
+def stage(spec, index, plan, names, weights, src, offsets, step) -> str:
     """Emit a fused dot product with either dynamic or offline coefficients."""
+    nodes = spec.metadata["nodes"]
     edge = plan.q28[index]
     params = nodes[index]["params"]
     relu = int(edge.relu)
@@ -597,12 +808,27 @@ def stage(nodes, index, plan, names, weights, src, offsets, step) -> str:
             reader = plan.channel_links.get(index)
             fields += (f", {plan.channel_offsets.get(index, -1)}, "
                        f"{plan.channel_offsets.get(reader, -1)}")
+        if plan.direct_pool is not None:
+            backward = 0
+            if edge.pool == plan.direct_pool:
+                backward = 4 * (offsets[index] - offsets[edge.pool])
+                if (backward < prod(nodes[edge.pool]["shape"]) or plan.recompute
+                        or index in plan.channel_links or index in plan.per_channel):
+                    raise ConversionError("Invalid direct Q28 pool placement")
+            fields += f", {backward}"
     config = f"static const graph_q28_filter_t fixed_{index} = {{\n    {fields}\n}};\n\n"
     dst = codes(offsets[index])
     if plan.scales and edge.pool is not None:
         rows = 2 if nodes[edge.pool]["op"] == "maxpool2d" else 1
         args = f"&graph_cfg_{index}, {src}, &fixed_{index}, {rows}, {dst}"
-        return config + f"graph_q28_conv_max({args});"
+        fallback = f"graph_q28_conv_max({args});"
+        if _direct_pool(spec, index, plan):
+            fallback = (
+                f"#if GRAPH_DIRECT_MAX_ACTIVE && GRAPH_LAYER_DSP_ALLOWED({index})\n"
+                f"graph_direct_max(&graph_cfg_{index}, {src}, &fixed_{index}, {dst});\n"
+                f"#else\n{fallback}\n#endif"
+            )
+        return config + _static_call(plan, index, src, dst, fallback)
     if plan.scales:
         fields = dst
         if plan.merged_sums:
@@ -616,7 +842,7 @@ def stage(nodes, index, plan, names, weights, src, offsets, step) -> str:
     args = f"&graph_cfg_{index}, {src}, &fixed_{index}, {dst}"
     kernel = "linear" if nodes[index]["op"] == "linear" else "conv"
     if plan.scales:
-        return config + f"graph_q28_{kernel}({args});"
+        return config + _static_call(plan, index, src, dst, f"graph_q28_{kernel}({args});")
     slot = plan.scale_slots[index]
     if index in plan.per_channel:
         # The scalar slot of a plane producer has no meaning to this reader.
@@ -628,12 +854,18 @@ def stage(nodes, index, plan, names, weights, src, offsets, step) -> str:
     if plan.channel_readers and kernel == "conv":
         args += ", workspace->channel_steps"
     call = f"graph_q28_{kernel}({args})"
-    if index in plan.packed:
-        config += "#if GRAPH_PACK_WINDOW\n"
+    pool3 = pool3_eligible(spec, plan, index)
+    if pool3:
+        config += (f"#if GRAPH_POOL3_SELECTED({index})\n"
+                   f"const graph_pool3_io_t io_{index} = {{{src}, {dst}, {target}}};\n\n"
+                   f"if (graph_pool3_run(&graph_cfg_{index}, &fixed_{index}, &io_{index})"
+                   " != CNN_NORMAL) {\n    return CNN_DATA_EXCEPTION;\n}\n#else\n")
+    elif index in plan.packed:
+        config += f"#if GRAPH_PACK_WINDOW && GRAPH_LAYER_AUTO({index})\n"
         memory = codes(plan.packed[index])
         config += (f"const graph_block_t block_{index} = {{{src}, {dst}, {memory}, "
                    f"{target}}};\n\n")
         config += (f"if (graph_packed_conv(&graph_cfg_{index}, &fixed_{index}, "
                    f"&block_{index}) != CNN_NORMAL) {{\n    return CNN_DATA_EXCEPTION;\n}}\n#else\n")
     config += f"if ({call} != CNN_NORMAL) {{\n    return CNN_DATA_EXCEPTION;\n}}"
-    return config + ("\n#endif" if index in plan.packed else "")
+    return config + ("\n#endif" if pool3 or index in plan.packed else "")

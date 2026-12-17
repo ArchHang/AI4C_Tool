@@ -58,6 +58,30 @@ enum { CNN_NORMAL = 0, CNN_DATA_EXCEPTION = 3 };
 
 #include "graph_quantization.h"
 
+#if GRAPH_INT16
+/* 同时覆盖浮点舍入中点的两侧、窄化边界与完整 64 位回退。 */
+static int check_accumulator(void)
+{
+    for (unsigned int bit = 24; bit <= 62; bit++) {
+        const int64_t base = INT64_C(1) << bit;
+        const int64_t half = INT64_C(1) << (bit - 24);
+
+        for (int64_t offset = -256; offset <= 256; offset++) {
+            for (int64_t tie = 0; tie <= 3; tie++) {
+                const int64_t x = base + tie * half + offset;
+
+                if (graph_s16_to_float(x) != (float)x || graph_s16_to_float(-x) != (float)-x) {
+                    return 4;
+                }
+            }
+        }
+    }
+
+    return graph_s16_to_float(INT64_MIN) != (float)INT64_MIN
+           || graph_s16_to_float(INT64_MAX) != (float)INT64_MAX;
+}
+#endif
+
 /* 覆盖极小步长、半码、满量程、非对齐地址和解码溢出。 */
 static int32_t check_radius(int32_t zero, int32_t radius, float scale)
 {
@@ -107,6 +131,12 @@ int main(void)
 {
     const float scales[] = {1.0f / 255.0f, 0.0625f, 0.0037f, 0.1f, 1e-16f,
                             1e-12f, 1e-10f, 4.2e25f, FLT_MAX / 128.0f};
+
+#if GRAPH_INT16
+    if (check_accumulator() != 0) {
+        return 4;
+    }
+#endif
 
     for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); i++) {
         for (int32_t zero = 0; zero <= 255; zero++) {
@@ -210,7 +240,98 @@ class DepthwiseBackendTests(unittest.TestCase):
 
 
 class ArmDispatchTests(unittest.TestCase):
-    """Compare the generated portable path and the host mirror of paired rows."""
+    """Compare portable outputs with the host mirror of Cortex-M kernels."""
+
+    @torch.no_grad()
+    def test_four_columns_keep_padding_tails_and_wide_sums(self):
+        torch.manual_seed(821)
+        for width in (4, 5, 7, 8, 9):
+            model = nn.Sequential(
+                nn.Conv2d(4, 6, 3, padding=1, groups=2),
+                nn.Conv2d(6, 6, 3, padding=1, groups=6),
+                nn.Conv2d(6, 3, (1, 3), padding=(0, 2), dilation=(1, 2)),
+            ).eval()
+            # Three full-scale products exceed INT32 even at the left border.
+            model[0].weight.fill_(1)
+            model[0].weight[::2].neg_()
+            x = torch.randn(1, 4, 5, width)
+            with self.subTest(width=width), tempfile.TemporaryDirectory(
+                dir=TEST_BUILD_DIR
+            ) as tmp:
+                source = Path(tmp) / "windows.pth"
+                save_graph_checkpoint(model, x, source)
+                spec = parse_graph(*load_checkpoint(source)[:2])
+                for mode in ("int8", "int16"):
+                    package = Path(tmp) / mode
+                    convert_checkpoint(source, package, precision=mode)
+                    frames = (x, torch.ones_like(x), -torch.ones_like(x))
+                    variants = []
+                    for flag in ("-DNN_FORCE_PORTABLE=1", "-DNN_GRAPH_PACKED_REFERENCE=1"):
+                        lib = ExportedModel(package, spec, mode, ("-O3", flag))
+                        try:
+                            scores = [lib.run(t.numpy(), "run") for t in frames]
+                            variants.append(np.stack(scores).view(np.uint32))
+                        finally:
+                            lib.close()
+                    np.testing.assert_array_equal(*variants)
+
+    def test_gate_rounding_matches_wide_reference(self):
+        """Cross the whole Q16 domain with tie, clipping and limit cases."""
+        probe = r"""
+#define NN_GRAPH_PACKED_REFERENCE 1
+#include "model.c"
+#ifndef GRAPH_GATE_NARROW
+#error "Expected the narrow rounding path"
+#endif
+
+int main(void)
+{
+    const int32_t gains[] = {
+        1, 520192, 1048576, 2097152, 4194304, 16646144, 16777216, INT32_MAX
+    };
+
+    for (size_t i = 0; i < sizeof(gains) / sizeof(gains[0]); i++) {
+        for (int32_t a = -65536; a <= 65536; a++) {
+            const int8_t expected = graph_q28_code((int64_t)a * gains[i], 0);
+
+            if (graph_gate_code(a, gains[i]) != expected) {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory(dir=TEST_BUILD_DIR) as tmp:
+            source = Path(tmp) / "gate.pth"
+            package = Path(tmp) / "int8"
+            net = nn.Sequential(nn.Conv1d(2, 3, 3), nn.Tanh(), nn.Conv1d(3, 1, 1))
+            save_graph_checkpoint(net.eval(), torch.ones(1, 2, 25), source)
+            convert_checkpoint(source, package, precision="int8", q28=True)
+            binary = Path(tmp) / "rounding.exe"
+            subprocess.run([
+                "gcc", "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror",
+                "-fno-fast-math", "-I", str(package), "-x", "c", "-",
+                "-lm", "-o", str(binary),
+            ], input=probe, text=True, check=True)
+            subprocess.run([str(binary)], check=True)
+
+    @torch.no_grad()
+    def test_gate_channel_fallback_matches_portable(self):
+        torch.manual_seed(822)
+        for activation in (nn.Sigmoid(), nn.Tanh()):
+            model = nn.Sequential(
+                nn.Conv1d(3, 4, 3, bias=False), activation, nn.Conv1d(4, 2, 1)
+            )
+            model[0].weight[0].zero_()
+            for amplitude in (1e-8, 1.0, 512.0):
+                x = torch.randn(1, 3, 19) * amplitude
+                with self.subTest(op=type(activation).__name__, amplitude=amplitude):
+                    _run_variants(
+                        model, x, q28=True,
+                        flags_pair=("-DNN_FORCE_PORTABLE=1", "-DNN_GRAPH_PACKED_REFERENCE=1"),
+                    )
 
     @torch.no_grad()
     def test_paired_rows_preserve_per_channel_scales_and_odd_tail(self):

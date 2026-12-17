@@ -1,0 +1,58 @@
+/** 同一条归一化轴上相邻元素的距离为 stride，轴外的分组互不重叠。 */
+typedef struct graph_softmax {
+    size_t groups;
+    size_t width;
+    size_t stride;
+    int32_t logarithmic;
+} graph_softmax_t;
+
+/** 每个元素只求一次指数。先读完组内最大值，允许输入和输出共用缓冲区。 */
+static void graph_softmax(const graph_softmax_t *cfg, const float *src, float *dst)
+{
+    const size_t span = cfg->width * cfg->stride;
+
+    for (size_t group = 0u; group < cfg->groups; group++) {
+        for (size_t lane = 0u; lane < cfg->stride; lane++) {
+            const size_t start = group * span + lane;
+            const size_t end = start + span;
+            float peak = src[start];
+            float sum = 0.0f;
+
+            /* 减去最大值后，指数在 [0, 1] 内，至少有一项等于 1。 */
+            for (size_t i = start + cfg->stride; i < end; i += cfg->stride) {
+                if (src[i] > peak) {
+                    peak = src[i];
+                }
+            }
+
+            for (size_t i = start; i < end; i += cfg->stride) {
+                const float shifted = src[i] - peak;
+                /* 短分类轴至少能省一次指数。长轴保留连续计算，避免逐点判零。 */
+                const float term = cfg->width <= 4u && shifted == 0.0f
+                                       ? 1.0f
+                                       : nn_math_exp_nonpositive(shifted);
+
+                dst[i] = cfg->logarithmic != 0 ? shifted : term;
+                sum += term;
+            }
+
+#if GRAPH_LOG_SOFTMAX
+            /* 直接减去对数，避免对已下溢为零的概率求对数。 */
+            if (cfg->logarithmic != 0) {
+                const float offset = logf(sum);
+
+                for (size_t i = start; i < end; i += cfg->stride) {
+                    dst[i] -= offset;
+                }
+                continue;
+            }
+
+#endif
+            const float inverse = 1.0f / sum;
+
+            for (size_t i = start; i < end; i += cfg->stride) {
+                dst[i] *= inverse;
+            }
+        }
+    }
+}

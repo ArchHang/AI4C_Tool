@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from textwrap import indent
 
-from .model_types import ModelSpec
+from .model_types import ModelSpec, RECURRENT_CELLS
 
 
 @dataclass(frozen=True)
@@ -63,12 +63,12 @@ def _last_only(nodes, output, attrs):
 
 
 def _eligible(spec: ModelSpec) -> bool:
-    """Only continue a single unidirectional RNN/LSTM that owns the input."""
+    """Only continue one unidirectional cell that owns the input."""
     nodes = spec.metadata["nodes"]
-    if not nodes or nodes[0]["op"] not in ("rnn", "lstm"):
+    if not nodes or nodes[0]["op"] not in RECURRENT_CELLS:
         return False
     return not nodes[0]["attrs"]["bidirectional"] and not any(
-        -1 in n["inputs"] or n["op"] in ("rnn", "lstm") for n in nodes[1:]
+        -1 in n["inputs"] or n["op"] in RECURRENT_CELLS for n in nodes[1:]
     )
 
 

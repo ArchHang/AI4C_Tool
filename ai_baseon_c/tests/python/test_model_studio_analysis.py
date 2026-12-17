@@ -116,7 +116,8 @@ class AnalysisTests(unittest.TestCase):
     def test_rnn_hand_counts_and_sequence_length(self):
         state = recurrent_state()
         known = session(state, "rnn", seq_length=4)
-        result = analyze_session(known)
+        self.assertEqual(analyze_session(known)["summary"]["workspace_bytes_lower_bound"], 38)
+        result = analyze_session(known, recurrent_block=1)
         self.assertEqual(result["summary"]["total_parameters"], 20)
         self.assertEqual(result["summary"]["macs"], 4 * 2 * (3 + 2) + 2 * 2)
         self.assertEqual(result["summary"]["deployed_parameter_bytes"], 78)
@@ -124,7 +125,7 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(result["layers"][0]["input_shape"], [1, 4, 3])
         self.assertEqual(result["layers"][0]["output_shape"], [1, 4, 2])
         self.assertEqual(result["layers"][1]["macs"], 4)
-        longer = analyze_session(session(state, "rnn", seq_length=7))
+        longer = analyze_session(session(state, "rnn", seq_length=7), recurrent_block=1)
         self.assertEqual(longer["summary"]["macs"], 7 * 10 + 4)
         self.assertEqual(longer["summary"]["deployed_parameter_bytes"], 78)
         # The runtime keeps one quantized state. Only input staging grows by (7-4)*3 bytes.
@@ -135,7 +136,8 @@ class AnalysisTests(unittest.TestCase):
     def test_lstm_gates_merged_bias_and_alternative_prefixes(self):
         known = session(recurrent_state("lstm", prefix="encoder.", head="classifier."),
                         seq_length=4)
-        result = analyze_session(known)
+        self.assertEqual(analyze_session(known)["summary"]["workspace_bytes_lower_bound"], 94)
+        result = analyze_session(known, recurrent_block=1)
         self.assertEqual(result["architecture"], "lstm")
         self.assertEqual(result["summary"]["total_parameters"], 62)
         self.assertEqual(result["summary"]["macs"], 4 * 4 * 2 * (3 + 2) + 2 * 2)
@@ -231,7 +233,9 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(result["summary"]["max_activation_bytes"], 100_000_000)
         # Only the float-entry input staging grows with T for this last-state model.
         long_sequence = session(state, "rnn", seq_length=220_000_000)
-        self.assertEqual(analyze_session(long_sequence)["summary"]["workspace_bytes_lower_bound"], 220_000_005)
+        single = analyze_session(long_sequence, recurrent_block=1)
+        self.assertEqual(single["summary"]["workspace_bytes_lower_bound"], 220_000_005)
+        self.assertEqual(analyze_session(long_sequence)["summary"]["workspace_bytes_lower_bound"], 220_000_013)
         with self.assertRaisesRegex(ConversionError, "portable 32-bit"):
             session(state, "rnn", seq_length=1 << 29)
 

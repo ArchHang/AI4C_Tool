@@ -1,7 +1,7 @@
 """Translate supported torch.fx operations; reject other semantics at their source node."""
 
 import builtins
-from math import isfinite, prod
+from math import prod
 import operator
 
 import torch
@@ -9,8 +9,9 @@ from torch import nn
 from torch.fx import Node
 import torch.nn.functional as F
 
-from .recurrent_graph import capture_recurrent
+from . import graph_ir_lower as lower
 from .model_types import ConversionError
+from .recurrent_graph import capture_recurrent
 
 
 def _bind(node, names, defaults=None, aliases=None):
@@ -27,10 +28,6 @@ def _bind(node, names, defaults=None, aliases=None):
     if set(names) != set(result):
         raise ConversionError("Missing required operator argument")
     return result
-
-
-def _axes(value, rank):
-    return list(value) if isinstance(value, (tuple, list)) else [value] * rank
 
 
 def _axis(value, rank):
@@ -56,69 +53,51 @@ def _inplace(ctx, source, node):
                               "use an out-of-place operation before capture")
 
 
-def _weighted(ctx, node, op, source, weight, bias, attrs):
-    params = {"weight": weight}
-    if bias is not None:
-        params["bias"] = bias
-    if any(not isinstance(v, torch.Tensor) for v in params.values()):
-        raise ConversionError("Convolution and Linear require constant tensor weights")
-    ctx.add(node, op, [ctx.tensor(source)], attrs, params)
+_PADDING_TYPES = {
+    nn.ZeroPad1d: "constant", nn.ZeroPad2d: "constant",
+    nn.ConstantPad1d: "constant", nn.ConstantPad2d: "constant",
+    nn.ReflectionPad1d: "reflect", nn.ReflectionPad2d: "reflect",
+    nn.ReplicationPad1d: "replicate", nn.ReplicationPad2d: "replicate",
+    nn.CircularPad1d: "circular", nn.CircularPad2d: "circular",
+}
 
 
-def _conv_attrs(rank, stride, padding, dilation, groups, weight):
-    dil = _axes(dilation, rank)
-    if isinstance(padding, str):
-        if padding == "valid":
-            padding = 0
-        elif padding == "same" and isinstance(weight, torch.Tensor) and weight.ndim == rank + 2:
-            total = [(k - 1) * d for k, d in zip(weight.shape[2:], dil)]
-            if any(p % 2 for p in total) or _axes(stride, rank) != [1] * rank:
-                raise ConversionError("Asymmetric same padding is unsupported")
-            padding = [p // 2 for p in total]
-        else:
-            raise ConversionError("Unsupported convolution padding")
-    return dict(stride=_axes(stride, rank), padding=_axes(padding, rank), dilation=dil, groups=groups)
-
-
-def _pool(ctx, node, op, source, options):
-    rank = int(op[-2])
-    ref = ctx.tensor(source)
-    if op.startswith("adaptive"):
-        output = _axes(options["output_size"], rank)
-        spatial = ctx.shape(ref)[2:]
-        if len(spatial) != rank or len(output) != rank:
-            raise ConversionError("Adaptive pool has the wrong number of axes")
-        attrs = {"output_size": [n if v is None else v for v, n in zip(output, spatial)]}
-    else:
-        kernel = _axes(options["kernel_size"], rank)
-        stride = options["stride"]
-        attrs = dict(kernel_size=kernel, stride=kernel if stride is None else _axes(stride, rank),
-                     padding=_axes(options["padding"], rank), ceil_mode=options["ceil_mode"])
-        if op.startswith("max"):
-            if options["return_indices"] is not False:
-                raise ConversionError("Pooling indices are unsupported")
-            attrs["dilation"] = _axes(options["dilation"], rank)
-        else:
-            attrs.update(count_include_pad=options["count_include_pad"],
-                         divisor_override=options.get("divisor_override"))
-    ctx.add(node, op, [ref], attrs, {})
-
-
-def _bn(ctx, node, module, source):
+def _norm_module(ctx, node, module, source) -> None:
     ref = ctx.tensor(source)
     rank = len(ctx.shape(ref))
-    if rank not in ((2, 3) if type(module) is nn.BatchNorm1d else (4,)):
-        raise ConversionError("BatchNorm input has the wrong rank")
-    if (not module.track_running_stats or module.running_mean is None or module.running_var is None
-            or not isfinite(module.eps) or module.eps < 0):
-        raise ConversionError("BatchNorm requires fixed inference statistics and finite non-negative epsilon")
-    scale = torch.rsqrt(module.running_var + module.eps)
-    if module.weight is not None:
-        scale = scale * module.weight
-    offset = -module.running_mean * scale
-    if module.bias is not None:
-        offset = offset + module.bias
-    ctx.add(node, "batchnorm", [ref], {}, dict(scale=scale, offset=offset))
+    ranks = {nn.BatchNorm1d: (2, 3), nn.BatchNorm2d: (4,),
+             nn.InstanceNorm1d: (3,), nn.InstanceNorm2d: (4,)}
+    if rank not in ranks[type(module)]:
+        raise ConversionError("Expected a batched normalization input")
+    if not module.track_running_stats:
+        if type(module) in (nn.BatchNorm1d, nn.BatchNorm2d):
+            raise ConversionError("BatchNorm requires fixed inference statistics")
+        lower.instance_norm(ctx, node, ref, module.weight, module.bias, module.eps)
+        return
+    lower.fixed_norm(ctx, node, ref, module.running_mean, module.running_var,
+                     module.weight, module.bias, module.eps)
+
+
+def _norm_function(ctx, node) -> None:
+    instance = node.target is F.instance_norm
+    flag = "use_input_stats" if instance else "training"
+    defaults = {"weight": None, "bias": None, flag: instance,
+                "momentum": 0.1, "eps": 1e-5}
+    args = _bind(node, ("input", "running_mean", "running_var", *defaults),
+                 dict(running_mean=None, running_var=None, **defaults))
+    ref = ctx.tensor(args["input"])
+    if len(ctx.shape(ref)) < (3 if instance else 2):
+        raise ConversionError("Normalization input has the wrong rank")
+    mean, var, weight, bias = (
+        _constant(ctx, args[key])
+        for key in ("running_mean", "running_var", "weight", "bias")
+    )
+    if instance and args[flag] is True and mean is None and var is None:
+        lower.instance_norm(ctx, node, ref, weight, bias, args["eps"])
+        return
+    if args[flag] is not False:
+        raise ConversionError("Updating normalization statistics is unsupported")
+    lower.fixed_norm(ctx, node, ref, mean, var, weight, bias, args["eps"])
 
 
 def _flatten(ctx, node, source, start, end):
@@ -128,9 +107,14 @@ def _flatten(ctx, node, source, start, end):
 
 
 _POOL_TYPES = {nn.MaxPool1d: "maxpool1d", nn.MaxPool2d: "maxpool2d",
+               nn.AdaptiveMaxPool1d: "adaptivemaxpool1d",
+               nn.AdaptiveMaxPool2d: "adaptivemaxpool2d",
                nn.AvgPool1d: "avgpool1d", nn.AvgPool2d: "avgpool2d",
                nn.AdaptiveAvgPool1d: "adaptiveavgpool1d", nn.AdaptiveAvgPool2d: "adaptiveavgpool2d"}
 _POOL_FUNCTIONS = {F.max_pool1d: "maxpool1d", F.max_pool2d: "maxpool2d",
+                   torch.max_pool1d: "maxpool1d", torch.max_pool2d: "maxpool2d",
+                   F.adaptive_max_pool1d: "adaptivemaxpool1d",
+                   F.adaptive_max_pool2d: "adaptivemaxpool2d",
                    F.avg_pool1d: "avgpool1d", F.avg_pool2d: "avgpool2d",
                    F.adaptive_avg_pool1d: "adaptiveavgpool1d", F.adaptive_avg_pool2d: "adaptiveavgpool2d"}
 _UNARY_TYPES = {nn.ReLU: "relu", nn.ReLU6: "relu6", nn.Sigmoid: "sigmoid", nn.Tanh: "tanh", nn.SiLU: "silu",
@@ -139,6 +123,7 @@ _UNARY_TYPES = {nn.ReLU: "relu", nn.ReLU6: "relu6", nn.Sigmoid: "sigmoid", nn.Ta
                 nn.Dropout: "identity", nn.Dropout1d: "identity", nn.Dropout2d: "identity",
                 nn.Identity: "identity"}
 _UNARY_FUNCTIONS = {torch.relu: "relu", torch.sigmoid: "sigmoid", torch.tanh: "tanh",
+                    operator.neg: "neg", torch.neg: "neg", torch.negative: "neg",
                     F.hardsigmoid: "hardsigmoid", F.hardswish: "hardswish", F.leaky_relu: "leaky_relu",
                     F.gelu: "gelu", F.softplus: "softplus",
                     F.relu: "relu", F.relu6: "relu6", F.sigmoid: "sigmoid", F.tanh: "tanh", F.silu: "silu",
@@ -153,6 +138,8 @@ _INPLACE_ACTIVATIONS = {"relu", "relu6", "silu", "hardsigmoid", "hardswish", "le
 
 
 def _pool_signature(op):
+    if op.startswith("adaptivemax"):
+        return ("input", "output_size", "return_indices"), {"return_indices": False}
     if op.startswith("adaptive"):
         return ("input", "output_size"), {}
     names = ["input", "kernel_size", "stride", "padding"]
@@ -169,22 +156,106 @@ def _pool_signature(op):
     return names, defaults
 
 
+_PROBABILITY_CALLS = {
+    torch.softmax: "softmax", F.softmax: "softmax", "softmax": "softmax",
+    torch.log_softmax: "log_softmax", F.log_softmax: "log_softmax",
+    "log_softmax": "log_softmax",
+}
+_REDUCTION_CALLS = {
+    torch.mean: "mean", torch.sum: "sum", torch.amax: "amax", torch.amin: "amin",
+    "mean": "mean", "sum": "sum", "amax": "amax", "amin": "amin",
+}
+
+
+def _probability(ctx, node, op, source, dim) -> None:
+    if dim is None:
+        raise ConversionError("Set an explicit dim for Softmax or LogSoftmax")
+    ref = ctx.tensor(source)
+    axis = _axis(dim, len(ctx.shape(ref)))
+    ctx.add(node, op, [ref], {"dim": axis}, {})
+
+
+def _axis_function(ctx, node) -> None:
+    """Keep the reduction axes independent of Python's argument spelling."""
+    target = node.target
+    probability = target in _PROBABILITY_CALLS
+    defaults = {"dim": None}
+    if not probability:
+        defaults["keepdim"] = False
+    if target in (F.softmax, F.log_softmax):
+        defaults["_stacklevel"] = 3
+    if probability or _REDUCTION_CALLS[target] in ("mean", "sum"):
+        defaults["dtype"] = None
+    aliases = {"axis": "dim", "keepdims": "keepdim"}
+    args = _bind(node, ("input", *defaults), defaults, aliases)
+    if args.get("dtype") not in (None, torch.float32):
+        raise ConversionError("Only float32 reductions and Softmax are supported")
+    dim = args["dim"]
+    if probability:
+        _probability(ctx, node, _PROBABILITY_CALLS[target], args["input"], dim)
+        return
+
+    ref = ctx.tensor(args["input"])
+    shape = ctx.shape(ref)
+    rank = len(shape)
+    axes = dim if isinstance(dim, (tuple, list)) else [dim]
+    if dim is None or not axes:
+        axes = range(rank)
+    dims = sorted(_axis(axis, rank) for axis in axes)
+    keep = args["keepdim"]
+    op = _REDUCTION_CALLS[target]
+    # Reuse the existing global pool, including its integer mean path.
+    if (op in ("mean", "amax") and rank in (3, 4) and shape[0] == 1
+            and dims == list(range(2, rank)) and type(keep) is bool):
+        kind = "avg" if op == "mean" else "max"
+        pooled = ctx.add(node, f"adaptive{kind}pool{rank - 2}d", [ref],
+                         {"output_size": [1] * (rank - 2)}, {})
+        if not keep:
+            ctx.add(node, "reshape", [pooled], {"shape": shape[:2]}, {})
+        return
+    ctx.add(node, op, [ref], {"dim": dims, "keepdim": keep}, {})
+
+
+def _clamp(ctx, node, source, low, high, inplace=False) -> None:
+    if type(inplace) is not bool:
+        raise ConversionError("Hardtanh inplace must be boolean")
+    if inplace:
+        _inplace(ctx, source, node)
+    ref = ctx.tensor(source)
+    # Preserve the existing Q28 paths when clipping is exactly ReLU or ReLU6.
+    if type(low) in (int, float) and low == 0 and (
+            high is None or (type(high) in (int, float) and high == 6)):
+        ctx.add(node, "relu" if high is None else "relu6", [ref], {}, {})
+        return
+    ctx.add(node, "clamp", [ref], {"min": low, "max": high}, {})
+
+
 def _module(ctx, node, module):
     source = _bind(node, ("input",))["input"]
     kind = type(module)
     if kind in (nn.Conv1d, nn.Conv2d):
-        if module.padding_mode != "zeros":
-            raise ConversionError("Only zero-padded convolution is supported")
         rank = 1 if kind is nn.Conv1d else 2
-        attrs = _conv_attrs(rank, module.stride, module.padding, module.dilation, module.groups, module.weight)
-        _weighted(ctx, node, f"conv{rank}d", source, module.weight, module.bias, attrs)
+        lower.convolution(ctx, node, rank, source, module.weight, module.bias,
+                          module.stride, module.padding, module.dilation,
+                          module.groups, module.padding_mode)
+    elif kind in _PADDING_TYPES:
+        lower.pad_tensor(ctx, node, ctx.tensor(source), module.padding,
+                         _PADDING_TYPES[kind], getattr(module, "value", None))
     elif kind in (nn.Upsample, nn.UpsamplingNearest2d, nn.UpsamplingBilinear2d):
         _resize(ctx, node, source, module.size, module.scale_factor, module.mode,
                 module.align_corners, getattr(module, "recompute_scale_factor", None))
     elif kind is nn.Linear:
-        _weighted(ctx, node, "linear", source, module.weight, module.bias, {})
-    elif kind in (nn.BatchNorm1d, nn.BatchNorm2d):
-        _bn(ctx, node, module, source)
+        lower.weighted(ctx, node, "linear", ctx.tensor(source), module.weight,
+                       module.bias, {})
+    elif kind in (nn.Softmax, nn.LogSoftmax, nn.Softmax2d):
+        op = "log_softmax" if kind is nn.LogSoftmax else "softmax"
+        _probability(ctx, node, op, source,
+                     -3 if kind is nn.Softmax2d else module.dim)
+    elif kind is nn.Hardtanh:
+        _clamp(ctx, node, source, module.min_val, module.max_val, module.inplace)
+    elif kind in (nn.BatchNorm1d, nn.BatchNorm2d,
+                  nn.InstanceNorm1d, nn.InstanceNorm2d):
+        _norm_module(ctx, node, module, source)
     elif kind in (nn.GroupNorm, nn.LayerNorm):
         layer = kind is nn.LayerNorm
         attrs = (dict(normalized_shape=list(module.normalized_shape)) if layer
@@ -202,7 +273,8 @@ def _module(ctx, node, module):
     elif kind in _POOL_TYPES:
         op = _POOL_TYPES[kind]
         names, _ = _pool_signature(op)
-        _pool(ctx, node, op, source, {k: getattr(module, k) for k in names if k != "input"})
+        options = {k: getattr(module, k) for k in names if k != "input"}
+        lower.pool(ctx, node, op, source, options)
     elif kind is nn.Flatten:
         _flatten(ctx, node, source, module.start_dim, module.end_dim)
     else:
@@ -292,22 +364,25 @@ def _permute(ctx, node):
 
 
 def _binary(ctx, node, op):
-    defaults = {"alpha": 1} if op == "add" else {}
-    if node.target in (torch.mul, torch.multiply, torch.add):
+    defaults = {"alpha": 1} if op in ("add", "sub") else {}
+    if node.target in (torch.mul, torch.multiply, torch.add, torch.sub, torch.subtract):
         defaults["out"] = None
     args = _bind(node, ("input", "other", *defaults), defaults)
     if args.get("out") is not None:
         raise ConversionError("A caller-supplied output tensor is unsupported")
     alpha = args.get("alpha", 1)
     if type(alpha) not in (int, float) or alpha != 1:
-        raise ConversionError("Add requires alpha=1")
+        raise ConversionError("Add and subtract require alpha=1")
     left, right = args["input"], args["other"]
-    inplace = node.target in (operator.iadd, operator.imul, "add_", "mul_", "multiply_")
+    inplace = node.target in (operator.iadd, operator.imul, operator.isub,
+                              "add_", "mul_", "multiply_", "sub_", "subtract_")
     if inplace:
         _inplace(ctx, left, node)
-    # Both operators are commutative. Keep the dynamic operand first in the stored graph.
+    # Store the live tensor first, preserving the order of subtraction.
     if not isinstance(left, Node) or left in ctx.constants:
         left, right = right, left
+        if op == "sub":
+            op = "rsub"
     inputs = [ctx.tensor(left)]
     params, attrs = {}, {}
     if isinstance(right, Node) and right in ctx.refs:
@@ -328,6 +403,8 @@ def _unary(ctx, node):
     op = target.rstrip("_") if isinstance(target, str) else _UNARY_FUNCTIONS[target]
     if op == "absolute":
         op = "abs"
+    if op == "negative":
+        op = "neg"
     defaults = _ACTIVATION_DEFAULTS.get(op, {}).copy()
     if target in (torch.abs, torch.absolute):
         defaults["out"] = None
@@ -356,7 +433,7 @@ def _resize(ctx, node, source, size, scale_factor, mode, align_corners,
         value = _constant(ctx, value)
         if value is None:
             return None
-        return [_constant(ctx, axis) for axis in _axes(value, rank)]
+        return [_constant(ctx, axis) for axis in lower.axes(value, rank)]
 
     attrs = dict(size=axes(size), scale_factor=axes(scale_factor), mode=mode,
                  align_corners=align_corners, recompute_scale_factor=recompute_scale_factor,
@@ -384,6 +461,10 @@ def _function(ctx, node):
         ref, comparison, threshold = ctx.conditions[condition]
         ctx.add(node, "where", [ref, ctx.tensor(args["input"]), ctx.tensor(args["other"])],
                 dict(compare=comparison, threshold=threshold), {})
+    elif target in _PROBABILITY_CALLS or target in _REDUCTION_CALLS:
+        _axis_function(ctx, node)
+    elif target in (F.batch_norm, F.instance_norm):
+        _norm_function(ctx, node)
     elif target in (F.layer_norm, F.group_norm):
         layer = target is F.layer_norm
         field = "normalized_shape" if layer else "num_groups"
@@ -393,24 +474,52 @@ def _function(ctx, node):
         attrs = {field: _constant(ctx, args[field]), "eps": args["eps"]}
         ctx.add(node, "layernorm" if layer else "groupnorm",
                 [ctx.tensor(args["input"])], attrs, params)
+    elif target is F.pad:
+        args = _bind(node, ("input", "pad", "mode", "value"),
+                     dict(mode="constant", value=None))
+        padding = _constant(ctx, args["pad"])
+        if isinstance(padding, (list, tuple)):
+            padding = [_constant(ctx, n) for n in padding]
+        lower.pad_tensor(ctx, node, ctx.tensor(args["input"]), padding,
+                         args["mode"], args["value"])
     elif target is F.interpolate:
         defaults = dict(size=None, scale_factor=None, mode="nearest", align_corners=None,
                         recompute_scale_factor=None, antialias=False)
         args = _bind(node, ("input", *defaults), defaults)
         _resize(ctx, node, args.pop("input"), **args)
+    elif target in (torch.clamp, torch.clip, "clamp", "clip"):
+        args = _bind(node, ("input", "min", "max"), dict(min=None, max=None))
+        _clamp(ctx, node, args["input"], args["min"], args["max"])
+    elif target is F.hardtanh:
+        args = _bind(node, ("input", "min_val", "max_val", "inplace"),
+                     dict(min_val=-1.0, max_val=1.0, inplace=False))
+        _clamp(ctx, node, args["input"], args["min_val"], args["max_val"],
+               args["inplace"])
     elif target in (operator.add, operator.iadd, torch.add, "add", "add_"):
         _binary(ctx, node, "add")
+    elif target in (operator.sub, operator.isub, torch.sub, torch.subtract,
+                    "sub", "subtract", "sub_", "subtract_"):
+        _binary(ctx, node, "sub")
     elif target in (operator.mul, operator.imul, torch.mul, torch.multiply, "mul", "mul_",
                     "multiply", "multiply_"):
         _binary(ctx, node, "mul")
-    elif target in (torch.cat, torch.concat, torch.concatenate):
+    elif target in (torch.cat, torch.concat, torch.concatenate, torch.stack):
         a = _bind(node, ("tensors", "dim", "out"), dict(dim=0, out=None), {"axis": "dim"})
         if a["out"] is not None:
             raise ConversionError("Concatenation into a caller-supplied out tensor is unsupported")
         if not isinstance(a["tensors"], (list, tuple)) or not a["tensors"]:
             raise ConversionError("Concatenation needs a nonempty list of tensors")
         refs = [ctx.tensor(tensor) for tensor in a["tensors"]]
-        ctx.add(node, "concat", refs, dict(dim=_axis(a["dim"], len(ctx.shape(refs[0])))), {})
+        shape = ctx.shape(refs[0])
+        stack = target is torch.stack
+        axis = _axis(a["dim"], len(shape) + int(stack))
+        if stack:
+            if any(ctx.shape(ref) != shape for ref in refs):
+                raise ConversionError("Stack requires identical input shapes")
+            expanded = [*shape[:axis], 1, *shape[axis:]]
+            refs = [ctx.add(node, "reshape", [ref], {"shape": expanded}, {})
+                    for ref in refs]
+        ctx.add(node, "concat", refs, {"dim": axis}, {})
     elif target in (torch.flatten, "flatten"):
         a = _bind(node, ("input", "start_dim", "end_dim"), dict(start_dim=0, end_dim=-1))
         _flatten(ctx, node, a["input"], a["start_dim"], a["end_dim"])
@@ -431,7 +540,7 @@ def _function(ctx, node):
         if a["memory_format"] != torch.contiguous_format:
             raise ConversionError("Only standard contiguous tensor layout is supported")
         ctx.add(node, "identity", [ctx.tensor(a["input"])], {}, {})
-    elif target in _UNARY_FUNCTIONS or target in ("relu", "relu_", "sigmoid", "tanh",
+    elif target in _UNARY_FUNCTIONS or target in ("relu", "relu_", "sigmoid", "tanh", "neg", "negative",
                                                    "abs", "abs_", "absolute", "absolute_"):
         _unary(ctx, node)
     elif target in (F.dropout, F.dropout1d, F.dropout2d):
@@ -442,17 +551,18 @@ def _function(ctx, node):
     elif target in _POOL_FUNCTIONS:
         op = _POOL_FUNCTIONS[target]
         a = _bind(node, *_pool_signature(op))
-        _pool(ctx, node, op, a["input"], a)
+        lower.pool(ctx, node, op, a["input"], a)
     elif target is F.linear:
         a = _bind(node, ("input", "weight", "bias"), dict(bias=None))
-        _weighted(ctx, node, "linear", a["input"], _constant(ctx, a["weight"]), _constant(ctx, a["bias"]), {})
+        lower.weighted(ctx, node, "linear", ctx.tensor(a["input"]),
+                       _constant(ctx, a["weight"]), _constant(ctx, a["bias"]), {})
     elif target in (F.conv1d, F.conv2d):
         a = _bind(node, ("input", "weight", "bias", "stride", "padding", "dilation", "groups"),
                   dict(bias=None, stride=1, padding=0, dilation=1, groups=1))
         rank = 1 if target is F.conv1d else 2
         w = _constant(ctx, a["weight"])
-        attrs = _conv_attrs(rank, a["stride"], a["padding"], a["dilation"], a["groups"], w)
-        _weighted(ctx, node, f"conv{rank}d", a["input"], w, _constant(ctx, a["bias"]), attrs)
+        lower.convolution(ctx, node, rank, a["input"], w, _constant(ctx, a["bias"]),
+                          a["stride"], a["padding"], a["dilation"], a["groups"])
     else:
         raise ConversionError(f"Unsupported PyTorch operation {target}")
 

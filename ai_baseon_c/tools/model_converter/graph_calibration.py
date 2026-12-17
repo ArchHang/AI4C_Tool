@@ -10,8 +10,9 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from .graph_ops import AFFINE, VIEWS
+from .graph_ops import AFFINE, BINARY, VIEWS
 from .graph_plan import GraphPlan
+from .model_types import RECURRENT_CELLS
 from .quantization import INT8, QuantizationFormat
 from .schema import ConversionError, GRAPH_INT8_POINTWISE, ModelSpec
 
@@ -24,7 +25,7 @@ def scale_counts(spec: ModelSpec, plan: GraphPlan, precision: str) -> dict[int, 
     counts = {}
     for i, node in enumerate(spec.metadata["nodes"]):
         op = node["op"]
-        if op in ("rnn", "lstm", "recurrent_view"):
+        if op in RECURRENT_CELLS or op == "recurrent_view":
             raise ConversionError("Recurrent graphs require dynamic activation quantization")
         if op in targets and i not in plan.floating:
             counts[i] = node["attrs"]["groups"] if i in plan.per_channel else 1
@@ -37,7 +38,7 @@ def _samples(spec, path, limit):
     if type(limit) is not int or not 1 <= limit <= MAX_SAMPLES:
         raise ConversionError(f"calibration_samples must be in [1, {MAX_SAMPLES}]")
     if not path:
-        raise ConversionError("Static calibration requires representative training data")
+        raise ConversionError("Calibration requires representative training data")
     path = Path(path).expanduser()
     if path.suffix.lower() not in (".npy", ".npz") or not path.is_file():
         raise ConversionError("Graph calibration requires an existing .npy or .npz file")
@@ -58,6 +59,11 @@ def _samples(spec, path, limit):
         if node["op"] in AFFINE:
             shape = spec.arrays[node["params"]["weight"]].shape
             count *= prod(shape[1:])
+        elif node["op"] in RECURRENT_CELLS:
+            count += node["attrs"]["steps"] * sum(
+                spec.arrays[key].size for role, key in node["params"].items()
+                if role.startswith("weight_")
+            )
         elif "kernel_size" in node["attrs"]:
             count *= prod(node["attrs"]["kernel_size"])
         work += count
@@ -85,8 +91,10 @@ def _evaluate(node, values, arrays):
         return x[indices]
     if op == "concat":
         return torch.cat(values, dim=attrs["dim"])
-    if op in ("add", "mul"):
+    if op in BINARY:
         other = values[1] if len(values) > 1 else params.get("other", attrs.get("scalar"))
+        if op in ("sub", "rsub"):
+            return x - other if op == "sub" else other - x
         return x + other if op == "add" else x * other
     if op == "where":
         compare = getattr(torch, attrs["compare"])
@@ -100,13 +108,18 @@ def _evaluate(node, values, arrays):
 
 
 _FUNCTIONS = {
+    "clamp": torch.clamp, "neg": torch.neg,
     "groupnorm": F.group_norm, "layernorm": F.layer_norm,
-    "resize": F.interpolate,
+    "resize": F.interpolate, "pad": F.pad,
     "conv1d": F.conv1d, "conv2d": F.conv2d, "linear": F.linear,
     "maxpool1d": F.max_pool1d, "maxpool2d": F.max_pool2d,
     "avgpool1d": F.avg_pool1d, "avgpool2d": F.avg_pool2d,
     "adaptiveavgpool1d": F.adaptive_avg_pool1d,
     "adaptiveavgpool2d": F.adaptive_avg_pool2d,
+    "adaptivemaxpool1d": F.adaptive_max_pool1d,
+    "adaptivemaxpool2d": F.adaptive_max_pool2d,
+    "softmax": F.softmax, "log_softmax": F.log_softmax,
+    "mean": torch.mean, "sum": torch.sum, "amax": torch.amax, "amin": torch.amin,
     "abs": torch.abs, "relu": F.relu, "relu6": F.relu6,
     "sigmoid": torch.sigmoid, "tanh": torch.tanh, "silu": F.silu,
     "hardswish": F.hardswish, "hardsigmoid": F.hardsigmoid,

@@ -11,7 +11,10 @@ from .quantization import fold_batch_norm
 CNN_FEATURE_SCHEMAS = ("cnn_voice_features_v1", "cnn_voice_rep_features_v1")
 CNN_REP_SCHEMAS = ("cnn_voice_rep_v1", "cnn_voice_rep_features_v1")
 GRAPH_INT8_POINTWISE = frozenset(("abs", "silu"))
-GRAPH_QUANTIZABLE_OPS = frozenset(("conv1d", "conv2d", "linear", "rnn", "lstm")) | GRAPH_INT8_POINTWISE
+RECURRENT_GATES = {"rnn": 1, "gru": 3, "lstm": 4}
+RECURRENT_CELLS = frozenset(RECURRENT_GATES)
+GRAPH_QUANTIZABLE_OPS = (frozenset(("conv1d", "conv2d", "linear"))
+                         | RECURRENT_CELLS | GRAPH_INT8_POINTWISE)
 
 
 class ConversionError(ValueError):

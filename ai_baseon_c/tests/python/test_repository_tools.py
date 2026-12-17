@@ -107,9 +107,14 @@ class DocumentationTests(unittest.TestCase):
             documented.add(abs)
         for table in (
             capture._POOL_TYPES, capture._POOL_FUNCTIONS,
-            capture._UNARY_TYPES, capture._UNARY_FUNCTIONS,
+            capture._UNARY_TYPES, capture._UNARY_FUNCTIONS, capture._PADDING_TYPES,
+            capture._PROBABILITY_CALLS, capture._REDUCTION_CALLS,
         ):
-            self.assertFalse(table.keys() - documented)
+            functions = {key for key in table if not isinstance(key, str)}
+            self.assertFalse(functions - documented)
+            for method in table:
+                if isinstance(method, str):
+                    self.assertIn(f"`x.{method}(", supported)
 
         # Only rows explicitly marked INT8 should advertise integer kernels.
         quantized = set()

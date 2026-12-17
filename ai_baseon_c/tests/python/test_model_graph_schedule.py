@@ -26,7 +26,9 @@ def package(model, x, precision="both", **options):
         path = Path(folder)
         checkpoint = save_graph_checkpoint(model, x, path / "input.pth")
         spec = parse_graph(*capture_graph(model, x))
-        report = convert_checkpoint(checkpoint, path / "export", precision=precision, **options)
+        # This suite compares the floating rescale kernel with unfused C.
+        report = convert_checkpoint(checkpoint, path / "export", precision=precision,
+                                    optimize="manual", **options)
         resource_options = {k: options[k] for k in ("depthwise_per_channel", "fp32_depthwise") if k in options}
         _, allocation = graph_resources(spec, precision, **resource_options)
         assert report["workspace_members"] == allocation["workspace_members"]

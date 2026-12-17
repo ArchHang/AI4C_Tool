@@ -86,6 +86,130 @@ def select_measured(runs: list[dict], *, ram_budget: int | None = None,
             "scope": "Exact measured workload only. Task quality is not inferred."}
 
 
+_TIMING_FORMAT = "ai4c_arm_timings_v1"
+_SHARED = ("device", "clock_hz", "memory", "weights_memory", "timing_protocol",
+           "input_sha256", "host_sha256")
+
+
+def timing_template(study: dict, *, eligible: set[str] | None = None) -> dict:
+    """Pre-fill identities for distinct objects that can be tested on the device."""
+    runs = [{"id": c["id"], "object_sha256": c["object_sha256"], "elf_sha256": None,
+             "board_sha256": None, "repeat_verified": False, "guards_verified": False,
+             "cycles": []} for c in study["candidates"]
+            if "identical_to" not in c and (eligible is None or c["id"] in eligible)]
+    return {"format": _TIMING_FORMAT, "study_sha256": study["study_sha256"],
+            **dict.fromkeys(_SHARED), "runs": runs}
+
+
+def _faster(row: dict, reference: dict, wins: int, samples: int) -> bool:
+    """Protect both typical latency and the tail on paired inputs."""
+    return (row["median_cycles"] * 100 <= reference["median_cycles"] * 98
+            and row["p95_cycles_nearest_rank"] * 100
+            <= reference["p95_cycles_nearest_rank"] * 101
+            and wins * 5 >= samples * 3)
+
+
+def _paired_wins(values: list[int], reference: list[int]) -> int:
+    return sum(a < b for a, b in zip(values, reference))
+
+
+def _compiled_runs(study: dict, timings: dict, allowed: list[dict]):
+    """Validate paired measurements, including per-layout source identities."""
+    if (not isinstance(timings, dict) or set(timings) != {*_SHARED, "format", "study_sha256", "runs"}
+            or timings.get("format") != _TIMING_FORMAT
+            or timings.get("study_sha256") != study["study_sha256"]):
+        raise ConversionError("Timings belong to a different compilation study")
+    distinct = {c["id"]: c for c in study["candidates"] if "identical_to" not in c}
+    feasible = {row["id"] for row in allowed}
+    raw = timings.get("runs")
+    if not feasible or not isinstance(raw, list) or not len(feasible) <= len(raw) <= len(distinct):
+        raise ConversionError("Supply one timing series for every object within the limits")
+    shared = {key: timings[key] for key in _SHARED}
+    common = {key: study[key] for key in (
+        "compiler", "checkpoint_sha256", "policy", "precision")}
+    runs = []
+    fields = {"id", "object_sha256", "elf_sha256", "board_sha256", "repeat_verified",
+              "guards_verified", "cycles"}
+    for record in raw:
+        if not isinstance(record, dict) or set(record) != fields:
+            raise ConversionError("Missing or unexpected timing fields")
+        name = record["id"]
+        if (not isinstance(name, str) or name not in distinct
+                or distinct[name]["object_sha256"] != record["object_sha256"]):
+            raise ConversionError("Unrecognized or changed model object")
+        layout = distinct[name] if "layouts" in study else study
+        resources = {key: layout[key] for key in (
+            "model_c_sha256", "workspace_bytes", "parameter_bytes")}
+        runs.append({**shared, **common, **resources,
+                     "flags": " ".join(study["flags"]), **record})
+    validated = select_measured(runs)
+    metrics = {row["id"]: row for row in validated["candidates"]}
+    series = {row["id"]: row["cycles"] for row in runs}
+    # A tighter budget can reuse a wider study. Relaxing it requires new
+    # measurements for every newly eligible object, including the default.
+    if not feasible.issubset(series):
+        raise ConversionError("Missing timings for an object within the limits")
+    samples = len(runs[0]["cycles"])
+    return distinct, feasible, shared, metrics, series, samples
+
+
+def select_joint(study: dict, timings: dict, allowed: list[dict]) -> dict:
+    """Rank by actual median, then tail, RAM and Flash for exact ties."""
+    rows, eligible, context, metrics, _, samples = _compiled_runs(
+        study, timings, allowed)
+
+    def rank(name: str) -> tuple:
+        return (metrics[name]["median_cycles"],
+                metrics[name]["p95_cycles_nearest_rank"],
+                rows[name]["ram_bytes"], rows[name]["flash_bytes"], name)
+
+    order = sorted(eligible, key=rank)
+    return {"selected": order[0], "samples": samples, "context": context,
+            "candidates": [metrics[key] for key in order],
+            "scope": "Measured median for these inputs and eligible objects only."}
+
+
+def select_compiled(study: dict, timings: dict, allowed: list[dict]) -> dict:
+    """Rank kernels for a single fixed layout, retaining its speed guards."""
+    distinct, feasible, shared, metrics, series, samples = _compiled_runs(
+        study, timings, allowed)
+    # Small gains can be noise. Protect median, tail and paired input
+    # consistency when the default remains feasible under the user's limits.
+    shortlist = []
+    for name in sorted(feasible):
+        row = metrics[name]
+        if "default" in series:
+            wins = _paired_wins(series[name], series["default"])
+            row["paired_wins"] = wins
+            if ("default" in feasible and name != "default"
+                    and not _faster(row, metrics["default"], wins, samples)):
+                continue
+        shortlist.append(name)
+
+    def rank(key: str) -> tuple:
+        return (metrics[key]["median_cycles"], metrics[key]["p95_cycles_nearest_rank"],
+                distinct[key]["load_bytes"], key)
+
+    # Changing one layer can shift register allocation in other layers. Compare
+    # complete objects and require a new win over the best eligible global policy.
+    global_ids = [k for k in shortlist if not distinct[k].get("layer_overrides")]
+    comparison = {}
+    if global_ids and any(c.get("layer_overrides") for c in distinct.values()):
+        anchor = min(global_ids, key=rank)
+        comparison["global_reference"] = anchor
+        for key in shortlist.copy():
+            if not distinct[key].get("layer_overrides"):
+                continue
+            wins = _paired_wins(series[key], series[anchor])
+            metrics[key]["wins_over_global"] = wins
+            if not _faster(metrics[key], metrics[anchor], wins, samples):
+                shortlist.remove(key)
+    return {"selected": min(shortlist, key=rank), **comparison,
+            "candidates": list(metrics.values()), "context": shared,
+            "eligible": sorted(feasible), "shortlist": shortlist, "samples": samples,
+            "scope": "User-supplied cycles for this study and workload only."}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path, help="JSON object with a runs array")

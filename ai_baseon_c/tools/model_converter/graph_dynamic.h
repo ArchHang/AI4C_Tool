@@ -5,6 +5,18 @@
 #ifndef AI4C_GRAPH_DYNAMIC_H_
 #define AI4C_GRAPH_DYNAMIC_H_
 
+/* 保留通用循环会改变编译器的内联和寄存器分配。实际重算量始终由导出时的
+ * replay_channels 决定。已规划重算的模型不能通过编译开关移除必要的第二遍。 */
+#ifndef NN_GRAPH_KEEP_REPLAY
+#define NN_GRAPH_KEEP_REPLAY 0
+#endif
+
+#if NN_GRAPH_KEEP_REPLAY != 0 && NN_GRAPH_KEEP_REPLAY != 1
+#error "NN_GRAPH_KEEP_REPLAY must be 0 or 1"
+#endif
+
+#define GRAPH_REPLAY_LOOP (GRAPH_Q28_REPLAY || NN_GRAPH_KEEP_REPLAY)
+
 enum graph_dynamic_activation {
     GRAPH_DYN_IDENTITY,
     GRAPH_DYN_RELU,
@@ -12,7 +24,9 @@ enum graph_dynamic_activation {
     GRAPH_DYN_ABS,
     GRAPH_DYN_SILU,
     GRAPH_DYN_HARDSIGMOID,
-    GRAPH_DYN_HARDSWISH
+    GRAPH_DYN_HARDSWISH,
+    GRAPH_DYN_SIGMOID,
+    GRAPH_DYN_TANH
 };
 
 typedef struct graph_q28_scale {
@@ -20,6 +34,9 @@ typedef struct graph_q28_scale {
     float output;
     float unit;
     int32_t terms;
+#if GRAPH_Q28_GATES
+    int32_t gate_gain;
+#endif
 #if GRAPH_Q28_CHANNELS
     const float *input_steps;
     int32_t outputs_per_input;
@@ -96,6 +113,20 @@ static inline float graph_q28_range(const graph_q28_filter_t *filter, float valu
     return value;
 }
 
+/* Sigmoid 单调且输出为正。输入全为负数时，最大值也必须从负数开始找。 */
+static inline float graph_q28_initial(const graph_q28_filter_t *filter)
+{
+    (void)filter;
+
+#if GRAPH_Q28_GATES
+    if (filter->activation == GRAPH_DYN_SIGMOID) {
+        return -FLT_MAX;
+    }
+
+#endif
+    return 0.0f;
+}
+
 /* 首遍只需比较通道边界的实值。偏置、负 BN 和不同权重步长均参与比较。 */
 static inline int32_t graph_q28_peak(const graph_q28_filter_t *filter, float value, float *peak)
 {
@@ -111,11 +142,95 @@ static inline int32_t graph_q28_peak(const graph_q28_filter_t *filter, float val
     return CNN_NORMAL;
 }
 
+#if GRAPH_Q28_GATES
+#define GRAPH_GATE_Q40 1099511627776.0f
+
+/* 共用负半轴的 Sigmoid 表。利用 tanh(x) = 1 - 2 sigmoid(-2x) 恢复正半轴。 */
+static inline int32_t graph_q28_amplitude(int64_t value, int32_t is_tanh)
+{
+    const uint64_t magnitude = (uint64_t)(value < 0 ? -value : value);
+    const uint64_t pos = is_tanh ? (magnitude + (1u << 22)) >> 23
+                                 : (magnitude + (1u << 23)) >> 24;
+    int32_t tail = 0;
+    int32_t amplitude;
+
+    /* 位置用 Q16，间隔 1/16，余下 12 位用来线性插值。先检查宽整数再取下标。 */
+    if (pos < 12u * 65536u) {
+        const uint32_t index = (uint32_t)pos >> 12;
+        const int32_t fraction = (int32_t)pos & 4095;
+        const int32_t first = graph_gate_tail[index];
+        const int32_t delta = first - graph_gate_tail[index + 1];
+
+        tail = first - ((delta * fraction + 2048) >> 12);
+    }
+
+    if (is_tanh) {
+        amplitude = 65536 - 2 * tail;
+        amplitude = value < 0 ? -amplitude : amplitude;
+    } else {
+        amplitude = value < 0 ? tail : 65536 - tail;
+    }
+
+    return amplitude;
+}
+
+#if GRAPH_PACK_WINDOW && !defined(__OPTIMIZE_SIZE__) && ((-3 >> 1) == -2)
+#define GRAPH_GATE_NARROW 1
+#endif
+
+/* Q16 幅度不超过 65536，故与任意 INT32 增益相乘、再除以 2^28 后可放入
+ * INT32。算术右移得到向下取整的商，低 28 位是非负余数。中点仅对奇数商
+ * 加一，负数也遵循最近偶数舍入。余数与修正项之和始终小于 2^29。 */
+static inline int8_t graph_gate_code(int32_t amplitude, int32_t gain)
+{
+#if defined(GRAPH_GATE_NARROW)
+    const int64_t product = (int64_t)amplitude * gain;
+    const int32_t integer = (int32_t)(product >> 28);
+    const uint32_t fraction = (uint32_t)product & 0x0fffffffu;
+    const uint32_t half = 0x07ffffffu + ((uint32_t)integer & 1u);
+    const int32_t code = integer + (int32_t)((fraction + half) >> 28);
+
+    return (int8_t)(code > 127 ? 127 : (code < -127 ? -127 : code));
+#else
+    return graph_q28_code((int64_t)amplitude * gain, 0);
+#endif
+}
+
+/* 每张量或每通道仅设置一次。与逐点编码分开，避免在内层循环重复展开。 */
+static void graph_gate_scale(graph_q28_scale_t *scale, float peak, int32_t mode)
+{
+    const int32_t is_tanh = mode == GRAPH_DYN_TANH;
+    const float bounded = peak < -12.0f ? -12.0f : (peak > 12.0f ? 12.0f : peak);
+    const int64_t input = graph_q28_round(bounded * GRAPH_GATE_Q40);
+    const int32_t top = graph_q28_amplitude(input, is_tanh);
+    const float limit = top >= 2048 ? (float)top / 65536.0f
+                      : (is_tanh ? nn_math_tanh(peak) : nn_math_sigmoid_stable(peak));
+    const float output = limit / 127.0f;
+
+    /* 峰值和逐点编码使用同一曲线。Q16 峰值低于 1/32 时精算，避免放大误差。 */
+    scale->unit = GRAPH_GATE_Q40;
+    scale->output = output > 1e-12f ? output : 1e-12f;
+    if (top >= 2048) {
+        scale->gate_gain = nn_round_bounded_i32(4096.0f / scale->output);
+    }
+}
+#endif
+
 /* 整层共享一次除法。零张量及极小量程也必须向下一层提供正的步长。 */
-static inline void graph_q28_scale(graph_q28_scale_t *scale, float peak)
+static inline void graph_q28_scale(graph_q28_scale_t *scale, float peak,
+                                   const graph_q28_filter_t *filter)
 {
     const float step = peak / 127.0f;
 
+    (void)filter;
+#if GRAPH_Q28_GATES
+    scale->gate_gain = 0;
+    if (filter->activation == GRAPH_DYN_SIGMOID || filter->activation == GRAPH_DYN_TANH) {
+        graph_gate_scale(scale, peak, filter->activation);
+        return;
+    }
+
+#endif
     scale->output = step > 1e-12f ? step : 1e-12f;
     scale->unit = 268435456.0f / scale->output;
 #if GRAPH_Q28_SILU
@@ -199,6 +314,26 @@ static inline int8_t graph_q28_encode(const graph_q28_filter_t *filter,
 {
     int8_t code;
 
+#if GRAPH_Q28_GATES
+    if (filter->activation == GRAPH_DYN_SIGMOID || filter->activation == GRAPH_DYN_TANH) {
+        const int32_t is_tanh = filter->activation == GRAPH_DYN_TANH;
+
+        if (row->fixed && scale->gate_gain != 0) {
+            const int64_t value = sum * row->multiplier + row->offset;
+            const int32_t amplitude = graph_q28_amplitude(value, is_tanh);
+
+            /* Q16 乘 Q12 后按 Q28 统一舍入。 */
+            return graph_gate_code(amplitude, scale->gate_gain);
+        }
+
+        /* 量程极小时插值误差会被放大。逐点精算仍直接写回字节。 */
+        const float x = graph_q28_real(filter, channel, sum, scale->input);
+        const float y = is_tanh ? nn_math_tanh(x) : nn_math_sigmoid_stable(x);
+
+        return graph_symmetric_code(y, scale->output);
+    }
+
+#endif
     if (row->fixed) {
         code = graph_q28_code(sum * row->multiplier + row->offset, filter->relu);
     } else {
@@ -276,6 +411,31 @@ static inline void graph_q28_pack_channel(const graph_q28_filter_t *filter,
 {
     const graph_q28_row_t row = graph_q28_prepare(filter, oc, scale);
 
+#if defined(GRAPH_GATE_NARROW)
+    /* 每个通道只判一次增益范围。点积与增益做 32×32→64 乘加，偏置仍为
+     * 64 位。超范围系数和小信号分别沿用完整定点与浮点回退。 */
+    if (row.fixed && scale->gate_gain > 0 && area >= 4
+            && row.multiplier >= INT32_MIN && row.multiplier <= INT32_MAX
+            && (filter->activation == GRAPH_DYN_TANH || filter->activation == GRAPH_DYN_SIGMOID)) {
+        const int32_t gain = (int32_t)row.multiplier;
+        const int32_t is_tanh = filter->activation == GRAPH_DYN_TANH;
+
+        for (int32_t i = 0; i < area; i++) {
+            int32_t sum;
+
+            memcpy(&sum, source, sizeof(sum));
+            source += sizeof(sum);
+
+            const int64_t value = (int64_t)sum * gain + row.offset;
+            const int32_t amplitude = graph_q28_amplitude(value, is_tanh);
+
+            *buffer++ = graph_gate_code(amplitude, scale->gate_gain);
+        }
+
+        return;
+    }
+
+#endif
 #if GRAPH_PACK_WINDOW && ((-3 >> 1) == -2)
     if (filter->activation == GRAPH_DYN_RELU && area >= 16
             && graph_q28_can_split(&row, scale->terms)) {
@@ -336,6 +496,12 @@ static void graph_q28_pack(const graph_q28_filter_t *filter, graph_q28_scale_t *
 {
     const int8_t *source = buffer;
 
+#if GRAPH_Q28_DIRECT_POOL
+    /* 所有输入与打包条带都已读完。规划器保证新目标在累加区之前，
+     * 或保持原位。读指针仍指向首个 INT32，不再搬运压缩后的字节。 */
+    buffer -= filter->compact_back;
+
+#endif
     for (int32_t batch = 0; batch < layout.batches; batch++) {
         for (int32_t oc = 0; oc < layout.channels; oc++) {
 #if GRAPH_Q28_CHANNELS
@@ -559,7 +725,7 @@ static inline int8_t *graph_q28_finish_channel(const graph_q28_filter_t *filter,
                                               graph_q28_scale_t *scale, int32_t oc,
                                               int32_t area, int8_t *data, float *limit)
 {
-    graph_q28_scale(scale, *limit);
+    graph_q28_scale(scale, *limit, filter);
     graph_q28_pack_channel(filter, scale, oc, data, data, area);
     *limit = scale->output;
 
@@ -585,12 +751,12 @@ static inline int32_t graph_q28_conv(const graph_conv_t *cfg, const int8_t *inpu
     const int32_t width = filter->pool_height == 0 ? 1 : 2;
     const int32_t end_x = s->output_width / width * width;
     const int32_t end_y = s->output_height / height * height;
-    const int32_t replay = GRAPH_Q28_REPLAY && filter->replay_channels;
+    const int32_t replay = GRAPH_REPLAY_LOOP && filter->replay_channels;
     const int32_t saved = cfg->outputs - (replay ? filter->replay_channels : 0);
     const int32_t area = (end_y / height) * (end_x / width);
     const graph_q28_layout_t layout = {cfg->batches, saved, area};
     graph_q28_scale_t scale = {.input = *step, .terms = terms};
-    float peak = 0.0f;
+    float peak = graph_q28_initial(filter);
 #if GRAPH_Q28_CHANNELS
     const int32_t write_steps = filter->write_steps >= 0;
 
@@ -631,10 +797,10 @@ static inline int32_t graph_q28_conv(const graph_conv_t *cfg, const int8_t *inpu
                 }
 
                 if (write_steps) {
-                    peak = 0.0f;
+                    peak = graph_q28_initial(filter);
 
                     if (run) {
-                        graph_q28_scale(&scale, channel_steps[oc]);
+                        graph_q28_scale(&scale, channel_steps[oc], filter);
                         channel_steps[oc] = scale.output;
                     }
                 }
@@ -671,7 +837,7 @@ static inline int32_t graph_q28_conv(const graph_conv_t *cfg, const int8_t *inpu
                 }
 
 #endif
-#if GRAPH_Q28_REPLAY
+#if GRAPH_REPLAY_LOOP
                 graph_q28_row_t row = {0};
 
                 if (run) {
@@ -718,7 +884,7 @@ static inline int32_t graph_q28_conv(const graph_conv_t *cfg, const int8_t *inpu
                             }
 
 #endif
-#if GRAPH_Q28_REPLAY
+#if GRAPH_REPLAY_LOOP
                             if (run) {
                                 *cursor++ = graph_q28_encode(filter, &scale, &row, oc, sum);
                                 continue;
@@ -769,7 +935,7 @@ static inline int32_t graph_q28_conv(const graph_conv_t *cfg, const int8_t *inpu
 
 #endif
         if (!run) {
-            graph_q28_scale(&scale, peak);
+            graph_q28_scale(&scale, peak, filter);
             *step = scale.output;
 
             /* 整层的范围已经确定。先压缩保存的连续平面，再复用其余空间。 */
@@ -788,10 +954,10 @@ static inline int32_t graph_q28_conv(const graph_conv_t *cfg, const int8_t *inpu
 static int32_t graph_q28_linear(const graph_dense_t *cfg, const int8_t *input,
                                 const graph_q28_filter_t *filter, int8_t *output, float *step)
 {
-    const int32_t replay = GRAPH_Q28_REPLAY && filter->replay_channels;
+    const int32_t replay = GRAPH_REPLAY_LOOP && filter->replay_channels;
     graph_q28_scale_t scale = {.input = *step, .terms = cfg->inputs};
     int8_t *cursor = output;
-    float peak = 0.0f;
+    float peak = graph_q28_initial(filter);
 
     for (int32_t i = 0; i < cfg->rows; i++) {
         const int8_t *src = input + i * cfg->inputs;
@@ -836,7 +1002,7 @@ static int32_t graph_q28_linear(const graph_dense_t *cfg, const int8_t *input,
         }
     }
 
-    graph_q28_scale(&scale, peak);
+    graph_q28_scale(&scale, peak, filter);
     *step = scale.output;
 
     if (!replay) {

@@ -1,0 +1,77 @@
+/** 填充策略和边界由导出器验证，平面内坐标均在有符号 32 位范围内。 */
+typedef enum graph_pad_mode {
+    GRAPH_PAD_CONSTANT,
+    GRAPH_PAD_REFLECT,
+    GRAPH_PAD_REPLICATE,
+    GRAPH_PAD_CIRCULAR
+} graph_pad_mode_t;
+
+typedef struct graph_pad {
+    int32_t planes;
+    int32_t height;
+    int32_t width;
+    int32_t output_height;
+    int32_t output_width;
+    int32_t top;
+    int32_t left;
+    graph_pad_mode_t mode;
+    float value;
+} graph_pad_t;
+
+/** 返回源坐标。常量边界返回 -1，反射时不重复边界样本。 */
+static int32_t graph_pad_index(int32_t index, int32_t size, graph_pad_mode_t mode)
+{
+    if (index >= 0 && index < size) {
+        return index;
+    }
+
+    switch (mode) {
+    case GRAPH_PAD_REFLECT:
+        return index < 0 ? -index : 2 * size - 2 - index;
+    case GRAPH_PAD_REPLICATE:
+        return index < 0 ? 0 : size - 1;
+    case GRAPH_PAD_CIRCULAR:
+        return index < 0 ? index + size : index - size;
+    default:
+        return -1;
+    }
+}
+
+/** 只处理行两端的扩展区，避免在原始数据上逐点判断模式。 */
+static void graph_pad_border(const graph_pad_t *cfg, const float *row, float *dst,
+                             int32_t begin, int32_t end)
+{
+    for (int32_t x = begin; x < end; x++) {
+        const int32_t source = graph_pad_index(x - cfg->left, cfg->width, cfg->mode);
+
+        dst[x] = source < 0 ? cfg->value : row[source];
+    }
+}
+
+/** 输入和输出分开存放。单轴填充时每个平面只有一行。 */
+static void graph_pad(const graph_pad_t *cfg, const float *src, float *dst)
+{
+    const int32_t right = cfg->left + cfg->width;
+
+    for (int32_t plane = 0; plane < cfg->planes; plane++) {
+        for (int32_t y = 0; y < cfg->output_height; y++) {
+            const int32_t index = graph_pad_index(y - cfg->top, cfg->height, cfg->mode);
+
+            if (index < 0) {
+                for (int32_t x = 0; x < cfg->output_width; x++) {
+                    dst[x] = cfg->value;
+                }
+            } else {
+                const float *row = src + index * cfg->width;
+
+                graph_pad_border(cfg, row, dst, 0, cfg->left);
+                memcpy(dst + cfg->left, row, (size_t)cfg->width * sizeof(float));
+                graph_pad_border(cfg, row, dst, right, cfg->output_width);
+            }
+
+            dst += cfg->output_width;
+        }
+
+        src += cfg->height * cfg->width;
+    }
+}

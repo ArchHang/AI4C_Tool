@@ -101,6 +101,13 @@ class CLayoutTests(unittest.TestCase):
             self.assertLessEqual(width, 100, where)
             self.assertEqual(line, line.rstrip(), where)
             self.assertNotIn("\t", line, where)
+            # A preprocessor boundary is not another statement in this arm.
+            # Retain the closing brace across #endif to check the next line.
+            if previous == "    }" and line.strip() == "#endif":
+                continue
+            if previous == "    }" and line.strip() == "#else":
+                previous = line
+                continue
             if not line:
                 self.assertTrue(previous and not previous.endswith("{"), where)
             elif line.lstrip().startswith("}"):
@@ -110,6 +117,18 @@ class CLayoutTests(unittest.TestCase):
             elif line.startswith("    return ") and previous and not previous.startswith(("{", "#", "    /*")):
                 self.fail(f"{where} needs a paragraph before the final return")
             previous = line
+
+    def test_conditional_arm_still_needs_a_gap_before_the_next_statement(self):
+        with tempfile.TemporaryDirectory(dir=TEST_BUILD_DIR) as tmp:
+            path = Path(tmp) / "arm.c"
+            branch = ("void f(void)\n{\n    #if A\n    if (a) {\n        a++;\n"
+                      "    }\n    #else\n    if (b) {\n        b++;\n    }\n"
+                      "    #endif\n")
+            path.write_text(branch + "\n    next();\n}\n", encoding="utf-8")
+            self.check_layout(path)
+            path.write_text(branch + "    next();\n}\n", encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, "outer block"):
+                self.check_layout(path)
 
     def test_runtime_layout(self):
         for folder in ("include", "src", "tests/fixtures/recurrent", "tools/model_converter"):

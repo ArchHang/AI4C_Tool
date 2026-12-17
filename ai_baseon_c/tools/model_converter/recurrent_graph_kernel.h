@@ -21,6 +21,35 @@ typedef struct graph_direction {
     int32_t relu;
 } graph_direction_t;
 
+/* 只清除各方向的初始状态。调用方传入浮点元素数，工作区其他张量保持原值。 */
+static inline void graph_clear_state(float *state, size_t elements)
+{
+    memset(state, 0, elements * sizeof(*state));
+}
+
+/* 多层或双向共用同一规格时，把循环上界直接交给编译器。输入宽度逐层读取。 */
+static inline size_t graph_hidden_width(const graph_direction_t *cfg)
+{
+#if defined(GRAPH_CELL_HIDDEN)
+    (void)cfg;
+
+    return GRAPH_CELL_HIDDEN;
+#else
+    return cfg->hidden;
+#endif
+}
+
+static inline size_t graph_gate_rows(const graph_direction_t *cfg)
+{
+#if defined(GRAPH_CELL_HIDDEN)
+    (void)cfg;
+
+    return (size_t)GRAPH_CELL_GATES * GRAPH_CELL_HIDDEN;
+#else
+    return cfg->gates * cfg->hidden;
+#endif
+}
+
 typedef struct graph_vector {
     const float *values;
     const graph_code_t *codes;
@@ -48,6 +77,15 @@ typedef struct graph_state {
 #endif
 } graph_state_t;
 
+/* 外部短分块从下标零读取，内部序列沿用计算图中的绝对时间位置。 */
+typedef struct graph_recurrent_input {
+    const float *values;
+    const graph_chunk_t *chunk;
+    size_t index;
+    size_t width;
+} graph_recurrent_input_t;
+
+#if !GRAPH_RECURRENT_INT8_ONLY
 static float graph_project(const graph_projection_t *matrix, size_t row, graph_vector_t vector)
 {
     const size_t start = row * vector.count;
@@ -69,6 +107,7 @@ static float graph_project(const graph_projection_t *matrix, size_t row, graph_v
 
     return sum + bias;
 }
+#endif
 
 /* 默认调用平台数学库。跨平台需要统一 tanh 实现时，可定义 AI_MODEL_PORTABLE_RNN_TANH=1。
  * 此时使用 binary32 和就近舍入，编译时禁用浮点运算收缩及 fast-math。 */
@@ -155,20 +194,69 @@ static inline float graph_gate_sigmoid(float value)
 }
 #endif
 
-/* 两个精度共用投影和状态区。只对量化权重启用可选的定点门函数。 */
+#if defined(GRAPH_HAS_GRU)
+/* GRU 按重置门、更新门、候选值排列。第三组必须先计算完整的反馈投影，
+ * 再乘第一组的重置门。第一步的反馈偏置同样参与运算。 */
+static inline float graph_gru_sigmoid(const graph_direction_t *cfg, float value)
+{
+#if GRAPH_QUANTIZE && NN_GRAPH_FIXED_GATES
+    if (cfg->input.codes != NULL) {
+        return graph_gate_sigmoid(value);
+    }
+
+#else
+    (void)cfg;
+#endif
+
+    return nn_math_sigmoid_stable(value);
+}
+
+static inline void graph_update_gru(const graph_direction_t *cfg, graph_state_t state)
+{
+    const size_t width = graph_hidden_width(cfg);
+
+    for (size_t i = 0; i < width; ++i) {
+        const float update = graph_gru_sigmoid(cfg, state.gates[width + i]);
+        const float value = state.gates[2u * width + i];
+#if GRAPH_QUANTIZE && NN_GRAPH_FIXED_GATES
+        const float candidate = cfg->input.codes == NULL ? nn_math_tanh(value)
+                                                        : graph_gate_tanh(value);
+#else
+        const float candidate = nn_math_tanh(value);
+#endif
+
+        state.hidden[i] = candidate + update * (state.hidden[i] - candidate);
+    }
+}
+#endif
+
+/* 各精度共用投影和状态区。只对量化权重启用可选的定点门函数。 */
 static inline void graph_update_state(const graph_direction_t *cfg, graph_state_t state)
 {
-    const size_t h = cfg->hidden;
+    const size_t h = graph_hidden_width(cfg);
     float *hidden = state.hidden;
-    float *cell = state.cell;
     const float *gates = state.gates;
+#if defined(GRAPH_CELL_HIDDEN)
+    const int32_t relu = GRAPH_CELL_RELU;
+    float *cell = GRAPH_CELL_GATES == 1 ? NULL : state.cell;
+#else
+    const int32_t relu = cfg->relu;
+    float *cell = state.cell;
+#endif
 
+#if defined(GRAPH_HAS_GRU)
+    if (cfg->gates == 3u) {
+        graph_update_gru(cfg, state);
+        return;
+    }
+
+#endif
 #if GRAPH_QUANTIZE && NN_GRAPH_FIXED_GATES
     if (cfg->input.codes != NULL) {
         /* 仅量化路径选择定点门函数，双模式包中的 FP32 参考值保持不变。 */
         for (size_t i = 0; i < h; ++i) {
             if (cell == NULL) {
-                hidden[i] = cfg->relu ? fmaxf(gates[i], 0.0f) : graph_gate_tanh(gates[i]);
+                hidden[i] = relu ? fmaxf(gates[i], 0.0f) : graph_gate_tanh(gates[i]);
             } else {
                 cell[i] = graph_gate_sigmoid(gates[h + i]) * cell[i]
                           + graph_gate_sigmoid(gates[i]) * graph_gate_tanh(gates[2u * h + i]);
@@ -182,7 +270,7 @@ static inline void graph_update_state(const graph_direction_t *cfg, graph_state_
 
     for (size_t i = 0; i < h; ++i) {
         if (cell == NULL) {
-            hidden[i] = cfg->relu ? fmaxf(gates[i], 0.0f) : graph_rnn_tanh(gates[i]);
+            hidden[i] = relu ? fmaxf(gates[i], 0.0f) : graph_rnn_tanh(gates[i]);
         } else {
             /* PyTorch 按输入门、遗忘门、候选细胞值、输出门的顺序存放四组结果。 */
             cell[i] = nn_math_sigmoid_stable(gates[h + i]) * cell[i]
@@ -192,70 +280,110 @@ static inline void graph_update_state(const graph_direction_t *cfg, graph_state_
     }
 }
 
+/* 两个不同规格的循环层共用同一函数时，GCC 可能丢失各自的常量宽度。
+ * 限制为两个方向调用点。更多层、调试和体积优化仍由编译器决定。 */
+#if defined(GRAPH_DISTINCT_CELLS) && GRAPH_USE_ARM_DSP && defined(__GNUC__) \
+    && !defined(__clang__) && defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__) \
+    && (!defined(NN_GRAPH_INLINE_RECURRENT) || NN_GRAPH_INLINE_RECURRENT)
+#define GRAPH_DIRECTION_INLINE inline __attribute__((always_inline))
+#define GRAPH_PROJECT_INLINE GRAPH_DIRECTION_INLINE
+#else
+#define GRAPH_DIRECTION_INLINE
+#define GRAPH_PROJECT_INLINE inline
+#endif
+
+/* GRAPH_FEEDBACK */
+
+#if !GRAPH_RECURRENT_INT8_ONLY
+/* FP32 和 INT16 均逐步读取。首步跳过零隐藏状态点积，仍保留对应偏置。 */
+static int32_t graph_reference_step(const graph_direction_t *cfg, graph_state_t state,
+                                    graph_recurrent_input_t src, size_t step)
+{
+    const size_t first = src.chunk == NULL ? 0u : src.chunk->first;
+    const int32_t zero = step == first && (src.chunk == NULL || src.chunk->fresh);
+    const size_t rows = graph_gate_rows(cfg);
+    graph_vector_t x = {NULL, NULL, 1.0f, src.width};
+    graph_vector_t previous = {state.hidden, NULL, 1.0f, cfg->hidden};
+
+    if (src.values != NULL) {
+        x.values = src.values + src.index * src.width;
+    }
+
+#if GRAPH_INT16
+    /* 只有引用原始字节输入的首层使用入口步长，后续层重新定标。 */
+    x.codes = state.codes;
+    if (x.values == NULL) {
+        const uint8_t *bytes = src.chunk->bytes + src.index * src.width;
+
+        x.scale = graph_encode_bytes(bytes, x.count, state.codes,
+                                     src.chunk->scale, src.chunk->zero_point);
+        if (x.scale == 0.0f) {
+            return CNN_DATA_EXCEPTION;
+        }
+    } else {
+        x.scale = graph_quantize(x.values, x.count, state.codes);
+    }
+
+    if (!zero) {
+        graph_code_t *codes = state.codes + x.count;
+
+        previous.codes = codes;
+        previous.scale = graph_quantize(state.hidden, cfg->hidden, codes);
+    }
+
+#endif
+    for (size_t row = 0; row < rows; ++row) {
+        const float bias = cfg->recurrent.bias == NULL ? 0.0f : cfg->recurrent.bias[row];
+        float feedback = zero ? bias + 0.0f : graph_project(&cfg->recurrent, row, previous);
+
+#if defined(GRAPH_HAS_GRU)
+        if (cfg->gates == 3u && row >= 2u * cfg->hidden) {
+            const size_t index = row - 2u * cfg->hidden;
+
+            feedback *= graph_gru_sigmoid(cfg, state.gates[index]);
+        }
+
+#endif
+        state.gates[row] = graph_project(&cfg->input, row, x) + feedback;
+        if (!isfinite(state.gates[row])) {
+            return CNN_DATA_EXCEPTION;
+        }
+    }
+
+    return CNN_NORMAL;
+}
+#endif
+
 /* 调用方已清零或恢复各层状态。流式输入从 first 开始，跳过未使用的序列前缀。
  * 每一步先用上一帧隐藏状态算完所有投影，再原地更新当前方向对应的列。 */
-static int32_t graph_run_direction(const graph_direction_t *cfg, const float *input,
-                                   float *sequence, graph_state_t state, const graph_chunk_t *chunk)
+static GRAPH_DIRECTION_INLINE int32_t graph_run_direction(
+    const graph_direction_t *cfg, const float *input, float *sequence,
+    graph_state_t state, const graph_chunk_t *chunk)
 {
-    float *hidden = state.hidden;
-    float *gates = state.gates;
-    const size_t h = cfg->hidden;
-    const size_t rows = cfg->gates * h;
+    const size_t h = graph_hidden_width(cfg);
     const size_t first = chunk == NULL ? 0u : chunk->first;
+    const float *values = input == NULL ? chunk->values : input;
+#if GRAPH_RECURRENT_S8
+    float next_scale = 1.0f;
+#endif
 
     for (size_t step = first; step < cfg->steps; ++step) {
         const size_t t = cfg->reverse ? cfg->steps - 1u - step : step;
         const size_t index = input == NULL ? t - first : t;
-        const float *values = input == NULL ? chunk->values : input;
-        const int32_t zero_state = step == first && (chunk == NULL || chunk->fresh);
-        graph_vector_t x = {NULL, NULL, 1.0f, cfg->inputs};
-        graph_vector_t previous = {hidden, NULL, 1.0f, h};
+        const graph_recurrent_input_t src = {values, chunk, index, cfg->inputs};
 
-        if (values != NULL) {
-            x.values = values + index * cfg->inputs;
-        }
-
-#if GRAPH_QUANTIZE
-        if (cfg->input.codes != NULL) {
-#if GRAPH_INT16
-            graph_code_t *codes = state.codes;
+#if GRAPH_RECURRENT_INT8_ONLY
+        const int32_t result = graph_recurrent_step(cfg, state, src, step, &next_scale);
+#elif GRAPH_RECURRENT_S8
+        const int32_t result = cfg->input.codes == NULL
+            ? graph_reference_step(cfg, state, src, step)
+            : graph_recurrent_step(cfg, state, src, step, &next_scale);
 #else
-            /* 字节编码区紧跟门值，先存当前输入，再存上一步的隐藏状态。 */
-            graph_code_t *codes = (graph_code_t *)(void *)(gates + rows);
+        const int32_t result = graph_reference_step(cfg, state, src, step);
 #endif
 
-            x.codes = codes;
-            /* 每步独立定标。后续层仍读取完整浮点序列，绝不复用首层的字节步长。 */
-            if (x.values == NULL) {
-                const uint8_t *bytes = chunk->bytes + index * cfg->inputs;
-
-                x.scale = graph_encode_bytes(bytes, x.count, codes,
-                                             chunk->scale, chunk->zero_point);
-                if (x.scale == 0.0f) {
-                    return CNN_DATA_EXCEPTION;
-                }
-            } else {
-                x.scale = graph_quantize(x.values, x.count, codes);
-            }
-
-            if (!zero_state) {
-                previous.codes = codes + x.count;
-                previous.scale = graph_quantize(hidden, h, codes + x.count);
-            }
-        }
-#endif
-
-        /* 每层每方向的初始隐藏状态都已清零，只需保留循环投影的偏置。
-         * 延续上一个分块时，即使此次从第 0 行开始，也要计算完整投影。 */
-        for (size_t row = 0; row < rows; ++row) {
-            const float bias = cfg->recurrent.bias == NULL ? 0.0f : cfg->recurrent.bias[row];
-            const float feedback = zero_state ? bias + 0.0f
-                                               : graph_project(&cfg->recurrent, row, previous);
-
-            gates[row] = graph_project(&cfg->input, row, x) + feedback;
-            if (!isfinite(gates[row])) {
-                return CNN_DATA_EXCEPTION;
-            }
+        if (result != CNN_NORMAL) {
+            return CNN_DATA_EXCEPTION;
         }
 
         graph_update_state(cfg, state);
@@ -263,8 +391,8 @@ static int32_t graph_run_direction(const graph_direction_t *cfg, const float *in
         /* 分类头仅读取末步时，末层的 hidden 已是结果。中间单向层在所有门
          * 都读取完当前行后才可覆盖该行，双向层保持独立的输入输出。 */
         if (sequence != NULL) {
-            memcpy(sequence + (t * cfg->directions + cfg->reverse) * h, hidden,
-                   h * sizeof(*hidden));
+            memcpy(sequence + (t * cfg->directions + cfg->reverse) * h, state.hidden,
+                   h * sizeof(*state.hidden));
         }
     }
 

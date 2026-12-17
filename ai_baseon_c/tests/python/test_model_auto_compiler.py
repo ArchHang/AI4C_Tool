@@ -37,7 +37,7 @@ class CompilerTests(unittest.TestCase):
         cls.image = cls.root / "image.pth"
 
     def test_frontends_use_the_same_selected_layout(self):
-        for goal in ("balanced", "ram", "flash"):
+        for goal in ("balanced", "speed", "ram", "flash"):
             with self.subTest(goal=goal):
                 settings = dict(optimize=goal, weight_scaling="refine")
                 plan = plan_checkpoint(self.image, options=DeploymentOptions(**settings))
@@ -60,7 +60,9 @@ class CompilerTests(unittest.TestCase):
                     self.assertTrue(row["q28"])
 
     def test_explicit_constraints_and_ineligible_graph(self):
-        self.assertNotIn("optimization", plan_checkpoint(self.image)["memory"])
+        manual = DeploymentOptions(optimize="manual")
+        self.assertNotIn("optimization", plan_checkpoint(self.image, options=manual)["memory"])
+        self.assertEqual(plan_checkpoint(self.image)["memory"]["optimization"]["goal"], "balanced")
         fixed = DeploymentOptions(optimize="ram", q28=True, depthwise_per_channel=False)
         plan = plan_checkpoint(self.image, options=fixed)
         self.assertTrue(all(o["q28"] for o in plan["memory"]["optimization"]["candidates"]))
@@ -68,11 +70,91 @@ class CompilerTests(unittest.TestCase):
                                        torch.ones(1, 3), self.root / "single.pth")
         report = plan_checkpoint(single, options=DeploymentOptions(optimize="ram"))
         self.assertNotIn("q28", report["memory"])
+        self.assertEqual(report["memory"]["optimization"]["decision"], "no_integer_path")
+        with self.assertRaises(ConversionError):
+            plan_checkpoint(single, options=DeploymentOptions(q28=True))
         invalid = (dict(optimize="faster"), dict(adaptive_q28=True),
                    dict(adaptive_q28=True, activation_policy="static", precision="int16"))
         for settings in invalid:
             with self.assertRaises(ConversionError):
                 plan_checkpoint(self.image, options=DeploymentOptions(**settings))
+
+    def test_partial_integer_plan_keeps_independent_outputs(self):
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(65438)
+            net = nn.Sequential(nn.Conv1d(3, 6, 3, padding=1), nn.Tanh(),
+                                nn.Conv1d(6, 6, 3, padding=1), nn.ReLU(), nn.Conv1d(6, 4, 1)).eval()
+        source = save_graph_checkpoint(net, torch.zeros(1, 3, 64), self.root / "gate.pth")
+        data = np.random.default_rng(139).normal(size=(12, 3, 64)).astype(np.float32)
+        calib = self.root / "gate.npy"
+        np.save(calib, data)
+        for policy in ("dynamic", "static"):
+            with self.subTest(policy=policy):
+                options = DeploymentOptions(activation_policy=policy)
+                total = plan_checkpoint(source, options=options)["budget"]["parameter_bytes"]
+                limit = 314 if policy == "dynamic" else total - 1
+                constrained = replace(options, flash_budget_bytes=limit)
+                plan = plan_checkpoint(source, options=constrained)
+                self.assertTrue(plan["fits_budget"])
+                self.assertFalse(plan_checkpoint(source, options=replace(
+                    constrained, q28=True))["fits_budget"])
+                search = plan["memory"]["optimization"]
+                self.assertEqual(search["decision"], "without_tables")
+                self.assertEqual(list(search["projection_outputs"].values()),
+                                 ["fp32", "q28", "fp32"])
+                directory = self.root / ("gate_" + policy)
+                args = dict(calibration_data=calib) if policy == "static" else {}
+                result = convert_checkpoint(source, directory, flash_budget_bytes=limit,
+                                            activation_policy=policy, **args)
+                self.assertEqual(result["optimization"], search)
+                self.assertLessEqual(result["parameter_bytes"], limit)
+                lib = ExportedModel(directory, load_session(source).spec, "int8")
+                try:
+                    actual = lib.run(data[0], "run")
+                    expected = net(torch.from_numpy(data[:1])).detach().numpy().ravel()
+                    np.testing.assert_allclose(actual, expected, atol=0.04, rtol=0.03)
+                finally:
+                    lib.close()
+
+    def test_mixed_and_integer_windows_match_scalar_at_padding_and_tails(self):
+        for width in (4, 5, 7, 8, 9, 10):
+            with self.subTest(width=width):
+                first = nn.GELU() if width in (5, 8) else nn.ReLU()
+                net = nn.Sequential(nn.Conv2d(3, 6, 3, padding=1), first,
+                                    nn.Conv2d(6, 6, 3, padding=1, groups=6),
+                                    nn.ReLU(), nn.Conv2d(6, 3, 1)).eval()
+                path = self.root / f"window{width}"
+                x = torch.zeros(1, 3, 5, width)
+                source = save_graph_checkpoint(net, x, path.with_suffix(".pth"))
+                report = convert_checkpoint(source, path)
+                outputs = list(report["optimization"]["projection_outputs"].values())
+                self.assertEqual(outputs[0], "fp32" if isinstance(first, nn.GELU) else "q28")
+                code = (path / "model.c").read_text(encoding="utf-8")
+                self.assertIn(f"#define GRAPH_PADDED_THREE {int(width <= 9)}", code)
+                inputs = np.random.default_rng(width).normal(size=(3, x.numel())).astype(np.float32)
+                inputs[0, :] = 0
+                inputs[1, ::width] = -6
+                inputs[1, width - 1::width] = 7
+                results = []
+                for flag in ("-DNN_FORCE_PORTABLE=1", "-DNN_GRAPH_PACKED_REFERENCE=1"):
+                    lib = ExportedModel(path, load_session(source).spec, "int8", ("-O3", flag))
+                    try:
+                        results.append(np.stack([lib.run(frame, "run") for frame in inputs]))
+                    finally:
+                        lib.close()
+                self.assertTrue(np.isfinite(results[0]).all())
+                np.testing.assert_array_equal(results[0].view("u4"), results[1].view("u4"))
+
+    def test_narrow_pooled_convolution_keeps_paired_rows(self):
+        net = nn.Sequential(nn.Conv2d(1, 8, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
+                            nn.Conv2d(8, 12, 3, padding=1), nn.ReLU(), nn.Flatten(),
+                            nn.Linear(192, 24), nn.Tanh(), nn.Linear(24, 10)).eval()
+        source = save_graph_checkpoint(net, torch.zeros(1, 1, 8, 8), self.root / "pool.pth")
+        path = self.root / "pool"
+        report = convert_checkpoint(source, path)
+        self.assertEqual(report["optimization"]["decision"], "integer")
+        code = (path / "model.c").read_text(encoding="utf-8")
+        self.assertIn("#define GRAPH_PADDED_THREE 0", code)
 
     def test_budget_boundaries_and_exit_code(self):
         options = DeploymentOptions(optimize="ram")
@@ -106,6 +188,9 @@ class CompilerTests(unittest.TestCase):
             best = plan_checkpoint(file, options=tight)
             self.assertTrue(best["fits_budget"])
             self.assertEqual(best["options"]["recurrent_block"], 1)
+            pinned = plan_checkpoint(file, options=replace(config, recurrent_block=1))
+            self.assertEqual(pinned["options"]["recurrent_block"], 1)
+            self.assertEqual(len(pinned["memory"]["optimization"]["candidates"]), 1)
 
     def test_arena_inclusive_reads_alias_and_transient_suffix(self):
         trace = ArenaTrace({0: 0, 1: 0, 2: 2}, {0: 1, 1: 2, 2: 3}, {0: 1, 1: 1, 2: 2},

@@ -1,7 +1,7 @@
 /**
  * @file graph_arm_conv.h
  * @brief 通用图的 Arm 连续窗口。布局保持 NCHW，不需要额外对齐或工作区。
- * 调用者先检查所有列都位于输入行内。量化范围保证每个部分和可表示。
+ * 调用者检查列范围，支持补零的窗口另行判断两端。量化范围保证每个部分和可表示。
  */
 #ifndef AI4C_GRAPH_ARM_CONV_H_
 #define AI4C_GRAPH_ARM_CONV_H_
@@ -12,6 +12,62 @@
 #endif
 #if NN_GRAPH_USE_WINDOW < 0 || NN_GRAPH_USE_WINDOW > 2
 #error "NN_GRAPH_USE_WINDOW must be 0, 1 or 2"
+#endif
+
+/* GRAPH_PADDED_THREE */
+#if GRAPH_PADDED_THREE && NN_GRAPH_USE_WINDOW && GRAPH_ARM_ALLOWED \
+    && (GRAPH_PACK_REFERENCE || (defined(__ARM_ARCH_PROFILE) && __ARM_ARCH_PROFILE == 'M'))
+#define GRAPH_ROW3_WINDOW 1
+_Static_assert(GRAPH_TILE_WIDTH == 4, "Row kernel needs four adjacent columns");
+
+/* 同一张图可以含有不同核宽。只有窄平面的 3×3 卷积允许跨过左右边缘。 */
+static inline int32_t graph_row3_allowed(const graph_spatial_t *s)
+{
+    return s->kernel_height == 3 && s->kernel_width == 3 && s->pad_x == 1
+        && s->width >= 4 && s->width <= 9;
+}
+
+/* 四个输出共享六个输入。调用方保证中间四项在行内，仅两端可能需要补零。
+ * 先算中心下标再形成指针，左边界不会产生指向数组之前的临时指针。 */
+static inline void graph_row3_mac(const graph_code_t *row, const graph_code_t *weights,
+                                  int32_t center, int32_t width, graph_acc_t sums[4])
+{
+    const graph_code_t *mid = row + center;
+    const int32_t left = center == 0 ? 0 : mid[-1];
+    const int32_t right = width - center == 4 ? 0 : mid[4];
+
+#if GRAPH_INT16 && GRAPH_USE_ARM_DSP
+    /* 两个半字配对后直接长累加，保留满量程下超过 INT32 的部分和。 */
+    const int16x2_t first = graph_load_pair(mid);
+    const int16x2_t last = graph_load_pair(mid + 2);
+    const int16x2_t a = graph_load_pair(weights);
+    const int16x2_t b = graph_load_pair(weights + 1);
+
+    sums[0] = __smlald(first, b, sums[0]) + left * weights[0];
+    sums[1] = __smlald(first, a, sums[1]) + (int32_t)mid[2] * weights[2];
+    sums[2] = __smlald(last, b, sums[2]) + (int32_t)mid[1] * weights[0];
+    sums[3] = __smlald(last, a, sums[3]) + right * weights[2];
+#else
+    /* 每个乘积独立加入目标位宽的累加器，避免先在 32 位内合并三个乘积。 */
+    const int32_t a = mid[0];
+    const int32_t b = mid[1];
+    const int32_t c = mid[2];
+    const int32_t d = mid[3];
+
+    sums[0] += left * weights[0];
+    sums[1] += a * weights[0];
+    sums[2] += b * weights[0];
+    sums[3] += c * weights[0];
+    sums[0] += a * weights[1];
+    sums[1] += b * weights[1];
+    sums[2] += c * weights[1];
+    sums[3] += d * weights[1];
+    sums[0] += b * weights[2];
+    sums[1] += c * weights[2];
+    sums[2] += d * weights[2];
+    sums[3] += right * weights[2];
+#endif
+}
 #endif
 
 #if GRAPH_USE_NEON
@@ -97,11 +153,13 @@ static inline void graph_neon_pointwise(const graph_code_t *input, const graph_c
     graph_neon_store(sums, &tile);
 }
 #elif GRAPH_USE_ARM_DSP
-/* 双半字乘加需要先扩展字节。小平面的长卷积核容易把收益消耗在寄存器
- * 搬运上。默认优先三列核与单行五列核，其他形状可显式打开做对照。 */
 #if GRAPH_INT16
-#define GRAPH_PREFER_TAPS(h, w, out) ((w) >= 2)
+/* 3×3 每行只组一对半字，还要处理一个尾项。多窗口连续时，直接乘长累加
+ * 避免了重复拼接和寄存器搬运。窄平面和一维核仍使用双半字乘加。 */
+#define GRAPH_PREFER_TAPS(h, w, out) \
+    ((w) >= 2 && !((h) == 3 && (w) == 3 && (out) >= 10))
 #else
+/* 字节需要先扩展。小平面的长卷积核容易把收益消耗在寄存器搬运上。 */
 #define GRAPH_PREFER_TAPS(h, w, out) ((w) == 3 || ((h) == 1 && (w) == 5 && (out) >= 16))
 #endif
 
@@ -113,12 +171,21 @@ static inline void graph_neon_pointwise(const graph_code_t *input, const graph_c
 #ifndef GRAPH_HAS_SCALAR_TAPS
 #define GRAPH_HAS_SCALAR_TAPS 0
 #endif
+#if GRAPH_LAYER_MIX
+#define GRAPH_DSP_WINDOW (NN_GRAPH_USE_WINDOW != 0)
+#define GRAPH_DSP_DIRECT 0
+#define GRAPH_WINDOW_TAPS(cfg) ((cfg)->use_dsp_taps)
+#else
 #define GRAPH_DSP_WINDOW \
     (NN_GRAPH_USE_WINDOW == 1 || (NN_GRAPH_USE_WINDOW == 2 && GRAPH_HAS_DSP_TAPS))
 
 /* 同一图内的所有完整窗口都适用时，直接编译单一路径。 */
 #define GRAPH_DSP_DIRECT \
     (GRAPH_DSP_WINDOW && (NN_GRAPH_USE_WINDOW == 1 || !GRAPH_HAS_SCALAR_TAPS))
+#define GRAPH_WINDOW_TAPS(cfg) \
+    GRAPH_PREFER_TAPS((cfg)->spatial.kernel_height, (cfg)->spatial.kernel_width, \
+                      (cfg)->spatial.output_width)
+#endif
 
 #if GRAPH_INT16
 #if GRAPH_DSP_WINDOW

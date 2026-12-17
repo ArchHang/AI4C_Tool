@@ -90,10 +90,16 @@
 #error "NN_GRAPH_M_CORE must be 0, 4 or 7"
 #endif
 
+/* M7 的短向量优先展开单行。显式启用双行时仍保留最小宽度要求。 */
+#if !defined(NN_GRAPH_DUAL_ROW) && NN_GRAPH_M_CORE == 7
+#define GRAPH_S16_PAIR_MIN 96
+#else
+#define GRAPH_S16_PAIR_MIN 32
+#endif
 #ifndef NN_GRAPH_DUAL_ROW
 #define NN_GRAPH_DUAL_ROW \
     (GRAPH_USE_NEON || GRAPH_PACK_REFERENCE || NN_GRAPH_M_CORE == 4 || GRAPH_USE_NUCLEI \
-     || GRAPH_USE_RVV)
+     || GRAPH_USE_RVV || (GRAPH_INT16 && NN_GRAPH_M_CORE == 7))
 #endif
 #if NN_GRAPH_DUAL_ROW != 0 && NN_GRAPH_DUAL_ROW != 1
 #error "NN_GRAPH_DUAL_ROW must be 0 or 1"
@@ -162,6 +168,16 @@ static inline int64_t graph_dot_s16(const int16_t *input, const int16_t *weights
 
     sum = vgetq_lane_s64(lanes, 0) + vgetq_lane_s64(lanes, 1);
 #elif GRAPH_USE_ARM_DSP
+#if !defined(__OPTIMIZE_SIZE__)
+    /* 一次读取八个半字，四条双乘加共用一个 64 位累加器。 */
+    for (; count - i >= 8u; i += 8u) {
+        sum = __smlald(graph_load_pair(input + i), graph_load_pair(weights + i), sum);
+        sum = __smlald(graph_load_pair(input + i + 2), graph_load_pair(weights + i + 2), sum);
+        sum = __smlald(graph_load_pair(input + i + 4), graph_load_pair(weights + i + 4), sum);
+        sum = __smlald(graph_load_pair(input + i + 6), graph_load_pair(weights + i + 6), sum);
+    }
+
+#endif
     for (; count - i >= 2u; i += 2u) {
         sum = __smlald(graph_load_pair(input + i), graph_load_pair(weights + i), sum);
     }
@@ -175,6 +191,39 @@ static inline int64_t graph_dot_s16(const int16_t *input, const int16_t *weights
 }
 
 #define graph_dot_codes graph_dot_s16
+
+#if GRAPH_USE_ARM_DSP && GRAPH_LINEAR && !defined(__OPTIMIZE_SIZE__) && NN_GRAPH_DUAL_ROW \
+    && GRAPH_S16_PAIR_WIDTH >= GRAPH_S16_PAIR_MIN
+#define GRAPH_S16_PAIR 1
+
+/* 同一输入半字对依次参与两个输出，保持两个独立的 64 位累加值。 */
+static inline void graph_dense_pair(const int16_t *input, const int16_t *weights, int32_t size,
+                                    int64_t sums[2])
+{
+    const int16_t *next = weights + size;
+    int64_t a = 0;
+    int64_t b = 0;
+    int32_t i = 0;
+
+    for (; size - i >= 4; i += 4) {
+        const int16x2_t first = graph_load_pair(input + i);
+        const int16x2_t second = graph_load_pair(input + i + 2);
+
+        a = __smlald(first, graph_load_pair(weights + i), a);
+        b = __smlald(first, graph_load_pair(next + i), b);
+        a = __smlald(second, graph_load_pair(weights + i + 2), a);
+        b = __smlald(second, graph_load_pair(next + i + 2), b);
+    }
+
+    for (; i < size; i++) {
+        a += (int32_t)input[i] * weights[i];
+        b += (int32_t)input[i] * next[i];
+    }
+
+    sums[0] = a;
+    sums[1] = b;
+}
+#endif
 #else
 #define graph_dot_codes graph_dot_s8
 
@@ -276,7 +325,7 @@ static inline int32_t graph_dot_s8(const int8_t *input, const int8_t *weights, s
     return sum;
 }
 
-#if GRAPH_USE_DUAL_ROW && GRAPH_LINEAR
+#if (GRAPH_USE_DUAL_ROW && (GRAPH_LINEAR || GRAPH_RECURRENT_S8)) || GRAPH_RECURRENT_PAIR
 /* 两条权重流各自连续。NEON 直接复用寄存器中的字节向量，无须展开到内存。 */
 static inline void graph_dense_pair(const int8_t *input, const int8_t *weights, int32_t size,
                                     int32_t sums[2])
@@ -356,6 +405,54 @@ static inline void graph_dense_pair(const int8_t *input, const int8_t *weights, 
 
     sums[0] = a;
     sums[1] = b;
+}
+#endif
+#if GRAPH_RECURRENT_PAIR && GRAPH_USE_ARM_DSP && !defined(__OPTIMIZE_SIZE__)
+/* 两行输入对应两行权重。每组四字节只做一次符号扩展，四个累加器共享操作数。
+ * 仅处理两条完整的输出行，零到三个剩余输入仍按标量计算。 */
+static inline void graph_dot_tile_s8(const int8_t *x, const int8_t *w, size_t count,
+                                     int32_t sums[4])
+{
+    int32_t a = 0, b = 0, c = 0, d = 0;
+    size_t i = 0u;
+
+    for (; count - i >= 4u; i += 4u) {
+        const uint32_t u = graph_load_four(x + i);
+        const uint32_t v = graph_load_four(x + count + i);
+        const uint32_t p = graph_load_four(w + i);
+        const uint32_t q = graph_load_four(w + count + i);
+        const int16x2_t ue = __sxtb16((int8x4_t)u);
+        const int16x2_t ve = __sxtb16((int8x4_t)v);
+        const int16x2_t pe = __sxtb16((int8x4_t)p);
+        const int16x2_t qe = __sxtb16((int8x4_t)q);
+
+        a = __smlad(ue, pe, a);
+        b = __smlad(ue, qe, b);
+        c = __smlad(ve, pe, c);
+        d = __smlad(ve, qe, d);
+
+        const int16x2_t uo = graph_extend_odd(u);
+        const int16x2_t vo = graph_extend_odd(v);
+        const int16x2_t po = graph_extend_odd(p);
+        const int16x2_t qo = graph_extend_odd(q);
+
+        a = __smlad(uo, po, a);
+        b = __smlad(uo, qo, b);
+        c = __smlad(vo, po, c);
+        d = __smlad(vo, qo, d);
+    }
+
+    for (; i < count; ++i) {
+        a += (int32_t)x[i] * w[i];
+        b += (int32_t)x[i] * w[count + i];
+        c += (int32_t)x[count + i] * w[i];
+        d += (int32_t)x[count + i] * w[count + i];
+    }
+
+    sums[0] = a;
+    sums[1] = b;
+    sums[2] = c;
+    sums[3] = d;
 }
 #endif
 #endif

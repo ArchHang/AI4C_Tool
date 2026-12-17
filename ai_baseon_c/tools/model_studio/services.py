@@ -10,6 +10,7 @@ import torch
 
 from model_converter.deployment import DeploymentOptions, plan_deployment
 from model_converter.emitter import emit_deployment
+from model_converter.optimization import DEFAULT_GOAL
 from model_converter.publication import staged_export
 from model_converter.schema import ConversionError
 
@@ -30,14 +31,15 @@ def state_digest(session):
 def export_session(session, output_dir, prefix="ai_model", precision="int8",
                    input_scale=1 / 255, input_zero_point=0, weight_scaling="maxabs",
                    bundle_runtime=True, validation=None, cache_policy="none", cache_budget_bytes=None,
-                   recurrent_block=1, activation_policy="dynamic", calibration_data=None,
+                   recurrent_block=None, activation_policy="dynamic", calibration_data=None,
                    calibration_samples=256, calibration_method="minmax", runtime_target="auto",
                    calibration_protected_classes=None, static_head_profile=None, fp32_depthwise=False,
                    depthwise_per_channel=None, flash_budget_bytes: int | None = None,
                    ram_budget_bytes: int | None = None, q28: bool = False, resize_policy="auto",
-                   optimize: str = "manual", adaptive_q28: bool = False,
+                   optimize: str = DEFAULT_GOAL, adaptive_q28: bool = False,
                    verify_data: str | Path | None = None, usage: str = "once",
-                   instances: int = 1, ram_regions: tuple[int, ...] = ()) -> dict:
+                   instances: int = 1, ram_regions: tuple[int, ...] = (),
+                   recurrent_policy: str = "dynamic", fixed_gates: bool = False) -> dict:
     """Publish a complete new directory; never reload the original checkpoint."""
     if session.spec is None:
         raise ConversionError("当前仅能查看张量；缺少受支持的计算图，不能生成 C。")
@@ -48,6 +50,7 @@ def export_session(session, output_dir, prefix="ai_model", precision="int8",
         prefix=prefix, precision=precision, input_scale=input_scale, input_zero_point=input_zero_point,
         weight_scaling=weight_scaling, cache_policy=cache_policy, cache_budget_bytes=cache_budget_bytes,
         recurrent_block=recurrent_block, activation_policy=activation_policy,
+        recurrent_policy=recurrent_policy, fixed_gates=fixed_gates,
         calibration_method=calibration_method, fp32_depthwise=fp32_depthwise,
         depthwise_per_channel=depthwise_per_channel, q28=q28, resize_policy=resize_policy,
         ram_budget_bytes=ram_budget_bytes, flash_budget_bytes=flash_budget_bytes,

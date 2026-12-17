@@ -69,7 +69,8 @@ int main(void)
 
 
 def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None,
-               calibration_data=None, calibration_samples=256) -> dict:
+               calibration_data=None, calibration_samples=256, row_methods=None,
+               matching_report=None) -> dict:
     """Render the selected layout without searching again or modifying the preview."""
     spec, o, layout = deployment.spec, deployment.options, deployment.layout
     prefix, precision, target = o.prefix, o.precision, o.runtime_target
@@ -146,12 +147,18 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
                      '_Static_assert(sizeof(float) == 4 && FLT_RADIX == 2 && FLT_MANT_DIG == 24\n'
                      '               && FLT_MAX_EXP == 128, "This model requires binary32 float");\n\n'
                      'enum { CNN_NORMAL = 0, CNN_DATA_EXCEPTION = 3, CNN_POINTER_NULL = 8 };\n\n')
+        if plan.gate_owner is not None:
+            stream.write('#ifndef NN_GRAPH_FIXED_GATES\n#define NN_GRAPH_FIXED_GATES 1\n'
+                         '#elif NN_GRAPH_FIXED_GATES != 1\n'
+                         '#error "This export requires NN_GRAPH_FIXED_GATES=1"\n#endif\n\n')
         if target in RISCV_TARGETS:
             stream.write(riscv_preamble(target) + "\n")
         if target == "stm32f407-no-dsp":
             stream.write("#if defined(__arm__) && (!defined(__ARM_ARCH_7M__) || defined(__ARM_FEATURE_DSP) \\\n"
                          "    || defined(__ARM_PCS_VFP) || (defined(__ARM_FP) && __ARM_FP != 0))\n"
                          '#error "Use the Armv7-M soft-float build flags in README.txt"\n#endif\n\n')
+        if graph_q28.gate_nodes(plan):
+            _write_c_array(stream, "graph_gate_tail", graph_q28.gate_table())
         fixed_weights = {nodes[i]["params"]["weight"] for i in plan.q28} if plan.scales else set()
         row_scales = {}
         for key, array in spec.arrays.items():
@@ -162,7 +169,8 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
             if key in quantized:
                 try:
                     codes, scales, _, errors[key] = quantize_rows(
-                        array, weight_scaling, mse_min_ratio, mse_steps, numeric=plan.numeric)
+                        array, row_methods[key] if row_methods else weight_scaling,
+                        mse_min_ratio, mse_steps, numeric=plan.numeric)
                 except ValueError as error:
                     raise ConversionError(str(error)) from error
                 if rounding is not None:
@@ -209,7 +217,7 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
                                         "mse_steps": mse_steps if weight_scaling != "maxabs" else None},
                 "weight_quantization_error": errors,
                 "activation_quantization": "INT8 Conv/Linear quantize the input tensor dynamically. "
-                    "RNN/LSTM quantize inputs and hidden state per step. Products accumulate in int32. "
+                    "RNN/GRU/LSTM encode inputs and hidden state per step. Products accumulate in int32. "
                     "Bias, nonlinearities, recurrent states and inter-operator tensors use FP32.",
                 "runtime_allocation": "none", "workspace_members": memory["workspace_members"], **locations,
                 "workspace_bytes_lower_bound": memory["workspace_bytes_lower_bound"],
@@ -217,6 +225,15 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
                 "workspace_alignment": "query <prefix>_workspace_alignment() on target ABI",
                 "weight_cache": memory["weight_cache"], "parameter_bytes": memory["parameter_array_bytes"],
                 "bundled_runtime": runtime}
+    if matching_report is not None:
+        choices = set(row_methods.values())
+        selection = manifest["weight_quantization"]
+        selection["methods"] = row_methods
+        selection["scale_selection"] = next(iter(choices)) if len(choices) == 1 else "mixed"
+        clipped = choices != {"maxabs"}
+        selection["mse_min_ratio"] = mse_min_ratio if clipped else None
+        selection["mse_steps"] = mse_steps if clipped else None
+        manifest["weight_matching"] = matching_report
     if "ports" in spec.metadata:
         manifest["ports"] = spec.metadata["ports"]
     if "optimization" in deployment.memory:
@@ -244,7 +261,7 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
     if precision == "int16":
         manifest["activation_quantization"] = (
             f"{activation_policy.capitalize()} INT16 inputs to quantized Conv/Linear. "
-            "Depthwise planes use separate steps when listed. RNN/LSTM inputs and hidden "
+            "Depthwise planes use separate steps when listed. RNN/GRU/LSTM inputs and hidden "
             "projections use per-step dynamic INT16. Codes in [-32767,32767] round to nearest "
             "even and saturate. Products accumulate in int64. Bias, nonlinearities, state and "
             "inter-operator tensors use FP32.")
@@ -271,6 +288,11 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
         if not plan.scales:
             manifest["activation_quantization"] += (
                 " See q28.dynamic_buffers for retained and recomputed output channels.")
+            if graph_q28.gate_nodes(plan):
+                manifest["activation_quantization"] += (
+                    " q28.dynamic_gates shares one table for peaks and outputs. Q16 peaks"
+                    " below 1/32 or unsafe affine coefficients use scalar FP32 evaluation"
+                    " with direct INT8 output.")
     if precision != "fp32" and depthwise_indices(spec) and not plan.floating:
         mode = "per_channel" if plan.per_channel else "per_tensor"
         manifest["depthwise_activation"] = mode
@@ -294,6 +316,13 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
                     "on host and device with -DAI_MODEL_PORTABLE_RNN_TANH=1, IEEE binary32 round-to-nearest, "
                     "-fno-fast-math and -ffp-contract=off. This selects a fixed float approximation for the "
                     "RNN hidden update. Validate its scores on your own inputs.\n")
+    if plan.gate_owner is not None:
+        rnn_note = ("Q20 gate interpolation is enabled for quantized recurrent layers. "
+                    "Use -ffp-contract=off -fno-fast-math and validate long streams.\n"
+                    + (rnn_note if precision == "both" else ""))
+    if matching_report is not None:
+        rnn_note += ("Weight matching used independent inputs with zero initial state. "
+                     "Validate accuracy on separate data. Continuous streams require separate testing.\n")
     port_note = ""
     if "ports" in manifest:
         port_note = ("Pack named tensors in manifest.ports order. Offsets in model.h count elements.\n"

@@ -182,6 +182,9 @@ class _MutationProxy(Proxy):
     def __iadd__(self, other):
         return self.tracer.create_proxy("call_function", operator.iadd, (self, other), {})
 
+    def __isub__(self, other):
+        return self.tracer.create_proxy("call_function", operator.isub, (self, other), {})
+
     def __imul__(self, other):
         return self.tracer.create_proxy("call_function", operator.imul, (self, other), {})
 

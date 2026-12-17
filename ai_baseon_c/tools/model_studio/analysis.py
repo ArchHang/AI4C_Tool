@@ -16,6 +16,8 @@ import torch
 from model_converter.deployment import (
     DeploymentOptions, DeploymentPlan, plan_deployment, resolve_options,
 )
+from model_converter.optimization import DEFAULT_GOAL
+from model_converter.model_types import RECURRENT_CELLS
 from model_converter.schema import (CNN_FEATURE_SCHEMAS, CNN_REP_SCHEMAS, ConversionError, ModelSpec,
                                     parse_spec, positive_dimension)
 
@@ -271,7 +273,7 @@ def _operator_layers(spec, payload):
             weight = params["weight"]
             weights.add(weight)
             macs = math.prod(shape) * math.prod(spec.arrays[weight].shape[1:])
-        elif op in ("rnn", "lstm"):
+        elif op in RECURRENT_CELLS:
             matrices = [array for role, array in params.items() if role.startswith("weight")]
             weights.update(matrices)
             macs = node["attrs"]["steps"] * sum(spec.arrays[key].size for key in matrices)
@@ -286,6 +288,14 @@ def _operator_layers(spec, payload):
             notes.append("沿指定轴依次复制各输入到输出。MAC 为零，输出占用工作区。")
         elif op in ("layernorm", "groupnorm"):
             notes.append("按当前输入求均值和方差，每组使用一次平方根。统计与仿射变换使用 FP32。")
+        elif op in ("softmax", "log_softmax"):
+            notes.append("沿指定轴减去最大值后计算指数。输出保持 FP32，指数运算不计入 MAC。")
+        elif op in ("mean", "sum", "amax", "amin"):
+            notes.append("按指定轴直接读原张量，使用 FP32 归约，无需转置副本。")
+        elif op in ("adaptivemaxpool1d", "adaptivemaxpool2d"):
+            notes.append("按目标尺寸划分窗口并取最大值。相邻窗口可以重叠。")
+        elif op == "pad":
+            notes.append("在工作区生成完整填充结果。请核对边界模式和填充后的张量大小。")
         elif op == "where":
             notes.append("逐元素比较并选择，两个分支都会计算。")
         layer = _layer(node["name"], op, input_shapes[0] if len(sources) == 1 else input_shapes,
@@ -293,6 +303,7 @@ def _operator_layers(spec, payload):
                        sum(payload[key] for key in new_arrays) + payload.get(f"activation_step:{len(layers)}", 0)
                        + payload.get(f"q28_rows:{len(layers)}", 0)
                        + payload.get(f"resize:{len(layers)}", 0)
+                       + payload.get(f"fixed_gates:{len(layers)}", 0)
                        + payload.get(f"q28_extra:{len(layers)}", 0), macs,
                        attributes=node["attrs"], tensors=arrays, notes=notes)
         layer["input_nodes"] = predecessors
@@ -336,11 +347,12 @@ def _json_safe(value):
 
 
 def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_policy="none",
-                    cache_budget_bytes=None, recurrent_block=1, activation_policy="dynamic",
+                    cache_budget_bytes=None, recurrent_block=None, activation_policy="dynamic",
                     calibration_method="minmax", fp32_depthwise=False, depthwise_per_channel=None,
                     q28: bool = False, ram_budget_bytes: int | None = None, resize_policy="auto",
-                    optimize="manual", adaptive_q28=False, flash_budget_bytes=None,
-                    usage="once", instances=1, ram_regions=()):
+                    optimize=DEFAULT_GOAL, adaptive_q28=False, flash_budget_bytes=None,
+                    usage="once", instances=1, ram_regions=(), recurrent_policy="dynamic",
+                    fixed_gates=False):
     """Return JSON-safe graph/inventory data without exporting or running inference.
 
     ``weight_bytes`` is deployed constant-array payload assigned to a logical
@@ -352,6 +364,7 @@ def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_po
     options = DeploymentOptions(
         precision=precision, weight_scaling=weight_scaling, cache_policy=cache_policy,
         cache_budget_bytes=cache_budget_bytes, recurrent_block=recurrent_block,
+        recurrent_policy=recurrent_policy, fixed_gates=fixed_gates,
         activation_policy=activation_policy, calibration_method=calibration_method,
         fp32_depthwise=fp32_depthwise, depthwise_per_channel=depthwise_per_channel,
         q28=q28, ram_budget_bytes=ram_budget_bytes, resize_policy=resize_policy,
@@ -392,9 +405,13 @@ def _analysis(session, options, plan):
     layers, deployment = [], {"precision": precision, "weight_scaling": weight_scaling,
                               "cache_policy": cache_policy, "cache_budget_bytes": cache_budget_bytes,
                               "recurrent_block": recurrent_block, "activation_policy": activation_policy,
-                              "calibration_method": calibration_method if activation_policy == "static" else None}
+                              "calibration_method": calibration_method if (
+                                  activation_policy == "static" or calibration_method == "match") else None}
     if plan is not None:
         payload, memory = plan.payload, plan.memory
+        if options.recurrent_policy != "dynamic":
+            warnings.append("已启用实验性循环量化。请复核分类和数值误差，"
+                            "连续流需按最长运行时间检查状态漂移。")
         if graph:
             if "ports" in session.spec.metadata:
                 deployment["ports"] = session.spec.metadata["ports"]
@@ -414,6 +431,7 @@ def _analysis(session, options, plan):
                 for path in paths:
                     by_name.setdefault(path[0], []).append(path[-1])
                 tables = memory["q28"]["lookup_entries"]
+                gates = memory["q28"].get("dynamic_gates", {})
                 merged = memory["q28"]["fused_residuals"]
                 for layer in layers:
                     name = layer["name"]
@@ -432,6 +450,11 @@ def _analysis(session, options, plan):
                         layer["notes"].append(f"{detail}，输出 {item['output_bytes']:,} B。")
                     if name in tables:
                         layer["notes"].append(f"离线生成 {tables[name]} 字节激活表。")
+                    if name in gates.get("nodes", {}):
+                        gate = gates["nodes"][name]
+                        layer["notes"].append(
+                            f"{gate} 直接输出 INT8。全图共用 {gates['table_bytes']} B 表，"
+                            "输出峰值过小或定点系数越界时用浮点求值。")
                     if name in merged:
                         layer["notes"].append("跳连在定点域相加后只舍入一次。")
             if fp32_depthwise or depthwise_per_channel:

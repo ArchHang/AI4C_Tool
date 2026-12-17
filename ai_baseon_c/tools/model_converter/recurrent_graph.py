@@ -6,7 +6,11 @@ import operator
 
 import torch
 
-from .model_types import ConversionError
+from .graph_ops import RECURRENT
+from .model_types import ConversionError, RECURRENT_CELLS, RECURRENT_GATES
+
+
+_MODULES = {torch.nn.RNN: "rnn", torch.nn.LSTM: "lstm", torch.nn.GRU: "gru"}
 
 
 @dataclass(frozen=True)
@@ -39,7 +43,7 @@ def _infer_layer(op, shape, attrs, params):
     expected = [1, steps, width] if attrs["batch_first"] else [steps, 1, width]
     _require(list(shape) == expected, f"{op} expects one sequence with shape {expected}, got {shape}")
     directions = 2 if attrs["bidirectional"] else 1
-    gates = 4 if op == "lstm" else 1
+    gates = RECURRENT_GATES[op]
     _require(len(params) == layers * directions * (4 if attrs["bias"] else 2),
              f"{op}: wrong number of recurrent parameters")
     for layer in range(layers):
@@ -56,11 +60,11 @@ def _infer_layer(op, shape, attrs, params):
 
 
 def infer_recurrent(op, shapes, attrs, params):
-    if op not in ("rnn", "lstm", "recurrent_view", "tensor_slice"):
+    if op not in RECURRENT:
         return None
     _require(len(shapes) == 1, f"{op}: expected one input")
     shape = shapes[0]
-    if op in ("rnn", "lstm"):
+    if op in RECURRENT_CELLS:
         return _infer_layer(op, shape, attrs, params)
     _require(not params, f"{op}: unexpected parameters")
     if op == "recurrent_view":
@@ -114,8 +118,8 @@ def _slice_attrs(shape, key):
 
 
 def capture_recurrent(ctx, node, module):
-    if type(module) in (torch.nn.RNN, torch.nn.LSTM):
-        op = "lstm" if type(module) is torch.nn.LSTM else "rnn"
+    if type(module) in _MODULES:
+        op = _MODULES[type(module)]
         args, kwargs = node.args, dict(node.kwargs)
         x = args[0] if args else kwargs.pop("input", None)
         hx = args[1] if len(args) == 2 else kwargs.pop("hx", None)

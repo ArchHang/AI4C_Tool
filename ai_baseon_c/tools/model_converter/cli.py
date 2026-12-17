@@ -9,7 +9,8 @@ import sys
 from library_sources import RUNTIME_TARGETS
 from .api import PLAN_FORMAT, convert_checkpoint, plan_checkpoint
 from .deployment import DeploymentOptions
-from .optimization import GOALS
+from .optimization import DEFAULT_GOAL, GOALS
+from .planning import RECURRENT_POLICIES
 from .quantization import WEIGHT_SCALINGS
 from .schema import ConversionError
 
@@ -28,7 +29,7 @@ def _inspect(args: argparse.Namespace) -> int:
     if (args.calibration_data is not None or args.calibration_samples != 256
             or args.calibration_protected_classes is not None or args.static_head_profile is not None):
         raise ConversionError("Omit calibration files, samples and class overrides for --plan. "
-                              "Use --activation-policy static to estimate calibrated storage.")
+                              "Use --activation-policy static or --calibration-method match without data.")
     options = DeploymentOptions(**{f.name: getattr(args, f.name) for f in fields(DeploymentOptions)})
     report = plan_checkpoint(
         args.checkpoint, architecture=args.architecture, input_length=args.input_length,
@@ -41,6 +42,7 @@ def _inspect(args: argparse.Namespace) -> int:
 def _parser(planning: bool) -> argparse.ArgumentParser:
     parser_class = _PlanParser if planning else argparse.ArgumentParser
     parser = parser_class(description="Inspect or convert a PyTorch checkpoint to heap-free C",
+                          epilog="For Q28 use --joint --help (checkpoint) or --schedule --help (C package).",
                           allow_abbrev=False)
     parser.add_argument("checkpoint", type=Path)
     action = parser.add_mutually_exclusive_group(required=True)
@@ -71,17 +73,23 @@ def _parser(planning: bool) -> argparse.ArgumentParser:
     parser.add_argument("--prefix", default="ai_model")
     parser.add_argument("--input-length", type=int, help="CNN input width; cnn_voice_v1 defaults to 2048")
     parser.add_argument("--seq-length", type=int, help="Fixed recurrent sequence length; required without metadata")
-    parser.add_argument("--recurrent-block", type=int, choices=(1, 2), default=1,
-                        help="INT8 RNN/LSTM input-projection time steps per block (2 trades RAM for weight reuse)")
+    parser.add_argument("--recurrent-block", type=int, choices=(1, 2),
+                        help="Pin INT8 RNN/GRU/LSTM input projection to 1 or 2 steps (default auto)")
+    parser.add_argument("--fixed-gates", action="store_true",
+                        help="Use one 1028-byte Q20 gate table for quantized graph RNN (tanh), GRU and LSTM")
+    parser.add_argument("--recurrent-policy", choices=RECURRENT_POLICIES, default="dynamic",
+                        help="INT8 graph RNN/GRU/LSTM only. Optional bounded hidden scale and/or "
+                             "Q28 projection merge. Validate long streams before use.")
     parser.add_argument("--input-scale", type=float, default=1 / 255)
     parser.add_argument("--input-zero-point", type=int, default=0)
     parser.add_argument("--resize-policy", choices=("auto", "compact", "off"), default="auto",
                         help="Move safe 1x1 convolutions first (auto), also read larger windows "
                              "from the original image (compact), or keep explicit resizes (off). "
                              "Auto considers compact windows when the RAM budget is tight.")
-    parser.add_argument("--optimize", choices=GOALS, default="manual",
-                        help="Compare legal schedules at fixed precision. ram minimizes aligned "
-                             "workspace, flash minimizes constant arrays, balanced avoids replay.")
+    parser.add_argument("--optimize", choices=GOALS, default=DEFAULT_GOAL,
+                        help="Default balanced. speed favors integer coverage without extra MACs, "
+                             "ram minimizes required RAM, flash minimizes constant arrays, "
+                             "manual uses the specified settings without a search.")
     parser.add_argument("--adaptive-q28", action="store_true",
                         help="Static INT8 graph: select 28 to 48 fractional bits for Conv/Linear "
                              "during export. Implies --q28.")
@@ -94,8 +102,9 @@ def _parser(planning: bool) -> argparse.ArgumentParser:
                         help="Preprocessed training features in .npy, .npz or feat_bin manifest.csv")
     parser.add_argument("--calibration-samples", type=int, default=256,
                         help="Maximum calibration frames (default 256); minmax reads a prefix, balanced samples across classes")
-    parser.add_argument("--calibration-method", choices=("minmax", "balanced", "reconstruct", "lp3"),
-                        default="minmax", help="Static calibration. Use lp3 for INT8 graph "
+    parser.add_argument("--calibration-method", choices=("minmax", "balanced", "reconstruct", "lp3", "match"),
+                        default="minmax", help="Use match for dynamic INT8 graph weight selection "
+                        "(GCC and 16+ calibration samples required). For static PTQ use lp3 for INT8 graph "
                         "range search, reconstruct for INT8 "
                         "operator graphs with 16+ training samples or balanced for labeled CNNs.")
     parser.add_argument("--calibration-protected-classes", type=int, nargs="+", metavar="CLASS",
@@ -133,6 +142,14 @@ def _parser(planning: bool) -> argparse.ArgumentParser:
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--joint"]:
+        from . import joint_schedule
+
+        return joint_schedule.main(argv[1:])
+    if argv[:1] == ["--schedule"]:
+        from . import compiler_schedule
+
+        return compiler_schedule.main(argv[1:])
     planning = "--plan" in argv
     try:
         args = _parser(planning).parse_args(argv)

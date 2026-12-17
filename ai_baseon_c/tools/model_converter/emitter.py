@@ -106,15 +106,19 @@ def emit_deployment(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256
     if static_head_profile is not None and (activation_policy != "static" or calibration_method != "balanced"
                                             or spec.architecture != "cnn" or options.precision == "fp32"):
         raise ConversionError("A static head profile requires a balanced static CNN export with INT8 weights")
-    if activation_policy == "dynamic" and calibration_data is not None:
-        raise ConversionError("Calibration data requires activation_policy=static")
+    dynamic_only = activation_policy == "dynamic" and calibration_method != "match"
+    if dynamic_only and calibration_data is not None:
+        raise ConversionError("Calibration data requires activation_policy=static or calibration_method=match")
     if calibration_protected_classes and activation_policy != "static":
         raise ConversionError("Balanced calibration requires activation_policy=static")
     require_budget(deployment.budget)
     if deployment.layout is not None:
-        from .graph_emit import emit_graph
+        if calibration_method == "match":
+            from .graph_matching import emit_matched as emit_graph
+        else:
+            from .graph_emit import emit_graph
 
-        if ((activation_policy == "dynamic" and calibration_samples != 256)
+        if ((dynamic_only and calibration_samples != 256)
                 or calibration_protected_classes is not None):
             raise ConversionError("Invalid static calibration options for operator graph.")
         manifest = emit_graph(deployment, output_dir, checkpoint_sha256=checkpoint_sha256,

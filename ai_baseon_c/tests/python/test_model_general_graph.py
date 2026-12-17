@@ -309,6 +309,17 @@ class GeneralGraphTests(unittest.TestCase):
                     np.testing.assert_allclose(binary.run(x, "run"), out, atol=2e-6)
                 finally:
                     binary.close()
+                wrapped = {"module._orig_mod." + key: value for key, value in model.state_dict().items()}
+                torch.save({"epoch": 3, "model": wrapped}, source)
+                self.assertEqual(set(load_checkpoint(source)[0]), set(model.state_dict()))
+                alternate = root / "compiled.pth"
+                prepare_graph.prepare(source, module + ":build", [1, 3, 6, 7], alternate)
+                recovered, _, _ = load_checkpoint(alternate)
+                for key, expected in state.items():
+                    torch.testing.assert_close(recovered[key], expected, rtol=0, atol=0)
+                torch.save({"model": wrapped, "state_dict": model.state_dict()}, source)
+                with self.assertRaisesRegex(ConversionError, "Ambiguous"):
+                    prepare_graph.prepare(source, module + ":build", [1, 3, 6, 7], saved)
                 before = saved.read_bytes()
                 torch.save({"unrelated.weight": torch.zeros(1)}, source)
                 with self.assertRaisesRegex(ConversionError, "does not match"):

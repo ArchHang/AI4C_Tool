@@ -30,6 +30,8 @@ def _write_c_array(stream, name, array):
     array = np.asarray(array)
     if array.dtype == np.int64:
         ctype = "int64_t"
+    elif array.dtype == np.uint16:
+        ctype = "uint16_t"
     elif array.dtype == np.int16:
         ctype = "int16_t"
     elif array.dtype == np.float32:
@@ -39,7 +41,8 @@ def _write_c_array(stream, name, array):
     stream.write(f"static const {ctype} {name}[{array.size}] = {{\n")
     # Bound the line width even for the longest signed literal of each type.
     # Keep fixed groups so export never needs a second pass over the weights.
-    columns = {"float": 5, "int8_t": 16, "int16_t": 12, "int32_t": 7, "int64_t": 4}[ctype]
+    columns = {"float": 5, "int8_t": 16, "int16_t": 12, "uint16_t": 12,
+               "int32_t": 7, "int64_t": 4}[ctype]
     flat = array.reshape(-1)
     chunk_size = columns * (1024 // columns)
     for begin in range(0, flat.size, chunk_size):
@@ -230,7 +233,16 @@ static int32_t {prefix}_finite(const float *values, size_t elements)
     }}
 
     for (size_t index = 0; index < elements; index++) {{
+#if defined(__ARM_ARCH_7EM__)
+        /* Arm 的 binary32 去掉符号位后，指数全为 1 表示无穷或 NaN。
+         * 用定长复制读位型，避免类型别名冲突，也无需把数据搬到浮点寄存器。 */
+        uint32_t bits;
+
+        memcpy(&bits, values + index, sizeof(bits));
+        if ((bits << 1) >= UINT32_C(0xff000000)) {{
+#else
         if (!isfinite(values[index])) {{
+#endif
             return CNN_DATA_EXCEPTION;
         }}
     }}

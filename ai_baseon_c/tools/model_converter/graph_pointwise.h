@@ -11,8 +11,10 @@
 #error "NN_GRAPH_DSP_PANEL must be 0, 1 or 2"
 #endif
 
+/* 内核型号只选择调度策略，使用 DSP 仍须通过指令集与后端检查。 */
+#define GRAPH_PANEL_AUTO (NN_GRAPH_M_CORE == 4 || NN_GRAPH_M_CORE == 7)
 #define GRAPH_PANEL_ENABLED (GRAPH_DSP_POINTWISE && (NN_GRAPH_DSP_PANEL == 1 || \
-                              (NN_GRAPH_DSP_PANEL == 2 && NN_GRAPH_M_CORE == 7)))
+                              (NN_GRAPH_DSP_PANEL == 2 && GRAPH_PANEL_AUTO)))
 
 #if GRAPH_PANEL_ENABLED
 enum { GRAPH_PANEL_INPUTS = 32, GRAPH_PANEL_OUTPUTS = 16 };

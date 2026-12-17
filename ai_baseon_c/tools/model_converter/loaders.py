@@ -59,6 +59,39 @@ def validate_cnn_module(module):
             "bn_eps": [module.model[index].eps for index in (1, 5, 9)]}
 
 
+def tensor_state(checkpoint):
+    """Extract one tensor mapping without guessing between competing snapshots."""
+    if not isinstance(checkpoint, Mapping):
+        raise ConversionError("Expected a state_dict or checkpoint wrapping a tensor state_dict")
+    names = [name for name in ("state_dict", "model_state_dict") if name in checkpoint]
+    model = checkpoint.get("model")
+    if isinstance(model, Mapping) and model and all(isinstance(v, torch.Tensor) for v in model.values()):
+        names.append("model")
+    if len(names) > 1:
+        raise ConversionError("Ambiguous checkpoint: export only one model weight mapping")
+    state = checkpoint[names[0]] if names else checkpoint
+    if not isinstance(state, Mapping) or any(
+            not isinstance(k, str) or not isinstance(v, torch.Tensor) for k, v in state.items()):
+        raise ConversionError("state_dict must map string keys to tensors only")
+    return state
+
+
+def unwrap_state(state, expected=None):
+    """Only remove complete wrapper levels. The factory's exact keys take precedence."""
+    if not state:
+        return state
+    target = set(expected) if expected is not None else None
+    for _ in range(4):
+        if target is not None and set(state) == target:
+            return state
+        prefix = next((p for p in ("module.", "_orig_mod.")
+                       if all(key.startswith(p) for key in state)), None)
+        if prefix is None:
+            break
+        state = {key[len(prefix):]: value for key, value in state.items()}
+    return state
+
+
 def load_checkpoint(path, trusted_module=False):
     path = Path(path)
     if not path.is_file():
@@ -84,29 +117,19 @@ def load_checkpoint(path, trusted_module=False):
         checkpoint.eval()
         state = checkpoint.state_dict()
     elif isinstance(checkpoint, Mapping):
-        if "state_dict" in checkpoint or "model_state_dict" in checkpoint:
-            state = checkpoint.get("state_dict", checkpoint.get("model_state_dict"))
+        state = tensor_state(checkpoint)
+        if state is not checkpoint:
             metadata = checkpoint.get("metadata", checkpoint.get("model_config", {}))
             if not isinstance(metadata, Mapping):
                 raise ConversionError("checkpoint metadata/model_config must be a mapping")
             metadata = dict(metadata)
-        else:
-            state = checkpoint
-        if not isinstance(state, Mapping) or (not state and metadata.get("schema") != "torch_graph_v1"):
+        if not state and metadata.get("schema") != "torch_graph_v1":
             raise ConversionError("state_dict must be a nonempty mapping")
     else:
         raise ConversionError("Expected tensor state_dict, checkpoint mapping, or known full module")
-    normalized = {}
-    for key, value in state.items():
-        if not isinstance(key, str) or not isinstance(value, torch.Tensor):
-            raise ConversionError("state_dict must map string keys to tensors only")
-        if metadata.get("schema") != "torch_graph_v1":
-            key = key.removeprefix("module.")
-        if key in normalized:
-            raise ConversionError(f"Duplicate normalized tensor key: {key}")
-        normalized[key] = value
+    normalized = dict(state)
     if metadata.get("schema") != "torch_graph_v1":
-        normalized, metadata = normalize_cnn_checkpoint(normalized, metadata)
+        normalized, metadata = normalize_cnn_checkpoint(unwrap_state(normalized), metadata)
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):

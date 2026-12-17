@@ -98,8 +98,9 @@ def _first_gap(spans, request):
     return offset
 
 
-def place_scratch(members, requests, aliases, ends, offsets, counts, *, writes=None):
-    """Reuse dead tensor storage only when the whole workspace gets smaller.
+def place_scratch(members, requests, aliases, ends, offsets, counts, *, writes=None,
+                  keep_packed=frozenset()):
+    """Place scratch buffers in dead tensor storage, with optional strip reservations.
 
     Keep each original array as a fallback. A scratch buffer can outlive the
     first kernel when multiple branches share a quantized input. The float
@@ -153,7 +154,10 @@ def place_scratch(members, requests, aliases, ends, offsets, counts, *, writes=N
             continue
         start = _first_gap(spans, request)
         end = (start + request.size_bytes + 3) & ~3
-        if end <= capacity:
+        # A relocation trial may reserve the same packed kernels as the
+        # unfragmented plan. The caller checks its total aligned footprint.
+        if end <= capacity or (request.name == "packed" and request.first in keep_packed):
+            capacity = max(capacity, end)
             spans.append((request.first, request.last, start, end))
             placements[key] = start // 4
     fields[0] = ("float", "arena", capacity // 4)

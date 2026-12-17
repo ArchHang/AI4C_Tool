@@ -32,7 +32,7 @@ TARGETS = ("m3", "m4", "m4-soft", "m7", "f407-no-dsp", "virt-a7", "zynq-a9",
 CASES = ("spatial", "dynamic", "static", "wide", *RECURRENT, "tails", "both", "packed",
          "separable", "partial", "chain", "resize", "resize-static", "resize-tables",
          "adaptive", "reconstruct", "auto-ram", "planes-static", "tile-static", "norm-select",
-         "panel-static")
+         "panel-static", "strip-static", "pool-dynamic", "pool-mixed")
 M_VARIANTS = {
     "m4-soft": ("-DNN_GRAPH_M_CORE=4", "-mno-unaligned-access"),
     "m4-forced": ("-DNN_GRAPH_USE_WINDOW=1", "-DNN_GRAPH_DUAL_ROW=0"),
@@ -106,6 +106,41 @@ def fixture(case):
         return NormalizedGate(), (1, 4, 3, 7)
     if case == "panel-static":
         return PointwiseResidual(), (1, 36, 5, 7)
+    if case == "pool-mixed":
+        # A pooled 3x3, padded 1x5 and packed 1x3 share the same arena.
+        norm = nn.BatchNorm2d(8)
+        with torch.no_grad():
+            norm.weight[::2].fill_(-1.25)
+            norm.weight[1] = 0
+        return nn.Sequential(
+            nn.Conv2d(3, 8, 3, padding=1), norm, nn.ReLU(), nn.MaxPool2d(2),
+            nn.Conv2d(8, 8, (1, 5), padding=(0, 2), groups=2), nn.ReLU(),
+            nn.Conv2d(8, 12, (1, 3)), nn.ReLU(), nn.Conv2d(12, 36, 1),
+            nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(36, 4),
+        ), (1, 3, 9, 49)
+    if case == "pool-dynamic":
+        # A private byte copy keeps the packed group kernel and avoids replay.
+        norm = nn.BatchNorm1d(8)
+        with torch.no_grad():
+            norm.weight[::2].fill_(-1.25)
+            norm.weight[1] = 0
+        return nn.Sequential(
+            nn.Conv1d(1, 4, 3), nn.ReLU(), nn.MaxPool1d(2),
+            nn.Conv1d(4, 8, 3, groups=2), norm, nn.ReLU(), nn.MaxPool1d(2),
+            nn.Conv1d(8, 16, 3, groups=2), nn.ReLU(), nn.MaxPool1d(2),
+            nn.Conv1d(16, 4, 1), nn.Flatten(), nn.Linear(44, 4),
+        ), (1, 1, 103)
+    if case == "strip-static":
+        # Odd input channels per group, negative gain, odd pool tail and a lookup.
+        norm = nn.BatchNorm1d(10)
+        with torch.no_grad():
+            norm.weight[::2].fill_(-1.25)
+            norm.weight[1] = 0
+        return nn.Sequential(
+            nn.Conv1d(6, 10, 5, groups=2), norm, nn.ReLU(), nn.MaxPool1d(2),
+            nn.Conv1d(10, 16, 3, groups=2), nn.SiLU(),
+            nn.AdaptiveAvgPool1d(1), nn.Flatten(), nn.Linear(16, 5),
+        ), (1, 6, 75)
     if case in ("planes-static", "tile-static"):
         direct = case == "planes-static"
         return nn.Sequential(
@@ -184,6 +219,8 @@ def prepare(work, case, profile):
     frames[1].fill(255)
     frames[2, 0::2], frames[2, 1::2] = 0, 255
     opts = {}
+    if case == "pool-dynamic":
+        opts["ram_budget_bytes"] = 1060
     if case in ("resize", "resize-static"):
         opts["resize_policy"] = "compact"
     if case in ("partial", "chain"):
@@ -200,7 +237,7 @@ def prepare(work, case, profile):
         probe = DeploymentOptions(activation_policy="static", q28=True, ram_budget_bytes=0)
         opts["ram_budget_bytes"] = plan_checkpoint(file, options=probe)["budget"]["context_bytes"]
     if case in ("static", "resize-static", "adaptive", "reconstruct", "planes-static",
-                "tile-static", "panel-static"):
+                "tile-static", "panel-static", "strip-static"):
         calibration = rng.random((16, *shape[1:]), dtype=np.float32)
         np.save(path / "calibration.npy", calibration)
         opts.update(activation_policy="static", calibration_data=path / "calibration.npy")
@@ -218,7 +255,20 @@ def prepare(work, case, profile):
                                 q28=case in ("dynamic", "static", "packed", "separable",
                                              "partial", "chain", "resize", "resize-static",
                                              "resize-tables", "planes-static", "tile-static",
-                                             "panel-static"), **opts)
+                                             "panel-static", "strip-static", "pool-dynamic",
+                                             "pool-mixed"), **opts)
+    if case == "pool-mixed" and profile == "auto":
+        switches = report["q28"]["kernel_candidates"]["layer_windows"]
+        if not (switches[0]["pool3"] and switches[2]["packed"]):
+            raise ValueError("Mixed fixture did not preserve pooling and packing")
+    if case == "pool-dynamic":
+        stats = report["q28"]["planning"]
+        if stats["extra_macs"] or stats.get("pool_relocation", {}).get("bytes") != 192:
+            raise ValueError("Missing dynamic pool relocation")
+    if case == "strip-static":
+        strips = report["q28"]["kernel_candidates"]["static_conv1d"]
+        if len(strips["nodes"]) != 2 or strips["temporary_stack_arrays_bytes"] > 512:
+            raise ValueError("Unexpected static Conv1d plan")
     if case == "panel-static":
         contract = report["q28"]["kernel_candidates"]["dsp_panel"]
         if len(contract["nodes"]) != 3 or report["activation_calibration"]["method"] != "lp3":
@@ -268,14 +318,32 @@ def prepare(work, case, profile):
     return folder, host_reference(folder, extra_cflags=reference_flags)
 
 
+def check_static_dispatch(case, name, compiler, flags, folder, directory):
+    """Check selected calls before inlining can remove their symbols from the ELF."""
+    m4 = name in ("m4", "m4-soft", "m4-forced")
+    if case == "panel-static":
+        kernel, expected = "graph_panel_conv", m4 or name == "m7"
+    elif case == "direct-static":
+        kernel, expected = "graph_direct_max", m4
+    elif case == "strip-static":
+        kernel, expected = "graph_static_conv1d", m4
+    else:
+        return {}
+    source = run_command([compiler, *flags, "-I", folder, "-I", folder / "runtime",
+                          "-E", "-P", folder / "model.c"], cwd=directory, timeout=60)
+    # Each enabled kernel has a definition and at least one call in this fixture.
+    selected = source.count(kernel + "(") >= 2
+    if selected != expected:
+        raise ValueError(f"{name}: {kernel} selected={selected}, expected={expected}")
+    return {kernel: selected}
+
+
 def run(name, directory, folder, reference, vitis, compiler, case):
     """Check outputs from the linked image and audit its instruction families."""
     flags = list(entry_flags(case))
-    if case == "panel-static" and name == "m7":
+    if case in ("panel-static", "strip-static", "pool-dynamic", "pool-mixed") and name == "m7":
         # This target uses fpv5-sp-d16. Single precision alone cannot distinguish M4 from M7.
         flags.append("-DNN_GRAPH_M_CORE=7")
-    if case == "panel-static" and name in ("m4", "m4-soft"):
-        flags.append("-DNN_GRAPH_DSP_PANEL=1")
     harness = HERE / "guest_model.c"
     if name in m_targets.TARGETS or name in M_VARIANTS:
         target = "m4" if name in M_VARIANTS else name
@@ -291,15 +359,54 @@ def run(name, directory, folder, reference, vitis, compiler, case):
         cc = arm_targets.compiler_path(vitis, target)
     build = runner.run_target(target, directory, folder, harness, vitis=vitis,
                               extra_cflags=flags, **options)
+    dispatch = check_static_dispatch(case, name, cc, build["flags"], folder, directory)
     result = _read_transcript(folder, build["stdout"])
     # Newlib and the host CRT can round tanhf/expf differently. Isolate the
     # kernel change by also executing scalar C with the identical target libm.
     exact = reference
-    if case in RECURRENT or (case == "panel-static" and name in ("m4", "m7", "m4-soft")):
+    if case in RECURRENT or (case in ("panel-static", "strip-static", "pool-dynamic", "pool-mixed")
+                             and name in ("m4", "m7", "m4-soft")):
         scalar_flags = [*flags, "-DNN_FORCE_PORTABLE=1", "-fno-tree-vectorize"]
         scalar = runner.run_target(target, directory / "scalar", folder, harness, vitis=vitis,
                                    extra_cflags=scalar_flags, **options)
         exact = _read_transcript(folder, scalar["stdout"])
+    if case == "pool-dynamic" and name in ("m4", "m4-soft", "m7"):
+        switches = ["-DNN_GRAPH_USE_WINDOW=0", "-DNN_GRAPH_KEEP_REPLAY=1"]
+        alternate = runner.run_target(target, directory / "alternate", folder, harness,
+                                      vitis=vitis, extra_cflags=[*flags, *switches], **options)
+        scheduled = _read_transcript(folder, alternate["stdout"])
+        for key in ("workspace_bytes", "fp32", "int8"):
+            if scheduled[key] != exact[key]:
+                raise ValueError(f"{name} scheduled pool differs from scalar C in {key}")
+        dispatch["scheduled_pool_verified"] = True
+    if case in ("pool-mixed", "strip-static") and name in ("m4", "m4-soft", "m7"):
+        switches = ["-DNN_GRAPH_STRIP_COLUMNS=4"]
+        if case == "pool-mixed":
+            switches.extend(["-DNN_GRAPH_POOL3_LAYER=0", "-DNN_GRAPH_PACK_CHANNELS=8"])
+        else:
+            switches.extend(["-DNN_GRAPH_PLAIN_LAYER=4", "-DNN_GRAPH_DSP_LAYER=0"])
+        mixed = runner.run_target(target, directory / "mixed", folder, harness,
+                                  vitis=vitis, extra_cflags=[*flags, *switches], **options)
+        actual = _read_transcript(folder, mixed["stdout"])
+        for key in ("workspace_bytes", "fp32", "int8"):
+            if actual[key] != exact[key]:
+                raise ValueError(f"{name} mixed schedule differs in {key}")
+        if case == "pool-mixed":
+            source = run_command([cc, *mixed["flags"], "-I", folder, "-E", "-P",
+                                  folder / "model.c"], cwd=directory, timeout=60)
+            for kernel in ("graph_pool3_run", "graph_packed_conv", "graph_dsp_taps"):
+                if source.count(kernel + "(") < 2:
+                    raise ValueError(f"Missing {kernel} in mixed dispatch")
+        dispatch["mixed_verified"] = True
+    if case == "strip-static" and name in ("m4", "m4-soft"):
+        direct = runner.run_target(target, directory / "direct", folder, harness, vitis=vitis,
+                                   extra_cflags=[*flags, "-DNN_GRAPH_STATIC_PACK=0"], **options)
+        dispatch.update(check_static_dispatch("direct-static", name, cc, direct["flags"], folder,
+                                              directory / "direct"))
+        compact = _read_transcript(folder, direct["stdout"])
+        for key in ("workspace_bytes", "fp32", "int8"):
+            if compact[key] != exact[key]:
+                raise ValueError(f"{name} direct pool differs from scalar C in {key}")
     for key in ("workspace_bytes", "fp32", "int8"):
         if result[key] != exact[key]:
             raise ValueError(f"{name} differs from the scalar model in {key}")
@@ -332,7 +439,7 @@ def run(name, directory, folder, reference, vitis, compiler, case):
         raise ValueError("Unexpected NEON instruction selection")
     return {"words_per_entry": scores[0].size, "workspace": result["workspace_bytes"],
             "host_max_abs_error": float(np.abs(scores - host).max()),
-            "flags": build["flags"],
+            "flags": build["flags"], "static_dispatch": dispatch,
             "instructions": counts, "elf": build["elf_sha256"], "cpu": build["cpu"]}
 
 

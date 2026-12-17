@@ -21,7 +21,10 @@ typedef struct graph_filter_@KIND@ {
 #ifndef NN_GRAPH_WIDE_POINTWISE
 /* M7 在未使用四列 DSP 内核时尝试较宽的连续读取。保留手动开关供其他
  * 缓存配置在目标板上配对测量。平台选择不影响输入数据布局。 */
-#if GRAPH_ALLOW_SIMD && defined(__ARM_ARCH_7EM__) && defined(NN_GRAPH_M_CORE)
+#if GRAPH_INT16
+/* 64 位累加器占两个寄存器，默认四列，避免扩大驻留的部分和。 */
+#define NN_GRAPH_WIDE_POINTWISE 0
+#elif GRAPH_ALLOW_SIMD && defined(__ARM_ARCH_7EM__) && defined(NN_GRAPH_M_CORE)
 #define NN_GRAPH_WIDE_POINTWISE (NN_GRAPH_M_CORE == 7)
 #elif GRAPH_ALLOW_SIMD && defined(__ARM_ARCH_7EM__) && defined(__ARM_FP) && (__ARM_FP & 8)
 #define NN_GRAPH_WIDE_POINTWISE 1
@@ -372,6 +375,13 @@ static inline void graph_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *gr
             const @TYPE@ *weights = filter + ic * kernel + y * s->kernel_width;
 
             if (GRAPH_TILE_WIDTH > 1 && window.outputs == GRAPH_TILE_WIDTH) {
+#if @QUANT@ && defined(GRAPH_ROW3_WINDOW)
+                if (graph_row3_allowed(s)) {
+                    graph_row3_mac(row, weights, window.x + 1, s->width, sums);
+                    continue;
+                }
+
+#endif
 #if @QUANT@ && defined(GRAPH_Q28_PAD4) && !defined(__OPTIMIZE_SIZE__) \
     && !GRAPH_USE_NEON && !GRAPH_USE_RVV
                 /* 四列中仅首尾各允许越界一格。先检查再取数，禁止构造行首之前的指针。 */
@@ -403,7 +413,7 @@ static inline void graph_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *gr
 #else
 #if @QUANT@ && defined(GRAPH_DSP_WINDOW) && GRAPH_DSP_WINDOW
                 /* 只有多种窗口策略并存的图需要检查当前层。 */
-                if (GRAPH_PREFER_TAPS(s->kernel_height, s->kernel_width, s->output_width)) {
+                if (GRAPH_WINDOW_TAPS(cfg)) {
                     graph_dsp_taps(row, weights, s->kernel_width, sums);
                     continue;
                 }
@@ -465,6 +475,8 @@ static void graph_conv_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
                     const int32_t origin = ox * s->stride_x - s->pad_x;
 #if GRAPH_RESIZE_WINDOW
                     const int32_t border = cfg->source_width != 0;
+#elif @QUANT@ && defined(GRAPH_ROW3_WINDOW)
+                    const int32_t border = graph_row3_allowed(s);
 #else
                     const int32_t border = 0;
 #endif
@@ -506,12 +518,36 @@ static void graph_linear_@KIND@(const graph_dense_t *cfg, const @TYPE@ *input,
         const @TYPE@ *source = input + row * cfg->inputs;
         int32_t oc = 0;
 
-#if @QUANT@ && !GRAPH_INT16 && GRAPH_USE_DUAL_ROW
+#if !@QUANT@ && GRAPH_ALLOW_SIMD && defined(__ARM_ARCH_7EM__) && !defined(__OPTIMIZE_SIZE__) \
+    && defined(__ARM_FP) && (__ARM_FP & 4) \
+    && (!defined(NN_FORCE_SCALAR) || !NN_FORCE_SCALAR) \
+    && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE)
+        /* 两个输出共享一次输入读取。每行仍按原有次序累加。 */
+        for (; oc + 1 < cfg->outputs; oc += 2) {
+            const float *a = params->weights + oc * cfg->inputs;
+            const float *b = a + cfg->inputs;
+            float left = 0.0f;
+            float right = 0.0f;
+
+            for (int32_t i = 0; i < cfg->inputs; i++) {
+                left += source[i] * a[i];
+                right += source[i] * b[i];
+            }
+
+            *output++ = left + (params->bias == NULL ? 0.0f : params->bias[oc]);
+            *output++ = right + (params->bias == NULL ? 0.0f : params->bias[oc + 1]);
+        }
+
+#elif @QUANT@ && ((!GRAPH_INT16 && GRAPH_USE_DUAL_ROW) || defined(GRAPH_S16_PAIR))
         /* 短分类头继续用单行，避免 DSP 内核展开后挤占指令空间。
          * 两行各自缩放并加偏置，奇数尾行沿用单行点积。 */
+#if GRAPH_INT16
+        if (cfg->inputs >= GRAPH_S16_PAIR_MIN && cfg->outputs >= 4 && cfg->inputs % 4 == 0) {
+#else
         if (cfg->inputs >= (GRAPH_USE_ARM_DSP ? 64 : 32) && cfg->outputs >= 4) {
+#endif
             for (; oc + 1 < cfg->outputs; oc += 2) {
-                int32_t sums[2];
+                @ACC@ sums[2];
 
                 graph_dense_pair(source, params->weights + oc * cfg->inputs, cfg->inputs, sums);
 

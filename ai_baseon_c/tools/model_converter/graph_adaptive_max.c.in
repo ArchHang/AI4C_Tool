@@ -1,0 +1,85 @@
+/** 每次前进一个输出位置，维护精确的商和余数，避免逐点做 64 位除法。 */
+typedef struct graph_pool_axis {
+    int32_t step;
+    int32_t fraction;
+    int32_t length;
+    int32_t position;
+    int32_t remainder;
+} graph_pool_axis_t;
+
+/** 当前位置为向下取整的起点，返回向上取整的右开端点。 */
+static inline int32_t graph_pool_advance(graph_pool_axis_t *axis)
+{
+    axis->position += axis->step;
+    axis->remainder += axis->fraction;
+    if (axis->remainder >= axis->length) {
+        axis->position++;
+        axis->remainder -= axis->length;
+    }
+
+    return axis->position + (axis->remainder != 0 ? 1 : 0);
+}
+
+/* GRAPH_MAX_KERNEL */
+/** 各平面共用相同的步长。窗口可以重叠，也可以比输出网格稀疏。 */
+static void graph_max_reduce(const graph_spatial_t *s, int32_t planes,
+                             const graph_max_value_t *src, graph_max_value_t *dst)
+{
+    const graph_pool_axis_t rows = {
+        s->height / s->output_height, s->height % s->output_height, s->output_height, 0, 0
+    };
+    const graph_pool_axis_t columns = {
+        s->width / s->output_width, s->width % s->output_width, s->output_width, 0, 0
+    };
+
+    for (int32_t plane = 0; plane < planes; plane++) {
+        graph_pool_axis_t row = rows;
+
+        for (int32_t oy = 0; oy < s->output_height; oy++) {
+            const int32_t y0 = row.position;
+            const int32_t y1 = graph_pool_advance(&row);
+            graph_pool_axis_t column = columns;
+
+            /* 宽度保持不变时，每列只需比较其余行，省去横向窗口计算。 */
+            if (s->width == s->output_width) {
+                for (int32_t x = 0; x < s->width; x++) {
+                    graph_max_value_t peak = src[y0 * s->width + x];
+
+                    for (int32_t y = y0 + 1; y < y1; y++) {
+                        const graph_max_value_t value = src[y * s->width + x];
+
+                        if (value > peak) {
+                            peak = value;
+                        }
+                    }
+
+                    *dst++ = peak;
+                }
+
+                continue;
+            }
+
+            for (int32_t ox = 0; ox < s->output_width; ox++) {
+                const int32_t x0 = column.position;
+                const int32_t x1 = graph_pool_advance(&column);
+
+                /* 窗口至少覆盖一个元素，全负输入也从真实样本开始比较。 */
+                graph_max_value_t peak = src[y0 * s->width + x0];
+
+                for (int32_t y = y0; y < y1; y++) {
+                    for (int32_t x = x0; x < x1; x++) {
+                        const graph_max_value_t value = src[y * s->width + x];
+
+                        if (value > peak) {
+                            peak = value;
+                        }
+                    }
+                }
+
+                *dst++ = peak;
+            }
+        }
+
+        src += s->height * s->width;
+    }
+}

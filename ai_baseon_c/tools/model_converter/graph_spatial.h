@@ -32,12 +32,46 @@ typedef struct graph_post {
 } graph_post_t;
 
 #if GRAPH_CONV
+/* 仅为显式指定的 Q28 窗口生成逐层选择。节点编号来自导出的计算图。
+ * 未指定的层仍使用形状规则，默认构建不增加配置字段或运行时分支。 */
+#if defined(GRAPH_LAYER_SCHEDULE) && GRAPH_LAYER_SCHEDULE && !defined(__OPTIMIZE_SIZE__) \
+    && (defined(NN_GRAPH_PLAIN_LAYER) || defined(NN_GRAPH_DSP_LAYER)) \
+    && defined(GRAPH_PACK_WINDOW) && GRAPH_PACK_WINDOW
+#ifndef NN_GRAPH_PLAIN_LAYER
+#define NN_GRAPH_PLAIN_LAYER (-1)
+#endif
+#ifndef NN_GRAPH_DSP_LAYER
+#define NN_GRAPH_DSP_LAYER (-1)
+#endif
+#if NN_GRAPH_PLAIN_LAYER == NN_GRAPH_DSP_LAYER
+#error "Conflicting selections for the same convolution"
+#endif
+#define GRAPH_LAYER_AUTO(i) ((i) != NN_GRAPH_PLAIN_LAYER && (i) != NN_GRAPH_DSP_LAYER)
+#define GRAPH_LAYER_DSP_ALLOWED(i) ((i) != NN_GRAPH_PLAIN_LAYER)
+#define GRAPH_LAYER_MIX GRAPH_USE_ARM_DSP
+#else
+#define GRAPH_LAYER_AUTO(i) 1
+#define GRAPH_LAYER_DSP_ALLOWED(i) 1
+#define GRAPH_LAYER_MIX 0
+#endif
+
+#if GRAPH_LAYER_MIX
+/* 选择在常量初始化时完成。每层至多增加一个只读字，窗口内不查表。 */
+#define GRAPH_LAYER_INIT(i, h, w, n) \
+    ((i) == NN_GRAPH_DSP_LAYER || ((i) != NN_GRAPH_PLAIN_LAYER && GRAPH_PREFER_TAPS(h, w, n)))
+#else
+#define GRAPH_LAYER_INIT(i, h, w, n)
+#endif
+
 typedef struct graph_conv {
     graph_spatial_t spatial;
     int32_t batches, inputs, outputs, groups;
 #if GRAPH_RESIZE_WINDOW
     /* 非零时，窗口坐标属于逻辑大图，行距和通道跨度属于实际小图。 */
     int32_t source_width, source_plane, shift_y, shift_x;
+#endif
+#if GRAPH_LAYER_MIX
+    int32_t use_dsp_taps;
 #endif
 } graph_conv_t;
 
@@ -183,6 +217,20 @@ static void graph_average_pool(const graph_pool_t *cfg, const float *input, floa
     }
 }
 
+/* M4 的逐元素 fmaxf 可能进入软件库。只在已验证有限值的窗口中直接比较。
+ * M7 保留 fmaxf，让编译器选择 VMAXNM。显式指定内核时优先使用其设置。 */
+static inline float graph_pool_max(float peak, float sample)
+{
+#if defined(__ARM_ARCH_7EM__) && defined(__ARM_FP) && __ARM_FP == 4 \
+    && (!defined(NN_GRAPH_M_CORE) || NN_GRAPH_M_CORE == 4) \
+    && (!defined(__CORTEX_M) || __CORTEX_M == 4)
+    /* 相等时保留首次命中的样本。 */
+    return sample > peak ? sample : peak;
+#else
+    return fmaxf(peak, sample);
+#endif
+}
+
 /* 最大池化支持膨胀窗口，仅在有效采样点之间比较。 */
 static void graph_pool(const graph_pool_t *cfg, const float *input, float *output)
 {
@@ -211,7 +259,7 @@ static void graph_pool(const graph_pool_t *cfg, const float *input, float *outpu
                         const int32_t ix = ox * s->stride_x - s->pad_x + x * s->dilation_x;
 
                         if ((uint32_t)ix < (uint32_t)s->width) {
-                            value = fmaxf(value, source[iy * s->width + ix]);
+                            value = graph_pool_max(value, source[iy * s->width + ix]);
                         }
                     }
                 }
@@ -226,6 +274,14 @@ static void graph_pool(const graph_pool_t *cfg, const float *input, float *outpu
 #endif
 
 #if GRAPH_ADAPTIVE
+/* 导出时检查每个轴的输入长度与输出长度之积。通常只需 32 位无符号乘除。
+ * 长序列可能两个轴长都合法，但计算窗口端点时乘积超过 32 位。 */
+#if GRAPH_ADAPTIVE_32
+typedef uint32_t graph_pool_index_t;
+#else
+typedef uint64_t graph_pool_index_t;
+#endif
+
 /* 自适应池化与 PyTorch 一致，起点向下取整，终点向上取整。尺寸不能整除时窗口可重叠。 */
 static void graph_adaptive(const graph_spatial_t *s, int32_t planes, const float *input,
                            float *output)
@@ -234,14 +290,14 @@ static void graph_adaptive(const graph_spatial_t *s, int32_t planes, const float
         const float *source = input + plane * s->height * s->width;
 
         for (int32_t oy = 0; oy < s->output_height; oy++) {
-            const int32_t y0 = (int32_t)((int64_t)oy * s->height / s->output_height);
+            const int32_t y0 = (int32_t)((graph_pool_index_t)oy * s->height / s->output_height);
             const int32_t y1 =
-                1 + (int32_t)(((int64_t)(oy + 1) * s->height - 1) / s->output_height);
+                1 + (int32_t)(((graph_pool_index_t)(oy + 1) * s->height - 1) / s->output_height);
 
             for (int32_t ox = 0; ox < s->output_width; ox++) {
-                const int32_t x0 = (int32_t)((int64_t)ox * s->width / s->output_width);
+                const int32_t x0 = (int32_t)((graph_pool_index_t)ox * s->width / s->output_width);
                 const int32_t x1 =
-                    1 + (int32_t)(((int64_t)(ox + 1) * s->width - 1) / s->output_width);
+                    1 + (int32_t)(((graph_pool_index_t)(ox + 1) * s->width - 1) / s->output_width);
                 float sum = 0.0f;
 
                 for (int32_t y = y0; y < y1; y++) {

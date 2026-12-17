@@ -1,9 +1,10 @@
 """Plan typed buffers and cost a validated graph without rendering C source."""
 
 import math
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 
-from . import graph_integer, graph_q28, graph_resize, graph_stream
+from . import graph_integer, graph_q28, graph_resize, graph_stream, recurrent_schedule
 from .budget import WIDTHS, aligned_workspace
 from .graph_memory import ArenaTrace, Scratch, place_scratch
 from .graph_ops import (
@@ -11,8 +12,13 @@ from .graph_ops import (
     SILU_TABLE_MIN_ELEMENTS, VIEWS, needs_step, tensor_elements, tensor_shape, weight_fields,
 )
 from .graph_plan import GraphPlan, compact_intervals, make_plan
+from .model_types import ModelSpec
 from .quantization import INT8, INT16
 from .schema import ConversionError, GRAPH_INT8_POINTWISE, GRAPH_QUANTIZABLE_OPS, validate_precision
+
+# Bound data movement when a budget misses the ordinary arena by only a few
+# bytes. This is a traffic heuristic, not a target-independent timing model.
+_MAX_COPY_PER_SAVED_BYTE = 8
 
 
 def _parameter_kinds(spec, precision, plan):
@@ -28,7 +34,7 @@ def _parameter_kinds(spec, precision, plan):
                 if not folded:
                     scales.add(key)
     if plan.numeric == INT16 and not quantized:
-        raise ConversionError("INT16 requires a quantized Conv, Linear, RNN or LSTM projection")
+        raise ConversionError("INT16 requires a quantized Conv, Linear, RNN, GRU or LSTM projection")
     if precision != "fp32" and not any(
             node["op"] in GRAPH_QUANTIZABLE_OPS for node in spec.metadata["nodes"]):
         raise ConversionError("This graph has no INT8 operators; select fp32")
@@ -41,7 +47,8 @@ def _parameter_kinds(spec, precision, plan):
     return floating, quantized, scales
 
 
-def _workspace(spec, precision, plan, *, projections=None):
+def _workspace(spec, precision, plan, *, projections=None, split_pool=None,
+               keep_packed=frozenset()):
     """Map aliases and last reads, then first-fit tensor intervals in one float arena."""
     nodes = graph_stream.state_nodes(spec) if plan.state_only else spec.metadata["nodes"]
     source_count = tensor_elements(tensor_shape(spec, -1))
@@ -60,7 +67,11 @@ def _workspace(spec, precision, plan, *, projections=None):
     elif precision == "int8":
         for i in plan.q28:
             end = plan.dynamic_units[i].end
-            tails.update((j, i) for j in range(i + 1, end + 1))
+            # A fused pool is already reduced to bytes. Splitting its alias
+            # keeps both ranges live during the generated memcpy, then frees
+            # the producer's prefix before the next INT32 accumulation.
+            split = plan.q28[i].pool if i == split_pool else end + 1
+            tails.update((j, i if j < split else split) for j in range(i + 1, end + 1))
             layer = projections[i] if projections else graph_q28.projection(spec, plan, i)
             live = (tensor_elements(nodes[end]["shape"]) + 3) // 4
             writes[i] = max(live, layer.write_words(plan.recompute.get(i, 0)))
@@ -82,6 +93,8 @@ def _workspace(spec, precision, plan, *, projections=None):
         if (precision != "fp32" and op in AFFINE and index not in plan.floating
                 and index not in plan.encoded_inputs):
             needed = counts[sources[0]]
+            if index in plan.dense_rows:
+                needed = plan.dense_rows[index][1]
             if index in plan.per_channel and index not in plan.q28:
                 needed = (math.prod(plan.resize_convs[index].source) if index in plan.resize_convs
                           else math.prod(tensor_shape(spec, sources[0])[2:]))
@@ -107,7 +120,8 @@ def _workspace(spec, precision, plan, *, projections=None):
                 if needed > quant_scratch:
                     quant_scratch = needed
                     quant_scratch_node = node["name"]
-            required = recurrent_scratch(node, input_shape, quantized=precision in ("int8", "both"))
+            required = recurrent_scratch(node, input_shape, quantized=precision in ("int8", "both"),
+                                         block=plan.recurrent.get("block", 1))
             recurrent_scratch_size = max(recurrent_scratch_size, required)
             if required:
                 requests.append(Scratch("recurrent", index, index, required * 4))
@@ -179,13 +193,13 @@ def _workspace(spec, precision, plan, *, projections=None):
         members.append((plan.numeric.name + "_t", "codes", quant_scratch))
     if silu_table:
         members.append(("int8_t", "silu_table", 256))
-    if precision == "int8" and plan.q28 and not plan.scales:
+    if precision == "int8" and plan.q28:
         requests.extend(graph_q28.packing_requests(spec, plan))
 
     def place(base, words):
         candidate = [("float", "arena", words), *members[1:]]
-        fields, mapping = place_scratch(candidate, requests, aliases, ends, base, counts,
-                                        **({"writes": writes} if writes else {}))
+        options = {"writes": writes, "keep_packed": keep_packed} if writes else {}
+        fields, mapping = place_scratch(candidate, requests, aliases, ends, base, counts, **options)
         return fields, mapping, _workspace_bytes(candidate)
 
     fields, scratch, original_bytes = place(offsets, capacity)
@@ -204,6 +218,8 @@ def _workspace(spec, precision, plan, *, projections=None):
     packed = {key[0]: offset for key, offset in scratch.items() if isinstance(key, tuple)}
     scratch = {i: offset for i, offset in scratch.items() if isinstance(i, int)}
     plan = replace(plan, scratch=scratch, packed=packed)
+    if plan.scales and plan.q28:
+        plan = replace(plan, static_strips=graph_q28.static_strips(spec, plan))
     if _workspace_bytes(members) > 0x7fffff00:
         raise ConversionError("Combined graph workspace exceeds the portable 32-bit object limit")
     # The high-water mark is a property of the final placement. The largest
@@ -212,7 +228,7 @@ def _workspace(spec, precision, plan, *, projections=None):
     locations = {
         "workspace_peak_node": nodes[peak]["name"] if peak >= 0 else "input",
         "quant_scratch_node": quant_scratch_node,
-        "scratch_reuse_bytes": original_bytes - _workspace_bytes(members),
+        "scratch_reuse_bytes": max(0, original_bytes - _workspace_bytes(members)),
         "scratch_offsets_bytes": {nodes[i]["name"]: offset * 4 for i, offset in scratch.items()},
     }
     return offsets, members, locations, plan, trace
@@ -223,6 +239,11 @@ def _finish_layout(spec, kinds, counts, placement):
     offsets, members, locations, plan, trace = placement
     locations["arena"] = trace.verify(offsets, members[0][2])
     locations.update(graph_q28.describe(spec, plan))
+    if plan.recurrent:
+        locations["recurrent"] = plan.recurrent
+    if plan.gate_owner is not None:
+        locations["fixed_gates"] = {"fraction_bits": 20, "table_bytes": recurrent_schedule.GATE_TABLE_BYTES,
+                                    "first_layer": spec.metadata["nodes"][plan.gate_owner]["name"]}
     if plan.resizes:
         locations["resize"] = graph_resize.describe(spec, plan)
     continuation = graph_stream.select(spec, offsets)
@@ -251,8 +272,13 @@ def _resources(spec, kinds, members, counts, plan):
         if key in scales:
             sizes[key] += 4 * int(array.shape[0])
     # Keep generated tables outside the namespace of checkpoint identifiers.
+    if plan.gate_owner is not None:
+        sizes[f"fixed_gates:{plan.gate_owner}"] = recurrent_schedule.GATE_TABLE_BYTES
     sizes.update({f"activation_step:{i}": 4 * n for i, n in counts.items()
                   if needs_step(plan, i)})
+    gates = graph_q28.gate_nodes(plan)
+    if gates:
+        sizes[f"q28_extra:{gates[0]}"] = 2 * graph_q28.GATE_ENTRIES
     if plan.scales:
         for i in plan.q28:
             key = spec.metadata["nodes"][i]["params"]["weight"]
@@ -287,10 +313,18 @@ class GraphLayout:
 
 def plan_layout(spec, precision, fp32_depthwise=False, depthwise_per_channel=None,
                 activation_policy="dynamic", q28=False, ram_budget_bytes=None,
-                resize_policy="auto", *, minimize_workspace=False) -> GraphLayout:
+                resize_policy="auto", *, minimize_workspace=False,
+                float_outputs=frozenset(), recurrent_block=1,
+                recurrent_policy="dynamic", fixed_gates=False) -> GraphLayout:
     """Resolve lifetimes and types before allocating calibration or weight buffers."""
     validate_precision(spec, precision)
     plan = make_plan(spec, precision, fp32_depthwise, depthwise_per_channel)
+    if fixed_gates:
+        plan = replace(plan, gate_owner=recurrent_schedule.gate_owner(spec))
+    if precision in ("int8", "both"):
+        recurrent = recurrent_schedule.describe(spec, recurrent_block, recurrent_policy)
+        if recurrent:
+            plan = replace(plan, recurrent=recurrent)
     counts = {}
     if activation_policy == "static":
         from .graph_calibration import scale_counts
@@ -298,7 +332,7 @@ def plan_layout(spec, precision, fp32_depthwise=False, depthwise_per_channel=Non
         plan = replace(plan, scales=counts, peaks={})
     elif activation_policy != "dynamic":
         raise ConversionError("Unknown activation policy")
-    plan = graph_q28.select(spec, plan, q28, precision)
+    plan = graph_q28.select(spec, plan, q28, precision, float_outputs=float_outputs)
     plan = graph_resize.select(spec, precision, plan, resize_policy)
     kinds = _parameter_kinds(spec, precision, plan)
     budgeted = type(ram_budget_bytes) is int and 0 <= ram_budget_bytes < 2**63
@@ -324,7 +358,7 @@ def plan_layout(spec, precision, fp32_depthwise=False, depthwise_per_channel=Non
                 report["layouts_evaluated"] += other.locations["q28"]["planning"]["layouts_evaluated"]
                 return best
             if budgeted:
-                return _fit_dynamic(spec, candidate, kinds, ram_budget_bytes)
+                return _fit_dynamic(spec, candidate, kinds, ram_budget_bytes, allow_move=True)
         ordinary = _finish_layout(spec, kinds, counts, _workspace(spec, precision, candidate))
         size = aligned_workspace(ordinary.memory["workspace_members"])
         if (not budgeted or precision != "int8" or not candidate.integer_units
@@ -379,31 +413,155 @@ def plan_layout(spec, precision, fp32_depthwise=False, depthwise_per_channel=Non
     return result
 
 
-def _fit_dynamic(spec, plan, kinds, budget):
+def _aligned_bytes(placement):
+    return aligned_workspace([{"type": t, "elements": n} for t, _, n in placement[1]])
+
+
+def _pool_moves(spec, plan, layers, original, budget, stats):
+    """Yield verified split placements without choosing a latency policy."""
+    nodes = spec.metadata["nodes"]
+    if len(nodes) > 512:
+        return
+    candidates = [
+        (tensor_elements(nodes[edge.pool]["shape"]), i, edge.pool)
+        for i, edge in plan.q28.items()
+        if edge.pool in plan.encoded_pools and i not in plan.resize_convs
+        and any(j in layers and layers[j].splittable for j in plan.dynamic_units[i].readers)
+    ]
+    packed = frozenset(original[3].packed)
+    before = _aligned_bytes(original)
+    # The private chain between convolution and pool has no other consumer.
+    # Prefer a placement below the entire accumulator span. A higher address
+    # can intersect unread INT32 values, so it still requires a bounded copy.
+    for count, i, pool in sorted(candidates)[:6]:
+        trial = _workspace(spec, "int8", plan, projections=layers, split_pool=i,
+                           keep_packed=packed)
+        stats["layouts_evaluated"] += 1
+        offsets = trial[0]
+        size = _aligned_bytes(trial)
+        if (size > budget or size >= before or offsets[i] == offsets[pool]
+                or not packed.issubset(trial[3].packed)):
+            continue
+        source, destination = 4 * offsets[i], 4 * offsets[pool]
+        move = {
+            "node": nodes[pool]["name"], "bytes": count,
+            "from_offset_bytes": source, "to_offset_bytes": destination,
+            "original_workspace_bytes": before,
+        }
+        if (destination + count <= source and not plan.recompute
+                and i not in plan.channel_links and i not in plan.per_channel):
+            # At this point the kernel has consumed the input, scratch and all
+            # channels. Its consecutive fused tail contains no intervening work.
+            offsets, members, locations, placed, trace = trial
+            direct = offsets, members, dict(locations), replace(placed, direct_pool=pool), trace
+            yield direct, dict(move, strategy="direct", copy_bytes=0)
+        if count <= _MAX_COPY_PER_SAVED_BYTE * (before - size):
+            yield trial, dict(move, strategy="copy", copy_bytes=count)
+
+
+def _relocate_pool(spec, plan, layers, original, budget, stats):
+    """The ordinary exporter still prefers the first safe direct placement."""
+    fallback = None
+    for trial, move in _pool_moves(spec, plan, layers, original, budget, stats):
+        if move["strategy"] == "direct":
+            stats["pool_relocation"] = move
+            return trial
+        if fallback is None:
+            fallback = trial, move
+    if fallback is not None:
+        trial, stats["pool_relocation"] = fallback
+        return trial
+    return original
+
+
+def _fit_dynamic(spec, plan, kinds, budget, *, allow_move=False):
     """Plan on the host. The target receives only the selected schedule."""
     from .graph_replay import choose_channels
 
     layers = {i: graph_q28.projection(spec, plan, i) for i in plan.q28}
     current = None
+    stats = {"layouts_evaluated": 0}
 
     def measure(replay):
         nonlocal current
         trial = replace(plan, recompute=replay)
         current = _workspace(spec, "int8", trial, projections=layers)
-        return aligned_workspace([{"type": kind, "elements": n} for kind, _, n in current[1]])
+        if allow_move and not replay and 0 < budget < _aligned_bytes(current):
+            current = _relocate_pool(spec, plan, layers, current, budget, stats)
+        return _aligned_bytes(current)
 
     replay, choice = choose_channels(layers, budget, measure)
     if current[3].recompute != replay:
         measure(replay)
     layout = _finish_layout(spec, kinds, {}, current)
     layout.locations["q28"]["planning"] = {
-        "layouts_evaluated": choice.layouts,
+        **stats,
+        "layouts_evaluated": choice.layouts + stats["layouts_evaluated"],
         "extra_macs": choice.extra_macs,
         "workspace_bytes": choice.workspace_bytes,
         "budget_bytes": budget,
         "optimal_for_fixed_allocator": choice.optimal,
     }
     return layout
+
+
+def joint_layouts(spec: ModelSpec, ordinary: GraphLayout,
+                  ceiling: int) -> Iterator[GraphLayout]:
+    """Explore one contiguous arena at several accumulator retention levels.
+
+    Start with the original unbudgeted dynamic Q28 graph. Each alternative
+    goes through the same lifetime verifier as an ordinary deployment.
+    The compiler subsequently checks stack and writable storage per object.
+    """
+    plan = replace(ordinary.plan, scratch={}, packed={})
+    if plan.scales or not plan.q28 or plan.recompute or plan.direct_pool is not None:
+        raise ConversionError("Expected an unbudgeted dynamic Q28 layout")
+    kinds = ordinary.kinds
+    layers = {i: graph_q28.projection(spec, plan, i) for i in plan.q28}
+    original = _workspace(spec, "int8", plan, projections=layers)
+    peak = _aligned_bytes(original)
+    if peak <= ceiling:
+        yield ordinary
+
+    # Include both a direct store and a bounded copy. The different offsets
+    # can change generated code even when both layouts have the same peak.
+    stats = {"layouts_evaluated": 0}
+    seen = set()
+    for trial, move in _pool_moves(spec, plan, layers, original, ceiling, stats):
+        if move["strategy"] in seen:
+            continue
+        seen.add(move["strategy"])
+        split = _finish_layout(spec, kinds, {}, trial)
+        split.locations["q28"]["planning"] = {
+            **stats, "pool_relocation": move, "budget_bytes": ceiling,
+            "workspace_bytes": _aligned_bytes(trial), "extra_macs": 0,
+            "optimal_for_fixed_allocator": False,
+        }
+        yield split
+        if len(seen) == 2:
+            break
+
+    # A layout one word below the ordinary peak can trigger a different
+    # specialization. Also test more aggressive partial and minimal storage.
+    smallest = _fit_dynamic(spec, plan, kinds, 0)
+    floor = aligned_workspace(smallest.memory["workspace_members"])
+    upper = min(peak - 4, ceiling)
+    if floor > upper:
+        return
+    replayed = set()
+    for limit in dict.fromkeys((upper, (floor + upper) // 2 & ~3, floor)):
+        layout = _fit_dynamic(spec, plan, kinds, limit)
+        key = tuple(sorted(layout.plan.recompute.items()))
+        if key and key not in replayed and aligned_workspace(
+                layout.memory["workspace_members"]) <= limit:
+            replayed.add(key)
+            yield layout
+    # The allocator is heuristic on large graphs. Keep its known feasible
+    # minimum even if channel refinement did not rediscover that placement.
+    if (smallest.plan.recompute and
+            tuple(sorted(smallest.plan.recompute.items())) not in replayed):
+        smallest.locations["q28"]["planning"]["budget_bytes"] = floor
+        yield smallest
 
 
 def graph_resources(spec, precision, fp32_depthwise=False, depthwise_per_channel=None,

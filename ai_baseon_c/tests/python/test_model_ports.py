@@ -1,9 +1,12 @@
 """Portable ABI, mixed-precision inference, operator and selection guards."""
 
+import hashlib
+import json
 from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -11,6 +14,8 @@ from torch import nn
 import torch.nn.functional as F
 
 import model_converter as mc
+from model_converter import arm_layers, arm_object, compiler_schedule, measurements
+from model_converter import joint_schedule
 from model_converter.measurements import select_measured
 from model_converter.elf_memory import inspect_elf
 from test_model_converter import TEST_BUILD_DIR
@@ -178,6 +183,322 @@ class MeasurementTests(unittest.TestCase):
                              ("cycles", [0] * 5), ("repeat_verified", False)):
             with self.subTest(field=field), self.assertRaises(mc.ConversionError):
                 select_measured([base, dict(smaller, **{field: value})])
+
+
+class ScheduleTests(unittest.TestCase):
+    """Exercise the host policy without requiring an Arm toolchain in CI."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(dir=TEST_BUILD_DIR)
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.package = self.root / "graph"
+        self.package.mkdir()
+        self.source = self.package / "model.c"
+        self.source.write_bytes(b"#define GRAPH_ALLOW_SIMD 1\n#define GRAPH_Q28_REPLAY 0\n"
+                                b"#define GRAPH_INT16 0\n#define GRAPH_Q28_STATIC 0\n"
+                                b"#ifndef NN_GRAPH_KEEP_REPLAY\n#endif\n")
+        (self.package / "model.h").write_bytes(b"/* model */")
+        meta = dict(schema="torch_graph_v1", checkpoint_sha256="d" * 64, precision="int8",
+                    bundled_runtime=dict(target="auto", sources=[]),
+                    workspace_bytes_lower_bound=64, parameter_bytes=32, nodes=[{"op": "conv2d"}],
+                    q28=dict(mode="dynamic", kernel_candidates={}))
+        (self.package / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
+        mock_tool = patch.object(arm_object.Toolchain, "locate")
+        tool = mock_tool.start()
+        self.addCleanup(mock_tool.stop)
+        tool.return_value.version = "14.3.1"
+        tool.return_value.build.side_effect = self.fake_build
+
+    @staticmethod
+    def fake_build(folder, flags):
+        # Two switch combinations deliberately produce identical machine code.
+        simple = "-DNN_GRAPH_USE_WINDOW=0" in flags
+        body = b"simple" if simple else b"regular"
+        (folder / "model.o").write_bytes(body)
+        return dict(object_sha256=hashlib.sha256(body).hexdigest(), instructions=10,
+                    sp_relative_instructions=1, load_bytes=80 if simple else 100,
+                    max_frame_bytes=32 if simple else 24, stack_qualifiers=["static"])
+
+    def schedule(self, dest, **kwargs):
+        return compiler_schedule.schedule(self.package, self.root / dest, core="m4",
+                                          compiler="arm-none-eabi-gcc", **kwargs)
+
+    def test_section_and_stack_accounting(self):
+        asm = """model.o: file format elf32-littlearm
+  0 .text.net 00000008  0
+      CONTENTS, ALLOC, LOAD, READONLY, CODE
+  1 .rodata 0000000c  0
+      CONTENTS, ALLOC, LOAD, READONLY, DATA
+  2 .bss 00000040  0
+      ALLOC
+Disassembly of section .text.net:
+  0: ldr.w r0, [sp, #24]
+  4: smlad r0, r2, r3, r0
+  8: .word 0
+"""
+        self.assertEqual(arm_object.inspect_sections(asm), dict(
+            code_bytes=8, load_bytes=20, instructions=2, sp_relative_instructions=1,
+            dual_mac_instructions=1))
+        stack = arm_object.inspect_stack("c:2:1:run\t16\tstatic\nc:3:1:f\t32\tdynamic,bounded")
+        self.assertEqual(stack["max_frame_bytes"], 32)
+        self.assertEqual(stack["largest_frame_function"], "f")
+        self.assertFalse(compiler_schedule._eligible(stack, None, 64, False))
+        self.assertFalse(compiler_schedule._eligible(stack, None, None, True))
+        for inspect, data in ((arm_object.inspect_sections, asm.replace("arm", "other")),
+                              (arm_object.inspect_stack, ""), (arm_object.inspect_stack, "bad")):
+            with self.assertRaises(mc.ConversionError):
+                inspect(data)
+
+    def test_joint_memory_cost_and_exact_limits(self):
+        asm = """  0 .text 00000008 0 0 0 2**2
+    CONTENTS, ALLOC, LOAD, READONLY, CODE
+  1 .data 00000004 0 0 0 2**2
+    CONTENTS, ALLOC, LOAD, DATA
+  2 .bss 00000010 0 0 0 2**3
+    ALLOC
+  3 .comment 000000ff 0 0 0 2**0
+    CONTENTS, READONLY
+"""
+        stack = "c:1:1:leaf\t4\tstatic\nc:3:2:call\t16\tstatic\n"
+        cost = arm_object.memory_cost(asm, stack, 12)
+        self.assertEqual(cost, dict(flash_bytes=18, writable_bytes=30,
+                                    model_stack_bytes=24))
+        row = dict(cost, ram_bytes=100)
+        self.assertEqual(joint_schedule.Limits(100, 18, 24).rejected(row), [])
+        self.assertEqual(joint_schedule.Limits(99, 17, 23).rejected(row),
+                         ["stack", "ram", "flash"])
+        dynamic = arm_object.memory_cost(
+            asm, stack.replace("static", "dynamic,bounded"), 12)
+        self.assertIsNone(dynamic["model_stack_bytes"])
+        self.assertIn("unbounded_stack", joint_schedule.Limits(100, 20).rejected(
+            dict(dynamic, ram_bytes=None)))
+        for value in (True, -1, 0, 2**32, 0.4):
+            with self.assertRaises(mc.ConversionError):
+                joint_schedule.Limits(value, 123)
+        with self.assertRaises(mc.ConversionError):
+            arm_object.memory_cost(asm.replace("2**2", "?"), stack, 12)
+
+    def test_joint_compilation_pairs_each_object_with_its_own_layout(self):
+        """Exercise real exports with a deterministic compiler fixture."""
+        def compile_object(folder, flags, *, account_memory):
+            self.assertTrue(account_memory)
+            code = (folder / "model.c").read_bytes()
+            small = "-DNN_GRAPH_USE_WINDOW=0" in flags
+            body = hashlib.sha256(code + bytes([small])).digest()
+            (folder / "model.o").write_bytes(body)
+            return dict(object_sha256=hashlib.sha256(body).hexdigest(),
+                        flash_bytes=200 if small else 201, model_stack_bytes=32,
+                        writable_bytes=0, max_frame_bytes=24,
+                        stack_qualifiers=["static"], load_bytes=196,
+                        instructions=80, sp_relative_instructions=10)
+
+        checkpoint = self.root / "network.pth"
+        model = nn.Sequential(nn.Conv1d(1, 8, 5), nn.ReLU(), nn.MaxPool1d(2),
+                              nn.Conv1d(8, 16, 3), nn.ReLU(), nn.Flatten(),
+                              nn.Linear(16 * 28, 3)).eval()
+        mc.save_graph_checkpoint(model, torch.randn(1, 1, 64), checkpoint)
+        options = dict(limits=joint_schedule.Limits(8192, 200))
+        plan = joint_schedule.plan_checkpoint
+        out = self.root / "joint"
+        with patch.object(arm_object.Toolchain, "locate") as locate:
+            locate.return_value.version = "14.3.1"
+            locate.return_value.build.side_effect = compile_object
+            study = plan(checkpoint, out, emit_trials=True, **options)
+            self.assertGreater(len(study["layouts"]), 1)
+            self.assertEqual(study["selection"], "provisional")
+            valid = [r for r in study["candidates"]
+                     if not r["excluded"] and "identical_to" not in r]
+            self.assertEqual({p.stem for p in (out / "trials").glob("*.o")},
+                             {r["id"] for r in valid})
+            self.assertEqual(study["io_bytes"], 76)
+            for r in valid:
+                self.assertEqual(r["flash_bytes"], 200)
+                self.assertEqual(r["ram_bytes"], r["workspace_bytes"] + 76 + 32)
+            timing = json.loads((out / "timings.template.json").read_bytes())
+            timing.update(device="fixture", clock_hz=1000, memory="RAM",
+                          weights_memory="Flash", timing_protocol="paired",
+                          input_sha256="1"*64, host_sha256="2"*64)
+            for i, row in enumerate(timing["runs"]):
+                row.update(elf_sha256="4"*64, board_sha256="2"*64,
+                           guards_verified=True, repeat_verified=True,
+                           cycles=[1000-i]*5)
+            path = self.root / "timing.json"
+            path.write_text(json.dumps(timing), encoding="utf-8")
+            chosen = self.root / "chosen"
+            result = plan(checkpoint, chosen, timings=path, **options)
+            winner = valid[-1]
+            self.assertEqual(result["selected"], winner["id"])
+            self.assertNotEqual(result["selected"], study["selected"])
+            package = out / "layouts" / winner["layout"]
+            for filename in ("model.c", "model.h", "manifest.json"):
+                self.assertEqual((chosen / filename).read_bytes(),
+                                 (package / filename).read_bytes())
+            self.assertEqual((chosen / "model.o").read_bytes(),
+                             (out / "trials" / (winner["id"]+".o")).read_bytes())
+            self.assertFalse((chosen / "trials").exists())
+            bad = self.root / "bad"
+            for limits in (joint_schedule.Limits(8192, 199),
+                           joint_schedule.Limits(8192, 200, 31),
+                           joint_schedule.Limits(75, 201)):
+                with self.assertRaises(mc.ConversionError):
+                    plan(checkpoint, bad, limits=limits)
+                self.assertFalse(bad.exists())
+            with self.assertRaisesRegex(mc.ConversionError, "different compilation"):
+                plan(checkpoint, bad, timings=path,
+                     limits=joint_schedule.Limits(8191, 200))
+            timing["runs"].pop()
+            path.write_text(json.dumps(timing), encoding="utf-8")
+            with self.assertRaises(mc.ConversionError):
+                plan(checkpoint, bad, timings=path, **options)
+            self.assertFalse(bad.exists())
+
+    def test_distinct_trials_limits_and_atomic_publication(self):
+        info = self.schedule("trial", emit_trials=True)
+        self.assertEqual(len(info["candidates"]), 4)
+        self.assertEqual(info["selected"], "default")
+        trial = self.root / "trial"
+        self.assertEqual(sorted(p.stem for p in (trial / "trials").iterdir()), ["default", "plain"])
+        self.assertEqual(self.schedule("small", goal="size")["selected"], "plain")
+        self.assertEqual((self.root / "small/model.o").read_bytes(), b"simple")
+        self.assertEqual(self.schedule("frame", goal="stack")["selected"], "default")
+        for opts in (dict(max_load_bytes=99), dict(goal="size", max_frame_bytes=20),
+                     dict(goal="measured"), dict(max_load_bytes=True)):
+            with self.assertRaises(mc.ConversionError):
+                self.schedule("missing", **opts)
+            self.assertFalse((self.root / "missing").exists())
+        with self.assertRaises(mc.ConversionError):
+            self.schedule("trial", goal="size")
+        self.assertEqual((trial / "model.o").read_bytes(), b"regular")
+        self.source.write_bytes(b"#define GRAPH_ALLOW_SIMD 0")
+        with self.assertRaises(mc.ConversionError):
+            self.schedule("portable")
+
+    def test_layer_search_is_bounded_and_uses_validated_indices(self):
+        path = self.package / "manifest.json"
+        meta = json.loads(path.read_bytes())
+        meta["nodes"] = [dict(op="conv2d", name=f"block{i}") for i in range(12)]
+        windows = [dict(index=i, name=f"block{i}", macs=100+i, width=3, packed=i >= 6,
+                        pool3=i < 6) for i in range(12)]
+        meta["q28"]["kernel_candidates"]["layer_windows"] = windows
+        source = self.source.read_bytes() + b"#define GRAPH_LAYER_SCHEDULE 1\n"
+        variants = arm_layers.variants(meta, source, "m4", "O3")
+        self.assertNotIn("strip4", variants)
+        self.assertLessEqual(len(variants), 6)
+        self.assertNotIn("layer_overrides", variants["pool3_all"])
+        self.assertEqual(variants["pool35"]["switches"], ["-DNN_GRAPH_POOL3_LAYER=5"])
+        self.assertEqual(variants["dsp6"]["layer_overrides"],
+                         [dict(index=6, node="block6", kernel="dsp")])
+        current = source + b"#ifndef NN_GRAPH_STRIP_COLUMNS\n#endif\n"
+        packed = arm_layers.variants(meta, current, "m4", "O3")
+        self.assertLessEqual(len(packed), 6)
+        self.assertEqual(packed["strip4"]["switches"], ["-DNN_GRAPH_STRIP_COLUMNS=4"])
+        self.assertNotIn("layer_overrides", packed["pool3_all_strip4"])
+        self.assertIn("-DNN_GRAPH_PACK_CHANNELS=8", packed["strip4x8"]["switches"])
+        with patch.dict(meta["q28"], mode="static", kernel_candidates={"layer_windows": windows[6:]}):
+            static = arm_layers.variants(meta, current, "m7", "O2")
+            self.assertNotIn("strip4x8", static)
+            self.assertIn("-DNN_GRAPH_STATIC_PACK=1", static["strip4"]["switches"])
+        self.source.write_bytes(source)
+        path.write_text(json.dumps(meta), encoding="utf-8")
+        info = self.schedule("layers", mix_layers=True, emit_trials=True)
+        self.assertEqual(info["selected"], "default")
+        self.assertEqual(len(list((self.root / "layers/trials").glob("*.o"))), 2)
+        for options in (dict(mix_layers=True, level="Os"), dict(mix_layers=1)):
+            with self.assertRaises(mc.ConversionError):
+                self.schedule("invalid", **options)
+        for invalid in (dict(index=True), dict(index=12), dict(index=1, name="block1"),
+                        dict(packed=True), dict(name="bad -D"), dict(width=3.0), dict(macs=-1)):
+            with self.subTest(invalid), self.assertRaises(mc.ConversionError):
+                with patch.dict(windows[0], invalid):
+                    arm_layers.variants(meta, source, "m7", "O2")
+
+    def test_layer_override_must_beat_global_control_and_respect_budgets(self):
+        study = self.schedule("ref")
+        default, plain = study["candidates"][:2]
+        control = dict(plain, id="pool3_all", object_sha256="1"*64)
+        mixed = dict(plain, id="pool30", layer_overrides=[dict(index=0, kernel="pool3")],
+                     object_sha256="2"*64)
+        candidates = [default, plain, control, mixed]
+        study["candidates"] = candidates
+        timing = measurements.timing_template(study)
+        timing.update(device="m4", clock_hz=168000000, memory="SRAM", weights_memory="Flash",
+                      timing_protocol="paired", input_sha256="3"*64, host_sha256="4"*64)
+        for run, value in zip(timing["runs"], (1200, 1100, 1000, 990)):
+            run.update(elf_sha256="5"*64, board_sha256="4"*64, guards_verified=True,
+                       repeat_verified=True, cycles=[value]*5)
+        for series, expected in (([990]*5, "pool3_all"), ([960]*4+[1011], "pool3_all"),
+                                 ([980]*5, "pool30")):
+            timing["runs"][-1]["cycles"] = series
+            result = measurements.select_compiled(study, timing, candidates)
+            self.assertEqual(result["global_reference"], "pool3_all")
+            self.assertEqual(result["selected"], expected)
+        result = measurements.select_compiled(study, timing, [plain, mixed])
+        self.assertEqual(result["global_reference"], "plain")
+        self.assertEqual(result["selected"], "pool30")
+        self.assertEqual(measurements.select_compiled(study, timing, [mixed])["selected"], "pool30")
+
+    def test_budgeted_trials_exclude_oversize_default_and_require_full_coverage(self):
+        info = self.schedule("bounded", goal="size", emit_trials=True, max_load_bytes=80)
+        dest = self.root / "bounded"
+        self.assertEqual(sorted(p.name for p in (dest / "trials").iterdir()), ["plain.o"])
+        template = dest / "timings.template.json"
+        timing = json.loads(template.read_bytes())
+        self.assertEqual([r["id"] for r in timing["runs"]], ["plain"])
+        timing.update(device="m4", clock_hz=168000000, memory="SRAM", weights_memory="Flash",
+                      timing_protocol="paired", input_sha256="3"*64, host_sha256="4"*64)
+        timing["runs"][0].update(elf_sha256="5"*64, board_sha256="4"*64, guards_verified=True,
+                                 repeat_verified=True, cycles=[950]*5)
+        path = self.root / "timings.json"
+        path.write_text(json.dumps(timing), encoding="utf-8")
+        pick = self.schedule("exact", goal="measured", timings=path, max_load_bytes=80)
+        self.assertEqual(pick["selected"], "plain")
+        self.assertEqual(pick["study_sha256"], info["study_sha256"])
+        self.assertNotIn("paired_wins", pick["measurement"]["candidates"][0])
+        for opts in (dict(max_load_bytes=100), dict(max_frame_bytes=24)):
+            with self.assertRaises(mc.ConversionError):
+                self.schedule("missing", goal="measured", timings=path, **opts)
+            self.assertFalse((self.root / "missing").exists())
+        self.schedule("frame_only", max_frame_bytes=24, emit_trials=True)
+        self.assertEqual([p.name for p in (self.root / "frame_only/trials").iterdir()], ["default.o"])
+
+    def test_measured_selection_and_rejection(self):
+        study = self.schedule("study", emit_trials=True)
+        path = self.root / "study/timings.template.json"
+        timings = json.loads(path.read_bytes())
+        with self.assertRaises(mc.ConversionError):
+            self.schedule("invalid", goal="measured", timings=path)
+        timings.update(device="board", clock_hz=168000000, memory="SRAM", weights_memory="Flash",
+                       timing_protocol="first call", input_sha256="1"*64, host_sha256="2"*64)
+        for row in timings["runs"]:
+            row.update(elf_sha256="3"*64, board_sha256="2"*64, guards_verified=True,
+                       repeat_verified=True, cycles=[1000]*5)
+        row = timings["runs"][1]
+        allowed = study["candidates"][:2]
+        for series, expected in (([990]*5, "default"), ([900]*4 + [1011], "default"),
+                                 ([900]*5, "plain")):
+            row["cycles"] = series
+            result = measurements.select_compiled(study, timings, allowed)
+            self.assertEqual(result["selected"], expected)
+        path.write_text(json.dumps(timings), encoding="utf-8")
+        self.assertEqual(self.schedule("winner", goal="measured", timings=path)["selected"], "plain")
+        self.assertEqual(json.loads((self.root / "winner/timings.json").read_bytes()), timings)
+        limited = self.schedule("cap", goal="measured", timings=path, max_frame_bytes=24)
+        self.assertEqual(limited["selected"], "default")
+        for change in (dict(cycles=[1]*6), dict(cycles=[True]*5), dict(object_sha256="4"*64),
+                       dict(id="default"), dict(board_sha256="5"*64), dict(guards_verified=False),
+                       dict(repeat_verified=False), dict(clock_hz=1)):
+            invalid = dict(timings, runs=[timings["runs"][0], dict(row, **change)])
+            with self.subTest(change=change), self.assertRaises(mc.ConversionError):
+                measurements.select_compiled(study, invalid, allowed)
+        with self.assertRaises(mc.ConversionError):
+            measurements.select_compiled(study, dict(timings, runs=[row]), allowed)
+        self.source.write_bytes(self.source.read_bytes() + b"\n")
+        with self.assertRaises(mc.ConversionError):
+            self.schedule("stale", goal="measured", timings=path)
+        path.write_bytes(b'{"runs": [], "runs": []}')
+        with self.assertRaisesRegex(mc.ConversionError, "Duplicate"):
+            compiler_schedule._read_json(path)
 
 
 if __name__ == "__main__":

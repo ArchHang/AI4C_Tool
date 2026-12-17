@@ -63,6 +63,8 @@ class DeploymentTests(unittest.TestCase):
         for before, after in profile["lp3"]["range_before_after"].values():
             self.assertTrue(0.5 * before <= after <= before)
         panel = info["q28"]["kernel_candidates"]["dsp_panel"]
+        self.assertIn("Cortex-M4", panel["automatic_target"])
+        self.assertIn("Cortex-M7", panel["automatic_target"])
         self.assertEqual(panel["temporary_stack_arrays_bytes"], 512)
         self.assertIn(b"static void graph_panel_conv(", original)
         portable = self.root / "scalar"
@@ -146,13 +148,16 @@ class DeploymentTests(unittest.TestCase):
             (np.full(x.shape, 255, np.uint8), "run_int8"),
             (np.arange(x.numel(), dtype=np.uint8), "run_int8"),
         ]
-        for flag in ("NN_FORCE_PORTABLE", "NN_GRAPH_PACKED_REFERENCE"):
-            lib = ExportedModel(folder, session.spec, "int8", ("-std=c11", f"-D{flag}=1"))
+        reference = None
+        for flags in (("-DNN_FORCE_PORTABLE=1",), ("-DNN_GRAPH_PACKED_REFERENCE=1",),
+                      ("-DNN_GRAPH_PACKED_REFERENCE=1", "-DNN_GRAPH_STRIP_COLUMNS=4",
+                       "-DNN_GRAPH_PACK_CHANNELS=8")):
+            lib = ExportedModel(folder, session.spec, "int8", ("-std=c11", "-Wundef", *flags))
             try:
                 actual = [lib.run(frame, entry).tobytes() for frame, entry in frames]
             finally:
                 lib.close()
-            if flag == "NN_FORCE_PORTABLE":
+            if reference is None:
                 reference = actual
             else:
                 self.assertEqual(actual, reference)
@@ -183,6 +188,118 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(next(iter(buffers.values()))["packed_capacity_bytes"], 4 * 4 * (35 + 12))
         dense = nn.Sequential(nn.Linear(35, 7), nn.ReLU(), nn.Linear(7, 3))
         self._compare_q28_kernels(dense, torch.randn(1, 5, 35), "dense")
+
+    def _static_strips(self, net, sample, tag, precision="int8"):
+        """Compare the exact same fixed coefficients with and without strip packing."""
+        session = self.capture(net, sample)
+        np.save(self.data, torch.cat([sample, -sample, sample * 0.3]).numpy())
+        folder = self.root / tag
+        report = convert_checkpoint(
+            self.file, folder, precision=precision, q28=True,
+            activation_policy="static", calibration_data=self.data,
+        )
+        inputs = [
+            (x.numpy(), "run_quantized") for x in
+            (sample, -sample, torch.zeros_like(sample), sample * 500)
+        ]
+        inputs.extend((np.full(sample.shape, x, np.uint8), "run_int8") for x in (0, 128, 255))
+        inputs.append((np.arange(sample.numel(), dtype=np.uint8), "run_int8"))
+        scores = []
+        for flags in (("-DNN_FORCE_PORTABLE=1",), ("-DNN_GRAPH_PACKED_REFERENCE=1",),
+                      ("-DNN_GRAPH_PACKED_REFERENCE=1", "-DNN_GRAPH_STRIP_COLUMNS=4")):
+            native = ExportedModel(folder, session.spec, precision, ("-std=c11", "-Wundef", *flags))
+            try:
+                scores.append([native.run(x, entry).tobytes() for x, entry in inputs])
+            finally:
+                native.close()
+        self.assertEqual(scores[0], scores[1])
+        self.assertEqual(scores[0], scores[2])
+        return report["q28"]
+
+    @torch.no_grad()
+    def test_static_conv1d_arena_groups_and_odd_pool_tail(self):
+        norm = nn.BatchNorm1d(34)
+        norm.weight[::2].fill_(-1.25)
+        norm.weight[1] = 0
+        net = nn.Sequential(
+            nn.Conv1d(6, 34, 5, groups=2), norm, nn.ReLU(), nn.MaxPool1d(2),
+            nn.Conv1d(34, 128, 1), nn.ReLU(), nn.Conv1d(128, 3, 1),
+        )
+        q28 = self._static_strips(net, torch.randn(1, 6, 73), "arena")
+        self.assertTrue(q28["fused_max_pools"])
+        plan = q28["kernel_candidates"]["static_conv1d"]
+        row, = plan["nodes"].values()
+        self.assertEqual(row["output_block"], 16)
+        self.assertEqual(row["scratch_bytes"], 8 * (16 * 5 + 12))
+        self.assertIsNotNone(row["arena_offset_bytes"])
+        self.assertEqual(plan["temporary_stack_arrays_bytes"], 0)
+        self.assertEqual(plan["short_strip_stack_bytes"], 0)
+
+    def test_static_conv1d_stack_mixed_widths_and_lookup(self):
+        net = nn.Sequential(
+            nn.Conv1d(4, 8, 5), nn.ReLU(), nn.MaxPool1d(2),
+            nn.Conv1d(8, 16, 3), nn.SiLU(), nn.AdaptiveAvgPool1d(1),
+            nn.Flatten(), nn.Linear(16, 3),
+        )
+        x = torch.randn(1, 4, 83)
+        for precision in ("int8", "both"):
+            with self.subTest(precision=precision):
+                q28 = self._static_strips(net, x, precision, precision)
+                self.assertTrue(q28["lookup_entries"])
+                plan = q28["kernel_candidates"]["static_conv1d"]
+                self.assertEqual(len(plan["nodes"]), 2)
+                self.assertLessEqual(plan["temporary_stack_arrays_bytes"], 512)
+                self.assertGreater(plan["temporary_stack_arrays_bytes"], 0)
+                self.assertLess(plan["short_strip_stack_bytes"], plan["temporary_stack_arrays_bytes"])
+
+    def test_static_conv1d_direct_pool_eligibility(self):
+        """A narrow first layer can use direct windows without a packing array."""
+        for k, pad, eligible in ((3, 0, True), (5, 0, True), (7, 0, False), (5, 2, False)):
+            with self.subTest(width=k, padding=pad):
+                net = nn.Sequential(nn.Conv1d(1, 4, k, padding=pad), nn.MaxPool1d(2),
+                                    nn.Conv1d(4, 3, 1))
+                x = torch.randn(1, 1, 39)
+                self.capture(net, x)
+                np.save(self.data, x.numpy())
+                report = convert_checkpoint(
+                    self.file, self.root / f"direct-{k}-{pad}", precision="int8", q28=True,
+                    activation_policy="static", calibration_data=self.data,
+                )
+                kernels = report["q28"]["kernel_candidates"]
+                self.assertNotIn("static_conv1d", kernels)
+                self.assertEqual("direct_conv1d_max" in kernels, eligible)
+
+    def test_static_conv1d_residual_target(self):
+        class Residual(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.branch = nn.Conv1d(5, 9, 7)
+                self.skip = nn.Conv1d(5, 9, 7)
+                self.head = nn.Conv1d(9, 3, 1)
+
+            def forward(self, x):
+                return self.head(torch.relu(self.skip(x) + self.branch(x)))
+
+        q28 = self._static_strips(Residual(), torch.randn(1, 5, 37), "skip")
+        self.assertIn("static_conv1d", q28["kernel_candidates"])
+        self.assertTrue(q28["fused_residuals"])
+
+    def test_static_conv1d_no_pack_for_ineligible_windows(self):
+        for index, (channels, width, kernel, kwargs) in enumerate((
+            (2, 19, 3, {}), (3, 39, 5, {}), (4, 13, 3, {}), (4, 61, 5, {"padding": 2}),
+            (4, 51, 3, {"stride": 2}), (4, 49, 3, {"dilation": 2}), (12, 67, 7, {}),
+        )):
+            with self.subTest(index=index):
+                model = nn.Sequential(nn.Conv1d(channels, 8, kernel, **kwargs),
+                                      nn.ReLU(), nn.Conv1d(8, 3, 1))
+                x = torch.randn(1, channels, width)
+                self.capture(model, x)
+                np.save(self.data, x.numpy())
+                report = convert_checkpoint(
+                    self.file, self.root / f"fallback-{index}", precision="int8", q28=True,
+                    activation_policy="static", calibration_data=self.data,
+                )
+                self.assertNotIn("static_conv1d", report["q28"]["kernel_candidates"])
 
     def test_dynamic_q28_split_rounding_and_guards(self):
         """An arbitrary precision oracle covers negative gains and ties to even."""
@@ -260,6 +377,64 @@ int32_t check_split(int64_t gain, int64_t bias, int32_t sum, int32_t terms)
             decoded[-1] = bad
             with self.assertRaisesRegex(AssertionError, "status 3"):
                 lib.run(decoded, "run")
+
+    @torch.no_grad()
+    def test_int16_row_storage_keeps_one_tensor_scale(self):
+        model = nn.Linear(65, 65, bias=False)
+        model.weight.copy_(torch.eye(65))
+        x = torch.ones(1, 8, 65)
+        session = self.capture(model, x)
+        np.save(self.data, x.numpy())
+        for index, (scale, zero, static) in enumerate((
+            (1 / 255, 0, False), (1.1, 0, False), (0.9, 0, False),
+            (0.125, 128, False), (1e-16, 0, False), (1 / 255, 0, True),
+        )):
+            package = self.root / f"rows{index}"
+            options = dict(precision="int16", activation_policy="static" if static else "dynamic")
+            forecast = analyze_session(session, **options)["summary"]
+            info = convert_checkpoint(
+                self.file, package, input_scale=scale, input_zero_point=zero,
+                calibration_data=self.data if static else None, **options,
+            )
+            rows = info["graph_optimizations"]["dense_row_buffers"]
+            self.assertEqual(list(rows.values()), [{"rows": 8, "row_bytes": 130}])
+            self.assertEqual(info["workspace_members"][-1]["elements"], 65)
+            self.assertEqual(info["workspace_bytes_lower_bound"], forecast["workspace_bytes_lower_bound"])
+            binary = self.native(package, session, "int16")
+            for peak in (255, 254, 128, 0):
+                data = (np.arange(x.numel()) % (peak + 1)).astype(np.uint8)
+                decoded = (data.astype("f4") - zero) * np.float32(scale)
+                real = binary.run(decoded, "run")
+                np.testing.assert_array_equal(binary.run(data).view("u4"), real.view("u4"))
+                step = np.float32(max((1 if static else abs(decoded).max()) / 32767, 1e-12))
+                codes = np.rint(decoded / step).clip(-32767, 32767)
+                np.testing.assert_allclose(real, codes * step, rtol=2e-7)
+            decoded[-1] = np.nan
+            with self.assertRaisesRegex(AssertionError, "status 3"):
+                binary.run(decoded, "run")
+
+    @torch.no_grad()
+    def test_int16_shared_rows_and_private_projection(self):
+        class Branches(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.left = nn.Linear(65, 17)
+                self.right = nn.Linear(65, 17)
+                self.head = nn.Linear(17, 5)
+
+            def forward(self, x):
+                return self.head(self.left(x) + self.right(x))
+
+        model = Branches()
+        x = torch.randn(1, 8, 65)
+        session = self.capture(model, x)
+        info = convert_checkpoint(self.file, self.package, precision="int16")
+        plan = info["graph_optimizations"]
+        self.assertEqual(len(plan["shared_input_codes"]), 1)
+        self.assertEqual(list(plan["dense_row_buffers"].values()), [{"rows": 8, "row_bytes": 34}])
+        self.assertEqual(info["workspace_members"][-1]["elements"], x.numel())
+        lib = self.native(self.package, session, "int16")
+        np.testing.assert_allclose(lib.run(x.numpy(), "run"), model(x).numpy().ravel(), atol=2e-4)
 
     @torch.no_grad()
     def test_int16_static_half_steps_clipping_and_admission(self):
@@ -351,8 +526,8 @@ int32_t check_split(int64_t gain, int64_t bias, int32_t sum, int32_t terms)
         base = self.root / "base"
         with patch("model_converter.graph_resources.place_scratch",
                    side_effect=lambda members, *args: (members, {})):
-            old = convert_checkpoint(self.file, base, precision="both")
-        new = convert_checkpoint(self.file, self.package, precision="both")
+            old = convert_checkpoint(self.file, base, precision="both", optimize="manual")
+        new = convert_checkpoint(self.file, self.package, precision="both", optimize="manual")
         self.assertTrue(new["graph_optimizations"]["shared_input_codes"])
         self.assertGreater(new["scratch_reuse_bytes"], 0)
         self.assertEqual(new["scratch_reuse_bytes"], old["workspace_bytes_lower_bound"]
@@ -463,7 +638,7 @@ int32_t check_split(int64_t gain, int64_t bias, int32_t sum, int32_t terms)
                 if policy == "static":
                     options["calibration_data"] = self.data
                 base = self.root / f"ref{dim}{policy}"
-                ref = convert_checkpoint(self.file, base, **options)
+                ref = convert_checkpoint(self.file, base, optimize="manual", **options)
                 expected = self.native(base, session)
                 for precision in ("int8", "both"):
                     path = self.root / f"q{dim}{policy}{precision}"
@@ -667,6 +842,9 @@ int32_t check_split(int64_t gain, int64_t bias, int32_t sum, int32_t terms)
             self.assertEqual(report["analysis"]["deployment"]["q28"], manifest["q28"])
             self.assertEqual(manifest["deployment_budget"]["workspace_bytes_aligned"], size)
             buffers = list(manifest["q28"]["dynamic_buffers"].values())
+            windows = manifest["q28"]["kernel_candidates"]["layer_windows"]
+            self.assertEqual([r["index"] for r in windows if r["pool3"]],
+                             [0] if tails[0] == 0 else [])
             self.assertEqual([entry["dot_passes"] for entry in buffers],
                              [1 + int(t > 0) for t in tails])
             self.assertEqual([entry["recomputed_channels"] for entry in buffers], tails)
@@ -685,9 +863,105 @@ int32_t check_split(int64_t gain, int64_t bias, int32_t sum, int32_t terms)
             self.assertEqual(floating.tobytes(), baseline[1].tobytes())
             np.testing.assert_allclose(floating, model(x).numpy()[0], atol=.025, rtol=.02)
 
+            # The loop-shape switch cannot disable a required partial replay.
+            native.close()
+            alternate = ExportedModel(directory, session.spec, "int8", (
+                "-std=c11", "-DNN_GRAPH_KEEP_REPLAY=1", "-DNN_GRAPH_USE_WINDOW=0",
+                "-DNN_GRAPH_PACKED_REFERENCE=1", "-DNN_GRAPH_POOL3_LAYER=-1",
+            ))
+            try:
+                other = np.stack([alternate.run(row) for row in source])
+                self.assertEqual(other.tobytes(), scores.tobytes())
+                self.assertEqual(alternate.library.ai_model_workspace_size(), size)
+            finally:
+                alternate.close()
+
         with self.assertRaisesRegex(ConversionError, "196 B"):
             convert_checkpoint(self.file, self.package, q28=True, ram_budget_bytes=195)
         self.assertFalse(self.package.exists())
+
+    @torch.no_grad()
+    def test_dynamic_q28_relocates_live_bytes_before_replaying_channels(self):
+        """Recover a contiguous INT32 span without sacrificing packed kernels."""
+        layers = []
+        for cin, cout in ((1, 4), (4, 8), (8, 16)):
+            layers.extend([nn.Conv1d(cin, cout, 5), nn.BatchNorm1d(cout), nn.ReLU(),
+                           nn.MaxPool1d(2)])
+        model = nn.Sequential(*layers, nn.Flatten(), nn.Linear(4032, 32),
+                              nn.ReLU(), nn.Linear(32, 4))
+        session = self.capture(model, torch.randn(1, 1, 2048))
+        source = np.random.default_rng(77).integers(256, size=(12, 2048), dtype=np.uint8)
+        source[0].fill(0)
+        source[1].fill(255)
+        baseline = None
+        for limit in (24292, 21676, 21675):
+            out = self.root / str(limit)
+            result = export_session(session, out, precision="int8", q28=True,
+                                    ram_budget_bytes=limit)
+            q28 = result["manifest"]["q28"]
+            self.assertEqual(q28, result["analysis"]["deployment"]["q28"])
+            stats = q28["planning"]
+            self.assertLessEqual(stats["workspace_bytes"], limit)
+            if limit == 21676:
+                move = stats["pool_relocation"]
+                self.assertEqual(move["bytes"], 4072)
+                self.assertEqual(move["strategy"], "direct")
+                self.assertEqual(move["copy_bytes"], 0)
+                self.assertGreaterEqual(abs(move["to_offset_bytes"] - move["from_offset_bytes"]),
+                                        move["bytes"])
+            else:
+                self.assertNotIn("pool_relocation", stats)
+            if limit >= 21676:
+                self.assertEqual(stats["extra_macs"], 0)
+                self.assertEqual(sum("packed_offset_bytes" in b
+                                     for b in q28["dynamic_buffers"].values()), 2)
+            else:
+                self.assertGreater(stats["extra_macs"], 0)
+            for flag in ("-DNN_FORCE_PORTABLE=1", "-DNN_GRAPH_PACKED_REFERENCE=1"):
+                native = ExportedModel(out, session.spec, "int8", ("-std=c11", "-O3", flag))
+                try:
+                    size = native.library.ai_model_workspace_size()
+                    self.assertEqual(size, stats["workspace_bytes"])
+                    scores = np.stack([native.run(row) for row in source]).tobytes()
+                finally:
+                    native.close()
+                if baseline is None:
+                    baseline = scores
+                self.assertEqual(scores, baseline)
+
+    @torch.no_grad()
+    def test_dynamic_q28_bounds_copy_cost_on_fragmented_images(self):
+        """Write 10,368 codes directly to the released prefix instead of replay or copy."""
+        layers = []
+        for cin, cout in ((1, 8), (8, 32), (32, 128)):
+            layers.extend([nn.Conv2d(cin, cout, 3), nn.BatchNorm2d(cout), nn.ReLU(),
+                           nn.MaxPool2d(2)])
+        model = nn.Sequential(*layers, nn.Conv2d(128, 4, 1), nn.AdaptiveAvgPool2d(1),
+                              nn.Flatten(), nn.Linear(4, 3))
+        session = self.capture(model, torch.randn(1, 1, 80, 80))
+        opts = dict(precision="int8", q28=True, ram_budget_bytes=55307)
+        analysis = analyze_session(session, **opts)
+        stats = analysis["deployment"]["q28"]["planning"]
+        self.assertEqual(stats["pool_relocation"]["bytes"], 10368)
+        self.assertEqual(stats["pool_relocation"]["copy_bytes"], 0)
+        self.assertEqual(stats["extra_macs"], 0)
+        self.assertEqual(stats["workspace_bytes"], 55076)
+        meta = convert_checkpoint(self.file, self.package, **opts)
+        self.assertEqual(meta["q28"]["planning"], stats)
+        original = self.root / "original"
+        convert_checkpoint(self.file, original, precision="int8", q28=True)
+        normal = self.native(original, session)
+        frames = np.random.default_rng(733).integers(256, size=(4, 6400), dtype=np.uint8)
+        frames[0].fill(0)
+        frames[1].fill(255)
+        reference = [normal.run(x).tobytes() for x in frames]
+        for flags in (("-DNN_FORCE_PORTABLE=1",), ("-DNN_GRAPH_PACKED_REFERENCE=1",
+                                                    "-DNN_GRAPH_POOL3_LAYER=-1")):
+            test = ExportedModel(self.package, session.spec, "int8", ("-std=c11", "-O3", *flags))
+            try:
+                self.assertEqual([test.run(x).tobytes() for x in frames], reference)
+            finally:
+                test.close()
 
     @torch.no_grad()
     def test_dynamic_q28_pool_ignores_odd_tail(self):
@@ -706,6 +980,40 @@ int32_t check_split(int64_t gain, int64_t bias, int32_t sum, int32_t terms)
             c = self.native(path, session, mode, "-Os")
             np.testing.assert_allclose(c.run(x.numpy(), "run_quantized"),
                                        model(x).numpy().ravel(), atol=.011)
+
+    @torch.no_grad()
+    def test_layer_schedule_grouped_pool_signed_bn_and_odd_tails(self):
+        """Every selection must preserve the full output, including negative BN and padding."""
+        x = torch.randn(1, 4, 15, 27)
+        bn = nn.BatchNorm2d(8)
+        bn.weight[::2].fill_(-1.25)
+        bn.weight[1] = 0.
+        model = nn.Sequential(nn.Conv2d(4, 8, 3, groups=2, padding=1), bn, nn.ReLU6(),
+                              nn.MaxPool2d(2), nn.Conv2d(8, 6, 3), nn.MaxPool2d(2),
+                              nn.Conv2d(6, 3, 1))
+        session = self.capture(model, x)
+        meta = convert_checkpoint(self.file, self.package, precision="int8", q28=True)
+        rows = meta["q28"]["kernel_candidates"]["layer_windows"]
+        self.assertEqual([r["index"] for r in rows if r["pool3"]], [0, 4])
+        frames = np.random.default_rng(772).integers(256, size=(8, x.numel()), dtype=np.uint8)
+        frames[0].fill(0)
+        frames[1].fill(255)
+        frames[2] = np.arange(x.numel()) % 256
+        expected = None
+        for index in (None, 0, 4, -1):
+            flags = ["-std=c11", "-O3", "-Wundef"]
+            if index is not None:
+                flags += ["-DNN_GRAPH_PACKED_REFERENCE=1", f"-DNN_GRAPH_POOL3_LAYER={index}"]
+            native = ExportedModel(self.package, session.spec, "int8", tuple(flags))
+            try:
+                result = [native.run(frame).tobytes() for frame in frames]
+                result.extend(native.run(t.numpy(), "run_quantized").tobytes() for t in (x, -x))
+                result.append(native.library.ai_model_workspace_size())
+                if expected is None:
+                    expected = result
+                self.assertEqual(result, expected)
+            finally:
+                native.close()
 
     @torch.no_grad()
     def test_dynamic_q28_odd_grouped_pool_with_live_skip(self):
@@ -727,7 +1035,9 @@ int32_t check_split(int64_t gain, int64_t bias, int32_t sum, int32_t terms)
         session = self.capture(model, x)
         ref = analyze_session(session, precision="int8", q28=True, ram_budget_bytes=0)
         cap = aligned_workspace(ref["deployment"]["workspace_members"])
-        convert_checkpoint(self.file, self.package, q28=True)
+        exported = convert_checkpoint(self.file, self.package, q28=True)
+        self.assertFalse(any(row["pool3"] for row in
+                             exported["q28"]["kernel_candidates"]["layer_windows"]))
         low = self.root / "low"
         m = convert_checkpoint(self.file, low, q28=True, ram_budget_bytes=cap,
                                runtime_target="portable")
@@ -748,7 +1058,9 @@ int32_t check_split(int64_t gain, int64_t bias, int32_t sum, int32_t terms)
                 return x.abs()
 
         x = torch.randn(1, 3, 7)
-        for i, act in enumerate((nn.Hardswish(), nn.SiLU(), nn.ReLU6(), nn.Hardsigmoid(), Absolute())):
+        gates = (nn.Hardswish(), nn.SiLU(), nn.ReLU6(), nn.Hardsigmoid(),
+                 nn.Sigmoid(), nn.Tanh(), Absolute())
+        for i, act in enumerate(gates):
             model = nn.Sequential(nn.Linear(7, 64), act, nn.Linear(64, 4))
             session = self.capture(model, x)
             baseline = self.root / f"retained{i}"

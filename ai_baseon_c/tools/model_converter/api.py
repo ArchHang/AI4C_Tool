@@ -6,6 +6,7 @@ from pathlib import Path
 from library_sources import runtime_sources, target_metadata
 from .deployment import DeploymentOptions, DeploymentPlan, plan_deployment
 from .loaders import load_checkpoint
+from .optimization import DEFAULT_GOAL
 from .schema import ConversionError, parse_spec
 
 
@@ -27,7 +28,7 @@ def describe_plan(plan: DeploymentPlan, digest: str) -> dict:
         "format": PLAN_FORMAT, "ok": True, "fits_budget": plan.fits_budget,
         "checkpoint_sha256": digest, "architecture": spec.architecture, "schema": spec.schema,
         "dimensions": spec.dimensions, "options": asdict(o), "budget": plan.budget,
-        "calibration_required": o.activation_policy == "static",
+        "calibration_required": o.activation_policy == "static" or o.calibration_method == "match",
         "runtime_sources": runtime_sources(spec.architecture),
         **target_metadata(o.runtime_target),
         "runtime_bundled": o.bundled_target is not None and layout is None,
@@ -59,17 +60,18 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
                        bundle_runtime=False, weight_scaling="maxabs", mse_min_ratio=0.5,
                        mse_steps=101, cache_policy="none", cache_budget_bytes=None,
                        activation_policy="dynamic", calibration_data=None, calibration_samples=256,
-                       recurrent_block=1, calibration_method="minmax", runtime_target="auto",
+                       recurrent_block=None, recurrent_policy: str = "dynamic",
+                       calibration_method="minmax", runtime_target="auto",
                        calibration_protected_classes=None, static_head_profile=None, fp32_depthwise=False,
                        depthwise_per_channel=None, flash_budget_bytes: int | None = None,
                        ram_budget_bytes: int | None = None, q28: bool = False,
-                       resize_policy: str = "auto", optimize: str = "manual",
+                       resize_policy: str = "auto", optimize: str = DEFAULT_GOAL,
                        adaptive_q28: bool = False, verify_data: str | Path | None = None,
                        verify_max_abs: float | None = None,
                        verify_min_accuracy: float | None = None,
                        verify_protect: tuple[int, ...] = (),
                        usage: str = "once", instances: int = 1,
-                       ram_regions: tuple[int, ...] = ()) -> dict:
+                       ram_regions: tuple[int, ...] = (), fixed_gates: bool = False) -> dict:
     """Write a validated checkpoint's C package atomically and return its manifest.
 
     Use save_graph_checkpoint in the training environment to capture a custom
@@ -78,6 +80,11 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
     Depthwise convolutions in quantized graphs use per-channel input scales.
     Set depthwise_per_channel=False for a verified shared scale, or
     fp32_depthwise to keep these convolutions in floating point.
+    Automatic planning keeps the requested precision and activation policy.
+    Use optimize="manual" to pin the floating rescale path, or q28=True
+    to require a compatible fixed-point path.
+    Set fixed_gates=True to use Q20 gate interpolation in quantized recurrent
+    layers, including the host calibration and verification builds.
     """
     from .emitter import emit_deployment
     from .publication import staged_export
@@ -86,6 +93,7 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
         prefix=prefix, precision=precision, input_scale=input_scale, input_zero_point=input_zero_point,
         weight_scaling=weight_scaling, mse_min_ratio=mse_min_ratio, mse_steps=mse_steps,
         cache_policy=cache_policy, cache_budget_bytes=cache_budget_bytes, recurrent_block=recurrent_block,
+        recurrent_policy=recurrent_policy, fixed_gates=fixed_gates,
         activation_policy=activation_policy, calibration_method=calibration_method,
         fp32_depthwise=fp32_depthwise, depthwise_per_channel=depthwise_per_channel,
         optimize=optimize, adaptive_q28=adaptive_q28,

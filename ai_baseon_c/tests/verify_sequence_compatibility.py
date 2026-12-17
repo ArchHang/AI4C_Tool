@@ -370,7 +370,7 @@ def _unsupported_sequences(work):
         "projected_lstm": (ReadSequence(nn.LSTM(3, 4, proj_size=2, batch_first=True)), "projected LSTM"),
         "explicit_rnn_state": (ReadSequence(nn.RNN(3, 4, batch_first=True), external_state=True), "initial state"),
         "tuple_output": (ReadSequence(nn.LSTM(3, 4, batch_first=True), tuple_output=True), "select one tensor"),
-        "gru": (ReadSequence(nn.GRU(3, 4, batch_first=True)), "GRU"),
+        "explicit_gru_state": (ReadSequence(nn.GRU(3, 4, batch_first=True), external_state=True), "initial state"),
     }
     sample = torch.zeros(1, 7, 3)
     destination = work / "protected_previous.pth"

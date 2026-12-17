@@ -35,6 +35,26 @@ class ResidualImageFixture(nn.Module):
         return self.head(self.pool(values).flatten(1))
 
 
+class StatisticsFixture(nn.Module):
+    """Exercise axis reductions and a probability head on a soft-float guest."""
+
+    def __init__(self):
+        super().__init__()
+        self.norm = nn.InstanceNorm2d(2, affine=True)
+        self.head = nn.Linear(4, 3)
+
+    def features(self, image):
+        x = F.pad(image, (2, 1, 1, 0), mode="reflect")
+        x = torch.clamp(self.norm(x), -2.0, 2.0)
+        x = F.adaptive_max_pool2d(x, (3, 5))
+        x = x - x.mean(dim=-2, keepdim=True)
+        x = F.log_softmax(x, dim=1)
+        return torch.stack((x.amin((2, 3)), x.mean((2, 3))), -1).flatten(1)
+
+    def forward(self, image):
+        return self.head(self.features(image)).softmax(-1)
+
+
 class SequenceFixture(nn.Module):
     """Two stacked bidirectional layers; return a learned projection of the last time row."""
 
@@ -56,6 +76,11 @@ def _codes(values, per_row=False):
 
 def _quantized_reference(net, image):
     # Binary64 exactly represents the small integer dot products in this fixture.
+    if isinstance(net, StatisticsFixture):
+        xq, xs = _codes(net.features(image))
+        wq, ws = _codes(net.head.weight, per_row=True)
+        scores = F.linear(xq, wq).float() * ws.flatten() * xs + net.head.bias
+        return scores.softmax(-1)
     xq, xs = _codes(image)
     wq, ws = _codes(net.conv.weight, per_row=True)
     conv = F.conv2d(xq, wq, padding=(1, 0), groups=2).float()
@@ -70,6 +95,8 @@ def check(work, model_kind, vitis, compiler, host_cc):
     torch.manual_seed(20261124)
     if model_kind == "cnn":
         net, sample_shape = ResidualImageFixture(), (2, 5, 7)
+    elif model_kind == "statistics":
+        net, sample_shape = StatisticsFixture(), (2, 5, 7)
     else:
         net = SequenceFixture(nn.RNN if model_kind == "rnn" else nn.LSTM)
         sample_shape = (5, 3)
@@ -86,7 +113,7 @@ def check(work, model_kind, vitis, compiler, host_cc):
     with torch.no_grad():
         torch_fp32 = torch.cat([net(x[None]) for x in samples]).numpy()
         torch_int8 = (torch.cat([_quantized_reference(net, x[None]) for x in samples]).numpy()
-                      if model_kind == "cnn" else None)
+                      if model_kind in ("cnn", "statistics") else None)
     guest = run_target("f407-no-dsp", work / "guest", package, HERE / "guest_model.c",
                        vitis=vitis, compiler=compiler)
     target = _read_transcript(package, guest["stdout"])
@@ -132,7 +159,7 @@ def main():
     torch.set_num_threads(1)
     with tempfile.TemporaryDirectory(prefix="graph-qemu-", dir=args.work_parent) as temp:
         result = {kind: check(Path(temp) / kind, kind, args.vitis, args.m_compiler, args.host_cc)
-                  for kind in ("cnn", "rnn", "lstm")}
+                  for kind in ("cnn", "rnn", "lstm", "statistics")}
     text = json.dumps(result, indent=2)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

@@ -3,25 +3,30 @@
 from math import prod, tanh
 from pathlib import Path
 
+from .model_types import RECURRENT_CELLS, RECURRENT_GATES
 
-def recurrent_source(ops: set[str]) -> str:
+
+def recurrent_source(ops: set[str], *, int8: bool = False) -> str:
     """Generate Q20 samples on the host. The C compiler removes unused tables."""
-    if ops & {"rnn", "lstm"}:
+    if ops & RECURRENT_CELLS:
         source = Path(__file__).with_name("recurrent_graph_kernel.h")
         knots = [i / 64 for i in range(128)] + [i / 32 for i in range(64, 128)]
         knots.extend(i / 16 for i in range(64, 129))
         samples = [str(round(tanh(x) * (1 << 20))) for x in knots]
         rows = ["        " + ", ".join(samples[i:i + 8]) + ","
                 for i in range(0, len(samples), 8)]
-        return source.read_text(encoding="utf-8").replace(
+        code = source.read_text(encoding="utf-8").replace(
             "/* GRAPH_TANH_SAMPLES */", "\n".join(rows)
         )
+        feedback = source.with_name("graph_feedback.h")
+        return code.replace("/* GRAPH_FEEDBACK */",
+                            feedback.read_text(encoding="utf-8").strip() if int8 else "")
     return ""
 
 
 def recurrent_code_count(node, input_shape):
     """Size one direction's input and previous hidden codes, reused across layers."""
-    if node["op"] not in ("rnn", "lstm"):
+    if node["op"] not in RECURRENT_CELLS:
         return 0
     a = node["attrs"]
     hidden = a["hidden_size"]
@@ -29,16 +34,21 @@ def recurrent_code_count(node, input_shape):
     return max(input_shape[-1], widest) + hidden
 
 
-def recurrent_scratch(node, input_shape, quantized=True):
+def recurrent_scratch(node, input_shape, quantized=True, *, block=1):
     """Shared peak scratch in float slots. Include byte codes only for INT8 builds."""
-    if node["op"] not in ("rnn", "lstm"):
+    if node["op"] not in RECURRENT_CELLS:
         return 0
     a = node["attrs"]
     hidden = a["hidden_size"]
     width = (2 if a["bidirectional"] else 1) * hidden
     intermediate = a["steps"] * width if a["num_layers"] > 1 else 0
-    code_slots = (recurrent_code_count(node, input_shape) + 3) // 4 if quantized else 0
-    return intermediate + (4 if node["op"] == "lstm" else 1) * hidden + code_slots
+    # The next input projection can be saved in the same arena as the
+    # current gates. Only one copy of the previous hidden codes is live.
+    gates = RECURRENT_GATES[node["op"]] * hidden
+    if not quantized:
+        return intermediate + gates
+    inputs = recurrent_code_count(node, input_shape) - hidden
+    return intermediate + block * gates + (block * inputs + hidden + 3) // 4
 
 
 def _select(a, source, out):
@@ -81,7 +91,7 @@ def recurrent_stages(node, inputs, out, params, scratch, *, halfwords=False,
 
     steps, hidden, layers = a["steps"], a["hidden_size"], a["num_layers"]
     directions = 2 if a["bidirectional"] else 1
-    gates = 4 if op == "lstm" else 1
+    gates = RECURRENT_GATES[op]
     seq_size = steps * hidden * directions
     state_start = 0 if state_only else seq_size
     all_hidden = hidden * directions * layers
@@ -93,7 +103,7 @@ def recurrent_stages(node, inputs, out, params, scratch, *, halfwords=False,
         source = "NULL"
     if not streaming:
         size = all_hidden * (2 if op == "lstm" else 1)
-        stages.append(f"memset({out} + {state_start}u, 0, {size}u * sizeof(float));")
+        stages.append(f"graph_clear_state({out} + {state_start}u, {size}u);")
     # Four direction descriptors fit in one helper. Keep their common scope
     # so the compiler can reuse addresses across consecutive layer calls.
     layers_per_block = 4 // directions

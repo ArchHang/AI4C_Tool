@@ -1,7 +1,6 @@
 """Attach an existing PyTorch state_dict to its original forward graph for AI4C."""
 
 import argparse
-from collections.abc import Mapping
 import importlib
 from pathlib import Path
 import sys
@@ -11,6 +10,7 @@ import torch
 
 from model_converter import ConversionError, save_graph_checkpoint
 from model_converter.graph_ir_ops import checked_shape
+from model_converter.loaders import tensor_state, unwrap_state
 
 
 def prepare(checkpoint, factory, input_shape, output, example_input=None):
@@ -50,16 +50,10 @@ def prepare(checkpoint, factory, input_shape, output, example_input=None):
         state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     except Exception as exc:
         raise ConversionError(f"Unable to load tensor checkpoint {checkpoint}: {exc}") from exc
-    if isinstance(state, Mapping):
-        state = state.get("state_dict", state.get("model_state_dict", state))
-    if not isinstance(state, Mapping) or any(type(k) is not str or not isinstance(v, torch.Tensor)
-                                           for k, v in state.items()):
-        raise ConversionError("Expected a state_dict or checkpoint wrapping a tensor state_dict")
     expected = model.state_dict()
-    if state and set(state) != set(expected) and all(k.startswith("module.") for k in state):
-        unwrapped = {k[7:]: v for k, v in state.items()}
-        if set(unwrapped) == set(expected):
-            state = unwrapped
+    state = unwrap_state(tensor_state(state), expected)
+    if set(state) != set(expected):
+        raise ConversionError(f"Checkpoint does not match {factory}: missing or unexpected tensor names")
     for key in state.keys() & expected.keys():
         if state[key].dtype != expected[key].dtype:
             raise ConversionError(f"{key}: checkpoint dtype {state[key].dtype} differs from factory "

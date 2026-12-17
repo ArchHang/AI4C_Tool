@@ -3,6 +3,7 @@
 from math import floor, prod
 import struct
 
+from .graph_ops import ADAPTIVE, BINARY, POOL, PROBABILITIES, RECURRENT, REDUCTIONS
 from .model_types import ConversionError
 
 
@@ -199,11 +200,51 @@ def _normalization(op, x, attrs, params):
     return x
 
 
+def _padding_shape(x: list[int], attrs: dict) -> list[int]:
+    """Bound each border so a single reflection or wrap is sufficient."""
+    _fields(attrs, ("pad", "mode", "value"))
+    mode, pad = attrs["mode"], attrs["pad"]
+    if (not isinstance(pad, (list, tuple)) or len(pad) not in (2, 4)
+            or len(pad) > 2 * len(x)):
+        raise ConversionError("Padding requires one or two axis pairs")
+    pad = _axes(attrs, "pad", len(pad), 0)
+    if mode == "constant":
+        _float_argument(attrs["value"], "pad value")
+    elif (mode not in ("reflect", "replicate", "circular")
+          or attrs["value"] is not None or len(x) - len(pad) // 2 not in (1, 2)):
+        raise ConversionError("Invalid padding mode, rank or fill value")
+    shape = list(x)
+    for i in range(0, len(pad), 2):
+        axis = -1 - i // 2
+        left, right = pad[i:i + 2]
+        if mode == "reflect" and max(left, right) >= x[axis]:
+            raise ConversionError("Reflection padding must be smaller than its axis")
+        if mode == "circular" and max(left, right) > x[axis]:
+            raise ConversionError("Circular padding cannot wrap more than once")
+        shape[axis] += left + right
+    return checked_shape(shape, "padded tensor")
+
+
+def _reduction_shape(x: list[int], attrs: dict) -> list[int]:
+    """Require canonical axes, including when loading untrusted metadata."""
+    _fields(attrs, ("dim", "keepdim"))
+    dims = attrs["dim"]
+    keep = _boolean(attrs["keepdim"], "keepdim")
+    if (not isinstance(dims, list) or not 1 <= len(dims) <= len(x)
+            or any(type(i) is not int or not 0 <= i < len(x) for i in dims)
+            or sorted(set(dims)) != dims):
+        raise ConversionError("Reduction needs distinct sorted axes in range")
+    if not keep and len(dims) == len(x):
+        raise ConversionError("Scalar reduction is unsupported. Use keepdim=True")
+    return [1 if i in dims else n for i, n in enumerate(x)
+            if keep or i not in dims]
+
+
 def infer_shape(op, inputs, attrs, params):
     """Infer dimensions from operands; never trust the recorded output dimensions."""
     if not inputs:
         raise ConversionError("An operator must read an earlier tensor")
-    if op in ("rnn", "lstm", "recurrent_view", "tensor_slice"):
+    if op in RECURRENT:
         from .recurrent_graph import infer_recurrent
         return checked_shape(infer_recurrent(op, inputs, attrs, params), op)
     x = inputs[0]
@@ -217,7 +258,7 @@ def infer_shape(op, inputs, attrs, params):
                for shape in inputs[1:]):
             raise ConversionError("Concatenated tensors must match on every other axis")
         return checked_shape([*x[:axis], sum(shape[axis] for shape in inputs), *x[axis + 1:]], op)
-    if op in ("add", "mul"):
+    if op in BINARY:
         return _binary_shape(op, inputs, attrs, params)
     if op == "where":
         _fields(params, ())
@@ -249,10 +290,27 @@ def infer_shape(op, inputs, attrs, params):
             raise ConversionError("BatchNorm affine vectors must match the channel axis")
         return x
     _fields(params, ())
+    if op == "pad":
+        return _padding_shape(x, attrs)
+    if op == "clamp":
+        _fields(attrs, ("min", "max"))
+        if attrs["min"] is None and attrs["max"] is None:
+            raise ConversionError("Clamp requires at least one fixed bound")
+        for key, value in attrs.items():
+            if value is not None:
+                _float_argument(value, key)
+        return x
     if op == "resize":
         return _resize(x, attrs)
-    if op in ("maxpool1d", "maxpool2d", "avgpool1d", "avgpool2d",
-              "adaptiveavgpool1d", "adaptiveavgpool2d"):
+    if op in PROBABILITIES:
+        _fields(attrs, ("dim",))
+        axis = attrs["dim"]
+        if type(axis) is not int or not 0 <= axis < len(x):
+            raise ConversionError("Softmax requires one valid axis")
+        return x
+    if op in REDUCTIONS:
+        return _reduction_shape(x, attrs)
+    if op in POOL or op in ADAPTIVE:
         return checked_shape(_pool(op, x, attrs), op)
     if op == "flatten":
         _fields(attrs, ("start_dim", "end_dim"))
@@ -290,6 +348,7 @@ def infer_shape(op, inputs, attrs, params):
         _float_argument(attrs["negative_slope"], "negative_slope")
         return x
     _fields(attrs, ())
-    if op in ("identity", "relu", "relu6", "sigmoid", "tanh", "abs", "silu", "hardswish", "hardsigmoid"):
+    if op in ("identity", "relu", "relu6", "sigmoid", "tanh", "abs", "neg",
+              "silu", "hardswish", "hardsigmoid"):
         return x
     raise ConversionError(f"Unsupported graph operator: {op}")

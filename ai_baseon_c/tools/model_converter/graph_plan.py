@@ -6,8 +6,8 @@ from functools import cached_property
 from math import prod
 
 from . import graph_stream
-from .graph_ops import AFFINE, CONVOLUTIONS, FUSED_ACTIVATIONS, VIEWS
-from .model_types import depthwise_default
+from .graph_ops import AFFINE, CONVOLUTIONS, FUSED_ACTIVATIONS, VIEWS, tensor_shape
+from .model_types import depthwise_default, RECURRENT_CELLS
 from .quantization import INT8, INT16, QuantizationFormat
 from .schema import ConversionError, can_keep_depthwise_fp32, depthwise_indices
 
@@ -25,12 +25,19 @@ class GraphPlan:
     input_consumer: int = 0
     sequence_input: bool = False
     state_only: bool = False
+    recurrent: dict = field(default_factory=dict)
+    gate_owner: int | None = None
+    # Private dense inputs use one aligned halfword row and a tensor-wide scale.
+    dense_rows: dict[int, tuple[int, int]] = field(default_factory=dict)
     scratch: dict = field(default_factory=dict)
     packed: dict = field(default_factory=dict)
+    static_strips: dict = field(default_factory=dict)
     scales: dict = field(default_factory=dict)
     q28: dict = field(default_factory=dict)
     # Projection index -> number of trailing output channels to recompute.
     recompute: dict[int, int] = field(default_factory=dict)
+    # One private pool can receive bytes directly after the final input read.
+    direct_pool: int | None = None
     q28_skips: dict = field(default_factory=dict)
     integer_units: dict = field(default_factory=dict)
     # Floating post-processing with a directly encoded, channel-scaled output.
@@ -141,6 +148,10 @@ class GraphPlan:
                                        if i in self.deferred],
             "shared_input_codes": [names([first, i]) for i, first in self.reused.items()],
             "producer_scales": [names([i, consumer]) for i, consumer in self.peaks.items()],
+            **({"dense_row_buffers": {
+                nodes[i]["name"]: {"rows": rows, "row_bytes": width * 2}
+                for i, (rows, width) in self.dense_rows.items()
+            }} if self.dense_rows else {}),
         }
 
 
@@ -209,7 +220,7 @@ def make_plan(spec, precision, fp32_depthwise=False, depthwise_per_channel=None)
     consumer = _input_consumer(nodes, uses)
     direct = (consumer is not None and nodes[consumer]["op"] in AFFINE
               and consumer not in floating and consumer not in per_channel)
-    sequence = consumer is not None and nodes[consumer]["op"] in ("rnn", "lstm")
+    sequence = consumer is not None and nodes[consumer]["op"] in RECURRENT_CELLS
     # Only views preserve the exact physical values. A fresh write to codes
     # invalidates the previous owner, even if its source remains live in the arena.
     roots = {-1: -1}
@@ -224,7 +235,7 @@ def make_plan(spec, precision, fp32_depthwise=False, depthwise_per_channel=None)
                 continue
             roots[index] = index
             previous, last_written = last_written, index
-            if numeric == INT16 and node["op"] in ("rnn", "lstm"):
+            if numeric == INT16 and node["op"] in RECURRENT_CELLS:
                 # Recurrent projections borrow the same int16_t array as convolutions.
                 cached = None
             if node["op"] not in AFFINE or index in floating:
@@ -241,9 +252,21 @@ def make_plan(spec, precision, fp32_depthwise=False, depthwise_per_channel=None)
             # operation consumes this result. A view only changes its shape.
             if root >= 0 and root == previous:
                 peaks[root] = index
+    # The producer of shared codes and all its readers require the complete
+    # buffer. A private dense layer can consume each row before encoding the next.
+    dense_rows = {}
+    if numeric == INT16:
+        shared = set(reused) | set(reused.values())
+        for index, node in enumerate(nodes):
+            if node["op"] != "linear" or index in shared:
+                continue
+            shape = tensor_shape(spec, node["inputs"][0])
+            rows = prod(shape[:-1])
+            if rows > 1:
+                dense_rows[index] = (rows, shape[-1])
     return GraphPlan(floating, per_channel, direct, fused, deferred, reused, peaks,
                      numeric=numeric, input_consumer=consumer or 0, sequence_input=sequence,
-                     state_only=sequence and graph_stream.state_only(spec))
+                     state_only=sequence and graph_stream.state_only(spec), dense_rows=dense_rows)
 
 
 def compact_intervals(offsets, aliases, ends, counts, capacity, *, live=None):

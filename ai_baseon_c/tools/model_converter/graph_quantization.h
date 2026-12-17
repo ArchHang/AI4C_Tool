@@ -41,23 +41,88 @@ static inline int32_t graph_check_scale(const float *values, size_t count, float
     return CNN_NORMAL;
 }
 
+#if GRAPH_INT16 || GRAPH_RECURRENT_Q28
+/* 保留 64 位累加。常见区间只在最后一次转换时使用 32 位浮点转换指令。 */
+static inline float graph_s16_to_float(int64_t sum)
+{
+    if (sum >= INT32_MIN && sum <= INT32_MAX) {
+        return (float)(int32_t)sum;
+    }
+
+    /* 超出 INT32 时绝对值至少为 2^31。右移六位后仍有至少 26 个有效位。
+     * binary32 只保留前 24 位。把丢弃的非零位并入最低位，保留中点的方向。 */
+#if (-1 >> 1) == -1
+    if (sum >= -INT64_C(137438953472) && sum < INT64_C(137438953472)) {
+        const int32_t keep = (int32_t)(sum >> 6);
+        const int32_t sticky = (int32_t)(((uint64_t)sum & 63u) != 0u);
+
+        return (float)(keep | sticky) * 64.0f;
+    }
+
+#endif
+    return (float)sum;
+}
+#endif
+
 static inline float graph_rescale(graph_acc_t sum, float weight_scale, float input_scale)
 {
-    const float weighted = (float)sum * weight_scale;
+#if GRAPH_INT16 && GRAPH_ALLOW_SIMD && defined(__ARM_ARCH_7EM__) && defined(__ARM_FP) \
+    && (__ARM_FP & 4) && !defined(__OPTIMIZE_SIZE__) && ((-1 >> 1) == -1) \
+    && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE) \
+    && (!defined(NN_FORCE_SCALAR) || !NN_FORCE_SCALAR)
+    const float value = graph_s16_to_float(sum);
+#else
+    const float value = (float)sum;
+#endif
+    const float weighted = value * weight_scale;
 
 #if GRAPH_WIDE_RESCALE
     /* 权重步长很大时，第一次乘法可能溢出。先乘较小的输入步长仍可能得到有限结果。 */
     if (!isfinite(weighted)) {
-        return ((float)sum * input_scale) * weight_scale;
+        return (value * input_scale) * weight_scale;
     }
 #endif
 
     return weighted * input_scale;
 }
 
-/* 入口和上游算子已排除非有限值，可以直接比较绝对值并限幅。 */
+/* Cortex-M4/M7 硬浮点目标的 binary32 与整数字节序一致。便携包默认按浮点比较。
+ * 显式开启时也要求相同的存储顺序，浮点舍入模式为就近取偶。 */
+#ifndef NN_GRAPH_FAST_DYNAMIC
+#if GRAPH_ALLOW_SIMD && defined(__ARM_ARCH_7EM__) && defined(__ARM_FP) && (__ARM_FP & 4) \
+    && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ \
+    && (!defined(__FLOAT_WORD_ORDER__) || __FLOAT_WORD_ORDER__ == __BYTE_ORDER__) \
+    && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE) \
+    && (!defined(NN_FORCE_SCALAR) || !NN_FORCE_SCALAR)
+#define NN_GRAPH_FAST_DYNAMIC 1
+#else
+#define NN_GRAPH_FAST_DYNAMIC 0
+#endif
+#endif
+
+#if NN_GRAPH_FAST_DYNAMIC != 0 && NN_GRAPH_FAST_DYNAMIC != 1
+#error "NN_GRAPH_FAST_DYNAMIC must be 0 or 1"
+#endif
+
 static inline float graph_symmetric_scale(const float *input, size_t count)
 {
+#if NN_GRAPH_FAST_DYNAMIC
+    uint32_t peak = 0u;
+    float maximum;
+
+    /* 输入已通过有限值检查。去掉符号位后，非负 binary32 的位序就是数值序。 */
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t bits;
+
+        memcpy(&bits, input + i, sizeof(bits));
+        bits &= UINT32_C(0x7fffffff);
+        if (bits > peak) {
+            peak = bits;
+        }
+    }
+
+    memcpy(&maximum, &peak, sizeof(maximum));
+#else
     float maximum = 0.0f;
 
     for (size_t i = 0; i < count; i++) {
@@ -68,6 +133,7 @@ static inline float graph_symmetric_scale(const float *input, size_t count)
         }
     }
 
+#endif
     const float scale = maximum / GRAPH_CODE_LIMIT;
 
     return scale > 1e-12f ? scale : 1e-12f;
@@ -98,10 +164,59 @@ static inline float graph_quantize(const float *input, size_t count, graph_code_
 {
     const float scale = graph_symmetric_scale(input, count);
 
+#if NN_GRAPH_FAST_DYNAMIC
+    /* 步长来自同一向量且有正下限。两次除法的最坏舍入偏差远低于半个码，
+     * 所以无需逐项限幅。静态步长和其他来源的步长仍由 graph_encode 限幅。 */
+    for (size_t i = 0; i < count; ++i) {
+        codes[i] = (graph_code_t)nn_round_bounded_i32(input[i] / scale);
+    }
+
+#else
     graph_encode(input, count, codes, scale);
+#endif
 
     return scale;
 }
+
+#if GRAPH_INT16
+/* 字节入口和浮点入口共用整张输入的步长。分行只改变编码的存活范围。 */
+typedef struct graph_s16_input {
+    const float *values;
+    const uint8_t *bytes;
+    float step;
+    float byte_scale;
+    int32_t zero_point;
+    int32_t full_range;
+} graph_s16_input_t;
+
+/* 转换器已核对满量程时全部 256 个编码。其他情况保持原有浮点运算次序。 */
+static inline void graph_encode_s16(const graph_s16_input_t *src, size_t start, size_t count,
+                                    int16_t *codes)
+{
+    if (src->values != NULL) {
+        graph_encode(src->values + start, count, codes, src->step);
+        return;
+    }
+
+    const uint8_t *bytes = src->bytes + start;
+
+    if (src->full_range) {
+        for (size_t i = 0; i < count; i++) {
+            const int32_t x = bytes[i];
+
+            codes[i] = (int16_t)(x * 128 + (x >> 1));
+        }
+
+        return;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        const float value = (float)(bytes[i] - src->zero_point) * src->byte_scale;
+
+        codes[i] = graph_symmetric_code(value, src->step);
+    }
+}
+#endif
 
 #if !GRAPH_INT16
 /* 满量程无符号输入恒有 round(127*x/255) = x/2 向下取整。每个字节

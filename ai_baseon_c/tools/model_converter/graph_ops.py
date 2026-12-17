@@ -2,7 +2,7 @@
 
 import math
 
-from .model_types import ConversionError, GRAPH_INT8_POINTWISE, ModelSpec
+from .model_types import ConversionError, GRAPH_INT8_POINTWISE, ModelSpec, RECURRENT_CELLS
 
 
 CONVOLUTIONS = {"conv1d", "conv2d"}
@@ -12,14 +12,20 @@ FUSED_ACTIVATIONS = {"relu", "relu6", "hardswish", "hardsigmoid"}
 EXTRA_ACTIVATIONS = {"hardswish", "hardsigmoid", "leaky_relu", "softplus", "gelu"}
 # Small tensors use the scalar kernel and save the 256-byte lookup table.
 SILU_TABLE_MIN_ELEMENTS = 64
-RECURRENT = {"rnn", "lstm", "recurrent_view", "tensor_slice"}
-IN_PLACE = ({"relu", "relu6", "sigmoid", "tanh", "add", "mul", "batchnorm",
+RECURRENT = RECURRENT_CELLS | {"recurrent_view", "tensor_slice"}
+PROBABILITIES = {"softmax", "log_softmax"}
+REDUCTIONS = {"mean", "sum", "amax", "amin"}
+BINARY = {"add", "sub", "rsub", "mul"}
+IN_PLACE = ({"relu", "relu6", "sigmoid", "tanh", "neg", "clamp", "batchnorm",
              "layernorm", "groupnorm"}
-             | GRAPH_INT8_POINTWISE | EXTRA_ACTIVATIONS)
+             | BINARY | GRAPH_INT8_POINTWISE | EXTRA_ACTIVATIONS | PROBABILITIES)
 POOL = {"avgpool1d", "avgpool2d", "maxpool1d", "maxpool2d"}
-ADAPTIVE = {"adaptiveavgpool1d", "adaptiveavgpool2d"}
-CHECK_FINITE = (AFFINE | POOL | ADAPTIVE | {"resize", "layernorm", "groupnorm"}
-                 | {"rnn", "lstm", "add", "mul", "batchnorm", "leaky_relu", "softplus"})
+ADAPTIVE_AVG = {"adaptiveavgpool1d", "adaptiveavgpool2d"}
+ADAPTIVE_MAX = {"adaptivemaxpool1d", "adaptivemaxpool2d"}
+ADAPTIVE = ADAPTIVE_AVG | ADAPTIVE_MAX
+CHECK_FINITE = (AFFINE | POOL | ADAPTIVE | PROBABILITIES | {"sum", "mean"}
+                 | {"resize", "layernorm", "groupnorm"}
+                 | BINARY | RECURRENT_CELLS | {"batchnorm", "leaky_relu", "softplus"})
 OBJECT_LIMIT = 0x7fffffff
 
 
@@ -42,13 +48,16 @@ def weight_fields(node: dict) -> set[str]:
     """Return parameter roles eligible for row-wise weight encoding."""
     if node["op"] in AFFINE:
         return {"weight"}
-    if node["op"] in ("rnn", "lstm"):
+    if node["op"] in RECURRENT_CELLS:
         return {name for name in node["params"] if name.startswith("weight_")}
     return set()
 
 
 def needs_step(plan, i: int) -> bool:
     """Encoded edges pass their existing activation scale to the consumer."""
-    # The producer writes the reader's codes using the reader's original steps.
-    return (i in plan.plane_outputs.values()
-            or (i not in plan.encoded_tail and (i not in plan.q28 or i not in plan.encoded_inputs)))
+    if i in plan.plane_outputs.values():
+        return True
+    # A fixed-point branch reusing the previous encoding never reads a float step.
+    if i in plan.q28 and (i in plan.encoded_inputs or i in plan.reused):
+        return False
+    return i not in plan.encoded_tail

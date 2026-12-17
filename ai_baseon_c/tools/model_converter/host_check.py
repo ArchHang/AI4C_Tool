@@ -176,6 +176,17 @@ def _baseline(plan, directory, work, emit_reference):
     return target, reference
 
 
+def float_inputs(frames, options):
+    """Decode the byte API exactly as the generated C entry does."""
+    if frames.dtype != np.uint8:
+        return frames
+    floats = ((frames.astype(np.float32) - options.input_zero_point)
+              * np.float32(options.input_scale))
+    if not np.isfinite(floats).all():
+        raise ConversionError("Input scale overflows float32")
+    return floats
+
+
 def _evaluate(plan, directory, path, compiler, work, emit_reference):
     frames, labels, expected = _dataset(path, plan.spec)
     o = plan.options
@@ -185,12 +196,7 @@ def _evaluate(plan, directory, path, compiler, work, emit_reference):
         raise ConversionError("Use reference scores instead of classification labels for multiple outputs")
     if labels is not None and plan.spec.dimensions["num_classes"] < 2:
         raise ConversionError("Classification labels require multiple outputs")
-    floats = frames
-    if frames.dtype == np.uint8:
-        floats = ((frames.astype(np.float32) - o.input_zero_point)
-                  * np.float32(o.input_scale))
-        if not np.isfinite(floats).all():
-            raise ConversionError("Input scale overflows float32")
+    floats = float_inputs(frames, o)
     ref_dir, reference = _baseline(plan, directory, work, emit_reference)
     base, size = _run(compiler, ref_dir, reference, work, floats, "run_fp32")
     report = dict(

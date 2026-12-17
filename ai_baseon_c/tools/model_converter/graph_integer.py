@@ -52,7 +52,7 @@ def eligible(nodes, i, plan):
     if op == "resize":
         from .graph_resize import integer_eligible
         return integer_eligible(node, nodes[inputs[0]]["shape"])
-    if op in ("add", "mul") and len(inputs) == 2:
+    if op in {"add", "mul"} and len(inputs) == 2:
         # The second operand may be one scalar gate per contiguous plane.
         for source in inputs:
             shape = nodes[source]["shape"]
@@ -102,7 +102,8 @@ def _unit(nodes, i, uses):
     return Unit(end, tuple(uses[end]), bn, lookup, relu, op in MAXIMUM, hard_gate)
 
 
-def select_units(spec: ModelSpec, plan: GraphPlan) -> dict[int, Unit]:
+def select_units(spec: ModelSpec, plan: GraphPlan, *,
+                 float_outputs: frozenset[int] = frozenset()) -> dict[int, Unit]:
     """Keep a byte tensor only when every reader understands its exact scale.
 
     Affine operations can convert at either boundary. A merge or a pool must
@@ -118,7 +119,7 @@ def select_units(spec: ModelSpec, plan: GraphPlan) -> dict[int, Unit]:
     affine = {i for i, node in enumerate(nodes)
               if node["op"] in AFFINE and i not in plan.floating}
     live = {i: _unit(nodes, i, uses) for i in range(len(nodes))
-            if eligible(nodes, i, plan)}
+            if i not in float_outputs and eligible(nodes, i, plan)}
     prune_units(nodes, live, affine, plan.per_channel)
     return _merge_residuals(nodes, live, affine)
 

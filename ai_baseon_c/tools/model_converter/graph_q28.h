@@ -26,6 +26,9 @@ typedef struct graph_q28_filter {
     int32_t read_steps;  /* 按 float 计的输入步长偏移，负数表示使用公共步长。 */
     int32_t write_steps; /* 连续深度卷积的读写区间互不重叠。 */
 #endif
+#if GRAPH_Q28_DIRECT_POOL
+    int32_t compact_back; /* 从累加区起点回退的字节数，零表示原位压缩。 */
+#endif
 } graph_q28_filter_t;
 
 #if GRAPH_Q28_MEAN
@@ -242,18 +245,81 @@ static inline void graph_q28_write(const graph_q28_filter_t *filter,
     *target->data++ = graph_q28_store(filter, value);
 }
 
-#if GRAPH_Q28_FUSED_MAX
+#if GRAPH_Q28_FUSED_MAX || GRAPH_PACK_CONV
 /* 静态重定标对累加值单调。乘数为负时，较小的累加值产生较大的输出码。
  * 直接比较整数，避免对 INT32_MIN 取负。乘数为零时任意输入都映射到同一偏置。 */
 static inline int32_t graph_q28_pick(int32_t a, int32_t b, int32_t is_reversed)
 {
     return is_reversed ? (a < b ? a : b) : (a > b ? a : b);
 }
+#endif
+
+#if GRAPH_Q28_FUSED_MAX
+#if GRAPH_DIRECT_MAX && GRAPH_USE_ARM_DSP && NN_GRAPH_M_CORE == 4 \
+    && defined(GRAPH_DSP_WINDOW) && GRAPH_DSP_WINDOW
+#define GRAPH_DIRECT_MAX_ACTIVE 1
+
+/* 单批次、无填充、步幅与膨胀为一。直接从各输入平面读取相邻的四个窗口，
+ * 两两池化后写入两个编码。无需保存扩展权重，也不分配输入打包数组。 */
+static inline void graph_direct_max(const graph_conv_t *cfg, const int8_t *input,
+                                    const graph_q28_filter_t *filter, int8_t *output)
+{
+    const int32_t columns = cfg->spatial.output_width / 2;
+    const int32_t taps = cfg->spatial.kernel_width;
+    const int32_t width = cfg->spatial.width;
+    const int32_t channels = cfg->inputs / cfg->groups;
+    const int32_t outputs = cfg->outputs / cfg->groups;
+
+    for (int32_t oc = 0; oc < cfg->outputs; oc++) {
+        const int64_t *row = filter->rows + 2 * oc;
+        const int64_t gain = graph_affine_gain(row);
+        const int8_t *data = input + (oc / outputs) * channels * width;
+        const int8_t *weights = filter->weights + oc * channels * taps;
+        int32_t x = 0;
+
+        for (; x + 1 < columns; x += 2) {
+            int32_t sums[4] = {0};
+
+            for (int32_t c = 0; c < channels; c++) {
+                graph_dsp_taps(data + 2 * x + c * width, weights + c * taps, taps, sums);
+            }
+
+            const int32_t a = graph_q28_pick(sums[0], sums[1], gain < 0);
+            const int32_t b = graph_q28_pick(sums[2], sums[3], gain < 0);
+
+            *output++ = graph_affine_code(a * gain + row[1], filter->relu);
+            *output++ = graph_affine_code(b * gain + row[1], filter->relu);
+        }
+
+        /* 只剩一个池化输出时，读取两个有效窗口，不访问被池化丢弃的尾列。 */
+        if (x < columns) {
+            int32_t a = 0;
+            int32_t b = 0;
+
+            for (int32_t c = 0; c < channels; c++) {
+                const int8_t *src = data + 2 * x + c * width;
+
+                for (int32_t k = 0; k < taps; k++) {
+                    a += src[k] * weights[c * taps + k];
+                    b += src[k + 1] * weights[c * taps + k];
+                }
+            }
+
+            const int32_t best = graph_q28_pick(a, b, gain < 0);
+
+            *output++ = graph_affine_code(best * gain + row[1], filter->relu);
+        }
+    }
+}
+#else
+#define GRAPH_DIRECT_MAX_ACTIVE 0
+#endif
 
 /* 无重叠最大池化。相邻两行共用卷积核，只对完整窗口的胜出值重定标。
  * 步幅、膨胀和补零仍由通用卷积窗口处理，池化窗口自身不补零。 */
-static void graph_q28_conv_max(const graph_conv_t *cfg, const int8_t *input,
-                                const graph_q28_filter_t *filter, int32_t rows, int8_t *output)
+static inline void graph_q28_conv_max(const graph_conv_t *cfg, const int8_t *input,
+                                      const graph_q28_filter_t *filter, int32_t rows,
+                                      int8_t *output)
 {
     const graph_spatial_t *s = &cfg->spatial;
     const int32_t inputs = cfg->inputs / cfg->groups;
@@ -372,8 +438,8 @@ static void graph_q28_pointwise(const graph_conv_t *cfg, const int8_t *input,
 #endif
 
 /* 与常规 INT8 卷积共用边界处理及多列点积。静态版本直接写码，不保存累加张量。 */
-static void graph_q28_conv(const graph_conv_t *cfg, const int8_t *input,
-                            const graph_q28_filter_t *filter, graph_q28_target_t output)
+static inline void graph_q28_conv(const graph_conv_t *cfg, const int8_t *input,
+                                  const graph_q28_filter_t *filter, graph_q28_target_t output)
 {
     const graph_spatial_t *s = &cfg->spatial;
     const int32_t inputs = cfg->inputs / cfg->groups;
