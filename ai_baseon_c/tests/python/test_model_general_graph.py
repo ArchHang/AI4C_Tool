@@ -5,7 +5,9 @@ import ctypes as ct
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -328,6 +330,32 @@ class GeneralGraphTests(unittest.TestCase):
             self.assertEqual(report["checks"][0]["status"], "failed")
             self.assertNotIn("path_checks", report)
             self.assertFalse(output.exists())
+
+    def test_source_review_matches_import_and_resolved_paths_only(self):
+        """An import through an alias must not pick up another file of the same name."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "alias").mkdir()
+            source = root / "alias" / ".." / "model.py"
+            source.write_text("def build(): return None\n", encoding="utf-8")
+            module = SimpleNamespace(__file__=str(source))
+            with patch.dict(sys.modules, {"ai4c_path_alias": module}):
+                _, trace = prepare_graph._source_review("ai4c_path_alias:build")
+            self.assertIsNotNone(trace)
+
+            # Drive the trace callbacks directly so this also runs under a debugger.
+            frame = SimpleNamespace(f_code=SimpleNamespace(), f_lineno=1)
+            for filename in (source, source.resolve()):
+                with self.subTest(filename=filename):
+                    frame.f_code.co_filename = str(filename)
+                    on_line = trace._on_call(frame, "call", None)
+                    self.assertIsNotNone(on_line)
+                    self.assertEqual(trace.location, "model.py:1")
+                    on_line(frame, "return", None)
+                    self.assertIsNone(trace.location)
+
+            frame.f_code.co_filename = str(root / "other" / source.name)
+            self.assertIsNone(trace._on_call(frame, "call", None))
 
     def test_compatibility_reports_only_confirmed_forward_blockers(self):
         with tempfile.TemporaryDirectory() as folder:

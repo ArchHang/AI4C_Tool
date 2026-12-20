@@ -2,6 +2,7 @@
 
 ## 未发布 / Unreleased
 
+- 修复从目录别名导入模型时的兼容性报告。工具同时识别导入路径和解析后的完整路径，避免把已执行的 `forward` 分支标为待确认。其他目录的同名文件不会被计入。
 - C 单元测试和后端编译探针集中在 `ai_baseon_c/tests/c/`，需要单独运行的模型、性能及打包验证入口集中在 `ai_baseon_c/tests/validation/`。Make、CMake、跨平台检查和 QEMU 脚本已同步调整。
 - 源码安装统一使用 `ai_baseon_c/requirements.txt`。开发测试和可选 ONNX 依赖仍可分别安装。文档检查覆盖变更记录、授权说明和部署技能中的内部链接。
 - [首页](README.md)提供最短上手路径。[操作手册](docs/guide.md)、[算子表](docs/operators.md)、[技术手册](docs/algorithms.md)和[实测记录](results/README.md)分别维护操作步骤、支持边界、算法和证据。

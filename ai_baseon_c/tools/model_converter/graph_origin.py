@@ -14,7 +14,9 @@ class ForwardPath:
 
     def __init__(self, source: Path):
         self.filename = source.name
-        self._path = os.path.normcase(str(source.resolve()))
+        # Imports via a junction, symlink or Windows short path can retain the
+        # original spelling. Resolve once, outside the per-call trace hook.
+        self._paths = {os.path.normcase(str(source)), os.path.normcase(str(source.resolve()))}
         self._stack: list[int] = []
         self.lines: set[int] = set()
         self.complete = False
@@ -29,7 +31,7 @@ class ForwardPath:
         if event != "call":
             return None
         filename = frame.f_code.co_filename
-        if os.path.normcase(filename) != self._path:
+        if os.path.normcase(filename) not in self._paths:
             return None
         self._stack.append(frame.f_lineno)
         return self._on_line

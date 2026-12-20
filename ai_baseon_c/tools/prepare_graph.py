@@ -129,7 +129,8 @@ def _source_review(factory: str):
     filename = getattr(module, "__file__", None)
     if filename:
         try:
-            path = Path(filename).resolve()
+            # The loader can keep the import spelling in co_filename.
+            path = Path(filename)
             return inspect_source(path), ForwardPath(path)
         except (OSError, ValueError, RuntimeError):
             pass
