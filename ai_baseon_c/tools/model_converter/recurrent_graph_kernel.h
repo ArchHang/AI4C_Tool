@@ -19,6 +19,9 @@ typedef struct graph_direction {
     graph_projection_t recurrent;
     size_t steps, inputs, hidden, directions, reverse, gates;
     int32_t relu;
+#if defined(GRAPH_MIXED)
+    int32_t wide_input, wide_hidden;
+#endif
 } graph_direction_t;
 
 /* 只清除各方向的初始状态。调用方传入浮点元素数，工作区其他张量保持原值。 */
@@ -154,10 +157,11 @@ static float graph_rnn_tanh(float value)
 #error "NN_GRAPH_FIXED_GATES must be 0 or 1"
 #endif
 #if GRAPH_QUANTIZE && NN_GRAPH_FIXED_GATES
-/* 正半轴按曲率分配 256 段，表中的函数值为 Q20。分段线性插值保持单调。 */
+/* 每个节点的低 21 位保存 Q20 函数值，高 11 位保存右侧区间的曲率系数。
+ * 正半轴使用 128 段，负半轴利用奇对称性恢复符号。 */
 static inline int32_t graph_tanh_q20(float input)
 {
-    static const uint32_t samples[257] = {
+    static const uint32_t samples[129] = {
 /* GRAPH_TANH_SAMPLES */
     };
     const float magnitude = fabsf(input);
@@ -166,19 +170,25 @@ static inline int32_t graph_tanh_q20(float input)
         return input < 0.0f ? -1048576 : 1048576;
     }
 
-    /* [0, 2)、[2, 4)、[4, 8) 的间距分别为 1/64、1/32 和 1/16。
-     * 先截断坐标再选段，最后一个区间只会读取第 255 和 256 号节点。 */
-    const uint32_t pos = (uint32_t)(magnitude * 1048576.0f);
-    const uint32_t band = pos < (2u << 20) ? 0u : (pos < (4u << 20) ? 1u : 2u);
-    const uint32_t shift = 14u + band;
-    const uint32_t index = (pos >> shift) + band * 64u;
-    const uint32_t width = 1u << shift;
-    const uint32_t fraction = pos & (width - 1u);
-    const uint32_t delta = samples[index + 1u] - samples[index];
+    /* 三段网格的步长分别为 1/32、1/16 和 1/8。
+     * 原始坐标小于 2^24。段内使用 16 位小数，最后一段最多读取下标 128。 */
+    const uint32_t pos = (uint32_t)(magnitude * 2097152.0f);
+    const uint32_t band = pos < (2u << 21) ? 0u : (pos < (4u << 21) ? 1u : 2u);
+    const uint32_t coord = pos >> band;
+    const uint32_t index = (coord >> 16) + band * 32u;
+    const uint32_t fraction = coord & 65535u;
 
-    /* 相邻差值不超过 16384，段内偏移小于 65536，乘加不超过 32 位。 */
-    const uint32_t offset = (delta * fraction + width / 2u) >> shift;
-    const int32_t code = (int32_t)(samples[index] + offset);
+    /* 无符号差的低 21 位等于相邻函数值之差，不受高位系数影响。 */
+    const uint32_t value = samples[index];
+    const uint32_t delta = (samples[index + 1u] - value) & 2097151u;
+    const uint32_t bend = value >> 21;
+
+    /* 补入 bend*t*(1-t)。曲率系数不超过 delta，增量单调且不越过右端点。
+     * fraction 与补数之积至多 2^30，total 至多 32768*65536，舍入后仍不溢出。 */
+    const uint32_t arch = (fraction * (65536u - fraction)) >> 16;
+    const uint32_t total = delta * fraction + bend * arch;
+    const uint32_t offset = (total + 32768u) >> 16;
+    const int32_t code = (int32_t)((value & 2097151u) + offset);
 
     return input < 0.0f ? -code : code;
 }
@@ -192,6 +202,19 @@ static inline float graph_gate_sigmoid(float value)
 {
     return (float)(1048576 + graph_tanh_q20(value * 0.5f)) * (1.0f / 2097152.0f);
 }
+
+/* 纯 INT8 包的每个方向均使用整数投影。直接返回常量，避免通用循环函数
+ * 仍为不可达的浮点门保留 expf、tanhf 和运行库数据。双模式包按方向判断。 */
+static inline int32_t graph_uses_fixed_gates(const graph_direction_t *cfg)
+{
+#if GRAPH_RECURRENT_INT8_ONLY
+    (void)cfg;
+
+    return 1;
+#else
+    return cfg->input.codes != NULL;
+#endif
+}
 #endif
 
 #if defined(GRAPH_HAS_GRU)
@@ -200,7 +223,7 @@ static inline float graph_gate_sigmoid(float value)
 static inline float graph_gru_sigmoid(const graph_direction_t *cfg, float value)
 {
 #if GRAPH_QUANTIZE && NN_GRAPH_FIXED_GATES
-    if (cfg->input.codes != NULL) {
+    if (graph_uses_fixed_gates(cfg)) {
         return graph_gate_sigmoid(value);
     }
 
@@ -219,8 +242,8 @@ static inline void graph_update_gru(const graph_direction_t *cfg, graph_state_t 
         const float update = graph_gru_sigmoid(cfg, state.gates[width + i]);
         const float value = state.gates[2u * width + i];
 #if GRAPH_QUANTIZE && NN_GRAPH_FIXED_GATES
-        const float candidate = cfg->input.codes == NULL ? nn_math_tanh(value)
-                                                        : graph_gate_tanh(value);
+        const float candidate = graph_uses_fixed_gates(cfg) ? graph_gate_tanh(value)
+                                                            : nn_math_tanh(value);
 #else
         const float candidate = nn_math_tanh(value);
 #endif
@@ -252,7 +275,7 @@ static inline void graph_update_state(const graph_direction_t *cfg, graph_state_
 
 #endif
 #if GRAPH_QUANTIZE && NN_GRAPH_FIXED_GATES
-    if (cfg->input.codes != NULL) {
+    if (graph_uses_fixed_gates(cfg)) {
         /* 仅量化路径选择定点门函数，双模式包中的 FP32 参考值保持不变。 */
         for (size_t i = 0; i < h; ++i) {
             if (cell == NULL) {
@@ -280,11 +303,11 @@ static inline void graph_update_state(const graph_direction_t *cfg, graph_state_
     }
 }
 
-/* 两个不同规格的循环层共用同一函数时，GCC 可能丢失各自的常量宽度。
- * 限制为两个方向调用点。更多层、调试和体积优化仍由编译器决定。 */
-#if defined(GRAPH_DISTINCT_CELLS) && GRAPH_USE_ARM_DSP && defined(__GNUC__) \
+/* 导出器限制展开的层数。隐藏宽度相同的堆叠层也可能使用不同宽度的输入矩阵。 */
+#if (defined(GRAPH_INLINE_DIRECTIONS) && GRAPH_INLINE_DIRECTIONS) \
+    || (defined(GRAPH_DISTINCT_CELLS) && GRAPH_USE_ARM_DSP && defined(__GNUC__) \
     && !defined(__clang__) && defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__) \
-    && (!defined(NN_GRAPH_INLINE_RECURRENT) || NN_GRAPH_INLINE_RECURRENT)
+    && (!defined(NN_GRAPH_INLINE_RECURRENT) || NN_GRAPH_INLINE_RECURRENT))
 #define GRAPH_DIRECTION_INLINE inline __attribute__((always_inline))
 #define GRAPH_PROJECT_INLINE GRAPH_DIRECTION_INLINE
 #else

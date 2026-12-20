@@ -1,15 +1,20 @@
 """Assemble standalone C packages from an already resolved operator graph."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import json
 import math
 from pathlib import Path
 
 import numpy as np
 
-from library_sources import RISCV_TARGETS, bundled_build_notes, riscv_preamble, target_metadata
+from library_sources import (
+    ARM_TARGETS, RISCV_TARGETS, arm_preamble, bundled_build_notes,
+    riscv_preamble, target_metadata,
+)
 from . import graph_integer, graph_q28, graph_resize, graph_stream
-from .c_graph import _write_c_array, emit_common, emit_header, entry_signature
+from .c_graph import (
+    _write_c_array, default_entry, emit_common, emit_header, entry_signature, source_intro,
+)
 from .c_layout import render_c
 from .deployment import DeploymentPlan
 from .graph_execution import emit_entry, emit_execution
@@ -17,6 +22,7 @@ from .graph_kernels import config_decl, kernel_source
 from .graph_ops import ADAPTIVE, AFFINE, POOL, needs_step
 from .model_types import ConversionError, GRAPH_INT8_POINTWISE, depthwise_indices
 from .quantization import quantize_rows
+from .recurrent_schedule import FIXED_GATE_PREAMBLE
 
 
 def _runtime_info(target):
@@ -27,6 +33,8 @@ def _runtime_info(target):
     runtime.update(target_metadata(target))
     if target == "auto":
         runtime["implementation"] = "C kernels with optional Arm DSP/NEON, RVV or Nuclei RV32 DSP"
+    elif target in ARM_TARGETS:
+        runtime["implementation"] = f"Arm C kernels, target backend {runtime['arm_backend']}"
     elif target in RISCV_TARGETS:
         runtime["implementation"] = f"RISC-V C kernels, target backend {runtime['riscv_backend']}"
     return runtime
@@ -68,9 +76,279 @@ int main(void)
 """
 
 
+def _execution_sections(deployment, plan, names, wide_rescale):
+    """Render the calibrated plan, keeping mode-specific kernels and entries together."""
+    spec, options, layout = deployment.spec, deployment.options, deployment.layout
+    prefix, precision = options.prefix, options.precision
+    nodes, offsets = spec.metadata["nodes"], layout.offsets
+    configurations = [config_decl(spec, i, node, plan) for i, node in enumerate(nodes)
+                      if node["op"] in AFFINE | POOL | ADAPTIVE
+                      and not (precision == "int8" and
+                               (i in plan.integer_units or i in plan.dynamic_units)
+                               and (node["op"] in graph_integer.MEAN or i in plan.fused_max_pools))]
+    source = [
+        "/* 图内核。生成器在 graph_kernels.py 中按执行计划选择实现。 */",
+        kernel_source(spec, precision, wide_rescale, plan, options.runtime_target,
+                      goal=options.optimize),
+    ]
+    if configurations:
+        source.extend(["/* 算子配置。描述符下标对应图中的节点编号。 */", *configurations])
+    source.extend(["/* 工作区初始化与边界检查。 */", emit_common(prefix)])
+    modes = ("fp32", "int8") if precision == "both" else (precision,)
+    continuation = layout.continuation
+    entries = []
+    for mode in modes:
+        use_codes = mode != "fp32"
+        source.append(f"/* {mode.upper()} 执行顺序。按节点编号查找计算与存储位置。 */")
+        source.append(emit_execution(spec, prefix, offsets, names, use_codes, plan, continuation))
+        for suffix in (("run_int8", "run_quantized") if use_codes else ("run_fp32",)):
+            source.append(emit_entry(prefix, suffix, mode, offsets[-1], options.input_scale,
+                                     options.input_zero_point, plan, continuation))
+            entries.append((suffix, mode, "uint8_t" if suffix == "run_int8" else "float"))
+    stream_api = ""
+    if continuation is not None:
+        stream_api = graph_stream.header(continuation, prefix, entries)
+        source.append("/* 流式入口。跨调用保留状态，单次推理入口从零状态开始。 */")
+        source.append(graph_stream.source(continuation, prefix, entries, options.input_scale,
+                                          options.input_zero_point))
+    delegate = default_entry(precision)
+    source.append(f"""
+/* 默认入口。与 model.h 中声明的推理路径一致。 */
+{entry_signature(prefix, "run")}
+{{
+    return {prefix}_{delegate}(input, input_elements, logits, logits_capacity, workspace);
+}}
+""")
+    return source, stream_api
+
+
+def _parameter_notes(nodes):
+    """Identify shared arrays by first use. Never emit checkpoint keys into C comments."""
+    roles = {"weight": "权重", "bias": "偏置", "scale": "缩放系数", "offset": "平移量",
+             "weight_ih": "输入权重", "weight_hh": "反馈权重",
+             "bias_ih": "输入偏置", "bias_hh": "反馈偏置"}
+    notes = {}
+    for index, node in enumerate(nodes):
+        for role, key in node.get("params", {}).items():
+            label = roles.get(role.partition("_l")[0], "参数")
+            notes.setdefault(key, f"节点 {index} 的{label}")
+    return notes
+
+
+def _write_preamble(stream, options, plan):
+    """Emit target checks before the first constant or platform-specific kernel."""
+    target = options.runtime_target
+    stream.write(source_intro(options.prefix, options.precision, graph=True))
+    stream.write('\n#include "model.h"\n\n#include <float.h>\n#include <math.h>\n#include <string.h>\n\n'
+                 '/* 位级编码依赖 binary32。负数组长度使不兼容的目标在编译时失败。 */\n'
+                 'typedef char graph_requires_binary32_t[\n'
+                 '    sizeof(float) == 4 && FLT_RADIX == 2 && FLT_MANT_DIG == 24\n'
+                 '    && FLT_MAX_EXP == 128 ? 1 : -1];\n\n'
+                 'enum { CNN_NORMAL = 0, CNN_DATA_EXCEPTION = 3, CNN_POINTER_NULL = 8 };\n\n')
+    if plan.gate_owner is not None:
+        stream.write(FIXED_GATE_PREAMBLE)
+    if target in ARM_TARGETS:
+        stream.write(arm_preamble(target, graph=True) + "\n")
+    if target in RISCV_TARGETS:
+        stream.write(riscv_preamble(target) + "\n")
+    stream.write("/* 模型常量。参数按首次引用的节点标注，形状按导出前的张量排列。 */\n\n")
+    if graph_q28.gate_nodes(plan):
+        _write_c_array(stream, "graph_gate_tail", graph_q28.gate_table())
+
+
+@dataclass(frozen=True)
+class _ParameterSummary:
+    errors: dict
+    row_scales: dict
+    dot_limit: int
+    has_affine: bool
+
+
+def _write_parameters(stream, deployment, plan, names, *, projection, row_methods, rounding):
+    """Write one tensor at a time. Keep only the scales and bounds needed for rescaling."""
+    spec, options = deployment.spec, deployment.options
+    nodes = spec.metadata["nodes"]
+    floating, quantized, needed_scales = deployment.layout.kinds
+    errors = {}
+    fixed_weights = {nodes[i]["params"]["weight"] for i in plan.q28} if plan.scales else set()
+    affine_weights = {
+        nodes[i]["params"]["weight"] for i, edge in plan.q28.items()
+        if plan.scales or edge.activation not in graph_q28.SMOOTH_GATES
+    }
+    dot_limit = 0
+    row_scales = {}
+    notes = _parameter_notes(nodes)
+    for key, array in spec.arrays.items():
+        if not np.all(np.isfinite(array)) or array.dtype != np.float32:
+            raise ConversionError(f"Expected finite FP32 parameter tensor: {key}")
+        if (key in floating or key in quantized) and key in notes:
+            shape = " x ".join(map(str, array.shape)) or "标量"
+            stream.write(f"/* {notes[key]}，{shape}。 */\n")
+        if key in floating:
+            _write_c_array(stream, names[key], array)
+        if key in quantized:
+            fitted = projection is not None and key in projection.matrices
+            method = row_methods[key] if row_methods else options.weight_scaling
+            try:
+                codes, scales, _, errors[key] = quantize_rows(
+                    array, "maxabs" if fitted else method,
+                    options.mse_min_ratio, options.mse_steps, numeric=plan.numeric)
+            except ValueError as error:
+                raise ConversionError(str(error)) from error
+            if fitted:
+                projection.apply(key, array, codes, scales, errors[key])
+                errors[key]["scale_selection"] = method
+            elif rounding is not None:
+                rounding.apply(key, array, codes, scales, plan.scales, errors[key])
+            if key in affine_weights:
+                dot_limit = max(dot_limit, graph_integer.dot_bound(codes))
+            _write_c_array(stream, names[key] + "_q", codes)
+            if key in needed_scales:
+                _write_c_array(stream, names[key] + "_scale", scales)
+            if key in fixed_weights:
+                row_scales[key] = scales
+    return _ParameterSummary(errors, row_scales, dot_limit, bool(affine_weights))
+
+
+def _record_activation_policy(manifest, spec, plan, calibration, bits):
+    """Describe the kernels actually selected, including exceptions to the package precision."""
+    nodes = spec.metadata["nodes"]
+    ops = {node["op"] for node in nodes}
+    precision = manifest["precision"]
+    activation_policy = manifest["activation_policy"]
+    promoted = plan.recurrent.get("int16_activations", ())
+    if precision != "fp32" and ops & GRAPH_INT8_POINTWISE:
+        manifest["activation_quantization"] = (
+            "Conv/Linear inputs and recurrent products use dynamic INT8. Abs/SiLU quantize each input "
+            "tensor symmetrically (zero point 0, scale=max(max(abs(x))/127,1e-12)), compute signed "
+            "INT8 output codes at the same scale, then decode to the FP32 graph arena. "
+            "Recurrent states use FP32.")
+    if plan.per_channel:
+        manifest["depthwise_per_channel_nodes"] = [nodes[i]["name"] for i in sorted(plan.per_channel)]
+        manifest["activation_quantization"] += (
+            " For depthwise_per_channel_nodes, each input plane has its own dynamic scale "
+            "max(max(abs(x_channel))/127,1e-12), int8 [-127,127], nearest even rounding.")
+    if calibration is not None:
+        manifest["activation_calibration"] = calibration
+        manifest["activation_quantization"] = (
+            "Static signed INT8 input steps for quantized Conv, Linear, Abs and SiLU. "
+            "Listed per-channel depthwise nodes use one input step per channel. "
+            "Out-of-range activations saturate. Bias and inter-operator tensors remain FP32.")
+    if precision == "int16":
+        manifest["activation_quantization"] = (
+            f"{activation_policy.capitalize()} INT16 inputs to quantized Conv/Linear. "
+            "Depthwise planes use separate steps when listed. RNN/GRU/LSTM inputs and hidden "
+            "projections use per-step dynamic INT16. Codes in [-32767,32767] round to nearest "
+            "even and saturate. Products accumulate in int64. Bias, state and "
+            "inter-operator tensors use FP32.")
+    if precision != "fp32":
+        manifest["quantized_projection"] = {
+            "weight_bits": plan.numeric.bits, "input_bits": plan.numeric.bits,
+            "accumulator_bits": plan.numeric.accumulator_bits,
+            "rescale": "q28_on_selected_edges" if plan.q28 else "fp32",
+        }
+    if plan.floating:
+        manifest["fp32_depthwise_nodes"] = [nodes[i]["name"] for i in sorted(plan.floating)]
+        manifest["activation_quantization"] += (
+            " Depthwise convolutions listed in fp32_depthwise_nodes use FP32 inputs and weights.")
+    if plan.q28:
+        manifest["activation_quantization"] = (
+            f"{activation_policy.capitalize()} signed INT8. See q28.paths for integer edges, "
+            "q28.lookup_storage_bytes for physical table sizes, and q28.fused_residuals "
+            "for projections with one rounding after addition. Final scores and unsupported "
+            "boundaries use FP32.")
+        if plan.scales:
+            manifest["activation_quantization"] += (
+                f" Static projection and merged residual coefficients use {bits} fractional bits."
+                " Other integer stages keep their own scales.")
+        if not plan.scales:
+            manifest["activation_quantization"] += (
+                " Dynamic affine channels select a safe shift before encoding."
+                " See q28.dynamic_affine and q28.dynamic_buffers.")
+            if graph_q28.gate_nodes(plan):
+                manifest["activation_quantization"] += (
+                    " Small Tanh uses linear rescaling and small Sigmoid uses an integer"
+                    " ratio relative to the peak. Scale preparation and exceptional"
+                    " coefficients can still use floating point.")
+    if plan.unsigned_head is not None:
+        manifest["activation_quantization"] += (
+            " The private ReLU feeding Linear uses 0..255 with a dynamic step "
+            "max(peak/255, 1e-12), stored as signed bytes with zero at -128.")
+    if precision != "fp32" and depthwise_indices(spec) and not plan.floating:
+        mode = "per_channel" if plan.per_channel else "per_tensor"
+        manifest["depthwise_activation"] = mode
+        if plan.per_channel:
+            manifest["activation_quantization"] += (
+                " Depthwise inputs use independent channel scales."
+                " Dynamic integer channel_links pass codes and steps directly.")
+        else:
+            manifest["activation_quantization"] += (
+                " Depthwise inputs share one scale. Verify accuracy against per-channel"
+                " and FP32 before deployment.")
+    if promoted:
+        manifest["quantized_projection"].update(
+            mixed_input_bits=16,
+            int16_activations=sorted(promoted), int16_peak_code=32767)
+        manifest["activation_quantization"] += (
+            " Exceptions in recurrent.int16_activations use dynamic INT16 inputs, INT8 weights "
+            "and INT32 dot products. Stored hidden and cell states stay FP32.")
+    if plan.gate_owner is not None:
+        manifest["activation_quantization"] += (
+            " Quantized recurrent layers use shared integer lookup for tanh and sigmoid."
+            " Projection sums are combined in FP32. Hidden and cell states stay FP32.")
+    if precision == "fp32":
+        for field in ("weight_quantization", "activation_quantization", "input_quantization"):
+            manifest[field] = None
+
+
+def _write_usage(output, manifest, plan, matching_report, projection):
+    """Keep the deployment instructions next to the example that exercises the API."""
+    prefix, precision = manifest["prefix"], manifest["precision"]
+    nodes = manifest["nodes"]
+    dimensions = manifest["dimensions"]
+    (output / "example.c").write_text(render_c(_example(prefix)), encoding="utf-8")
+    rnn_note = ""
+    if any(node["op"] == "rnn" and node["attrs"]["nonlinearity"] == "tanh" for node in nodes):
+        rnn_note = ("The tanh RNN uses the target libm by default. For cross-platform replay, compile model.c "
+                    "on host and device with -DAI_MODEL_PORTABLE_RNN_TANH=1, IEEE binary32 round-to-nearest, "
+                    "-fno-fast-math and -ffp-contract=off. This selects a fixed float approximation for the "
+                    "RNN hidden update. Validate its scores on your own inputs.\n")
+    if plan.gate_owner is not None:
+        rnn_note = ("Integer gate lookup with quadratic interpolation is enabled. "
+                    "Use -ffp-contract=off -fno-fast-math and validate long streams.\n"
+                    + (rnn_note if precision == "both" else ""))
+    if matching_report is not None:
+        if matching_report.get("stream"):
+            rnn_note += ("Weights were matched on ordered streams. Preserve recording "
+                         "boundaries and validate on independent sequences.\n")
+            if projection is not None:
+                rnn_note += (f"INT8 hidden vectors use a dynamic scale with peak code {projection.limit}. "
+                             "The FP32 state format is unchanged.\n")
+        else:
+            rnn_note += ("Weight matching used independent inputs with zero initial state. "
+                         "Validate accuracy on separate data. Continuous streams require separate testing.\n")
+    if plan.recurrent.get("int16_activations"):
+        rnn_note += ("Selected matrices use INT16 activations with INT8 weights. "
+                     "See recurrent.int16_activations in manifest.json.\n")
+    port_note = ""
+    if "ports" in manifest:
+        port_note = ("Pack named tensors in manifest.ports order. Offsets in model.h count elements.\n"
+                     "Read each output separately. Use float input if the ports need different scales.\n")
+    (output / "README.txt").write_text(
+        f"Input tensor {dimensions['input_shape']}; output tensor {dimensions['output_shape']}.\n"
+        f"Compile model.c and include model.h. The fixed graph needs no heap or external inference library.\n"
+        f"Provide one static {prefix}_workspace_t per concurrent caller and call {prefix}_init once.\n"
+        f"{prefix}_run accepts contiguous finite floats. The 'both' package defaults to FP32.\n"
+        "INT8 and INT16 packages accept float tensors through _run_quantized, including negative values.\n"
+        "Only _run_int8 interprets input as uint8 codes using manifest input_quantization.\n"
+        f"{manifest['activation_quantization'] or 'All graph stages use FP32.'}\n"
+        "Output is committed only after successful inference. Single-call entry points start from zero state.\n\n"
+        + port_note + rnn_note + bundled_build_notes(manifest["bundled_runtime"]) + "\n", encoding="utf-8")
+
+
 def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None,
                calibration_data=None, calibration_samples=256, row_methods=None,
-               matching_report=None) -> dict:
+               matching_report=None, projection=None) -> dict:
     """Render the selected layout without searching again or modifying the preview."""
     spec, o, layout = deployment.spec, deployment.options, deployment.layout
     prefix, precision, target = o.prefix, o.precision, o.runtime_target
@@ -78,6 +356,9 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
     weight_scaling, mse_min_ratio, mse_steps = o.weight_scaling, o.mse_min_ratio, o.mse_steps
     activation_policy = o.activation_policy
     plan = layout.plan
+    promoted = set(plan.recurrent.get("int16_activations", ()))
+    if projection is not None and plan.recurrent:
+        plan = replace(plan, recurrent={**plan.recurrent, "hidden_code_limit": projection.limit})
     calibration, output_peaks, rounding = None, None, None
     if activation_policy == "static":
         from .graph_calibration import calibrate_graph
@@ -93,108 +374,57 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
         plan = replace(plan, scales=steps, peaks={})
     elif calibration_data is not None:
         raise ConversionError("Calibration data requires static activation quantization")
-    float_nodes = plan.floating
-    floating, quantized, needed_scales = layout.kinds
-    offsets, members = layout.offsets, layout.members
+    _, quantized, _ = layout.kinds
+    members = layout.members
     locations, memory = layout.locations, layout.memory
+    if projection is not None and plan.recurrent:
+        locations = {**locations, "recurrent": plan.recurrent}
     nodes = spec.metadata["nodes"]
-    ops = {node["op"] for node in nodes}
     names = {key: f"graph_param_{i}" for i, key in enumerate(spec.arrays)}
-    configurations = [config_decl(spec, i, node, plan) for i, node in enumerate(nodes)
-                      if node["op"] in AFFINE | POOL | ADAPTIVE
-                      and not (precision == "int8" and
-                               (i in plan.integer_units or i in plan.dynamic_units)
-                               and (node["op"] in graph_integer.MEAN or i in plan.fused_max_pools))]
-    # A MaxAbs (or clipped) row scale is at most max(|w|)/limit with a 1e-12
-    # floor. The extra factor of two keeps the float32 rounding boundary clear.
+    # A projection fit can grow a MaxAbs scale by at most 8%. The factor of
+    # two below covers that and the float32 rounding boundary.
     # Ordinary models compile out the exceptional rescale path altogether.
+    activation_limit = 32767 if promoted else plan.numeric.limit
+    if plan.unsigned_head is not None:
+        activation_limit = max(activation_limit, 255)
     wide_rescale = any(
-        max(float(a.max()), -float(a.min())) * (2 * plan.numeric.limit * math.prod(a.shape[1:])) > float(np.finfo(np.float32).max)
+        max(float(a.max()), -float(a.min())) * (2 * activation_limit * math.prod(a.shape[1:])) > float(np.finfo(np.float32).max)
         for a in (spec.arrays[key] for key in quantized)
     )
-    source = [kernel_source(spec, precision, wide_rescale, plan, target),
-              *configurations, emit_common(prefix)]
-    modes = ("fp32", "int8") if precision == "both" else (precision,)
-    continuation = layout.continuation
-    entries = []
-    for mode in modes:
-        use_codes = mode != "fp32"
-        source.append(emit_execution(spec, prefix, offsets, names, use_codes, plan, continuation))
-        for suffix in (("run_int8", "run_quantized") if use_codes else ("run_fp32",)):
-            source.append(emit_entry(prefix, suffix, mode, offsets[-1], input_scale, input_zero_point,
-                                 plan, continuation))
-            entries.append((suffix, mode, "uint8_t" if suffix == "run_int8" else "float"))
-    stream_api = ""
-    if continuation is not None:
-        stream_api = graph_stream.header(continuation, prefix, entries)
-        source.append(graph_stream.source(continuation, prefix, entries, input_scale, input_zero_point))
-    delegate = "run_quantized" if precision in ("int8", "int16") else "run_fp32"
-    source.append(f"""
-{entry_signature(prefix, "run")}
-{{
-    return {prefix}_{delegate}(input, input_elements, logits, logits_capacity, workspace);
-}}
-""")
+    source, stream_api = _execution_sections(deployment, plan, names, wide_rescale)
+
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
     header = emit_header(spec, prefix, precision, members, stream_api=stream_api)
     (output / "model.h").write_text(header, encoding="utf-8")
-    errors = {}
     with (output / "model.c").open("w", encoding="utf-8") as stream:
-        stream.write('/** @file model.c\n'
-                     ' *  @brief 使用只读模型参数执行导出的算子图。\n */\n'
-                     '\n#include "model.h"\n\n#include <float.h>\n#include <math.h>\n#include <string.h>\n\n'
-                     '_Static_assert(sizeof(float) == 4 && FLT_RADIX == 2 && FLT_MANT_DIG == 24\n'
-                     '               && FLT_MAX_EXP == 128, "This model requires binary32 float");\n\n'
-                     'enum { CNN_NORMAL = 0, CNN_DATA_EXCEPTION = 3, CNN_POINTER_NULL = 8 };\n\n')
-        if plan.gate_owner is not None:
-            stream.write('#ifndef NN_GRAPH_FIXED_GATES\n#define NN_GRAPH_FIXED_GATES 1\n'
-                         '#elif NN_GRAPH_FIXED_GATES != 1\n'
-                         '#error "This export requires NN_GRAPH_FIXED_GATES=1"\n#endif\n\n')
-        if target in RISCV_TARGETS:
-            stream.write(riscv_preamble(target) + "\n")
-        if target == "stm32f407-no-dsp":
-            stream.write("#if defined(__arm__) && (!defined(__ARM_ARCH_7M__) || defined(__ARM_FEATURE_DSP) \\\n"
-                         "    || defined(__ARM_PCS_VFP) || (defined(__ARM_FP) && __ARM_FP != 0))\n"
-                         '#error "Use the Armv7-M soft-float build flags in README.txt"\n#endif\n\n')
-        if graph_q28.gate_nodes(plan):
-            _write_c_array(stream, "graph_gate_tail", graph_q28.gate_table())
-        fixed_weights = {nodes[i]["params"]["weight"] for i in plan.q28} if plan.scales else set()
-        row_scales = {}
-        for key, array in spec.arrays.items():
-            if not np.all(np.isfinite(array)) or array.dtype != np.float32:
-                raise ConversionError(f"Expected finite FP32 parameter tensor: {key}")
-            if key in floating:
-                _write_c_array(stream, names[key], array)
-            if key in quantized:
-                try:
-                    codes, scales, _, errors[key] = quantize_rows(
-                        array, row_methods[key] if row_methods else weight_scaling,
-                        mse_min_ratio, mse_steps, numeric=plan.numeric)
-                except ValueError as error:
-                    raise ConversionError(str(error)) from error
-                if rounding is not None:
-                    rounding.apply(key, array, codes, scales, plan.scales, errors[key])
-                _write_c_array(stream, names[key] + "_q", codes)
-                if key in needed_scales:
-                    _write_c_array(stream, names[key] + "_scale", scales)
-                if key in fixed_weights:
-                    row_scales[key] = scales
-        if fixed_weights:
+        _write_preamble(stream, o, plan)
+        parameters = _write_parameters(stream, deployment, plan, names, projection=projection,
+                                       row_methods=row_methods, rounding=rounding)
+        # Choose the fractional precision from the actual integer weights after fitting.
+        preferred = graph_integer.preferred_shift(parameters.dot_limit)
+        bits = o.fraction_bits if o.fraction_bits is not None else preferred
+        if plan.scales and plan.q28:
             if plan.direct_input:
                 step = plan.scales[plan.input_consumer][0]
                 table = graph_integer.encode_bytes(input_scale, input_zero_point, step)
                 _write_c_array(stream, "q28_input_codes", table)
-            for name, array in graph_integer.constants(spec, plan, row_scales, calibration,
+            for name, array in graph_integer.constants(spec, plan, parameters.row_scales, calibration,
                                                         output_peaks, lookup_inputs,
                                                         graph_q28.static_rows,
-                                                        adaptive=o.adaptive_q28):
+                                                        adaptive=o.adaptive_q28,
+                                                        fraction_bits=o.fraction_bits,
+                                                        preferred=preferred):
                 _write_c_array(stream, name, array)
             bounds = calibration["affine_bounds"]
             stream.write(f"#define GRAPH_GAIN_INT32 {int(bounds['gain_int32'])}\n")
             stream.write(f"#define GRAPH_ROUND_INT32 {int(bounds['rounded_int32'])}\n\n")
         if plan.q28:
-            bits = calibration["affine_fraction_bits"] if o.adaptive_q28 else 28
+            if plan.scales:
+                bits = calibration.get("affine_fraction_bits", 28)
+            if not plan.scales:
+                stream.write(f"#define GRAPH_NORMALIZE_ROWS {int(o.adaptive_q28)}\n")
+                stream.write(f"#define GRAPH_MANUAL_SHIFT {int(o.fraction_bits is not None)}\n")
             stream.write(f"enum {{ GRAPH_AFFINE_BITS = {bits} }};\n\n")
         for index, steps in plan.scales.items():
             if needs_step(plan, index):
@@ -215,126 +445,65 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
                                         "rounding": "reconstruct" if rounding else "ties_to_even",
                                         "mse_min_ratio": mse_min_ratio if weight_scaling != "maxabs" else None,
                                         "mse_steps": mse_steps if weight_scaling != "maxabs" else None},
-                "weight_quantization_error": errors,
+                "weight_quantization_error": parameters.errors,
                 "activation_quantization": "INT8 Conv/Linear quantize the input tensor dynamically. "
                     "RNN/GRU/LSTM encode inputs and hidden state per step. Products accumulate in int32. "
-                    "Bias, nonlinearities, recurrent states and inter-operator tensors use FP32.",
+                    "Bias, recurrent states and inter-operator tensors use FP32.",
                 "runtime_allocation": "none", "workspace_members": memory["workspace_members"], **locations,
                 "workspace_bytes_lower_bound": memory["workspace_bytes_lower_bound"],
                 "workspace_size": "query <prefix>_workspace_size() on target ABI",
                 "workspace_alignment": "query <prefix>_workspace_alignment() on target ABI",
                 "weight_cache": memory["weight_cache"], "parameter_bytes": memory["parameter_array_bytes"],
                 "bundled_runtime": runtime}
-    if matching_report is not None:
+    if plan.unsigned_head is not None:
+        manifest["unsigned_relu"] = dict(
+            producer=plan.unsigned_head, consumer=plan.q28[plan.unsigned_head].consumer,
+            logical_range=[0, 255], stored_zero_point=-128, rounding="ties_to_even")
+        manifest["q28"] = dict(manifest["q28"], range_exception=manifest["unsigned_relu"])
+    if row_methods:
         choices = set(row_methods.values())
         selection = manifest["weight_quantization"]
         selection["methods"] = row_methods
         selection["scale_selection"] = next(iter(choices)) if len(choices) == 1 else "mixed"
-        clipped = choices != {"maxabs"}
+        if projection is not None:
+            if "activation_projection" in choices:
+                selection["rounding"] = "activation_projection"
+            if "dynamic_replay" in choices:
+                selection["rounding"] = "dynamic_replay"
+            if ("stream_projection" in choices
+                    or projection.output_method in ("trajectory", "group_codes")):
+                selection["rounding"] = "stream_projection"
+            if projection.output_key is not None:
+                selection["output_calibration"] = projection.output_method
+        clipped = bool(choices.intersection(("mse", "refine")))
         selection["mse_min_ratio"] = mse_min_ratio if clipped else None
         selection["mse_steps"] = mse_steps if clipped else None
+    if matching_report is not None:
         manifest["weight_matching"] = matching_report
     if "ports" in spec.metadata:
         manifest["ports"] = spec.metadata["ports"]
     if "optimization" in deployment.memory:
         manifest["optimization"] = deployment.memory["optimization"]
     if o.adaptive_q28:
-        manifest["q28"] = {**manifest["q28"], "adaptive_affine_bits": True,
-                           "affine_fraction_bits": calibration["affine_fraction_bits"]}
-    if precision != "fp32" and ops & GRAPH_INT8_POINTWISE:
-        manifest["activation_quantization"] = (
-            "Conv/Linear inputs and recurrent products use dynamic INT8. Abs/SiLU quantize each input "
-            "tensor symmetrically (zero point 0, scale=max(max(abs(x))/127,1e-12)), compute signed "
-            "INT8 output codes at the same scale, then decode to the FP32 graph arena. "
-            "Other nonlinearities and recurrent states use FP32.")
-    if plan.per_channel:
-        manifest["depthwise_per_channel_nodes"] = [nodes[i]["name"] for i in sorted(plan.per_channel)]
-        manifest["activation_quantization"] += (
-            " For depthwise_per_channel_nodes, each input plane has its own dynamic scale "
-            "max(max(abs(x_channel))/127,1e-12), int8 [-127,127], nearest even rounding.")
-    if calibration is not None:
-        manifest["activation_calibration"] = calibration
-        manifest["activation_quantization"] = (
-            "Static signed INT8 input steps for quantized Conv, Linear, Abs and SiLU. "
-            "Listed per-channel depthwise nodes use one input step per channel. "
-            "Out-of-range activations saturate. Bias and inter-operator tensors remain FP32.")
-    if precision == "int16":
-        manifest["activation_quantization"] = (
-            f"{activation_policy.capitalize()} INT16 inputs to quantized Conv/Linear. "
-            "Depthwise planes use separate steps when listed. RNN/GRU/LSTM inputs and hidden "
-            "projections use per-step dynamic INT16. Codes in [-32767,32767] round to nearest "
-            "even and saturate. Products accumulate in int64. Bias, nonlinearities, state and "
-            "inter-operator tensors use FP32.")
-    if precision != "fp32":
-        manifest["quantized_projection"] = {
-            "weight_bits": plan.numeric.bits, "input_bits": plan.numeric.bits,
-            "accumulator_bits": plan.numeric.accumulator_bits,
-            "rescale": "q28_on_selected_edges" if plan.q28 else "fp32",
+        manifest["q28"] = {**manifest["q28"], "adaptive_affine_bits": True}
+        if plan.scales:
+            manifest["q28"]["affine_fraction_bits"] = calibration["affine_fraction_bits"]
+    if plan.q28 and not plan.scales:
+        policy = deployment.memory["q28"]["dynamic_affine"]
+        manifest["q28"] = dict(manifest["q28"], dynamic_affine=policy)
+    if plan.q28 and parameters.has_affine:
+        # Keep the memory plan independent of post-fit numerical choices.
+        # The final projection shift belongs to the exported model only.
+        manifest["integer_rescale"] = {
+            "selection": ("normalize" if o.adaptive_q28 else
+                          "manual" if o.fraction_bits is not None else "auto"),
+            "fraction_bits": None if o.adaptive_q28 and not plan.scales else bits,
+            "signed_dot_bound": parameters.dot_limit,
+            "reference_input_peak": 1.0,
+            "dynamic_range_guard": not bool(plan.scales),
         }
-    if float_nodes:
-        manifest["fp32_depthwise_nodes"] = [nodes[i]["name"] for i in sorted(float_nodes)]
-        manifest["activation_quantization"] += (
-            " Depthwise convolutions listed in fp32_depthwise_nodes use FP32 inputs and weights.")
-    if plan.q28:
-        manifest["activation_quantization"] = (
-            f"{activation_policy.capitalize()} signed INT8. See q28.paths for integer edges, "
-            "q28.lookup_entries for calibrated activation tables, and q28.fused_residuals "
-            "for projections with one rounding after addition. Final scores and unsupported "
-            "boundaries use FP32. Dynamic channels outside the safe Q28 range use FP32.")
-        if o.adaptive_q28:
-            manifest["activation_quantization"] += (
-                f" Static projection and merged residual coefficients use {bits} fractional bits."
-                " Other fixed-point stages use Q28.")
-        if not plan.scales:
-            manifest["activation_quantization"] += (
-                " See q28.dynamic_buffers for retained and recomputed output channels.")
-            if graph_q28.gate_nodes(plan):
-                manifest["activation_quantization"] += (
-                    " q28.dynamic_gates shares one table for peaks and outputs. Q16 peaks"
-                    " below 1/32 or unsafe affine coefficients use scalar FP32 evaluation"
-                    " with direct INT8 output.")
-    if precision != "fp32" and depthwise_indices(spec) and not plan.floating:
-        mode = "per_channel" if plan.per_channel else "per_tensor"
-        manifest["depthwise_activation"] = mode
-        if plan.per_channel:
-            manifest["activation_quantization"] += (
-                " Depthwise inputs use independent channel scales."
-                " Dynamic Q28 channel_links pass codes and steps directly.")
-        else:
-            manifest["activation_quantization"] += (
-                " Depthwise inputs share one scale. Verify accuracy against per-channel"
-                " and FP32 before deployment.")
-    if precision == "fp32":
-        for field in ("weight_quantization", "activation_quantization", "input_quantization"):
-            manifest[field] = None
+    _record_activation_policy(manifest, spec, plan, calibration, bits)
     (output / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
                                           encoding="utf-8")
-    (output / "example.c").write_text(render_c(_example(prefix)), encoding="utf-8")
-    rnn_note = ""
-    if any(node["op"] == "rnn" and node["attrs"]["nonlinearity"] == "tanh" for node in nodes):
-        rnn_note = ("The tanh RNN uses the target libm by default. For cross-platform replay, compile model.c "
-                    "on host and device with -DAI_MODEL_PORTABLE_RNN_TANH=1, IEEE binary32 round-to-nearest, "
-                    "-fno-fast-math and -ffp-contract=off. This selects a fixed float approximation for the "
-                    "RNN hidden update. Validate its scores on your own inputs.\n")
-    if plan.gate_owner is not None:
-        rnn_note = ("Q20 gate interpolation is enabled for quantized recurrent layers. "
-                    "Use -ffp-contract=off -fno-fast-math and validate long streams.\n"
-                    + (rnn_note if precision == "both" else ""))
-    if matching_report is not None:
-        rnn_note += ("Weight matching used independent inputs with zero initial state. "
-                     "Validate accuracy on separate data. Continuous streams require separate testing.\n")
-    port_note = ""
-    if "ports" in manifest:
-        port_note = ("Pack named tensors in manifest.ports order. Offsets in model.h count elements.\n"
-                     "Read each output separately. Use float input if the ports need different scales.\n")
-    (output / "README.txt").write_text(
-        f"Input tensor {spec.dimensions['input_shape']}; output tensor {spec.dimensions['output_shape']}.\n"
-        f"Compile model.c and include model.h. The fixed graph needs no heap or external inference library.\n"
-        f"Provide one static {prefix}_workspace_t per concurrent caller and call {prefix}_init once.\n"
-        f"{prefix}_run accepts contiguous finite floats. The 'both' package defaults to FP32.\n"
-        "INT8 and INT16 packages accept float tensors through _run_quantized, including negative values.\n"
-        "Only _run_int8 interprets input as uint8 codes using manifest input_quantization.\n"
-        f"{manifest['activation_quantization'] or 'All graph stages use FP32.'}\n"
-        "Output is committed only after successful inference. States start from zero on every call.\n\n"
-        + port_note + rnn_note + bundled_build_notes(runtime) + "\n", encoding="utf-8")
+    _write_usage(output, manifest, plan, matching_report, projection)
     return manifest

@@ -7,6 +7,10 @@
 #define AI4C_GRAPH_FEEDBACK_H_
 
 #if GRAPH_RECURRENT_S8
+#if GRAPH_HIDDEN_LIMIT < 1 || GRAPH_HIDDEN_LIMIT > 127
+#error "Invalid hidden state INT8 limit"
+#endif
+
 /* 两步投影只保存输入的点积与步长。反馈始终使用上一步的实际输出。 */
 typedef struct graph_feedback {
     const graph_direction_t *cfg;
@@ -19,10 +23,24 @@ typedef struct graph_feedback {
 #endif
 } graph_feedback_t;
 
-static inline float graph_encode_step(const graph_recurrent_input_t *src, int8_t *codes)
+static inline float graph_encode_step(const graph_recurrent_input_t *src, int8_t *codes,
+                                      const graph_direction_t *cfg)
 {
     const size_t offset = src->index * src->width;
 
+#if defined(GRAPH_MIXED_INPUT)
+    if (cfg->wide_input) {
+        if (src->values != NULL) {
+            return graph_encode_mixed(src->values + offset, src->width, codes);
+        }
+
+        return graph_mixed_bytes(src->chunk->bytes + offset, src->width, codes,
+                                 src->chunk->scale, src->chunk->zero_point);
+    }
+
+#else
+    (void)cfg;
+#endif
     if (src->values != NULL) {
         return graph_quantize(src->values + offset, src->width, codes);
     }
@@ -31,7 +49,7 @@ static inline float graph_encode_step(const graph_recurrent_input_t *src, int8_t
                               src->chunk->scale, src->chunk->zero_point);
 }
 
-/* 输入与反馈的权重逐行定标。浮点路径保留两个偏置的原始加法顺序。 */
+/* 输入与反馈的权重逐行定标。分别恢复量纲再相加，保留两个偏置的原始加法顺序。 */
 static inline float graph_merge_feedback(const graph_feedback_t *frame, size_t row,
                                          int32_t input_sum, int32_t hidden_sum)
 {
@@ -42,7 +60,7 @@ static inline float graph_merge_feedback(const graph_feedback_t *frame, size_t r
 
 #if defined(GRAPH_HAS_GRU)
     /* 重置门在当前步已经写回。直接读取门区，避免另存一份候选反馈。
-     * 这里有数据相关的乘法，不能套用其余门的线性 Q28 合并。 */
+     * 这里有数据相关的乘法，不能套用其余门的线性定点合并。 */
     if (frame->cfg->gates == 3u && row >= 2u * frame->cfg->hidden) {
         const size_t index = row - 2u * frame->cfg->hidden;
         const float reset = graph_gru_sigmoid(frame->cfg, frame->gates[index]);
@@ -50,24 +68,6 @@ static inline float graph_merge_feedback(const graph_feedback_t *frame, size_t r
         const float feedback = graph_rescale(hidden_sum, h->scales[row], frame->hidden_scale) + bh;
 
         return input + reset * feedback;
-    }
-
-#endif
-#if GRAPH_RECURRENT_Q28
-    /* 两个乘数使用相同的 Q28 单位。限制到 2^30 以内，两个 INT32 点积
-     * 的乘积和再加 INT32 偏置仍小于 2^63。过小的增益不能舍为零。 */
-    const float unit = 268435456.0f;
-    const float mx = (frame->input_scale * x->scales[row]) * unit;
-    const float mh = (frame->hidden_scale * h->scales[row]) * unit;
-    const float bias = (bx + bh) * unit;
-
-    if (mx >= 1.0f && mx <= 1073741824.0f && mh >= 1.0f && mh <= 1073741824.0f
-            && fabsf(bias) < 2147483648.0f) {
-        const int64_t a = (int64_t)input_sum * nn_round_bounded_i32(mx);
-        const int64_t b = (int64_t)hidden_sum * nn_round_bounded_i32(mh);
-        const int64_t value = a + b + nn_round_bounded_i32(bias);
-
-        return graph_s16_to_float(value) * (1.0f / 268435456.0f);
     }
 
 #endif
@@ -85,6 +85,24 @@ static GRAPH_PROJECT_INLINE void graph_project_steps(
 {
     size_t row = 0u;
 
+#if defined(GRAPH_MIXED_INPUT)
+    /* 两步的编码连续存储。读取同一行权重后，分别保存两个时间步的点积。 */
+    if (cfg->wide_input) {
+        const int8_t *second = codes + cfg->inputs * sizeof(int16_t);
+
+        for (; row < rows; ++row) {
+            const int8_t *weights = cfg->input.codes + row * cfg->inputs;
+            const int32_t first_sum = graph_dot_mixed(codes, weights, cfg->inputs);
+            const int32_t next_sum = graph_dot_mixed(second, weights, cfg->inputs);
+
+            memcpy(gates + row, &first_sum, sizeof(first_sum));
+            memcpy(gates + rows + row, &next_sum, sizeof(next_sum));
+        }
+
+        return;
+    }
+
+#endif
 #if GRAPH_USE_ARM_DSP && !defined(__OPTIMIZE_SIZE__)
     for (; rows - row >= 2u; row += 2u) {
         int32_t sums[4];
@@ -106,6 +124,91 @@ static GRAPH_PROJECT_INLINE void graph_project_steps(
 }
 #endif
 
+/* 编码宽度由导出时的矩阵描述符决定。普通路径仍使用目标平台的 INT8 内核。 */
+static inline int32_t graph_projection_dot(const int8_t *codes, const int8_t *weights,
+                                           size_t width, int32_t wide)
+{
+#if defined(GRAPH_MIXED)
+    if (wide) {
+        return graph_dot_mixed(codes, weights, width);
+    }
+
+#else
+    (void)wide;
+#endif
+    return graph_dot_codes(codes, weights, width);
+}
+
+#if GRAPH_USE_DUAL_ROW
+static inline void graph_projection_pair(const int8_t *codes, const int8_t *weights,
+                                         size_t width, int32_t wide, int32_t sums[2])
+{
+#if defined(GRAPH_MIXED)
+    if (wide) {
+#if GRAPH_USE_ARM_DSP && GRAPH_INLINE_DIRECTIONS
+        /* 相邻两行共享同一组已编码的激活，交错更新两个独立累加器。
+         * 宽投影的行宽上限同 graph_dot_mixed，尾部仍按原序读取。 */
+        int32_t a = 0, b = 0;
+        size_t i = 0u;
+
+#if NN_GRAPH_M_CORE == 7 && !defined(GRAPH_HAS_GRU) && !defined(__OPTIMIZE_SIZE__) \
+    && defined(__GNUC__) && __GNUC__ >= 8 && !defined(__clang__)
+        /* M7 上连续处理两组权重，交错发射加载与双乘加。保留标量尾部。 */
+#pragma GCC unroll 2
+#endif
+        for (; width - i >= 4u; i += 4u) {
+            const uint32_t x = graph_load_four(weights + i);
+            const uint32_t y = graph_load_four(weights + width + i);
+            const int16x2_t even = (int16x2_t)graph_load_four(codes + 2u * i);
+            const int16x2_t odd = (int16x2_t)graph_load_four(codes + 2u * i + 4u);
+
+            a = __smlad(even, __sxtb16((int8x4_t)x), a);
+            b = __smlad(even, __sxtb16((int8x4_t)y), b);
+            a = __smlad(odd, graph_extend_odd(x), a);
+            b = __smlad(odd, graph_extend_odd(y), b);
+        }
+
+        for (; i < width; ++i) {
+            int16_t value;
+
+            memcpy(&value, codes + i * sizeof(value), sizeof(value));
+            a += (int32_t)value * weights[i];
+            b += (int32_t)value * weights[width + i];
+        }
+
+        sums[0] = a;
+        sums[1] = b;
+#else
+        sums[0] = graph_dot_mixed(codes, weights, width);
+        sums[1] = graph_dot_mixed(codes, weights + width, width);
+#endif
+
+        return;
+    }
+
+#else
+    (void)wide;
+#endif
+    graph_dense_pair(codes, weights, (int32_t)width, sums);
+}
+
+/* 两个投影都写回后再检查，避免在两个独立乘加之间插入浮点比较。 */
+static inline int32_t graph_gate_pair_finite(const float *pair)
+{
+#if NN_GRAPH_FAST_DYNAMIC
+    uint32_t first, second;
+
+    /* binary32 去掉符号位后，指数全为 1 表示无穷大或 NaN。 */
+    memcpy(&first, pair, sizeof(first));
+    memcpy(&second, pair + 1, sizeof(second));
+
+    return (first << 1) < UINT32_C(0xff000000) && (second << 1) < UINT32_C(0xff000000);
+#else
+    return isfinite(pair[0]) && isfinite(pair[1]);
+#endif
+}
+#endif
+
 /* 所有门都必须读完同一份旧状态，才能原地写入下一步状态。 */
 static GRAPH_PROJECT_INLINE int32_t graph_project_feedback(
     const graph_feedback_t *frame, float *gates, const float *saved)
@@ -113,6 +216,13 @@ static GRAPH_PROJECT_INLINE int32_t graph_project_feedback(
     const graph_direction_t *cfg = frame->cfg;
     const size_t width = graph_hidden_width(cfg);
     const size_t rows = graph_gate_rows(cfg);
+#if defined(GRAPH_MIXED)
+    const int32_t wide_x = cfg->wide_input;
+    const int32_t wide_h = cfg->wide_hidden;
+#else
+    const int32_t wide_x = 0;
+    const int32_t wide_h = 0;
+#endif
     size_t row = 0u;
 
 #if GRAPH_USE_DUAL_ROW
@@ -123,18 +233,18 @@ static GRAPH_PROJECT_INLINE int32_t graph_project_feedback(
         if (saved != NULL) {
             memcpy(input, saved + row, sizeof(input));
         } else {
-            graph_dense_pair(frame->input, cfg->input.codes + row * cfg->inputs,
-                             (int32_t)cfg->inputs, input);
+            graph_projection_pair(frame->input, cfg->input.codes + row * cfg->inputs,
+                                  cfg->inputs, wide_x, input);
         }
 
         if (frame->hidden != NULL) {
-            graph_dense_pair(frame->hidden, cfg->recurrent.codes + row * width,
-                             (int32_t)width, hidden);
+            graph_projection_pair(frame->hidden, cfg->recurrent.codes + row * width,
+                                  width, wide_h, hidden);
         }
 
         gates[row] = graph_merge_feedback(frame, row, input[0], hidden[0]);
         gates[row + 1u] = graph_merge_feedback(frame, row + 1u, input[1], hidden[1]);
-        if (!isfinite(gates[row]) || !isfinite(gates[row + 1u])) {
+        if (!graph_gate_pair_finite(gates + row)) {
             return CNN_DATA_EXCEPTION;
         }
     }
@@ -143,14 +253,14 @@ static GRAPH_PROJECT_INLINE int32_t graph_project_feedback(
     for (; row < rows; ++row) {
         const int8_t *weights = cfg->recurrent.codes + row * width;
         const int32_t hidden = frame->hidden == NULL ? 0
-            : graph_dot_codes(frame->hidden, weights, width);
+            : graph_projection_dot(frame->hidden, weights, width, wide_h);
         int32_t input;
 
         if (saved != NULL) {
             memcpy(&input, saved + row, sizeof(input));
         } else {
-            input = graph_dot_codes(frame->input, cfg->input.codes + row * cfg->inputs,
-                                    cfg->inputs);
+            input = graph_projection_dot(frame->input, cfg->input.codes + row * cfg->inputs,
+                                         cfg->inputs, wide_x);
         }
 
         gates[row] = graph_merge_feedback(frame, row, input, hidden);
@@ -162,18 +272,39 @@ static GRAPH_PROJECT_INLINE int32_t graph_project_feedback(
     return CNN_NORMAL;
 }
 
+#if !GRAPH_RECURRENT_BOUNDED
+/* 仅在反馈点积前临时升位。跨步保存的隐藏状态仍为 FP32。 */
+static inline float graph_encode_hidden(const graph_direction_t *cfg, const float *values,
+                                        int8_t *codes)
+{
+    const size_t width = graph_hidden_width(cfg);
+
+#if defined(GRAPH_MIXED_FEEDBACK)
+    if (cfg->wide_hidden) {
+        return graph_encode_mixed(values, width, codes);
+    }
+
+#endif
+    return graph_quantize_limit(values, width, codes, (float)GRAPH_HIDDEN_LIMIT);
+}
+#endif
+
 /* 同一个流分块内配对。奇数末步不预读下一帧，反向层按执行次序编码。 */
 static GRAPH_DIRECTION_INLINE int32_t graph_recurrent_step(
     const graph_direction_t *cfg, graph_state_t state, graph_recurrent_input_t src,
     size_t step, float *next_scale)
 {
     const size_t rows = graph_gate_rows(cfg);
-    const size_t width = graph_hidden_width(cfg);
     const size_t first = src.chunk == NULL ? 0u : src.chunk->first;
     const int32_t zero = step == first && (src.chunk == NULL || src.chunk->fresh);
     const float *saved = NULL;
     int8_t *codes = (int8_t *)(void *)(state.gates + rows * (1u + GRAPH_RECURRENT_PAIR));
-    int8_t *hidden = codes + cfg->inputs * (1u + GRAPH_RECURRENT_PAIR);
+#if defined(GRAPH_MIXED_INPUT)
+    const size_t input_bytes = cfg->inputs * (cfg->wide_input ? sizeof(int16_t) : 1u);
+#else
+    const size_t input_bytes = cfg->inputs;
+#endif
+    int8_t *hidden = codes + input_bytes * (1u + GRAPH_RECURRENT_PAIR);
     graph_feedback_t frame = {
         .cfg = cfg, .input = codes, .input_scale = 1.0f, .hidden_scale = 1.0f,
 #if defined(GRAPH_HAS_GRU)
@@ -186,10 +317,10 @@ static GRAPH_DIRECTION_INLINE int32_t graph_recurrent_step(
         frame.input_scale = *next_scale;
         saved = state.gates + rows;
     } else {
-        frame.input_scale = graph_encode_step(&src, codes);
+        frame.input_scale = graph_encode_step(&src, codes, cfg);
         if (cfg->steps - step >= 2u) {
             src.index = cfg->reverse ? src.index - 1u : src.index + 1u;
-            *next_scale = graph_encode_step(&src, codes + cfg->inputs);
+            *next_scale = graph_encode_step(&src, codes + input_bytes, cfg);
             if (*next_scale == 0.0f || frame.input_scale == 0.0f) {
                 return CNN_DATA_EXCEPTION;
             }
@@ -200,7 +331,7 @@ static GRAPH_DIRECTION_INLINE int32_t graph_recurrent_step(
     }
 #else
     (void)next_scale;
-    frame.input_scale = graph_encode_step(&src, codes);
+    frame.input_scale = graph_encode_step(&src, codes, cfg);
 #endif
 
     if (frame.input_scale == 0.0f) {
@@ -211,6 +342,8 @@ static GRAPH_DIRECTION_INLINE int32_t graph_recurrent_step(
         frame.hidden = hidden;
 #if GRAPH_RECURRENT_BOUNDED
         /* tanh 与标准 LSTM 的隐藏输出在 [-1,1]，细胞状态仍保留浮点。 */
+        const size_t width = graph_hidden_width(cfg);
+
         frame.hidden_scale = 1.0f / 127.0f;
         for (size_t i = 0; i < width; ++i) {
             const float value = state.hidden[i];
@@ -222,7 +355,7 @@ static GRAPH_DIRECTION_INLINE int32_t graph_recurrent_step(
             hidden[i] = (int8_t)nn_round_bounded_i32(value * 127.0f);
         }
 #else
-        frame.hidden_scale = graph_quantize(state.hidden, width, hidden);
+        frame.hidden_scale = graph_encode_hidden(cfg, state.hidden, hidden);
 #endif
     }
 

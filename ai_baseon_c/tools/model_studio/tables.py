@@ -22,7 +22,7 @@ class ReportTables:
     def reset(self, report=None):
         """Never append rows from an old model after a failed import or reanalysis."""
         self.cancel()
-        self.report = report
+        self.report = dict(report) if report is not None else None
         for tree, key, formatter in self.tables.values():
             tree.delete(*tree.get_children())
             self.offsets[key] = 0
@@ -38,6 +38,19 @@ class ReportTables:
             tree.insert("", "end", iid=str(index), values=formatter(rows[index]))
         self.offsets[key] = stop
         return stop < len(rows)
+
+    def replace_rows(self, tab, rows):
+        """Filter one table without recomputing statistics or resetting other tabs."""
+        if self.report is None:
+            return
+        tree, key, formatter = self.tables[str(tab)]
+        self.cancel()
+        tree.delete(*tree.get_children())
+        self.offsets[key] = 0
+        self.report[key] = rows
+        if len(rows) <= self.BATCH_SIZE:
+            self._append(tree, key, formatter)
+        self._resume()
 
     def _resume(self, event=None):
         self.cancel()

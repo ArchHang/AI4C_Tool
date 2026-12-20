@@ -15,10 +15,25 @@
 #endif
 
 /* GRAPH_PADDED_THREE */
-#if GRAPH_PADDED_THREE && NN_GRAPH_USE_WINDOW && GRAPH_ARM_ALLOWED \
-    && (GRAPH_PACK_REFERENCE || (defined(__ARM_ARCH_PROFILE) && __ARM_ARCH_PROFILE == 'M'))
+/* GCC 需要把窗口循环内联到扫描处，才可消去窄平面合并池化时的中间读写。
+ * 此分支只使用标量乘加，与整数 DSP 独立。显式选层、选窗口时遵循工程配置。 */
+#if (defined(GRAPH_COMPACT_POOL_ROWS) || (defined(GRAPH_SEPARABLE_ROWS) && GRAPH_USE_ARM_DSP)) \
+    && (!defined(GRAPH_SEPARABLE_ROWS) || !defined(GRAPH_Q28_STATIC) \
+        || !GRAPH_Q28_STATIC || NN_GRAPH_M_CORE == 4) \
+    && NN_GRAPH_USE_WINDOW == 2 && !GRAPH_LAYER_MIX \
+    && (defined(__ARM_ARCH_7EM__) || (defined(__ARM_ARCH_7M__) && NN_GRAPH_M_CORE != 0)) \
+    && defined(__GNUC__) && !defined(__clang__) && defined(__OPTIMIZE__) \
+    && !defined(NN_GRAPH_POOL3_LAYER) && (!defined(NN_GRAPH_INLINE_Q28) || NN_GRAPH_INLINE_Q28) \
+    && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE) \
+    && (!defined(NN_FORCE_SCALAR) || !NN_FORCE_SCALAR)
+#define GRAPH_INLINE_POOL_ROWS 1
+#endif
+
+#if defined(GRAPH_INLINE_POOL_ROWS) || (GRAPH_PADDED_THREE && NN_GRAPH_USE_WINDOW \
+    && GRAPH_ARM_ALLOWED && (GRAPH_PACK_REFERENCE \
+    || (defined(__ARM_ARCH_PROFILE) && __ARM_ARCH_PROFILE == 'M')))
 #define GRAPH_ROW3_WINDOW 1
-_Static_assert(GRAPH_TILE_WIDTH == 4, "Row kernel needs four adjacent columns");
+typedef char graph_row_requires_four_columns_t[GRAPH_TILE_WIDTH == 4 ? 1 : -1];
 
 /* 同一张图可以含有不同核宽。只有窄平面的 3×3 卷积允许跨过左右边缘。 */
 static inline int32_t graph_row3_allowed(const graph_spatial_t *s)

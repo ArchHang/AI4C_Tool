@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -89,9 +90,22 @@ def rebuild_cnn(state, metadata):
 
 
 class CLayoutTests(unittest.TestCase):
+    def check_c99(self, path, source):
+        # Some hosts accept newer language features even with -std=c99.
+        # Check inactive preprocessor arms and private kernel templates too.
+        self.assertNotRegex(
+            source,
+            r"\b(?:_Alignas|_Alignof|_Atomic|_Generic|_Noreturn|_Static_assert|"
+            r"_Thread_local|static_assert|max_align_t|(?:FLT|DBL|LDBL)_TRUE_MIN|"
+            r"timespec_get|TIME_UTC|aligned_alloc|at_quick_exit|quick_exit)\b"
+            r"|#\s*include\s*[<\"](?:stdalign|stdatomic|stdnoreturn|threads|uchar)\.h",
+            str(path),
+        )
+
     def check_layout(self, path):
         """Catch common template regressions without requiring clang-format at export time."""
         source = path.read_text(encoding="utf-8")
+        self.check_c99(path, source)
         self.assertFalse(source.startswith("\n"), path)
         self.assertTrue(source.endswith("\n") and not source.endswith("\n\n"), path)
         previous = ""
@@ -130,6 +144,13 @@ class CLayoutTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "outer block"):
                 self.check_layout(path)
 
+    def test_c99_harnesses_and_templates(self):
+        for folder in ("tests", "tools"):
+            for path in (LIBRARY / folder).rglob("*"):
+                if path.is_file() and path.name.endswith((".c", ".h", ".c.in", ".h.in")):
+                    with self.subTest(path=path):
+                        self.check_c99(path, path.read_text(encoding="utf-8"))
+
     def test_runtime_layout(self):
         for folder in ("include", "src", "tests/fixtures/recurrent", "tools/model_converter"):
             for path in (LIBRARY / folder).rglob("*.[ch]"):
@@ -152,9 +173,44 @@ class CLayoutTests(unittest.TestCase):
                     with self.subTest(model=name, filename=filename):
                         self.check_layout(dest / filename)
                 source = (dest / "model.c").read_text(encoding="utf-8")
+                self.assertEqual(source.count("@file "), 1)
+                self.assertIn("默认入口调用 acoustic_event_recognition_microcontroller_model_run_fp32", source)
+                if name == "cnn":
+                    self.assertIn("卷积块 1", source)
+                    self.assertIn("写入 q_b", source)
+                else:
+                    self.assertIn("内嵌源码 graph_conv.c.in", source)
+                    self.assertIn("节点 0 的权重", source)
                 self.assertIn("const uintptr_t second_address = (uintptr_t)second;\n\n    if", source)
                 self.assertIn("return CNN_POINTER_NULL;\n    }\n\n    if (workspace_bytes", source)
                 self.assertNotRegex(source, r"\n\};\nstatic const (?:float|int8_t) \w+\[")
+
+    def test_graph_comments_track_output_storage_and_fused_views(self):
+        from generate_example_models import image_classifier
+
+        with tempfile.TemporaryDirectory(dir=TEST_BUILD_DIR) as tmp:
+            root = Path(tmp)
+            model = image_classifier().eval()
+            checkpoint = save_graph_checkpoint(model, torch.zeros(1, 3, 16, 24), root / "image.pth")
+            package = root / "export"
+            convert_checkpoint(checkpoint, package, precision="int8", q28=True)
+            source = (package / "model.c").read_text(encoding="utf-8")
+            self.check_layout(package / "model.c")
+            self.check_layout(package / "model.h")
+            self.assertIn("默认入口调用 ai_model_run_quantized", source)
+            self.assertIn("节点 3 至 4，conv2d + relu", source)
+            self.assertIn("读取节点 5 的视图 6", source)
+            self.assertIn("节点 7，linear", source)
+            # The float pool output uses word indexing. The integer mean writes bytes.
+            pool = re.search(r"输出 FP32 \[1 x 8 x 8 x 12\]，arena 字节偏移 (\d+)。 \*/\n"
+                             r"    graph_pool\([^;]*workspace->arena \+ (\d+)u", source)
+            mean = re.search(r"输出 INT8 \[1 x 8\]，arena 字节偏移 (\d+)。[^;]*"
+                             r"const graph_q28_join_t join_5[^;]*;\s*"
+                             r"if \(graph_q28_join\(&join_5,[^,]*workspace->arena \+ (\d+)u", source)
+            self.assertIsNotNone(pool)
+            self.assertIsNotNone(mean)
+            self.assertEqual(int(pool[1]), 4 * int(pool[2]))
+            self.assertEqual(int(mean[1]), int(mean[2]))
 
     def test_streamed_arrays_preserve_values_across_chunks(self):
         for dtype, value in ((np.int8, -128), (np.int32, -2147483648),
@@ -171,7 +227,8 @@ class ExportedModel:
                  recurrent_block=1):
         suffix = ".dll" if os.name == "nt" else ".so"
         destination = directory / ("inference" + suffix)
-        cmd = ["gcc", "-std=c99", "-O3", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",
+        cmd = ["gcc", "-std=c99", "-pedantic-errors", "-O3", "-ffp-contract=off",
+               "-Wall", "-Wextra", "-Werror",
                "-shared", "-I" + str(LIBRARY / "include"), "-I" + str(directory)]
         if os.name != "nt":
             cmd.append("-fPIC")
@@ -321,6 +378,24 @@ class ConverterTests(unittest.TestCase):
         self.assertEqual((regular / "model.c").read_bytes(), b"complete")
         self.assertEqual(marker.read_bytes(), b"preserve")
 
+    def test_parallel_exports_can_create_a_common_parent(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        start = Barrier(4)
+
+        def publish(dst):
+            start.wait(timeout=10)
+            with staged_export(dst) as stage:
+                (stage / "model.c").write_text(dst.name, encoding="utf-8")
+            return (dst / "model.c").read_text(encoding="utf-8")
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for i in range(5):
+                parent = self.directory / f"shared-{i}"
+                paths = [parent / f"export-{n}" for n in range(4)]
+                self.assertEqual(list(pool.map(publish, paths)), [p.name for p in paths])
+
     def _cli_checkpoints(self):
         paths = {}
         for arch in ("cnn", "rnn", "lstm"):
@@ -370,7 +445,7 @@ class ConverterTests(unittest.TestCase):
             self.assertEqual(files, expected)
         runtime = output / "runtime"
         program = self.directory / ("model.exe" if os.name == "nt" else "model")
-        subprocess.run(["gcc", "-std=c11", "-I" + str(runtime), str(output / "example.c"),
+        subprocess.run(["gcc", "-std=c99", "-I" + str(runtime), str(output / "example.c"),
                         str(output / "model.c"), *map(str, runtime.glob("*.c")), "-lm", "-o", str(program)],
                        check=True, capture_output=True)
         subprocess.run([str(program)], check=True, capture_output=True)

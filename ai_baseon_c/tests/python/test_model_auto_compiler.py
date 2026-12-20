@@ -73,11 +73,27 @@ class CompilerTests(unittest.TestCase):
         self.assertEqual(report["memory"]["optimization"]["decision"], "no_integer_path")
         with self.assertRaises(ConversionError):
             plan_checkpoint(single, options=DeploymentOptions(q28=True))
-        invalid = (dict(optimize="faster"), dict(adaptive_q28=True),
+        with self.assertRaises(ConversionError):
+            plan_checkpoint(single, options=DeploymentOptions(adaptive_q28=True))
+        invalid = (dict(optimize="faster"), dict(adaptive_q28=True, precision="fp32"),
                    dict(adaptive_q28=True, activation_policy="static", precision="int16"))
         for settings in invalid:
             with self.assertRaises(ConversionError):
                 plan_checkpoint(self.image, options=DeploymentOptions(**settings))
+
+    def test_transport_cut_keeps_other_integer_paths_when_rom_is_tight(self):
+        model = nn.Sequential(nn.Conv1d(2, 12, 1), nn.ReLU(), nn.ZeroPad1d(1),
+                              nn.Conv1d(12, 2, 3), nn.Conv1d(2, 1, 1)).eval()
+        source = save_graph_checkpoint(model, torch.zeros(1, 2, 31), self.root / "pad.pth")
+        options = DeploymentOptions(activation_policy="static")
+        full = plan_checkpoint(source, options=options)
+        self.assertEqual(len(full["memory"]["q28"]["scale_preserving_nodes"]), 1)
+        limit = full["budget"]["parameter_bytes"] - 1
+        limited = plan_checkpoint(source, options=replace(options, flash_budget_bytes=limit))
+        self.assertTrue(limited["fits_budget"])
+        self.assertEqual(limited["memory"]["optimization"]["decision"], "without_transport")
+        self.assertFalse(limited["memory"]["q28"]["scale_preserving_nodes"])
+        self.assertTrue(limited["memory"]["q28"]["paths"])
 
     def test_partial_integer_plan_keeps_independent_outputs(self):
         with torch.random.fork_rng(devices=[]):
@@ -240,13 +256,13 @@ class CompilerTests(unittest.TestCase):
         calibration = self.root / "ones.npy"
         np.save(calibration, np.ones((1, n), np.float32))
         results = []
-        for adaptive in (False, True):
-            folder = self.root / f"precision_{adaptive}"
+        for name, options in (("manual", {"fraction_bits": 28}), ("auto", {}),
+                              ("normalized", {"adaptive_q28": True})):
+            folder = self.root / f"precision_{name}"
             manifest = convert_checkpoint(file, folder, activation_policy="static",
-                                          calibration_data=calibration, q28=True,
-                                          adaptive_q28=adaptive)
-            if adaptive:
-                self.assertGreater(manifest["q28"]["affine_fraction_bits"], 28)
+                                          calibration_data=calibration, q28=True, **options)
+            if name != "manual":
+                self.assertGreater(manifest["integer_rescale"]["fraction_bits"], 28)
                 self.assertEqual(previous["parameter_bytes"], manifest["parameter_bytes"])
                 self.assertEqual(previous["workspace_members"], manifest["workspace_members"])
             previous = manifest
@@ -264,6 +280,7 @@ class CompilerTests(unittest.TestCase):
                 model.close()
         self.assertEqual(results[0], [100, -100] * 3)
         self.assertEqual(results[1], [100, -100, 100, -100, 101, -101])
+        self.assertEqual(results[2], results[1])
 
 
 if __name__ == "__main__":

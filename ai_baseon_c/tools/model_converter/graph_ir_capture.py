@@ -10,6 +10,7 @@ from torch.fx import Node
 import torch.nn.functional as F
 
 from . import graph_ir_lower as lower
+from .graph_results import bind_pair, project_pair
 from .model_types import ConversionError
 from .recurrent_graph import capture_recurrent
 
@@ -47,8 +48,10 @@ def _constant(ctx, value):
 def _inplace(ctx, source, node):
     ref = ctx.tensor(source)
     # A fresh tensor with no other users has no observable aliases.
-    if (ref < 0 or set(source.users) != {node} or ctx.nodes[ref]["op"] in
-            ("identity", "flatten", "reshape", "permute", "recurrent_view", "tensor_slice")):
+    views = ("identity", "flatten", "reshape", "permute", "recurrent_view",
+             "tensor_slice")
+    if (ref < 0 or ref in ctx.shared_values or set(source.users) != {node}
+            or ctx.nodes[ref]["op"] in views):
         raise ConversionError("In-place mutation has visible or ambiguous aliases; "
                               "use an out-of-place operation before capture")
 
@@ -117,6 +120,12 @@ _POOL_FUNCTIONS = {F.max_pool1d: "maxpool1d", F.max_pool2d: "maxpool2d",
                    F.adaptive_max_pool2d: "adaptivemaxpool2d",
                    F.avg_pool1d: "avgpool1d", F.avg_pool2d: "avgpool2d",
                    F.adaptive_avg_pool1d: "adaptiveavgpool1d", F.adaptive_avg_pool2d: "adaptiveavgpool2d"}
+_INDEXED_POOLS = {
+    F.max_pool1d_with_indices: "maxpool1d",
+    F.max_pool2d_with_indices: "maxpool2d",
+    F.adaptive_max_pool1d_with_indices: "adaptivemaxpool1d",
+    F.adaptive_max_pool2d_with_indices: "adaptivemaxpool2d",
+}
 _UNARY_TYPES = {nn.ReLU: "relu", nn.ReLU6: "relu6", nn.Sigmoid: "sigmoid", nn.Tanh: "tanh", nn.SiLU: "silu",
                 nn.Hardsigmoid: "hardsigmoid", nn.Hardswish: "hardswish", nn.LeakyReLU: "leaky_relu",
                 nn.GELU: "gelu", nn.Softplus: "softplus",
@@ -165,6 +174,10 @@ _REDUCTION_CALLS = {
     torch.mean: "mean", torch.sum: "sum", torch.amax: "amax", torch.amin: "amin",
     "mean": "mean", "sum": "sum", "amax": "amax", "amin": "amin",
 }
+_INDEXED_REDUCTIONS = {
+    torch.max: "amax", "max": "amax",
+    torch.min: "amin", "min": "amin",
+}
 
 
 def _probability(ctx, node, op, source, dim) -> None:
@@ -184,7 +197,7 @@ def _axis_function(ctx, node) -> None:
         defaults["keepdim"] = False
     if target in (F.softmax, F.log_softmax):
         defaults["_stacklevel"] = 3
-    if probability or _REDUCTION_CALLS[target] in ("mean", "sum"):
+    if probability or _REDUCTION_CALLS.get(target) in ("mean", "sum"):
         defaults["dtype"] = None
     aliases = {"axis": "dim", "keepdims": "keepdim"}
     args = _bind(node, ("input", *defaults), defaults, aliases)
@@ -195,15 +208,27 @@ def _axis_function(ctx, node) -> None:
         _probability(ctx, node, _PROBABILITY_CALLS[target], args["input"], dim)
         return
 
+    indexed = target in _INDEXED_REDUCTIONS
+    if indexed and type(dim) is not int:
+        raise ConversionError(
+            "max/min require a fixed integer dim and a values-only result. "
+            "Scalar and two-tensor overloads are unsupported."
+        )
+    op = _INDEXED_REDUCTIONS[target] if indexed else _REDUCTION_CALLS[target]
     ref = ctx.tensor(args["input"])
+    _reduce(ctx, node, op, ref, dim, args["keepdim"])
+    if indexed:
+        bind_pair(ctx, node, named=True)
+
+
+def _reduce(ctx, node, op, ref, dim, keep) -> None:
+    """Use identical lowering for amax/amin and values-only max/min."""
     shape = ctx.shape(ref)
     rank = len(shape)
     axes = dim if isinstance(dim, (tuple, list)) else [dim]
     if dim is None or not axes:
         axes = range(rank)
     dims = sorted(_axis(axis, rank) for axis in axes)
-    keep = args["keepdim"]
-    op = _REDUCTION_CALLS[target]
     # Reuse the existing global pool, including its integer mean path.
     if (op in ("mean", "amax") and rank in (3, 4) and shape[0] == 1
             and dims == list(range(2, rank)) and type(keep) is bool):
@@ -214,6 +239,17 @@ def _axis_function(ctx, node) -> None:
             ctx.add(node, "reshape", [pooled], {"shape": shape[:2]}, {})
         return
     ctx.add(node, op, [ref], {"dim": dims, "keepdim": keep}, {})
+
+
+def _pool(ctx, node, op, source, options) -> None:
+    """Only request a value buffer once the index consumers are accounted for."""
+    indexed = (node.target in _INDEXED_POOLS
+               or options.get("return_indices") is True)
+    if indexed:
+        options = dict(options, return_indices=False)
+    lower.pool(ctx, node, op, source, options)
+    if indexed:
+        bind_pair(ctx, node, named=False)
 
 
 def _clamp(ctx, node, source, low, high, inplace=False) -> None:
@@ -231,8 +267,13 @@ def _clamp(ctx, node, source, low, high, inplace=False) -> None:
 
 
 def _module(ctx, node, module):
-    source = _bind(node, ("input",))["input"]
     kind = type(module)
+    if kind is nn.MultiheadAttention:
+        raise ConversionError("Unsupported PyTorch module MultiheadAttention")
+    try:
+        source = _bind(node, ("input",))["input"]
+    except ConversionError as exc:
+        raise ConversionError(f"{kind.__name__}: {exc}") from exc
     if kind in (nn.Conv1d, nn.Conv2d):
         rank = 1 if kind is nn.Conv1d else 2
         lower.convolution(ctx, node, rank, source, module.weight, module.bias,
@@ -274,7 +315,7 @@ def _module(ctx, node, module):
         op = _POOL_TYPES[kind]
         names, _ = _pool_signature(op)
         options = {k: getattr(module, k) for k in names if k != "input"}
-        lower.pool(ctx, node, op, source, options)
+        _pool(ctx, node, op, source, options)
     elif kind is nn.Flatten:
         _flatten(ctx, node, source, module.start_dim, module.end_dim)
     else:
@@ -341,8 +382,10 @@ def _squeeze(ctx, node):
 
 
 def _permute(ctx, node):
-    if node.target in (torch.transpose, "transpose"):
-        a = _bind(node, ("input", "dim0", "dim1"))
+    if node.target in (torch.transpose, "transpose", torch.swapdims, "swapdims",
+                       torch.swapaxes, "swapaxes"):
+        aliases = {"axis0": "dim0", "axis1": "dim1"}
+        a = _bind(node, ("input", "dim0", "dim1"), aliases=aliases)
         ref = ctx.tensor(a["input"])
         rank = len(ctx.shape(ref))
         first, second = _axis(a["dim0"], rank), _axis(a["dim1"], rank)
@@ -461,7 +504,8 @@ def _function(ctx, node):
         ref, comparison, threshold = ctx.conditions[condition]
         ctx.add(node, "where", [ref, ctx.tensor(args["input"]), ctx.tensor(args["other"])],
                 dict(compare=comparison, threshold=threshold), {})
-    elif target in _PROBABILITY_CALLS or target in _REDUCTION_CALLS:
+    elif (target in _PROBABILITY_CALLS or target in _REDUCTION_CALLS
+          or target in _INDEXED_REDUCTIONS):
         _axis_function(ctx, node)
     elif target in (F.batch_norm, F.instance_norm):
         _norm_function(ctx, node)
@@ -533,7 +577,8 @@ def _function(ctx, node):
             raise ConversionError("Unsupported view arguments")
     elif target in (torch.squeeze, torch.unsqueeze, "squeeze", "unsqueeze"):
         _squeeze(ctx, node)
-    elif target in (torch.transpose, torch.permute, "transpose", "permute"):
+    elif target in (torch.transpose, torch.permute, "transpose", "permute",
+                    torch.swapaxes, torch.swapdims, "swapaxes", "swapdims"):
         _permute(ctx, node)
     elif target == "contiguous":
         a = _bind(node, ("input", "memory_format"), dict(memory_format=torch.contiguous_format))
@@ -548,10 +593,10 @@ def _function(ctx, node):
         if a["training"] is not False:
             raise ConversionError("Dropout requires training=False")
         ctx.add(node, "identity", [ctx.tensor(a["input"])], {}, {})
-    elif target in _POOL_FUNCTIONS:
-        op = _POOL_FUNCTIONS[target]
+    elif target in _POOL_FUNCTIONS or target in _INDEXED_POOLS:
+        op = _INDEXED_POOLS.get(target) or _POOL_FUNCTIONS[target]
         a = _bind(node, *_pool_signature(op))
-        lower.pool(ctx, node, op, a["input"], a)
+        _pool(ctx, node, op, a["input"], a)
     elif target is F.linear:
         a = _bind(node, ("input", "weight", "bias"), dict(bias=None))
         lower.weighted(ctx, node, "linear", ctx.tensor(a["input"]),
@@ -576,7 +621,7 @@ def capture_call(ctx, node, graph):
             raise ConversionError("Only fixed tensor parameters may be captured as attributes")
         ctx.constants[node] = value
         return
-    if _shape_constant(ctx, node):
+    if project_pair(ctx, node) or _shape_constant(ctx, node):
         return
     module = graph.get_submodule(node.target) if node.op == "call_module" else None
     if capture_recurrent(ctx, node, module):

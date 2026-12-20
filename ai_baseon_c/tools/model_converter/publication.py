@@ -167,11 +167,15 @@ def _merge_export(staging, destination, backup):
 def staged_export(path, *, allow_existing=False):
     """Publish new packages by rename; CLI refreshes can also update an existing directory."""
     requested = Path(path).expanduser()
-    destination = Path(os.path.normpath(requested.parent.resolve() / requested.name))
+    # Windows can resolve a missing suffix twice when another worker creates
+    # the shared parent mid-lookup. Resolve only the existing parent strictly.
+    # Keep the final component intact to check for links before and after work.
+    requested.parent.mkdir(parents=True, exist_ok=True)
+    parent = requested.parent.resolve(strict=True)
+    destination = Path(os.path.normpath(parent / requested.name))
     _check_export_root(destination)
     if destination.exists() and (not allow_existing or not destination.is_dir()):
         raise ConversionError(f"Export destination already exists or is unsuitable: {destination}")
-    destination.parent.mkdir(parents=True, exist_ok=True)
     # IDEs may recursively discover *.c in an existing package; keep all staging and backups outside it.
     with tempfile.TemporaryDirectory(prefix=".studio-export-", dir=destination.parent) as temporary:
         staging = Path(temporary) / "package"

@@ -55,7 +55,7 @@ class _Samples:
     frames: int
     rows: np.ndarray
 
-    def collect(self, sample: int, total: int, values: np.ndarray) -> None:
+    def collect(self, sample: int, total: int, values: np.ndarray) -> int | None:
         """Sample evenly across frames and shift the spatial grid each frame."""
         index = sample * self.frames // total
         if sample != (index * total + self.frames - 1) // self.frames:
@@ -63,6 +63,7 @@ class _Samples:
         count = self.rows.shape[1]
         positions = (np.arange(count) * self.sites // count + sample) % self.sites
         self.rows[index] = _patches(self.node, values, self.kernel, positions)
+        return index
 
 
 def _adjust(inputs: np.ndarray, check: np.ndarray, weights: np.ndarray,
@@ -117,7 +118,8 @@ def _adjust(inputs: np.ndarray, check: np.ndarray, weights: np.ndarray,
 class Reconstruction:
     """Collect bounded training examples without retaining intermediate feature maps."""
 
-    def __init__(self, spec: ModelSpec, counts: dict, total: int):
+    def __init__(self, spec: ModelSpec, counts: dict, total: int, *,
+                 optional: bool = False):
         if total < _MIN_FRAMES:
             raise ConversionError("Reconstruction requires at least 16 training samples")
         nodes = spec.metadata["nodes"]
@@ -145,7 +147,7 @@ class Reconstruction:
             rows = np.empty((frames, min(sites, limit // frames), width), np.float32)
             self.samples[i] = _Samples(node, shape[2:], sites, frames, rows)
             self.by_weight[key] = i
-        if not self.samples:
+        if not self.samples and not optional:
             raise ConversionError("No eligible Conv/Linear for reconstruction. Use MinMax.")
 
     def observe(self, index: int, sample: int, values: np.ndarray) -> None:

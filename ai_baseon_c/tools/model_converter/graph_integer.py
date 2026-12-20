@@ -17,6 +17,10 @@ LOOKUPS = frozenset({
 })
 # Use a finer grid for the preactivation only. The output stays one byte.
 LUT_RADIUS = 511
+# A transport preserves every input magnitude and introduces at most real zero.
+# Only symmetric, per-tensor activations can pass through these nodes unchanged.
+TRANSPORT = frozenset({"permute", "pad", "neg"})
+LOOKUP_PARITY = {"abs": 1, "tanh": -1}
 MAXIMUM = {"maxpool1d", "maxpool2d"}
 MEAN = {"avgpool1d", "avgpool2d", "adaptiveavgpool1d", "adaptiveavgpool2d"}
 
@@ -49,6 +53,14 @@ def eligible(nodes, i, plan):
         return i not in plan.floating
     if -1 in inputs:
         return False
+    if op in TRANSPORT:
+        if len(inputs) != 1:
+            return False
+        if op == "pad":
+            # Cropping can discard a peak. A nonzero constant needs a new scale.
+            return (min(attrs["pad"]) >= 0
+                    and (attrs["mode"] != "constant" or attrs["value"] in (None, 0)))
+        return True
     if op == "resize":
         from .graph_resize import integer_eligible
         return integer_eligible(node, nodes[inputs[0]]["shape"])
@@ -76,8 +88,19 @@ def eligible(nodes, i, plan):
             and not attrs.get("ceil_mode") and attrs.get("divisor_override") is None)
 
 
+def transport_unit(nodes, i, uses):
+    """Aliases are free, but no activation can be folded into a byte copy."""
+    end = i
+    while (uses[end] == [end + 1] and end + 1 < len(nodes)
+           and nodes[end + 1]["op"] in VIEWS):
+        end += 1
+    return Unit(end, tuple(uses[end]))
+
+
 def _unit(nodes, i, uses):
     op = nodes[i]["op"]
+    if op in TRANSPORT:
+        return transport_unit(nodes, i, uses)
     if op == "resize":
         return Unit(i, tuple(uses[i]))
     end = i
@@ -139,6 +162,10 @@ def prune_units(nodes: list, live: dict, affine: set, per_channel: frozenset) ->
             valid &= all(p in live for p in parents)
         for target in unit.readers:
             valid &= target in live or target in affine
+            if nodes[i]["op"] in TRANSPORT and target not in affine:
+                # Move only the quantizer of an existing affine reader. Never
+                # round a residual, gate or model output to enable a copy.
+                valid &= target in live and nodes[target]["op"] in TRANSPORT
             if target in per_channel:
                 # A per-plane tensor cannot be silently reused as per-tensor.
                 valid &= (target in live and i in affine and len(unit.readers) == 1
@@ -197,13 +224,26 @@ def observed_outputs(plan: GraphPlan) -> dict[int, float]:
     return peaks
 
 
+def lookup_bytes(op: str) -> int:
+    """The logical grid is unchanged. Odd/even tables keep zero and one half."""
+    return LUT_RADIUS + 1 if op in LOOKUP_PARITY else 2 * LUT_RADIUS + 1
+
+
+def common_parity(nodes: list, plan: GraphPlan) -> int | None:
+    """Specialize a homogeneous graph. Only a mixed graph needs a per-filter tag."""
+    kinds = {LOOKUP_PARITY.get(nodes[u.lookup]["op"], 0)
+             for u in plan.integer_units.values() if u.lookup is not None}
+    return next(iter(kinds), 0) if len(kinds) <= 1 else None
+
+
 def extra_bytes(nodes: list, plan: GraphPlan) -> dict[int, int]:
     """Include read-only LUTs and integer multipliers in Flash estimates."""
     sizes = {}
     for i, unit in plan.integer_units.items():
         if unit.lookup is not None:
-            sizes[unit.lookup] = LUT_RADIUS * 2 + 1
-        if i not in plan.q28 and not unit.maximum and nodes[i]["op"] != "resize":
+            sizes[unit.lookup] = lookup_bytes(nodes[unit.lookup]["op"])
+        if (i not in plan.q28 and not unit.maximum
+                and nodes[i]["op"] not in TRANSPORT | {"resize"}):
             sizes[i] = 16 if nodes[i]["op"] == "add" and i not in plan.merged_sums else 8
     if plan.direct_input and plan.integer_units:
         owner = plan.input_consumer
@@ -230,6 +270,19 @@ def _lookup(node, step, output_step):
     if not torch.isfinite(y).all():
         raise ConversionError("Non-finite Q28 activation table")
     return torch.round(y / output_step).clamp(-127, 127).numpy().astype(np.int8)
+
+
+def _stored_lookup(node, step, output_step):
+    """Check the actual rounded codes before using symmetry in the target."""
+    table = _lookup(node, step, output_step)
+    parity = LOOKUP_PARITY.get(node["op"])
+    if parity is None:
+        return table
+    half = table[LUT_RADIUS:]
+    # Include zero in both sides. An odd table must encode f(0) as zero.
+    if not np.array_equal(table[LUT_RADIUS::-1], parity * half):
+        raise ConversionError(f"Activation table symmetry check failed for {node['op']}")
+    return half
 
 
 def _grid(node, peak, sy, samples):
@@ -312,13 +365,40 @@ def _record_bounds(calibration: dict, rows: np.ndarray, terms: int,
     )
 
 
+def dot_bound(codes: np.ndarray) -> int:
+    """Bound every signed projection using the actual fitted integer weights."""
+    rows = codes.reshape(codes.shape[0], -1)
+    magnitude = np.abs(rows.astype(np.int16)).sum(axis=1, dtype=np.int64)
+    return 127 * int(magnitude.max())
+
+
+def preferred_shift(bound: int) -> int:
+    """Keep a fast shift when coefficient rounding costs at most 1/256 code.
+
+    For a normalized input, the symmetric step is 1/127. The integer bound
+    remains valid for any finite input once its dynamic codes are clipped.
+    Round up to a word boundary when the projection needs 29 to 32 bits.
+    """
+    required = bound.bit_length() + 7
+    if required <= 28:
+        return 28
+    return min(48, max(32, required))
+
+
 def constants(spec, plan, weights, calibration, peaks, samples, affine_rows, *,
-              adaptive=False):
+              adaptive=False, fraction_bits=None, preferred=28):
     """Emit tables in graph order, propagating adjusted scales to all readers."""
     nodes = spec.metadata["nodes"]
     steps = {}
     deferred = {}
-    bits = 48
+    bits = 48 if adaptive else preferred
+    if fraction_bits is not None:
+        bits = fraction_bits
+    # A manual shift must constrain the output step before any downstream
+    # reader consumes it. Only automatic widening requires a second pass.
+    defer = fraction_bits is None and (adaptive or bits != 28)
+    initial_bits = 28 if defer else bits
+    calibration["affine_fraction_bits"] = initial_bits
     for i, unit in plan.integer_units.items():
         node = nodes[i]
         dest = unit.readers[0]
@@ -337,16 +417,17 @@ def constants(spec, plan, weights, calibration, peaks, samples, affine_rows, *,
                 step = _grid(nodes[unit.lookup], peaks[unit.lookup - 1], sy,
                              samples[unit.lookup])
             weight = weights[node["params"]["weight"]]
-            rows, actual = affine_rows(spec, plan, i, weight, step, residual)
+            rows, actual = affine_rows(spec, plan, i, weight, step, residual,
+                                       fraction_bits=initial_bits)
             terms = prod(spec.arrays[node["params"]["weight"]].shape[1:])
-            skip = round(residual * (1 << 28) / actual) if residual else 0
-            if adaptive:
+            skip = round(residual * (1 << initial_bits) / actual) if residual else 0
+            if defer:
                 # Keep only per-edge scale metadata. The second pass neither
                 # runs calibration again nor touches the original weight codes.
                 bits = min(bits, _affine_precision(rows, terms, skip))
                 deferred[i] = (actual, residual)
             else:
-                _record_bounds(calibration, rows, terms, skip, 28)
+                _record_bounds(calibration, rows, terms, skip, initial_bits)
                 yield f"q28_rows_{i}", rows
                 if unit.skip is not None:
                     yield f"q28_mix_{dest}", np.array([skip], dtype=np.int64)
@@ -357,15 +438,17 @@ def constants(spec, plan, weights, calibration, peaks, samples, affine_rows, *,
                 calibration.setdefault("lookup_steps", {})[key] = {
                     "input": actual, "output": sy, "radius": LUT_RADIUS,
                 }
-                yield f"q28_lut_{i}", _lookup(nodes[unit.lookup], actual, sy)
+                yield f"q28_lut_{i}", _stored_lookup(nodes[unit.lookup], actual, sy)
         else:
             inputs = [steps[j] for j in node["inputs"]]
-            if unit.maximum or node["op"] == "resize":
+            if unit.maximum or node["op"] in TRANSPORT | {"resize"}:
                 sy = inputs[0]
             else:
                 coeff, sy = _mix(nodes, i, inputs, sy)
                 yield f"q28_mix_{i}", coeff
         steps[unit.end] = sy
+        if plan.stage_observer is not None:
+            plan.stage_observer.record_scale(i, sy)
         for target in unit.readers:
             if target not in plan.scales:
                 continue
@@ -377,13 +460,14 @@ def constants(spec, plan, weights, calibration, peaks, samples, affine_rows, *,
                     calibration.setdefault("q28_step_adjustments", {})[key] = {
                         "observed": old.item() if old.size == 1 else old.tolist(),
                         "deployed": new.item() if new.size == 1 else new.tolist(),
-                        "reason": ("shared resize scale" if node["op"] == "resize" else
+                        "reason": ("shared transport scale" if node["op"] in TRANSPORT else
+                                   "shared resize scale" if node["op"] == "resize" else
                                    "shared pool scale" if unit.maximum else "INT64 bound"),
                     }
                 plan.scales[target] = new
                 calibration["input_scales"][key] = new.tolist()
 
-    if adaptive:
+    if defer:
         calibration["affine_fraction_bits"] = bits
         for i, (step, residual) in deferred.items():
             weight = weights[nodes[i]["params"]["weight"]]

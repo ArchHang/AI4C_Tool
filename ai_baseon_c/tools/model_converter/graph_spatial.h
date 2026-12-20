@@ -221,7 +221,7 @@ static void graph_average_pool(const graph_pool_t *cfg, const float *input, floa
  * M7 保留 fmaxf，让编译器选择 VMAXNM。显式指定内核时优先使用其设置。 */
 static inline float graph_pool_max(float peak, float sample)
 {
-#if defined(__ARM_ARCH_7EM__) && defined(__ARM_FP) && __ARM_FP == 4 \
+#if GRAPH_ARM_M_FPU && !defined(__ARM_FPV5__) && !(__ARM_FP & 8) \
     && (!defined(NN_GRAPH_M_CORE) || NN_GRAPH_M_CORE == 4) \
     && (!defined(__CORTEX_M) || __CORTEX_M == 4)
     /* 相等时保留首次命中的样本。 */

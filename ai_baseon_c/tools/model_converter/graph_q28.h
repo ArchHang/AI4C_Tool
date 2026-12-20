@@ -22,6 +22,9 @@ typedef struct graph_q28_filter {
     uint8_t activation;
 #endif
     uint8_t relu;
+#if GRAPH_Q28_LUT && GRAPH_Q28_MIXED_LUT
+    int8_t lookup_parity; /* 0 表示完整表，1 表示偶函数，-1 表示奇函数。 */
+#endif
 #if GRAPH_Q28_CHANNELS
     int32_t read_steps;  /* 按 float 计的输入步长偏移，负数表示使用公共步长。 */
     int32_t write_steps; /* 连续深度卷积的读写区间互不重叠。 */
@@ -42,9 +45,9 @@ typedef struct graph_q28_mean {
 } graph_q28_mean_t;
 #endif
 
-/* 投影的小数位数在转换时确定。普通残差、池化及动态路径仍使用 Q28。 */
-_Static_assert(GRAPH_AFFINE_BITS >= 28u && GRAPH_AFFINE_BITS <= 48u,
-               "Invalid fixed-point projection shift");
+/* 只约束仿射投影。池化、独立残差与门函数各自使用约定的内部单位。 */
+typedef char graph_valid_projection_shift_t[
+    GRAPH_AFFINE_BITS >= 16u && GRAPH_AFFINE_BITS <= 48u ? 1 : -1];
 
 /* 先限幅，再对绝对值取最近偶数。避免对负数右移或对 INT64_MIN 取反。 */
 static inline int8_t graph_fixed_code(int64_t value, int32_t relu, uint32_t bits)
@@ -90,13 +93,15 @@ static inline int8_t graph_q28_code(int64_t value, int32_t relu)
 }
 
 #if GRAPH_Q28_CONV || GRAPH_Q28_FUSED_MAX
+#if defined(GRAPH_Q28_PAD4) && !defined(__OPTIMIZE_SIZE__) && !GRAPH_USE_NEON && !GRAPH_USE_RVV
+typedef char graph_padding_requires_four_columns_t[GRAPH_TILE_WIDTH == 4 ? 1 : -1];
+#endif
+
 /* 必须保证每个卷积核列对应的四个输入中，中间两列都在行内。 */
 static inline int32_t graph_q28_columns(const graph_spatial_t *s, int32_t left,
                                          int32_t remaining)
 {
 #if defined(GRAPH_Q28_PAD4) && !defined(__OPTIMIZE_SIZE__) && !GRAPH_USE_NEON && !GRAPH_USE_RVV
-    _Static_assert(GRAPH_TILE_WIDTH == 4, "Padded tiles require four adjacent columns");
-
     /* 最右核位置为 left + kernel_width - 1，第三列再加 2。移项避免下标溢出。 */
     const int32_t full = s->stride_x == 1 && s->dilation_x == 1 && left >= -1
         && remaining >= GRAPH_TILE_WIDTH && s->width - s->kernel_width - 2 >= left;
@@ -111,11 +116,34 @@ static inline int32_t graph_q28_columns(const graph_spatial_t *s, int32_t left,
 
 /* 调用方传入当前行剩余输出数，返回实际完成列数。池化的下行使用相同
  * 水平起点与列数，因而即使上行包含补零，两行的分块边界也保持一致。 */
-static inline int32_t graph_q28_scan(const graph_conv_t *cfg, const int8_t *input,
-                                     const int8_t *weights, graph_window_t win, int32_t *sums)
+#if defined(GRAPH_INLINE_POOL_ROWS) && defined(GRAPH_SEPARABLE_ROWS)
+#define GRAPH_SCAN_INLINE inline __attribute__((always_inline))
+#else
+#define GRAPH_SCAN_INLINE GRAPH_Q28_INLINE
+#endif
+static GRAPH_SCAN_INLINE int32_t graph_q28_scan(const graph_conv_t *cfg, const int8_t *input,
+                                                const int8_t *weights, graph_window_t win,
+                                                int32_t *sums)
 {
+#if defined(GRAPH_INLINE_POOL_ROWS) && defined(GRAPH_COMPACT_POOL_ROWS)
+    graph_four_columns_int8(cfg, input, weights, win, sums);
+
+    return 4;
+#elif defined(GRAPH_USE_VECTOR_ROWS)
+    graph_eight_columns(cfg, input, weights, win.y, sums);
+
+    return 8;
+#else
     const graph_spatial_t *s = &cfg->spatial;
 
+#if defined(GRAPH_INLINE_POOL_ROWS) && defined(GRAPH_SEPARABLE_ROWS)
+    /* 逐点投影仍沿用原有路径，普通卷积与逐通道卷积都按有效核行扫描。 */
+    if (s->kernel_width == 3) {
+        graph_four_columns_int8(cfg, input, weights, win, sums);
+        return 4;
+    }
+
+#endif
 #if defined(GRAPH_USE_Q28_TILES) && GRAPH_USE_Q28_TILES
     const int32_t depthwise = cfg->groups == cfg->inputs && cfg->groups > 1;
 
@@ -135,7 +163,9 @@ static inline int32_t graph_q28_scan(const graph_conv_t *cfg, const int8_t *inpu
     graph_window_int8(cfg, input, weights, win, sums);
 
     return win.outputs;
+#endif
 }
+#undef GRAPH_SCAN_INLINE
 #endif
 
 #if GRAPH_Q28_POINTWISE && NN_GRAPH_USE_POINTWISE && !defined(__OPTIMIZE_SIZE__)
@@ -222,9 +252,20 @@ static inline int8_t graph_q28_store(const graph_q28_filter_t *filter, int64_t v
         const uint64_t half = UINT64_C(1) << (bits - 1u);
         const uint64_t extra = half - 1u + ((mag >> bits) & 1u);
         const int32_t code = (int32_t)((mag + extra) >> bits);
-        const int32_t index = GRAPH_Q28_RADIUS + (bounded < 0 ? -code : code);
+#if GRAPH_Q28_MIXED_LUT
+        const int32_t parity = filter->lookup_parity;
+#else
+        const int32_t parity = GRAPH_Q28_LUT_PARITY;
+#endif
 
-        return filter->lookup[index];
+        /* 保持原有的饱和与就近偶数舍入。半表只存非负下标，奇函数再恢复符号。 */
+        if (parity != 0) {
+            const int8_t positive = filter->lookup[code];
+
+            return parity < 0 && bounded < 0 ? (int8_t)-positive : positive;
+        }
+
+        return filter->lookup[GRAPH_Q28_RADIUS + (bounded < 0 ? -code : code)];
     }
 
 #endif

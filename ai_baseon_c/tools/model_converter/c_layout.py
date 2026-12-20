@@ -14,6 +14,17 @@ _CALL = re.compile(r"\b[A-Za-z_]\w*\(")
 _EXTRA_LINES = re.compile(r"\n{3,}")
 
 
+def embedded_source(path):
+    """Keep template provenance without declaring another Doxygen file in model.c."""
+    source = path.read_text(encoding="utf-8")
+    # Only repository templates are accepted. Never publish a local absolute path.
+    header = re.match(r"/\*\*\s*(?:\*\s*)?@file[ \t]+[\w.-]+[ \t]*\n", source)
+    if header:
+        body = source[header.end():].replace("@brief ", "", 1)
+        return f"/* 内嵌源码 {path.name}\n" + body
+    return f"/* 内嵌源码 {path.name} */\n" + source
+
+
 def _wrap_expression(line):
     """Wrap long calls, initializers and index expressions after substitution."""
     if len(line) <= COLUMN_LIMIT or line.lstrip().startswith(("/*", "* ", "//")):

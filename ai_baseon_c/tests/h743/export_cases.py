@@ -42,7 +42,7 @@ def _export(folder, item, exe, fast):
     inputs = np.ascontiguousarray(x.numpy(), dtype="<f4")
     expected = {"torch": model(x).numpy().flatten()}
     inputs.tofile(folder / "input.bin")
-    flags = ("-std=c11", "-fno-fast-math")
+    flags = ("-fno-fast-math",)
     if fast:
         flags += ("-DNN_FAST_ACTIVATIONS=1",)
     native = ExportedModel(dest, graph, precision, flags)

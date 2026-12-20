@@ -133,7 +133,7 @@ def _compile_study(work: Path, base: deployment.DeploymentPlan,
         _add_rows(study, key, data, info, limits, seen)
     if not seen:
         raise ConversionError(
-            f"No Q28 workspace fits within {ceiling} B after model I/O")
+            f"No integer workspace fits within {ceiling} B after model I/O")
     # Include both the actual objects and the layout-specific model sources.
     # Never accept a timing file for a different graph or resource study.
     study["study_sha256"] = compiler_schedule._hash(
@@ -232,14 +232,14 @@ def schedule(spec: ModelSpec, destination: Path, *, checkpoint_sha256: str,
             or options.optimize not in ("manual", "balanced") or options.ram_budget_bytes is not None
             or options.flash_budget_bytes is not None):
         raise ConversionError(
-            "Joint search requires one dynamic INT8 Q28 graph, target auto. "
+            "Joint search requires one dynamic INT8 graph with integer rescaling, target auto. "
             "Supply a single RAM and Flash budget through Limits.")
     # Joint search manages its own candidate layouts and compiler budgets.
     options = replace(options, optimize="manual")
     base = deployment.plan_deployment(spec, options)
     if not base.layout.plan.q28 or not any(
             node["op"] in ("conv1d", "conv2d") for node in spec.metadata["nodes"]):
-        raise ConversionError("No supported Q28 convolution found")
+        raise ConversionError("No supported integer-rescaled convolution found")
     records = compiler_schedule._read_json(timings) if timings is not None else None
     with publication.staged_export(destination) as out:
         with tempfile.TemporaryDirectory() as tmp:

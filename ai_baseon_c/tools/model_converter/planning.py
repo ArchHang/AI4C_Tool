@@ -6,13 +6,16 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .model_types import ModelSpec
+from .device import DeviceBudget, resources
 
 if TYPE_CHECKING:
     from .graph_resources import GraphLayout
 
 
 DEFAULT_GOAL = "balanced"
-RECURRENT_POLICIES = ("dynamic", "bounded", "q28", "bounded_q28")
+RECURRENT_POLICIES = ("dynamic", "mixed", "bounded")
+SEARCH_METHODS = ("dynamic_fit", "joint")
+MATCHING_METHODS = ("match", "sensitivity", *SEARCH_METHODS)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -34,6 +37,7 @@ class DeploymentOptions:
     depthwise_per_channel: bool | None = None
     q28: bool = False
     adaptive_q28: bool = False
+    fraction_bits: int | None = None
     optimize: str = DEFAULT_GOAL
     resize_policy: str = "auto"
     ram_budget_bytes: int | None = None
@@ -46,7 +50,9 @@ class DeploymentOptions:
     prefix: str = "ai_model"
     input_scale: float = 1 / 255
     input_zero_point: int = 0
-    fixed_gates: bool = False
+    # None lets the planner account for the shared LUT and Flash ceiling.
+    fixed_gates: bool | None = None
+    device: DeviceBudget | None = None
 
     @property
     def bundled_target(self) -> str | None:
@@ -65,5 +71,11 @@ class DeploymentPlan:
     layout: GraphLayout | None
 
     @property
+    def resources(self) -> dict:
+        """Return totals for the selected candidate including caller-owned memory."""
+        return resources(self.spec, self.budget, self.options.device)
+
+    @property
     def fits_budget(self) -> bool:
-        return not (self.budget["flash_shortfall_bytes"] or self.budget["ram_shortfall_bytes"])
+        return not (self.budget["flash_shortfall_bytes"] or self.budget["ram_shortfall_bytes"]
+                    or (self.options.device and self.resources["status"] == "exceeded"))

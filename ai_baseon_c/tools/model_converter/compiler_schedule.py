@@ -56,7 +56,7 @@ def _package(path: Path) -> tuple[dict, bytes, bytes]:
             or not all(isinstance(n, dict) and isinstance(n.get("op"), str) for n in nodes)
             or not any(n["op"] in ("conv1d", "conv2d") for n in nodes)
             or not re.fullmatch(r"[0-9a-f]{64}", str(meta.get("checkpoint_sha256", "")))):
-        raise ConversionError("Expected a checkpoint-exported INT8 Q28 convolution graph")
+        raise ConversionError("Expected an INT8 convolution graph with integer rescaling")
     for key in ("workspace_bytes_lower_bound", "parameter_bytes"):
         if type(meta.get(key)) is not int or not 0 < meta[key] <= 0x7fffffff:
             raise ConversionError(f"Invalid manifest field {key}")
@@ -99,7 +99,7 @@ def _variants(meta: dict, source: bytes, core: str, level: str) -> dict:
 def _compile(folder, toolchain, meta, source, header, core, level, mix_layers,
              *, joint=False):
     common = [f"-mcpu=cortex-{core}", "-mthumb", "-mfpu=" + _CORES[core],
-              "-mfloat-abi=hard", "-std=c11", "-ffp-contract=off", "-fno-fast-math",
+              "-mfloat-abi=hard", "-std=c99", "-pedantic-errors", "-ffp-contract=off", "-fno-fast-math",
               "-ffunction-sections", "-fdata-sections", "-" + level, "-Wall", "-Wextra",
               "-Werror", "-DNN_GRAPH_M_CORE=" + core[1]]
     (folder / "model.c").write_bytes(source)

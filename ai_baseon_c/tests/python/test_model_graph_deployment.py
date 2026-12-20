@@ -1,6 +1,7 @@
 """Verify offline workspace plans, fixed scales and transactional deployment limits."""
 
 import ctypes as ct
+from fractions import Fraction
 import json
 from pathlib import Path
 import tempfile
@@ -34,7 +35,7 @@ class DeploymentTests(unittest.TestCase):
         return load_session(self.file)
 
     def native(self, folder, session, precision="int8", opt="-O3"):
-        native = ExportedModel(folder, session.spec, precision, ("-std=c11", opt))
+        native = ExportedModel(folder, session.spec, precision, (opt,))
         self.addCleanup(native.close)
         return native
 
@@ -152,7 +153,7 @@ class DeploymentTests(unittest.TestCase):
         for flags in (("-DNN_FORCE_PORTABLE=1",), ("-DNN_GRAPH_PACKED_REFERENCE=1",),
                       ("-DNN_GRAPH_PACKED_REFERENCE=1", "-DNN_GRAPH_STRIP_COLUMNS=4",
                        "-DNN_GRAPH_PACK_CHANNELS=8")):
-            lib = ExportedModel(folder, session.spec, "int8", ("-std=c11", "-Wundef", *flags))
+            lib = ExportedModel(folder, session.spec, "int8", ("-Wundef", *flags))
             try:
                 actual = [lib.run(frame, entry).tobytes() for frame, entry in frames]
             finally:
@@ -207,7 +208,7 @@ class DeploymentTests(unittest.TestCase):
         scores = []
         for flags in (("-DNN_FORCE_PORTABLE=1",), ("-DNN_GRAPH_PACKED_REFERENCE=1",),
                       ("-DNN_GRAPH_PACKED_REFERENCE=1", "-DNN_GRAPH_STRIP_COLUMNS=4")):
-            native = ExportedModel(folder, session.spec, precision, ("-std=c11", "-Wundef", *flags))
+            native = ExportedModel(folder, session.spec, precision, ("-Wundef", *flags))
             try:
                 scores.append([native.run(x, entry).tobytes() for x, entry in inputs])
             finally:
@@ -301,6 +302,157 @@ class DeploymentTests(unittest.TestCase):
                 )
                 self.assertNotIn("static_conv1d", report["q28"]["kernel_candidates"])
 
+    @torch.no_grad()
+    def test_integer_shift_policy_uses_fitted_weights_and_preserves_replay(self):
+        from model_converter.graph_integer import dot_bound, preferred_shift
+
+        for n, k in ((130, 28), (131, 32), (4096, 33)):
+            weights = np.full((2, n), -127, dtype=np.int8)
+            self.assertEqual(preferred_shift(dot_bound(weights)), k)
+        model = nn.Sequential(nn.Linear(160, 9), nn.ReLU(), nn.Linear(9, 3))
+        x = torch.linspace(-1, 1, 160).reshape(1, 160)
+        model[0].weight.fill_(.125)
+        session = self.capture(model, x)
+        doc = convert_checkpoint(self.file, self.package, q28=True)
+        self.assertEqual(doc["integer_rescale"]["fraction_bits"], 32)
+        self.assertEqual(doc["integer_rescale"]["signed_dot_bound"], 160 * 127**2)
+        model[0].weight[:, 4:].zero_()
+        session = self.capture(model, x)
+        sparse = convert_checkpoint(self.file, self.root / "sparse", q28=True)
+        self.assertEqual(sparse["integer_rescale"]["fraction_bits"], 28)
+        for bad in (0, 15, 49, 23.1, True, "24"):
+            with self.assertRaisesRegex(ConversionError, "fraction_bits"):
+                convert_checkpoint(self.file, self.root / "invalid", fraction_bits=bad)
+        with self.assertRaisesRegex(ConversionError, "fraction_bits"):
+            convert_checkpoint(self.file, self.root / "invalid", adaptive_q28=True, fraction_bits=23)
+        self.assertFalse((self.root / "invalid").exists())
+
+        np.save(self.data, x.numpy())
+        for k in (16, 23, 28, 32, 48):
+            package = self.root / f"manual{k}"
+            m = export_session(session, package, fraction_bits=k, precision="int8")["manifest"]
+            self.assertEqual(m["integer_rescale"]["fraction_bits"], k)
+            self.assertEqual(m["q28"]["dynamic_affine"]["policy"], "manual")
+            y = self.native(package, session).run(x.numpy(), "run_quantized")
+            np.testing.assert_allclose(y, model(x).numpy().ravel(), atol=.03)
+            if k == 23:
+                stats = analyze_session(session, fraction_bits=k, ram_budget_bytes=0)
+                budget = aligned_workspace(stats["deployment"]["workspace_members"])
+                small = self.root / "small"
+                convert_checkpoint(self.file, small, fraction_bits=k, ram_budget_bytes=budget)
+                z = self.native(small, session).run(x.numpy(), "run_quantized")
+                self.assertEqual(z.tobytes(), y.tobytes())
+            if k in (16, 23, 32):
+                static = self.root / f"static{k}"
+                report = convert_checkpoint(self.file, static, fraction_bits=k,
+                                            activation_policy="static", calibration_data=self.data)
+                self.assertEqual(report["activation_calibration"]["affine_bounds"]["fraction_bits"], k)
+                z = self.native(static, session).run(x.numpy(), "run_quantized")
+                np.testing.assert_allclose(z, model(x).numpy().ravel(), atol=.03)
+
+    def test_small_signal_gate_codes(self):
+        # Both modes are probed below. Single-gate exports prune the other mode.
+        model = nn.Sequential(nn.Linear(4, 8), nn.Sigmoid(), nn.Linear(8, 4),
+                              nn.Tanh(), nn.Linear(4, 3))
+        session = self.capture(model, torch.randn(1, 4))
+        convert_checkpoint(self.file, self.package, q28=True)
+        with (self.package / "model.c").open("a", encoding="utf-8") as source:
+            source.write("""
+int32_t gate_test(float peak, float x, int32_t tanh_mode)
+{
+    const float weights[1] = {1.0f};
+    const float biases[1] = {x};
+    graph_q28_filter_t f = {0};
+    graph_q28_scale_t scale = {.input = 1.0f, .terms = 1};
+
+    f.activation = tanh_mode ? GRAPH_DYN_TANH : GRAPH_DYN_SIGMOID;
+    f.scales = weights;
+    f.bias = biases;
+    graph_q28_scale(&scale, peak, &f);
+
+    const graph_q28_row_t row = graph_q28_prepare(&f, 0, &scale);
+
+    if (row.bits == NN_AFFINE_INVALID) {
+        return -999;
+    }
+
+    return graph_q28_encode(&f, &scale, &row, 0, 0);
+}
+""")
+        fn = self.native(self.package, session).library.gate_test
+        fn.argtypes = (ct.c_float, ct.c_float, ct.c_int32)
+        fn.restype = ct.c_int32
+        for peak in (-80, -33, -28, -23, -18, -12, -8, -4, -3.45):
+            step = max(1e-12, 1 / (127 * (1 + np.exp(-peak))))
+            for x in np.linspace(peak - 8, peak, 257):
+                expected = round(1 / (step * (1 + np.exp(-x))))
+                self.assertLessEqual(abs(fn(peak, x, 0) - expected), 1)
+        for peak in (0, 1e-13, 1e-10, 1e-6, .01, .031):
+            step = max(1e-12, np.tanh(peak) / 127)
+            for x in np.linspace(-peak, peak, 257):
+                expected = round(np.tanh(x) / step)
+                self.assertLessEqual(abs(fn(peak, x, 1) - expected), 1)
+
+    def test_dynamic_affine_exponents_and_zero_rows(self):
+        """Check the generated C directly, including negative K and the scale floor."""
+        model = nn.Sequential(nn.Linear(5, 7), nn.ReLU(), nn.Linear(7, 2))
+        session = self.capture(model, torch.randn(1, 5))
+        doc = convert_checkpoint(self.file, self.package, precision="int8", adaptive_q28=True)
+        self.assertEqual(doc["q28"]["dynamic_affine"]["policy"], "normalize")
+        with (self.package / "model.c").open("a", encoding="utf-8") as source:
+            source.write("""
+int32_t check_row(float gain, float bias, int32_t sum, int32_t *bits)
+{
+    const nn_affine_t row = nn_affine_rescale(gain, bias, 0x1p28f);
+
+    *bits = row.bits;
+
+    return nn_affine_code(&row, sum);
+}
+
+int32_t check_zero(float peak, int32_t wide)
+{
+    graph_q28_filter_t filter = {0};
+    int8_t out[5] = {9, 9, 9, 9, 9};
+
+    filter.activation = wide ? GRAPH_DYN_RELU_U8 : GRAPH_DYN_RELU;
+    const int32_t cleared = graph_zero_relu(&filter, peak, out + 1, 3);
+
+    if (out[0] != 9 || out[4] != 9 || out[1] != out[2] || out[1] != out[3]) {
+        return -999;
+    }
+
+    return cleared ? out[1] : 100 + out[1];
+}
+""")
+        library = self.native(self.package, session).library
+        check = library.check_row
+        check.argtypes = (ct.c_float, ct.c_float, ct.c_int32, ct.POINTER(ct.c_int32))
+        check.restype = ct.c_int32
+        bits = ct.c_int32()
+        for exp in (-36, -18, -3, 2, 3, 14, 30, 31, 120):
+            for sign in (-1, 1):
+                gain = sign * 2.0**exp
+                for acc in (-(1 << 31), -3, -1, 0, 1, 3, (1 << 31) - 1):
+                    actual = check(gain, 2.5, acc, ct.byref(bits))
+                    expected = round(Fraction(gain) * acc + Fraction(5, 2))
+                    self.assertEqual(actual, min(255, max(-255, expected)))
+                    self.assertEqual(bits.value, min(48, 30 - exp))
+        self.assertEqual(check(0.0, -(2.0**120), 0, ct.byref(bits)), -255)
+        self.assertEqual(bits.value, -59)
+        gain = ct.c_float(1e12).value
+        bias = ct.c_float(-255 * gain).value
+        for sign in (-1, 1):
+            for delta in (-1, 0, 1):
+                actual = check(sign * gain, sign * bias, 255 + delta, ct.byref(bits))
+                self.assertEqual(actual, sign * delta * 255)
+        zero = library.check_zero
+        zero.argtypes = (ct.c_float, ct.c_int32)
+        zero.restype = ct.c_int32
+        for wide in (0, 1):
+            self.assertEqual(zero(0.0, wide), -128 * wide)
+            self.assertEqual(zero(1e-14, wide), 109)
+
     def test_dynamic_q28_split_rounding_and_guards(self):
         """An arbitrary precision oracle covers negative gains and ties to even."""
         model = nn.Sequential(nn.Linear(5, 7), nn.ReLU(), nn.Linear(7, 2))
@@ -308,11 +460,11 @@ class DeploymentTests(unittest.TestCase):
         convert_checkpoint(self.file, self.package, precision="int8", q28=True)
         with (self.package / "model.c").open("a", encoding="utf-8") as source:
             source.write("""
-int32_t check_split(int64_t gain, int64_t bias, int32_t sum, int32_t terms)
+int32_t check_split(int64_t gain, int64_t bias, int32_t sum, int32_t limit)
 {
-    const graph_q28_row_t row = {gain, bias, 1};
+    const graph_q28_row_t row = {gain, bias, 28, 0};
 
-    if (!graph_q28_can_split(&row, terms)) {
+    if (!graph_q28_can_split(&row, limit)) {
         return -1;
     }
 
@@ -326,19 +478,19 @@ int32_t check_split(int64_t gain, int64_t bias, int32_t sum, int32_t terms)
         check = lib.library.check_split
         check.argtypes = (ct.c_int64, ct.c_int64, ct.c_int32, ct.c_int32)
         check.restype = ct.c_int32
-        for gain, bias, terms in ((1, 0, 129), (1, 0, 0), (1, -(1 << 63), 1),
-                                  (1 << 31, 0, 1), (1 << 30, 0, 128), (1, 1 << 48, 1)):
-            self.assertEqual(check(gain, bias, 0, terms), -1)
+        bound = (1 << 21) - 1
+        for gain, bias, limit in ((1, 0, bound + 1), (1, 0, 0), (1, -(1 << 63), 1),
+                                  (1 << 31, 0, 1), (1 << 30, 0, bound), (1, 1 << 48, 1)):
+            self.assertEqual(check(gain, bias, 0, limit), -1)
 
         step = 1 << 28
-        bound = 128 * 127 * 127
         for gain in (-65535, -1023, 0, 1024, 65535):
             for acc in (-bound, -1, 0, 1, bound):
                 for integer in range(-2, 130):
                     for delta in (-1, 0, 1):
                         target = integer * step + step // 2 + delta
                         expected = integer + (delta > 0 or (delta == 0 and integer % 2))
-                        self.assertEqual(check(gain, target - gain * acc, acc, 128),
+                        self.assertEqual(check(gain, target - gain * acc, acc, bound),
                                          min(127, max(0, expected)))
 
     def test_int16_rejects_missing_projection_and_unsupported_formats(self):
@@ -725,11 +877,59 @@ int32_t check_split(int64_t gain, int64_t bias, int32_t sum, int32_t terms)
                                           calibration_data=self.data, input_scale=1 / 16,
                                           input_zero_point=128)
             self.assertEqual(len(manifest["q28"]["lookup_entries"]), int(i >= 2))
+            if i >= 2:
+                size = 512 if isinstance(activation, (Absolute, nn.Tanh)) else 1023
+                self.assertEqual(list(manifest["q28"]["lookup_storage_bytes"].values()), [size])
             c = self.native(path, session, opt="-Os" if i % 2 else "-O3")
             y = c.run(x.numpy(), "run_quantized")
             np.testing.assert_array_equal(c.run(raw, "run_int8"), y)
             np.testing.assert_allclose(y, model(x).numpy().ravel(), atol=.102)
             self.assertTrue(np.isfinite(c.run(x.numpy() * 100, "run_quantized")).all())
+
+    @torch.no_grad()
+    def test_mixed_lookup_grid_and_rounding_endpoints(self):
+        class Absolute(nn.Module):
+            def forward(self, x):
+                return x.abs()
+
+        model = nn.Sequential(nn.Linear(4, 8), nn.Tanh(), nn.Linear(8, 6),
+                              Absolute(), nn.Linear(6, 5), nn.SiLU(), nn.Linear(5, 3))
+        x = torch.randn(1, 4)
+        session = self.capture(model, x)
+        np.save(self.data, torch.cat((x, -x, 3 * x)).numpy())
+        m = convert_checkpoint(self.file, self.package, q28=True,
+                               activation_policy="static", calibration_data=self.data)
+        q = m["q28"]
+        self.assertEqual(list(q["lookup_storage_bytes"].values()), [512, 512, 1023])
+        self.assertEqual(list(q["lookup_entries"].values()), [1023] * 3)
+        with (self.package / "model.c").open("a", encoding="utf-8") as source:
+            source.write("""
+int32_t read_table(int32_t layer, int64_t accumulator)
+{
+    static const graph_q28_filter_t filters[] = {
+        {.lookup = q28_lut_0, .lookup_parity = -1},
+        {.lookup = q28_lut_2, .lookup_parity = 1},
+        {.lookup = q28_lut_4, .lookup_parity = 0}
+    };
+
+    return graph_q28_store(&filters[layer], accumulator);
+}
+""")
+        c = self.native(self.package, session)
+        read = c.library.read_table
+        read.argtypes = (ct.c_int32, ct.c_int64)
+        read.restype = ct.c_int32
+        cal = m["activation_calibration"]
+        unit = 1 << cal["affine_fraction_bits"]
+        probes = [i * (unit // 2) for i in range(-1024, 1025)] + [-2**63, 2**63 - 1]
+        indices = [min(511, max(-511, round(Fraction(v, unit)))) for v in probes]
+        for index, step in enumerate(cal["lookup_steps"].values()):
+            values = torch.tensor(indices, dtype=torch.float64) * step["input"]
+            expected = model[2 * index + 1](values) / step["output"]
+            np.testing.assert_array_equal([read(index, v) for v in probes],
+                                          expected.round().clamp(-127, 127).numpy())
+        np.testing.assert_allclose(c.run(x.numpy(), "run_quantized"),
+                                   model(x).flatten().numpy(), atol=.04, rtol=.03)
 
     @torch.no_grad()
     def test_q28_depthwise_multiplier_and_channel_scale(self):
@@ -866,7 +1066,7 @@ int32_t check_split(int64_t gain, int64_t bias, int32_t sum, int32_t terms)
             # The loop-shape switch cannot disable a required partial replay.
             native.close()
             alternate = ExportedModel(directory, session.spec, "int8", (
-                "-std=c11", "-DNN_GRAPH_KEEP_REPLAY=1", "-DNN_GRAPH_USE_WINDOW=0",
+                "-DNN_GRAPH_KEEP_REPLAY=1", "-DNN_GRAPH_USE_WINDOW=0",
                 "-DNN_GRAPH_PACKED_REFERENCE=1", "-DNN_GRAPH_POOL3_LAYER=-1",
             ))
             try:
@@ -918,7 +1118,7 @@ int32_t check_split(int64_t gain, int64_t bias, int32_t sum, int32_t terms)
             else:
                 self.assertGreater(stats["extra_macs"], 0)
             for flag in ("-DNN_FORCE_PORTABLE=1", "-DNN_GRAPH_PACKED_REFERENCE=1"):
-                native = ExportedModel(out, session.spec, "int8", ("-std=c11", "-O3", flag))
+                native = ExportedModel(out, session.spec, "int8", ("-O3", flag))
                 try:
                     size = native.library.ai_model_workspace_size()
                     self.assertEqual(size, stats["workspace_bytes"])
@@ -957,7 +1157,7 @@ int32_t check_split(int64_t gain, int64_t bias, int32_t sum, int32_t terms)
         reference = [normal.run(x).tobytes() for x in frames]
         for flags in (("-DNN_FORCE_PORTABLE=1",), ("-DNN_GRAPH_PACKED_REFERENCE=1",
                                                     "-DNN_GRAPH_POOL3_LAYER=-1")):
-            test = ExportedModel(self.package, session.spec, "int8", ("-std=c11", "-O3", *flags))
+            test = ExportedModel(self.package, session.spec, "int8", ("-O3", *flags))
             try:
                 self.assertEqual([test.run(x).tobytes() for x in frames], reference)
             finally:
@@ -1001,7 +1201,7 @@ int32_t check_split(int64_t gain, int64_t bias, int32_t sum, int32_t terms)
         frames[2] = np.arange(x.numel()) % 256
         expected = None
         for index in (None, 0, 4, -1):
-            flags = ["-std=c11", "-O3", "-Wundef"]
+            flags = ["-O3", "-Wundef"]
             if index is not None:
                 flags += ["-DNN_GRAPH_PACKED_REFERENCE=1", f"-DNN_GRAPH_POOL3_LAYER={index}"]
             native = ExportedModel(self.package, session.spec, "int8", tuple(flags))
@@ -1103,7 +1303,7 @@ int32_t check_split(int64_t gain, int64_t bias, int32_t sum, int32_t terms)
         # floating. It would be unsafe to mix a byte tensor with that reader.
         self.capture(Branch(), x)
         np.save(self.data, x.numpy())
-        with self.assertRaisesRegex(ConversionError, "Q28"):
+        with self.assertRaisesRegex(ConversionError, "整数重定标"):
             convert_checkpoint(self.file, self.root / "bad", q28=True,
                                activation_policy="static", calibration_data=self.data)
 
@@ -1159,7 +1359,7 @@ int32_t check_split(int64_t gain, int64_t bias, int32_t sum, int32_t terms)
         for model in (FanOut(), nn.Sequential(nn.Conv1d(1, 2, 1), nn.ReLU(),
                                               nn.MaxPool1d(2, stride=1), nn.Conv1d(2, 1, 1))):
             self.capture(model, x)
-            with self.assertRaisesRegex(ConversionError, "Q28"):
+            with self.assertRaisesRegex(ConversionError, "整数重定标"):
                 convert_checkpoint(self.file, self.package, q28=True)
             self.assertFalse(self.package.exists())
         model = nn.Sequential(nn.Conv1d(1, 2, 1), nn.ReLU(), nn.Conv1d(2, 1, 1))

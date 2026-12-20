@@ -261,7 +261,9 @@ static inline void graph_static_conv1d(const graph_conv_t *cfg, const int8_t *in
 
 #if GRAPH_LOCAL_BYTES
     /* 优先使用规划器验证过的空洞。缺少空洞时，复用定长、按字对齐的局部数组。 */
-    _Static_assert(GRAPH_LOCAL_BYTES <= 512, "Static Conv1d stack budget exceeded");
+#if GRAPH_LOCAL_BYTES > 512
+#error "Static Conv1d stack budget exceeded"
+#endif
     uint32_t local[GRAPH_LOCAL_BYTES / 4];
 
     if (scratch == NULL) {
@@ -402,6 +404,7 @@ static inline int32_t graph_packed_conv(const graph_conv_t *cfg,
                 const float a = graph_q28_real(filter, first + i, limits[i].low, scale.input);
                 const float b = graph_q28_real(filter, first + i, limits[i].high, scale.input);
 
+                graph_track_limit(&scale, limits[i].low, limits[i].high);
                 if (graph_q28_peak(filter, a, &peak) != CNN_NORMAL
                         || graph_q28_peak(filter, b, &peak) != CNN_NORMAL) {
                     return CNN_DATA_EXCEPTION;
@@ -415,7 +418,7 @@ static inline int32_t graph_packed_conv(const graph_conv_t *cfg,
 
     const graph_q28_layout_t layout = {1, cfg->outputs, area};
 
-    graph_q28_pack(filter, &scale, block->output, layout);
+    graph_q28_pack(filter, &scale, block->output, layout, peak);
 
     return CNN_NORMAL;
 }

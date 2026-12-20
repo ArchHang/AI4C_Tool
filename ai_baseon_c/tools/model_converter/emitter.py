@@ -6,13 +6,16 @@ from pathlib import Path
 
 import numpy as np
 
+from ai4c_version import VERSION
+from .acceptance import contract, review
 from library_sources import LIBRARY, bundled_build_notes, export_runtime
 from .budget import record_budget, require_budget
 from .c_graph import (emit_cnn, emit_common, emit_entry_points, emit_header, emit_int8_entry,
-                      emit_recurrent, float_literal, _write_c_array)
-from .c_layout import render_c
+                      emit_recurrent, float_literal, source_intro, _write_c_array)
+from .c_layout import embedded_source, render_c
 from .deployment import DeploymentOptions, DeploymentPlan, plan_deployment
 from .model_types import CNN_FEATURE_SCHEMAS, CNN_REP_SCHEMAS, ConversionError
+from .planning import MATCHING_METHODS
 from .quantization import quantize_rows
 from .template_resources import (
     quantized_weight, weight_cache_metadata, weight_cache_plan, workspace_members,
@@ -43,8 +46,7 @@ def _write_model_source(stream, spec, prefix, precision, scale, input_zero_point
                         calibration, recurrent_block, bundled_target, arrays, tables):
     include_dir = "runtime" if bundled_target is not None else "ai_baseon_c"
     runtime_headers = sorted({"nn_platform", spec.architecture})
-    includes = f'''/** @file model.c @brief {spec.schema} 模型参数和推理流程。 */
-
+    includes = source_intro(prefix, precision, graph=False) + '''
 #include "model.h"
 
 #include <math.h>
@@ -56,7 +58,8 @@ def _write_model_source(stream, spec, prefix, precision, scale, input_zero_point
     stream.write(includes + "\n\n")
     if precision in ("int8", "both"):
         # The unbundled package can link a prebuilt library without its private headers.
-        stream.write((LIBRARY / "src/kernels/nn_round.h").read_text(encoding="utf-8").rstrip() + "\n\n")
+        stream.write(embedded_source(LIBRARY / "src/kernels/nn_round.h").rstrip() + "\n\n")
+    stream.write("/* 只读模型参数。各层通过下方的描述符引用这些数组。 */\n\n")
     for name, array in arrays.items():
         _write_c_array(stream, prefix + "_" + name, array)
     for layer, table in tables.items():
@@ -68,7 +71,9 @@ def _write_model_source(stream, spec, prefix, precision, scale, input_zero_point
              if spec.architecture == "cnn"
              else emit_recurrent(spec, prefix, precision, scale, input_zero_point, recurrent_block=recurrent_block))
     int8_entry = emit_int8_entry(prefix) if precision in ("int8", "both") else ""
-    stream.write(render_c(emit_common(prefix, cache), graph, int8_entry,
+    stream.write(render_c("/* 工作区初始化与输入输出检查。 */", emit_common(prefix, cache),
+                          "/* 分类器的逐层执行顺序。 */", graph,
+                          "/* 公共入口。按输入类型选择转换路径。 */", int8_entry,
                           emit_entry_points(prefix, precision, scale, input_zero_point)))
 
 
@@ -96,44 +101,82 @@ def emit_model(spec, output_dir, prefix="ai_model", precision="int8", input_scal
                            calibration_protected_classes=calibration_protected_classes)
 
 
-def emit_deployment(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None,
-                    calibration_data=None, calibration_samples=256, calibration_protected_classes=None,
-                    static_head_profile=None, verify_data=None, verify_max_abs=None,
-                    verify_min_accuracy=None, verify_protect=()) -> dict:
-    """Materialize a single plan in a caller-owned staging directory."""
+def emit_deployment(deployment: DeploymentPlan, output_dir, **options) -> dict:
+    """Return the public deployment manifest for a caller-owned directory."""
+    manifest, _ = emit_resolved(deployment, output_dir, **options)
+    return manifest
+
+
+def emit_resolved(
+    deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None,
+    calibration_data=None, calibration_samples=256,
+    calibration_protected_classes=None, static_head_profile=None,
+    verify_data=None, verify_max_abs=None, verify_min_accuracy=None,
+    verify_protect=(), protect_decisions=False, profile_candidates=False,
+    device_profile=None, io_contract=None,
+) -> tuple[dict, DeploymentPlan]:
+    """Return the actual selected placement to consumers displaying costs."""
     spec, options = deployment.spec, deployment.options
     activation_policy, calibration_method = options.activation_policy, options.calibration_method
+    if type(protect_decisions) is not bool or type(profile_candidates) is not bool:
+        raise ConversionError("protect_decisions and profile_candidates must be boolean")
+    if protect_decisions and calibration_method not in MATCHING_METHODS:
+        raise ConversionError("Decision protection requires match, sensitivity, dynamic_fit or joint and labels")
+    if profile_candidates and device_profile is not None:
+        raise ConversionError("Profile export and profile selection are separate operations")
+    if ((profile_candidates or device_profile is not None)
+            and calibration_method not in ("sensitivity", "dynamic_fit", "joint")):
+        raise ConversionError("Device profiling requires sensitivity or joint calibration, or dynamic_fit")
     if static_head_profile is not None and (activation_policy != "static" or calibration_method != "balanced"
                                             or spec.architecture != "cnn" or options.precision == "fp32"):
         raise ConversionError("A static head profile requires a balanced static CNN export with INT8 weights")
-    dynamic_only = activation_policy == "dynamic" and calibration_method != "match"
+    dynamic_only = activation_policy == "dynamic" and calibration_method not in MATCHING_METHODS
     if dynamic_only and calibration_data is not None:
-        raise ConversionError("Calibration data requires activation_policy=static or calibration_method=match")
+        raise ConversionError("Calibration data requires activation_policy=static or "
+                              "calibration_method=match/sensitivity/dynamic_fit/joint")
     if calibration_protected_classes and activation_policy != "static":
         raise ConversionError("Balanced calibration requires activation_policy=static")
+    io = contract(spec, options.usage, io_contract)
+    sizes = deployment.resources
+    if sizes["status"] == "exceeded":
+        raise ConversionError(f"Device budget exceeded. RAM shortfall {sizes['ram_shortfall_bytes']} B, "
+                              f"Flash shortfall {sizes['flash_shortfall_bytes']} B")
     require_budget(deployment.budget)
     if deployment.layout is not None:
-        if calibration_method == "match":
-            from .graph_matching import emit_matched as emit_graph
-        else:
-            from .graph_emit import emit_graph
-
         if ((dynamic_only and calibration_samples != 256)
                 or calibration_protected_classes is not None):
             raise ConversionError("Invalid static calibration options for operator graph.")
-        manifest = emit_graph(deployment, output_dir, checkpoint_sha256=checkpoint_sha256,
-                              calibration_data=calibration_data, calibration_samples=calibration_samples)
+        inputs = dict(checkpoint_sha256=checkpoint_sha256, calibration_data=calibration_data,
+                      calibration_samples=calibration_samples)
+        if calibration_method in MATCHING_METHODS:
+            from .graph_matching import emit_matched
+
+            # Sensitivity selection may change scratch placement and stream size.
+            manifest, deployment = emit_matched(
+                deployment, output_dir, **inputs,
+                protect_decisions=protect_decisions,
+                profile_candidates=profile_candidates, device_profile=device_profile)
+        else:
+            from .graph_emit import emit_graph
+
+            manifest = emit_graph(deployment, output_dir, **inputs)
     else:
         manifest = _emit_template(deployment, output_dir, checkpoint_sha256, calibration_data,
                                   calibration_samples, calibration_protected_classes, static_head_profile)
-    record_budget(Path(output_dir), manifest, deployment.budget)
+    if calibration_method not in MATCHING_METHODS:
+        record_budget(Path(output_dir), manifest, deployment.budget)
+    manifest.update(tool_version=VERSION, io_contract=io, resources=deployment.resources,
+                    model_budget=deployment.budget)
     if verify_protect != () or any(x is not None for x in (verify_data, verify_max_abs, verify_min_accuracy)):
         from .host_check import verify_staged
 
         verify_staged(deployment, Path(output_dir), manifest, verify_data,
                       calibration_data, verify_max_abs, verify_min_accuracy,
                       emit_reference=emit_deployment, protected=verify_protect)
-    return manifest
+    manifest["acceptance"] = review(manifest.get("host_check", {}), manifest["resources"])
+    (Path(output_dir) / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, allow_nan=False, indent=2) + "\n", encoding="utf-8")
+    return manifest, deployment
 
 
 def _emit_template(deployment, output_dir, checkpoint_sha256, calibration_data,
@@ -290,7 +333,7 @@ int main(void)
         build_notes = bundled_build_notes(manifest["bundled_runtime"])
     else:
         build_notes = f'''Build with the portable library (replace the library path below):
-  cc -std=c11 -O3 -ffp-contract=off -fno-fast-math -I/path/to/ai_baseon_c/include -I. \\
+  cc -std=c99 -O3 -ffp-contract=off -fno-fast-math -I/path/to/ai_baseon_c/include -I. \\
      model.c example.c /path/to/ai_baseon_c/src/{spec.architecture}.c \\
      /path/to/ai_baseon_c/src/platform.c -lm -o model_example
 

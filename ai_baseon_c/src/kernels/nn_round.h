@@ -9,10 +9,10 @@
 #include <math.h>
 #include <stdint.h>
 
-/* 仅在以下 Arm 硬浮点配置中启用 VFP 舍入指令，其他配置使用 lrintf。 */
-#if defined(__ARM_ARCH_7EM__) && defined(__ARM_FP) && ((__ARM_FP & 4) != 0)                        \
-    && defined(__ARM_PCS_VFP) && (defined(__GNUC__) || defined(__clang__))                         \
-    && (!defined(NN_HAS_ARM_DSP) || NN_HAS_ARM_DSP)
+/* VCVTR 只要求单精度 FPU。softfp 与 hard 的传参方式不同，函数内均可使用浮点寄存器。
+ * 整数点积是否启用 DSP 不参与选择，纯软件浮点回退到 lrintf。 */
+#if defined(__ARM_ARCH_PROFILE) && __ARM_ARCH_PROFILE == 'M' && defined(__ARM_FP)                  \
+    && (__ARM_FP & 4) && (defined(__GNUC__) || defined(__clang__))
 #define NN_ARM_HW_RNE_AVAILABLE 1
 #else
 #define NN_ARM_HW_RNE_AVAILABLE 0

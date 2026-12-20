@@ -8,6 +8,7 @@ import numpy as np
 
 from . import graph_integer, graph_q28, graph_resize, graph_stream
 from .c_graph import entry_signature, float_literal
+from .graph_comments import stage_comment
 from .graph_ops import (
     ADAPTIVE, ADAPTIVE_MAX, AFFINE, BINARY, CHECK_FINITE, POOL,
     PROBABILITIES, RECURRENT, REDUCTIONS,
@@ -21,7 +22,7 @@ def _pointer(offset):
     return f"(workspace->arena + {offset}u)"
 
 
-def _permute(source, destination, shape, axes):
+def _permute(source, destination, shape, axes, *, encoded=False):
     """Copy maximal contiguous runs in output order; both buffers are disjoint."""
     output = [shape[axis] for axis in axes]
     block = 1
@@ -33,8 +34,9 @@ def _permute(source, destination, shape, axes):
         block *= shape[axis]
         first -= 1
     runs = math.prod(output[:first])
+    width = "sizeof(int8_t)" if encoded else "sizeof(float)"
     if runs == 1:
-        return f"memcpy({destination}, {source}, {block}u * sizeof(float));"
+        return f"memcpy({destination}, {source}, {block}u * {width});"
     offsets = []
     for index, axis in enumerate(axes[:first]):
         if shape[axis] != 1:
@@ -45,7 +47,7 @@ def _permute(source, destination, shape, axes):
     if block == 1:
         copy = f"{destination}[i] = {source}[{address}];"
     else:
-        copy = f"memcpy({destination} + i * {block}u, {source} + ({address}), {block}u * sizeof(float));"
+        copy = f"memcpy({destination} + i * {block}u, {source} + ({address}), {block}u * {width});"
     return f"for (size_t i = 0; i < {runs}u; i++) {{\n    {copy}\n}}"
 
 
@@ -208,6 +210,11 @@ def _affine_stage(spec, index, node, params, src, dst, quantized, plan, names, o
         return (setup + f"graph_depthwise_{kind}({config}, {src}, &filter_{index}, "
                 f"{codes}, {dst});")
     elements = tensor_elements(tensor_shape(spec, node["inputs"][0]))
+    if node["op"] == "linear" and node["params"]["weight"] in plan.recurrent.get("int16_activations", ()):
+        width = spec.arrays[node["params"]["weight"]].shape[1]
+        return (setup + f"const float scale_{index} = graph_encode_mixed_rows(\n"
+                f"    {src}, {elements}u, {width}u, {codes});\n\n"
+                f"graph_linear_mixed({config}, {codes}, &filter_{index}, scale_{index}, {dst});")
     if index in plan.resize_convs:
         elements //= plan.resize_convs[index].ratio
     if index in plan.encoded_inputs:
@@ -251,6 +258,21 @@ def _affine_stage(spec, index, node, params, src, dst, quantized, plan, names, o
         setup += f"const float {step} = graph_quantize({src}, {elements}u, {codes});\n\n"
     if not plan.scales and index in plan.shared_producers and step != "workspace->code_scale[0]":
         setup += f"workspace->code_scale[0] = {step};\n"
+    if index in plan.trace_inputs:
+        # Read the exact C codes before their storage can be reused. Linked
+        # depthwise planes have independent steps, not a tensor-wide scale.
+        domains = 1
+        scale = f"&(const float){{{step}}}"
+        if index in plan.channel_readers:
+            domains = node["attrs"]["groups"]
+            scale = f"workspace->channel_steps + {plan.channel_offsets[index]}u"
+        setup += (
+            "extern int32_t ai4c_trace_input(uint32_t, const int8_t *, size_t, "
+            "const float *, size_t);\n\n"
+            f"if (ai4c_trace_input({index}u, {codes}, {elements}u, "
+            f"{scale}, {domains}u) != 0) {{\n"
+            "    return CNN_DATA_EXCEPTION;\n}\n\n"
+        )
     if fixed:
         if index in plan.channel_tiles:
             from . import graph_channel_tiles
@@ -291,7 +313,7 @@ def _norm_stage(index, node, params, src, dst):
 
 
 def _pad_stage(index: int, node: dict, shape: list[int], src: str,
-               dst: str) -> str:
+               dst: str, *, encoded=False) -> str:
     """Flatten axes before the padded suffix into independent planes."""
     attrs = node["attrs"]
     pad = attrs["pad"]
@@ -302,11 +324,12 @@ def _pad_stage(index: int, node: dict, shape: list[int], src: str,
     rows = target[-2] if rank == 2 else 1
     mode = attrs["mode"].upper()
     fill = float_literal(attrs["value"] or 0.0)
+    kernel = "graph_pad_s8" if encoded else "graph_pad"
     return (
         f"static const graph_pad_t pad_{index} = {{\n"
         f"    {planes}, {height}, {shape[-1]}, {rows}, {target[-1]},\n"
         f"    {top}, {pad[0]}, GRAPH_PAD_{mode}, {fill}\n}};\n\n"
-        f"graph_pad(&pad_{index}, {src}, {dst});"
+        f"{kernel}(&pad_{index}, {src}, {dst});"
     )
 
 
@@ -408,8 +431,22 @@ def _stages(spec, index, node, offsets, names, quantized, plan, *, streaming=Fal
         else:
             params[role] = names[key]
     count = tensor_elements(node["shape"])
-    if op == "pad":
-        return [_pad_stage(index, node, tensor_shape(spec, inputs[0]), src, dst)]
+    if op in graph_integer.TRANSPORT:
+        encoded = quantized and index in (plan.integer_units or plan.dynamic_units)
+        if encoded:
+            src, dst = (graph_q28.codes(offsets[i]) for i in (inputs[0], index))
+        shape = tensor_shape(spec, inputs[0])
+        if op == "pad":
+            code = _pad_stage(index, node, shape, src, dst, encoded=encoded)
+        elif op == "permute":
+            code = _permute(src, dst, shape, node["attrs"]["dims"], encoded=encoded)
+        else:
+            # The signed activation lattice excludes -128. Negation is exact.
+            cast = "(int8_t)" if encoded else ""
+            code = (f"for (size_t i = 0; i < {count}u; i++) {{\n"
+                    f"    {dst}[i] = {cast}(-{src}[i]);\n}}")
+        steps = plan.forward_step(index) if encoded else ""
+        return [code + ("\n\n" + steps if steps else "")]
     if op in PROBABILITIES:
         axis = node["attrs"]["dim"]
         shape = node["shape"]
@@ -457,8 +494,6 @@ def _stages(spec, index, node, offsets, names, quantized, plan, *, streaming=Fal
         planes = math.prod(node["shape"][:2])
         kernel = "graph_adaptive_max" if op in ADAPTIVE_MAX else "graph_adaptive"
         return [f"{kernel}(&graph_cfg_{index}, {planes}, {src}, {dst});"]
-    if op == "permute":
-        return [_permute(src, dst, tensor_shape(spec, inputs[0]), node["attrs"]["dims"])]
     if op == "concat":
         return _concat(sources, dst, [tensor_shape(spec, item) for item in inputs], node["attrs"]["dim"])
     if op in RECURRENT:
@@ -467,7 +502,8 @@ def _stages(spec, index, node, offsets, names, quantized, plan, *, streaming=Fal
         external = plan.sequence_input and index == plan.input_consumer
         return recurrent_stages(node, sources, dst, params, scratch,
                                 halfwords=plan.numeric == INT16, streaming=streaming,
-                                external=external, state_only=plan.state_only)
+                                external=external, state_only=plan.state_only,
+                                promoted=plan.recurrent.get("int16_activations", ()))
     if op == "batchnorm":
         channel = f"(i / {math.prod(node['shape'][2:])}u) % {node['shape'][1]}u"
         expr = f"{src}[i] * {params['scale']}[{channel}] + {params['offset']}[{channel}]"
@@ -495,8 +531,6 @@ def _stages(spec, index, node, offsets, names, quantized, plan, *, streaming=Fal
             if left_shape != right_shape:
                 return [_broadcast_stage(src, right, dst, left_shape, right_shape, node["shape"], symbol)]
             expr = f"{src}[i] {symbol} {right}[i]"
-    elif op == "neg":
-        expr = f"-{src}[i]"
     elif op == "clamp":
         return [_scalar_stage((node,), src, dst)]
     elif op == "relu":
@@ -569,16 +603,14 @@ def _execution_functions(prefix, mode, stages, result=None):
         return "\n\n".join(functions)
     functions.append(f"static int32_t {prefix}_execute_{mode}({prefix}_workspace_t *workspace, float *logits)\n"
                      f"{{\n{body}"
+                     "    /* 所有计算和数值检查通过后，才将工作区结果复制到调用方。 */\n"
                      f"    memcpy(logits, {result}, {prefix.upper()}_OUTPUT_ELEMENTS * sizeof(float));\n\n"
                      "    return CNN_NORMAL;\n}")
     return "\n\n".join(functions)
 
 
-def emit_execution(spec, prefix, offsets, names, quantized, plan, stream=None):
-    mode = plan.numeric.name if quantized else "fp32"
-    body = []
-    recurrent = []
-    nodes = graph_stream.state_nodes(spec) if plan.state_only else spec.metadata["nodes"]
+def _covered_nodes(plan, offsets, quantized):
+    """Identify operations already emitted by their producer, including in-place joins."""
     skipped = {index for chain in plan.fused.values() for index in chain}
     if quantized:
         skipped.update(plan.encoded_tail)
@@ -588,7 +620,19 @@ def emit_execution(spec, prefix, offsets, names, quantized, plan, stream=None):
             if offsets[i] != offsets[projection]:
                 raise ConversionError("Fused residual must share its projection buffer")
             skipped.add(i)
-    scalar_chains = _scalar_chains(nodes, spec.metadata["output"], offsets, skipped, plan.peaks)
+    return skipped
+
+
+def emit_execution(spec, prefix, offsets, names, quantized, plan, stream=None):
+    """Lower scheduled nodes, attach guards, then split the code into bounded functions."""
+    mode = plan.numeric.name if quantized else "fp32"
+    body = []
+    recurrent = []
+    nodes = graph_stream.state_nodes(spec) if plan.state_only else spec.metadata["nodes"]
+    skipped = _covered_nodes(plan, offsets, quantized)
+    # A byte negation may be in-place, but cannot join a floating scalar chain.
+    excluded = skipped.union(plan.integer_units or plan.dynamic_units) if quantized else skipped
+    scalar_chains = _scalar_chains(nodes, spec.metadata["output"], offsets, excluded, plan.peaks)
     skipped.update(i for chain in scalar_chains.values() for i in chain)
     for index, node in enumerate(nodes):
         if node["op"] in VIEWS or index in skipped:
@@ -631,25 +675,21 @@ def emit_execution(spec, prefix, offsets, names, quantized, plan, stream=None):
         elif checked_op in CHECK_FINITE and not encoded:
             stages[-1] += (gap + f"if ({prefix}_finite({pointer}, {count}u)"
                            " != CNN_NORMAL) {\n    return CNN_DATA_EXCEPTION;\n}")
-        # Use the validated operator and graph index, never a user-supplied module name.
-        if quantized and index in plan.dynamic_units:
-            chain = range(index + 1, plan.dynamic_units[index].end + 1)
-        elif quantized and index in plan.integer_units:
-            unit = plan.integer_units[index]
-            last = plan.integer_units[unit.readers[0]].end if unit.skip is not None else unit.end
-            if index in plan.channel_tiles:
-                last = plan.integer_units[plan.channel_tiles[index].reader].end
-            if index in plan.q28 and plan.q28[index].pool is not None:
-                last = plan.q28[index].pool
-            chain = range(index + 1, last + 1)
+        # The comment describes storage, including byte-preserving resize operations.
+        byte_resize = quantized and index in plan.resizes and plan.resizes[index].integer
+        description = stage_comment(nodes, index, final, offsets, plan, quantized=quantized,
+                                    encoded=encoded or byte_resize)
+        destination = recurrent if advance else body
+        if plan.stage_observer is not None and not (quantized and index in plan.plane_outputs):
+            before, after = plan.stage_observer(
+                nodes, plan, offsets, index, final, quantized, encoded or byte_resize)
+            stages[0] = before + stages[0]
+            stages[-1] += after
+        folded = len(scalar_chains.get(index, ()))
         for part, stage in enumerate(stages, 1):
-            suffix = f"，第 {part}/{len(stages)} 段" if len(stages) > 1 else ""
-            ops = " + ".join(nodes[i]["op"] for i in (index, *chain))
-            if len(ops) > 64:
-                ops = f"{node['op']} 等 {len(chain) + 1} 个算子"
-            label = f"/* 节点 {index}，{ops}{suffix}。 */"
-            folded = len(scalar_chains.get(index, ()))
-            (recurrent if advance else body).append((indent(label + "\n" + stage, "    "), folded))
+            label = description if part == 1 else f"/* 节点 {index}，第 {part}/{len(stages)} 段。 */"
+            destination.append((indent(label + "\n" + stage, "    "), folded))
+
     result = _pointer(offsets[spec.metadata["output"]])
     first = ""
     if recurrent:
@@ -706,7 +746,7 @@ const graph_s16_input_t reader = {{
             check = "graph_check_scale(input, input_elements, &step)"
         setup = f"""{declare}
 
-if ((uintptr_t)input % _Alignof(float) != 0u || {check} != CNN_NORMAL) {{
+if ((uintptr_t)input % MODEL_FLOAT_ALIGNMENT != 0u || {check} != CNN_NORMAL) {{
     return CNN_DATA_EXCEPTION;
 }}
 
@@ -745,7 +785,7 @@ for (size_t i = 0; i < input_elements; i++) {{
             value = (f"((float)input[i] - {float_literal(zero_point)}) * {float_literal(input_scale)}"
                      if is_byte else "input[i]")
             prepare = ("" if is_byte else
-                       "if ((uintptr_t)input % _Alignof(float) != 0u) {\n"
+                       "if ((uintptr_t)input % MODEL_FLOAT_ALIGNMENT != 0u) {\n"
                        "    return CNN_DATA_EXCEPTION;\n}\n\n")
             prepare += f"""/* 使用离线步长，校验和编码合并为一次遍历。 */
 const float step = activation_step_{plan.input_consumer}[0];
@@ -765,7 +805,7 @@ for (size_t i = 0; i < input_elements; i++) {{
                        "if (step == 0.0f) {\n    return CNN_DATA_EXCEPTION;\n}")
         elif mode != "fp32":
             prepare = ("float step;\n\n"
-                       "if ((uintptr_t)input % _Alignof(float) != 0u\n"
+                       "if ((uintptr_t)input % MODEL_FLOAT_ALIGNMENT != 0u\n"
                        "    || graph_check_scale(input, input_elements, &step) != CNN_NORMAL) {\n"
                        "    return CNN_DATA_EXCEPTION;\n}\n\n"
                        f"graph_encode(input, input_elements, {codes}, step);")
@@ -803,6 +843,11 @@ graph_clear_state(workspace->arena + {stream.state_offset}u, {stream.state_eleme
 if ({prefix}_advance_{mode}(workspace, &chunk) != CNN_NORMAL) {{
     return CNN_DATA_EXCEPTION;
 }}"""
+        ingress = "按时间顺序更新循环状态，再执行输出分支。"
+    elif plan.direct_input:
+        ingress = "首层直接读取输入或其编码，后续层复用工作区。"
+    else:
+        ingress = "将输入放入计划指定的工作区，再执行计算图。"
     return f"""
 {entry_signature(prefix, suffix, input_type)}
 {{
@@ -816,6 +861,7 @@ if ({prefix}_advance_{mode}(workspace, &chunk) != CNN_NORMAL) {{
         return status;
     }}
 
+    /* {ingress} */
 {indent(prepare, "    ")}
 
     return {prefix}_execute_{mode}(workspace, logits);

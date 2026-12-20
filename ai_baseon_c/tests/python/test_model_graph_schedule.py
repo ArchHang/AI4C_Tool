@@ -34,7 +34,7 @@ def package(model, x, precision="both", **options):
         assert report["workspace_members"] == allocation["workspace_members"]
         for key in ("workspace_peak_node", "quant_scratch_node"):
             assert report[key] == allocation[key]
-        native = ExportedModel(path / "export", spec, precision, ("-std=c11", "-fno-fast-math"))
+        native = ExportedModel(path / "export", spec, precision, ("-fno-fast-math",))
         try:
             yield native, report
         finally:

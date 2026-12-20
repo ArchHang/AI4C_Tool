@@ -6,11 +6,17 @@
 !/README.md
 !/LICENSE
 !/NOTICE.md
+!/CHANGELOG.md
 !/CONTRIBUTING.md
 !/AGENTS.md
 !/.github/
 !/ai_baseon_c/
 !/docs/
+!/.agents/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/ai4c-deploy/
 
 # Reproducible build products and developer caches.
 **/build/
@@ -32,6 +38,11 @@
 **/*.elf
 **/*.map
 **/*.list
+**/*.log
+**/*.tmp
+**/*.d
+**/*.su
+**/*.pyz
 **/.pytest_cache/
 **/.mypy_cache/
 **/.ruff_cache/
@@ -48,6 +59,9 @@
 **/*.pth
 **/*.pt
 **/*.onnx
+**/*.safetensors
+**/*.npy
+**/*.bin
 **/*.tflite
 **/*.wav
 **/*.mp3
@@ -65,11 +79,6 @@
 /ai_baseon_c/tests/python/test_f446_studio_*.py
 /ai_baseon_c/tests/python/test_studio_optimization.py
 
-# Host-local maintenance helpers may mention the private F446 workspace.
-/ai_baseon_c/tools/build_f446.ps1
-/ai_baseon_c/tools/flash_f446.ps1
-/ai_baseon_c/tools/benchmark_f446_cnn.py
-
 # Explicit public developer tools; historical orchestration stays local.
 /ai_baseon_c/tools/*
 !/ai_baseon_c/tools/model_converter/
@@ -82,8 +91,12 @@
 !/ai_baseon_c/tools/speaker_benchmark/fp32_reference.py
 !/ai_baseon_c/tools/configure_make.py
 !/ai_baseon_c/tools/convert_model.py
+!/ai_baseon_c/tools/ai4c.py
+!/ai_baseon_c/tools/ai4c_version.py
+!/ai_baseon_c/tools/ai4c_agent/
 !/ai_baseon_c/tools/prepare_graph.py
 !/ai_baseon_c/tools/library_sources.py
+!/ai_baseon_c/tools/arm_profiles.py
 !/ai_baseon_c/tools/model_studio_gui.py
 !/ai_baseon_c/tools/train_models.py
 !/ai_baseon_c/tools/verify_models.py
@@ -96,6 +109,11 @@
 !/ai_baseon_c/tools/generate_example_models.py
 !/ai_baseon_c/tools/plot_benchmark_report.py
 
+# Keep generated test models, reports and replays out of the source tree.
+/ai_baseon_c/tests/c/*
+!/ai_baseon_c/tests/c/*.c
+/ai_baseon_c/tests/validation/*
+!/ai_baseon_c/tests/validation/verify_*.py
 /ai_baseon_c/tests/python/*
 !/ai_baseon_c/tests/python/test_model_*.py
 /ai_baseon_c/tests/python/test_model_studio_board_matrix.py
@@ -115,7 +133,10 @@
 !/results/benchmarks.csv
 /docs/*
 !/docs/guide.md
+!/docs/guide.en.md
+!/docs/algorithms.md
 !/docs/operators.md
 !/docs/assets/
 /docs/assets/*
 !/docs/assets/model-studio.png
+!/docs/assets/model-studio.en.png

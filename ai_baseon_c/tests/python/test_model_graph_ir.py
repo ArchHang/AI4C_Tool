@@ -77,6 +77,94 @@ class GraphCaptureTests(unittest.TestCase):
         self.assertEqual(metadata["nodes"][0]["attrs"]["padding"], [2])
         self.assertEqual(metadata["nodes"][1]["shape"], [1, 4, 10])
 
+    def test_static_branches_and_shape_arithmetic_disappear(self):
+        class Features(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = nn.Conv1d(3, 5, 3, padding=1)
+                self.norm = nn.BatchNorm1d(5)
+
+            def forward(self, x):
+                if x.dim() != 3 or x.ndim != x.ndimension():
+                    return x
+                y = self.norm(self.conv(x))
+                n, c, width = y.size()
+                if (y.size(-1) % 2 == 0 and len(y) == n
+                        and torch.numel(y) == y.numel() == y.nelement()):
+                    return y.reshape(n, c * width // 2, 2)
+                return y.view(*y.shape[:2], width - 1 + 1)
+
+        model = Features().eval()
+        for width, expected in ((8, [1, 20, 2]), (9, [1, 5, 9])):
+            x = torch.randn(1, 3, width)
+            state, graph = capture_graph(model, x)
+            self.assertEqual(len(graph["nodes"]), 3)
+            spec = parse_graph(state, graph)
+            self.assertEqual(spec.dimensions["output_shape"], expected)
+
+    def test_shape_queries_after_recurrent_and_functional_calls(self):
+        class Network(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.rnn = nn.LSTM(3, 4, batch_first=True)
+                self.head = nn.Linear(4, 3)
+
+            def forward(self, x):
+                y, _ = self.rnn(x)
+                if y.size(-1) == self.head.weight.shape[1]:
+                    y = F.linear(y, self.head.weight, self.head.bias)
+                return y.reshape(y.shape[0], torch.numel(input=y))
+
+        _, graph = capture_graph(Network().eval(), torch.randn(1, 5, 3))
+        self.assertEqual(graph["nodes"][-1]["shape"], [1, 15])
+
+    def test_paired_results_keep_only_values_and_recheck_future_users(self):
+        class Features(nn.Module):
+            def forward(self, x):
+                pair = x.max(dim=-1)
+                hi = pair.values
+                n, width = hi.size()
+                lo, _ = torch.min(x, -1)
+                return (hi + pair[-2] - lo).view(n, width)
+
+        state, graph = capture_graph(Features().eval(), torch.randn(1, 3, 6))
+        ops = [node["op"] for node in graph["nodes"]]
+        self.assertEqual(ops.count("adaptivemaxpool1d"), 1)
+        self.assertEqual(ops.count("amin"), 1)
+        self.assertEqual(parse_graph(state, graph).dimensions["output_shape"], [1, 3])
+
+    def test_unsafe_overloads_indices_mutation_and_data_branches_fail(self):
+        class Check(nn.Module):
+            def __init__(self, fn):
+                super().__init__()
+                self.fn = fn
+
+            def forward(self, x):
+                return self.fn(x)
+
+        def uses_index(x):
+            pair = x.max(1)
+            values = pair[0]
+            if values.shape[0] == 1:
+                return values + pair.indices
+            return values
+
+        def aliases(x):
+            pair = x.min(dim=1)
+            a = pair.values
+            return a.relu_() + pair[0]
+
+        bad = (uses_index, aliases, lambda x: x.max(1),
+               lambda x: x.min(1)[-1], lambda x: x.max(),
+               lambda x: torch.max(x, -x),
+               lambda x: F.max_pool1d(x, 2, return_indices=True)[1],
+               lambda x: x.reshape(x.size(3), -1),
+               lambda x: x.reshape(x.sum().item(), -1),
+               lambda x: x if x.mean() > 0 else -x)
+        for fn in bad:
+            with self.subTest(fn=fn), self.assertRaises(ConversionError):
+                capture_graph(Check(fn).eval(), torch.zeros(1, 3, 6))
+
     def test_malformed_graphs_and_tensors(self):
         state, metadata = capture_graph(nn.Sequential(nn.Conv2d(2, 4, 3), nn.ReLU()).eval(),
                                         torch.randn(1, 2, 5, 7))

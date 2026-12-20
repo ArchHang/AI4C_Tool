@@ -77,7 +77,7 @@ def compile_row(name, compiler, flags, backend, expected, output, environment, e
     directory = output / name
     directory.mkdir(parents=True, exist_ok=True)
     defines = ["-DNN_BACKEND=NN_BACKEND_" + backend.upper()]
-    common = [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off",
+    common = [compiler, "-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off",
               "-fno-fast-math", "-I" + str(LIBRARY / "include"),
               "-I" + str(LIBRARY / "src"), "-I" + str(LIBRARY / "tests/fixtures/recurrent")]
     common += flags + defines
@@ -106,7 +106,7 @@ def compile_row(name, compiler, flags, backend, expected, output, environment, e
         if archive_result["passed"]:
             row["archive"] = str(archive)
             row["archive_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
-    probe = [str(LIBRARY / "tests/backend_compile.c"),
+    probe = [str(LIBRARY / "tests/c/backend_compile.c"),
              "-DNN_TEST_EXPECTED_BACKEND=" + str(BACKENDS[expected])]
     result = logged(common + ["-S"] + probe + ["-o", str(directory / "backend.s")],
                     directory, "compile_selection_probe", environment)
@@ -122,7 +122,7 @@ def compile_row(name, compiler, flags, backend, expected, output, environment, e
         for test in ("backend", "kernels", "fused", "rnn", "lstm"):
             executable = directory / ("test_" + test + ".exe")
             extra = ["-DTEST_HAS_SCRATCH=1"] if test == "kernels" else []
-            result = logged(common + extra + [str(LIBRARY / ("tests/test_" + test + ".c"))]
+            result = logged(common + extra + [str(LIBRARY / ("tests/c/test_" + test + ".c"))]
                             + objects + ["-lm", "-o", str(executable)], directory,
                             "build_test_" + test, environment)
             row["commands"].append(result)
@@ -165,13 +165,18 @@ def cxx_smoke(cc, cxx, output, environment):
     # otherwise hide a missing include when an application includes a leaf first.
     for header in sorted(include.rglob("*.h")):
         relative = header.relative_to(include)
-        for compiler, standard, extension in ((cc, "c11", "c"), (cxx, "c++17", "cpp")):
+        for compiler, standard, extension in ((cc, "c99", "c"), (cxx, "c++17", "cpp")):
             unit = (directory / relative).with_suffix(".h." + extension)
             unit.parent.mkdir(parents=True, exist_ok=True)
-            unit.write_text(f'#include "{relative.as_posix()}"\n', encoding="utf-8")
+            # A macro-only header expands to an empty translation unit in strict C99.
+            unit.write_text(
+                f'#include "{relative.as_posix()}"\n'
+                "typedef int nn_header_probe_t;\n",
+                encoding="utf-8",
+            )
             label = "_".join(relative.parts) + "_" + extension
             row["commands"].append(logged(
-                [compiler, "-std=" + standard, *flags, "-fsyntax-only", str(unit)],
+                [compiler, "-std=" + standard, "-pedantic-errors", *flags, "-fsyntax-only", str(unit)],
                 directory, label, environment))
     source = directory / "integration.cpp"
     source.write_text(

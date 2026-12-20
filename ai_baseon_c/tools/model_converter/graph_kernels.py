@@ -5,9 +5,10 @@ from pathlib import Path
 
 import numpy as np
 
-from library_sources import LIBRARY, RISCV_TARGETS
+from library_sources import ARM_TARGETS, LIBRARY, RISCV_TARGETS, supports_arm_dsp
 from . import graph_integer, graph_q28, graph_resize
 from .c_graph import float_literal
+from .c_layout import embedded_source
 from .graph_ops import (
     ADAPTIVE, ADAPTIVE_AVG, ADAPTIVE_MAX, AFFINE, EXTRA_ACTIVATIONS,
     OBJECT_LIMIT, POOL, PROBABILITIES,
@@ -84,7 +85,7 @@ def config_decl(spec, index, node, plan):
 def _conv_source(numeric, operators, graph_ops, static_planes=False, regular=None):
     quantized = numeric is not None
     kind = numeric.name if quantized else "fp32"
-    source = (_TEMPLATES / "graph_conv.c.in").read_text(encoding="utf-8")
+    source = embedded_source(_TEMPLATES / "graph_conv.c.in")
     values = {"KIND": kind, "TYPE": kind + "_t" if quantized else "float",
               "ACC": f"int{numeric.accumulator_bits}_t" if quantized else "float",
               "QUANT": "1" if quantized else "0",
@@ -125,8 +126,8 @@ def _arm_conv_source(spec, plan):
             pooled_three |= edge is not None and edge.pool is not None
         if sx == dx == 1 and ow >= 4 and iw >= kw + 3:
             shapes.add((kh, kw, ow))
-    # All eligible layers share one window routine. Preserve the existing
-    # paired-row reduction when one of those layers feeds a fused pool.
+    # Fused pooling needs a separate compiler and shape check before it can
+    # share the four-output kernel. Keep the independent window default here.
     padded_three = padded_three and not (pooled_three or plan.has_resize_window)
     # Independent directives avoid long preprocessing lines on deep graphs.
     guards = [f"#define GRAPH_HAS_POINTWISE {int(pointwise)}"]
@@ -134,42 +135,178 @@ def _arm_conv_source(spec, plan):
         guards.extend((f"#if GRAPH_PREFER_TAPS({kh}, {kw}, {ow})",
                        "#define GRAPH_HAS_DSP_TAPS 1", "#else",
                        "#define GRAPH_HAS_SCALAR_TAPS 1", "#endif"))
-    source = (_TEMPLATES / "graph_arm_conv.h").read_text(encoding="utf-8")
+    source = embedded_source(_TEMPLATES / "graph_arm_conv.h")
     source = source.replace("/* GRAPH_MODEL_WINDOWS */", "\n".join(guards))
     return source.replace("/* GRAPH_PADDED_THREE */",
                           f"#define GRAPH_PADDED_THREE {int(padded_three)}")
 
 
-def kernel_source(spec, precision, wide_rescale, plan, target):
+def _compact_q28_windows(spec, indices):
+    """Bound inlining to short, fixed-size 2-D convolution chains."""
+    if not 1 <= len(indices) <= 3:
+        return False
+    has_spatial = False
+    for index in indices:
+        node = spec.metadata["nodes"][index]
+        if node["op"] != "conv2d":
+            return False
+        _, spatial, channels = _spatial_config(spec, node)
+        ih, iw, _, _, kh, kw, sy, sx, py, px, dy, dx = spatial
+        # Do not duplicate the fallback loops for irregular windows or large planes.
+        if not (4 <= iw <= 9 and 4 <= ih <= 9 and sy == sx == dy == dx == 1):
+            return False
+        if max(channels[1:3]) > 32 or channels[0] != 1:
+            return False
+        if (kh, kw, py, px) == (3, 3, 1, 1):
+            has_spatial = True
+        elif (kh, kw, py, px) != (1, 1, 0, 0):
+            return False
+    return has_spatial
+
+
+def _row_width(spec, indices, *, separable=False):
+    """Prove full horizontal tiles for every call to the shared scanner.
+
+    Return the narrowest plane, or zero if any layer needs the generic
+    boundary checks. A depthwise block includes a separate 1x1 projection.
+    """
+    nodes = spec.metadata["nodes"]
+    width = 8
+    if not 1 <= len(indices) <= 3:
+        return 0
+    if separable and len(indices) != 3:
+        return 0
+    for pos, i in enumerate(indices):
+        if nodes[i]["op"] != "conv2d":
+            return 0
+        _, spatial, channels = _spatial_config(spec, nodes[i])
+        h, w, oh, ow, kh, kw, sy, sx, py, px, dy, dx = spatial
+        batch, inputs, outputs, groups = channels
+        if (batch != 1 or max(inputs, outputs) > 32 or w not in (4, 8)
+                or not 4 <= h <= 9 or (oh, ow) != (h, w)
+                or (sy, sx, dy, dx) != (1, 1, 1, 1)):
+            return 0
+        kernel = (1, 1, 0, 0) if separable and pos == 2 else (3, 3, 1, 1)
+        if (kh, kw, py, px) != kernel:
+            return 0
+        if separable and pos == 1:
+            if not (groups == inputs == outputs and groups > 1):
+                return 0
+        elif groups != 1:
+            return 0
+        width = min(width, w)
+    return width
+
+
+def _schedule_rows(spec, plan, flags, indices, target):
+    """Keep graph proofs independent of the compiler's ISA selection."""
+    if plan.has_resize_window or plan.packed or not flags["Q28_RELU"]:
+        return
+    dsp = supports_arm_dsp(target)
+    if plan.recompute:
+        # A second pass changes which channels are scanned, never their shape.
+        # Reuse the row proof without enabling a pool that assumes all sums fit.
+        if dsp and flags["ALLOW_M_CORE"] and len(indices) >= 2:
+            if _row_width(spec, indices):
+                flags["COMPACT_POOL_ROWS"] = True
+            elif _row_width(spec, indices, separable=True):
+                flags["SEPARABLE_ROWS"] = True
+        return
+    if plan.scales:
+        # Static max pooling also calls the scanner. Prove *all* calls,
+        # including rows omitted from regular_convs by pool fusion.
+        if not (flags["ALLOW_M_CORE"] and plan.fused_max_pools):
+            return
+        nodes = spec.metadata["nodes"]
+        scans = sorted(i for i in plan.q28 if nodes[i]["op"] != "linear")
+        if len(scans) >= 2 and _row_width(spec, scans):
+            flags["COMPACT_POOL_ROWS"] = True
+        elif (dsp and _row_width(spec, scans, separable=True)
+              and plan.q28[scans[-1]].pool is not None):
+            # For static depthwise + pointwise the M7 general window is
+            # faster. Leave the final core check to the target compiler.
+            flags["SEPARABLE_ROWS"] = True
+        return
+    if dsp and _compact_q28_windows(spec, indices):
+        flags["COMPACT_Q28"] = True
+    # A single convolution already specializes well under GCC. Do not
+    # increase register pressure by forcing it into the pooling loop.
+    if len(indices) < 2:
+        return
+    width = _row_width(spec, indices)
+    if (dsp and not width and _row_width(spec, indices, separable=True)
+            and plan.q28[indices[-1]].pool is not None):
+        flags["SEPARABLE_ROWS"] = True
+    if not width or not any(
+            graph_q28.pool3_eligible(spec, plan, i) for i in indices):
+        return
+    if flags["ALLOW_M_CORE"]:
+        flags["COMPACT_POOL_ROWS"] = True
+    profile = ARM_TARGETS.get(target) or RISCV_TARGETS.get(target)
+    if width == 8 and (target == "auto"
+                       or (profile and profile.backend in ("neon", "rvv"))):
+        flags["VECTOR_ROWS"] = True
+
+
+def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
     nodes = spec.metadata["nodes"]
     ops = {node["op"] for node in nodes}
     float_nodes = plan.floating
     rv = RISCV_TARGETS.get(target)
+    dsp = supports_arm_dsp(target)
+    arm = ARM_TARGETS.get(target)
+    arm_simd = dsp or (arm is not None and arm.backend == "neon")
     flags = {"INT16": plan.numeric == INT16,
              "CONV": bool(ops & {"conv1d", "conv2d"}), "LINEAR": "linear" in ops,
              "QUANTIZE": bool(ops & GRAPH_QUANTIZABLE_OPS) and precision != "fp32",
              "WIDE_RESCALE": wide_rescale, "POOL": bool(ops & POOL),
              "ADAPTIVE": bool(ops & ADAPTIVE_AVG),
-             "ALLOW_SIMD": target == "auto", "POST": bool(plan.fused.keys() - plan.deferred),
+             "ALLOW_SIMD": arm_simd,
+             "ALLOW_M_CORE": target == "auto" or (arm is not None and arm.schedule != 0),
+             "POST": bool(plan.fused.keys() - plan.deferred),
              "HARDSWISH": "hardswish" in ops, "HARDSIGMOID": "hardsigmoid" in ops}
     flags["STATIC_PLANES"] = bool(plan.per_channel and plan.scales)
+    if plan.unsigned_head is not None:
+        flags["U8_HEAD"] = True
     if "gru" in ops:
         flags["HAS_GRU"] = True
+    if (goal != "flash" and precision in ("fp32", "both") and flags["ALLOW_M_CORE"]
+            and not plan.has_resize_window):
+        convs = [i for i, node in enumerate(nodes)
+                 if node["op"] in ("conv1d", "conv2d")]
+        if _row_width(spec, convs):
+            flags["FP32_ROWS"] = True
     if plan.recurrent:
         flags["RECURRENT_S8"] = True
         flags["RECURRENT_INT8_ONLY"] = precision == "int8"
         flags["RECURRENT_PAIR"] = plan.recurrent["block"] == 2
-        flags["RECURRENT_BOUNDED"] = plan.recurrent["policy"].startswith("bounded")
-        flags["RECURRENT_Q28"] = plan.recurrent["policy"].endswith("q28")
+        flags["RECURRENT_BOUNDED"] = plan.recurrent["policy"] == "bounded"
+        promoted = set(plan.recurrent.get("int16_activations", ()))
+        if promoted:
+            flags["MIXED"] = True
+            for node in nodes:
+                for role, key in node["params"].items():
+                    if key in promoted:
+                        if node["op"] == "linear":
+                            flags["MIXED_LINEAR"] = True
+                        elif role.startswith("weight_ih"):
+                            flags["MIXED_INPUT"] = True
+                        elif role.startswith("weight_hh"):
+                            flags["MIXED_FEEDBACK"] = True
+        flags["HIDDEN_LIMIT"] = plan.recurrent.get("hidden_code_limit", 127)
         for field, value in plan.recurrent.get("uniform_cell", {}).items():
             flags["CELL_" + field.upper()] = value
         if precision == "int8" and plan.recurrent.get("two_distinct_cells"):
             flags["DISTINCT_CELLS"] = True
+        if (goal != "flash" and precision == "int8" and flags["ALLOW_M_CORE"]
+                and plan.gate_owner is not None
+                and plan.recurrent.get("compact_directions")):
+            flags["COMPACT_DIRECTIONS"] = True
     else:
         # Shared dot products also compile for pure CNN, FP32 and INT16
         # graphs. Their preprocessor conditions must be valid with -Wundef.
         flags.update(RECURRENT_S8=False, RECURRENT_INT8_ONLY=False, RECURRENT_PAIR=False,
-                     RECURRENT_BOUNDED=False, RECURRENT_Q28=False)
+                     RECURRENT_BOUNDED=False)
     if plan.numeric == INT16:
         # Omit the second accumulator when no projection can use paired outputs.
         widths = (tensor_shape(spec, n["inputs"][0])[-1] for n in nodes
@@ -182,11 +319,11 @@ def kernel_source(spec, precision, wide_rescale, plan, target):
         flags["Q28_DIRECT_POOL"] = plan.direct_pool is not None
         candidates = graph_q28.kernel_candidates(spec, plan)
         families = candidates["kernel_candidates"]["families"]
-        flags["LAYER_SCHEDULE"] = precision == "int8" and target == "auto"
+        flags["LAYER_SCHEDULE"] = precision == "int8" and dsp
         flags["Q28_TILES"] = bool(candidates["depthwise_tile_candidates"]
                                    or candidates["stride2_tile_candidates"])
         joins = plan.dynamic_units.keys() - plan.q28.keys() - plan.resizes.keys()
-        joins = {i for i in joins if nodes[i]["op"] not in ADAPTIVE_MAX}
+        joins = {i for i in joins if nodes[i]["op"] not in ADAPTIVE_MAX | graph_integer.TRANSPORT}
         flags["Q28_JOIN"] = bool(joins)
         if (precision == "int8"
                 and all(n["op"] not in POOL or i in plan.encoded_pools
@@ -225,10 +362,13 @@ def kernel_source(spec, precision, wide_rescale, plan, target):
             flags["STATIC_POOLED"] = all(plan.q28[i].pool is not None for i in plan.static_strips)
         if flags["Q28_LUT"]:
             flags["Q28_RADIUS"] = graph_integer.LUT_RADIUS
+            parity = graph_integer.common_parity(nodes, plan)
+            flags["Q28_MIXED_LUT"] = parity is None
+            flags["Q28_LUT_PARITY"] = parity or 0
         if not plan.scales:
             flags["Q28_REPLAY"] = bool(plan.recompute)
             flags["Q28_GATES"] = bool(graph_q28.gate_nodes(plan))
-            for op in ("silu", "hardswish", "hardsigmoid", "abs", "relu6"):
+            for op in ("silu", "hardswish", "hardsigmoid", "abs", "relu6", "tanh", "sigmoid"):
                 flags["Q28_" + op.upper()] = any(e.activation == op for e in plan.q28.values())
         flags.update(Q28_STATIC=bool(plan.scales),
                      Q28_POOL=bool(plan.encoded_pools - plan.fused_max_pools.keys()),
@@ -238,6 +378,8 @@ def kernel_source(spec, precision, wide_rescale, plan, target):
                                  for i, u in plan.integer_units.items()),
                      Q28_CONV=bool(regular_convs),
                      Q28_LINEAR=bool(families["linear"]))
+        if goal != "flash" and precision == "int8" and not ops & RECURRENT:
+            _schedule_rows(spec, plan, flags, regular_convs, target)
     if flags["ADAPTIVE"]:
         # The last exclusive endpoint has the largest numerator on each axis.
         flags["ADAPTIVE_32"] = all(
@@ -247,25 +389,29 @@ def kernel_source(spec, precision, wide_rescale, plan, target):
         )
     code = ["\n".join(f"#define GRAPH_{name} {int(value)}" for name, value in flags.items())]
     if plan.scratch or plan.q28:
-        code.append('/* 临时编码只覆盖已失效的浮点对象，按字符类型访问其存储。 */\n'
-                    '_Static_assert(_Generic((int8_t)0, signed char: 1, default: 0),\n'
-                    '               "Workspace reuse requires signed char for int8_t");')
+        code.append(
+            '/* 复用浮点存储要求 int8_t 与 signed char 兼容。指针相减要求类型兼容，\n'
+            ' * sizeof 只检查表达式类型，不执行减法。 */\n'
+            'typedef char graph_requires_signed_char_t[sizeof((int8_t *)0 - (signed char *)0)];'
+        )
     if flags["QUANTIZE"]:
-        code.append((LIBRARY / "src/kernels/nn_round.h").read_text(encoding="utf-8"))
+        code.append(embedded_source(LIBRARY / "src/kernels/nn_round.h"))
     if (ops & (RECURRENT_CELLS | {"sigmoid", "tanh", "silu"} | EXTRA_ACTIVATIONS | PROBABILITIES)
             or ("abs" in ops and precision != "fp32")):
-        code.append((LIBRARY / "src/nn_math.h").read_text(encoding="utf-8"))
-    code.append((_TEMPLATES / "graph_quantization.h").read_text(encoding="utf-8"))
+        code.append(embedded_source(LIBRARY / "src/nn_math.h"))
+    code.append(embedded_source(_TEMPLATES / "graph_quantization.h"))
     if precision != "fp32" and ops & (AFFINE | RECURRENT):
         if target == "auto" or (rv and rv.backend != "portable"):
-            code.append((LIBRARY / "include/ai_baseon_c/nn_riscv_caps.h").read_text(encoding="utf-8"))
+            code.append(embedded_source(LIBRARY / "include/ai_baseon_c/nn_riscv_caps.h"))
             code.append(f"#define GRAPH_ALLOW_RVV {int(not rv or rv.backend == 'rvv')}")
             code.append(f"#define GRAPH_ALLOW_NUCLEI {int(not rv or rv.backend == 'nuclei_dsp')}")
-            code.append((_TEMPLATES / "graph_riscv.h").read_text(encoding="utf-8"))
-        code.append((_TEMPLATES / "graph_dot.h").read_text(encoding="utf-8"))
-    code.append((_TEMPLATES / "graph_spatial.h").read_text(encoding="utf-8"))
+            code.append(embedded_source(_TEMPLATES / "graph_riscv.h"))
+        code.append(embedded_source(_TEMPLATES / "graph_dot.h"))
+    if flags.get("MIXED"):
+        code.append(embedded_source(_TEMPLATES / "graph_mixed.h"))
+    code.append(embedded_source(_TEMPLATES / "graph_spatial.h"))
     if ops & ADAPTIVE_MAX:
-        template = (_TEMPLATES / "graph_adaptive_max.c.in").read_text(encoding="utf-8")
+        template = embedded_source(_TEMPLATES / "graph_adaptive_max.c.in")
         axes, kernel = template.split("/* GRAPH_MAX_KERNEL */")
         code.append(axes)
         maxima = {i for i, n in enumerate(nodes) if n["op"] in ADAPTIVE_MAX}
@@ -277,47 +423,76 @@ def kernel_source(spec, precision, wide_rescale, plan, target):
             code.append(kernel.replace("graph_max_reduce", "graph_adaptive_max_s8")
                         .replace("graph_max_value_t", "int8_t"))
     if ops & {"layernorm", "groupnorm"}:
-        code.append((_TEMPLATES / "graph_normalize.c.in").read_text(encoding="utf-8"))
+        code.append(embedded_source(_TEMPLATES / "graph_normalize.c.in"))
     if ops & PROBABILITIES:
-        code.append((_TEMPLATES / "graph_softmax.c.in").read_text(encoding="utf-8"))
+        code.append(embedded_source(_TEMPLATES / "graph_softmax.c.in"))
     if "pad" in ops:
-        code.append((_TEMPLATES / "graph_pad.c.in").read_text(encoding="utf-8"))
+        template = embedded_source(_TEMPLATES / "graph_pad.c.in")
+        axes, kernel = template.split("/* GRAPH_PAD_KERNEL */")
+        code.append(axes)
+        pads = {i for i, node in enumerate(nodes) if node["op"] == "pad"}
+        byte_pads = pads.intersection(plan.integer_units or plan.dynamic_units)
+        if precision != "int8" or pads - byte_pads:
+            code.append(kernel.replace("graph_pad_copy", "graph_pad")
+                        .replace("graph_pad_value_t", "float").replace("GRAPH_FILL", "cfg->value"))
+        if byte_pads:
+            code.append(kernel.replace("graph_pad_copy", "graph_pad_s8")
+                        .replace("graph_pad_value_t", "int8_t").replace("GRAPH_FILL", "0"))
     if plan.resizes:
-        code.append((_TEMPLATES / "graph_resize.h").read_text(encoding="utf-8"))
+        code.append(embedded_source(_TEMPLATES / "graph_resize.h"))
     if "silu" in ops and precision in ("int8", "both"):
-        code.append((LIBRARY / "src/kernels/nn_silu_s8.h").read_text(encoding="utf-8"))
+        code.append(embedded_source(LIBRARY / "src/kernels/nn_silu_s8.h"))
     floating = ops if precision in ("fp32", "both") else {nodes[i]["op"] for i in float_nodes}
     integer = {node["op"] for i, node in enumerate(nodes) if i not in float_nodes}
-    if precision != "fp32" and integer & {"conv1d", "conv2d"} and target == "auto":
+    if (precision != "fp32" and integer & {"conv1d", "conv2d"}
+            and (arm_simd or flags.get("COMPACT_POOL_ROWS"))):
         code.append(_arm_conv_source(spec, plan))
     if floating & AFFINE:
         code.append(_conv_source(None, floating, ops))
     if precision != "fp32" and integer & AFFINE:
+        promoted = set(plan.recurrent.get("int16_activations", ()))
         regular = {node["op"] for i, node in enumerate(nodes)
-                   if i not in float_nodes and i not in plan.q28 and i not in plan.plane_outputs}
+                   if i not in float_nodes and i not in plan.q28 and i not in plan.plane_outputs
+                   and node["params"].get("weight") not in promoted}
         code.append(_conv_source(plan.numeric, integer, ops, flags["STATIC_PLANES"], regular))
     if plan.plane_outputs:
-        code.append((_TEMPLATES / "graph_planes.c.in").read_text(encoding="utf-8"))
+        code.append(embedded_source(_TEMPLATES / "graph_planes.c.in"))
     if plan.per_channel - plan.q28.keys():
-        depthwise = (_TEMPLATES / "graph_depthwise.h").read_text(encoding="utf-8")
+        depthwise = embedded_source(_TEMPLATES / "graph_depthwise.h")
         code.append(depthwise.replace("@KIND@", plan.numeric.name))
     if plan.q28:
         if flags["Q28_TILES"]:
-            code.append((_TEMPLATES / "graph_int8_tile.h").read_text(encoding="utf-8"))
-        fixed = (_TEMPLATES / "graph_q28.h").read_text(encoding="utf-8")
+            code.append(embedded_source(_TEMPLATES / "graph_int8_tile.h"))
+        if flags.get("VECTOR_ROWS"):
+            code.append(embedded_source(_TEMPLATES / "graph_vector_rows.h"))
+        fixed = embedded_source(_TEMPLATES / "graph_q28.h")
         panel = "#define GRAPH_PANEL_ENABLED 0"
-        if "dsp_panel" in candidates["kernel_candidates"] and target == "auto":
-            panel = (_TEMPLATES / "graph_pointwise.h").read_text(encoding="utf-8").rstrip()
+        if "dsp_panel" in candidates["kernel_candidates"] and dsp:
+            panel = embedded_source(_TEMPLATES / "graph_pointwise.h").rstrip()
         code.append(fixed.replace("/* GRAPH_POINTWISE_PANEL */", panel))
         if not plan.scales:
-            code.append((_TEMPLATES / "graph_dynamic.h").read_text(encoding="utf-8"))
+            code.append(embedded_source(LIBRARY / "src/kernels/nn_requant.h"))
+            code.append(embedded_source(_TEMPLATES / "graph_dynamic.h"))
             if any(graph_q28.pool3_eligible(spec, plan, i) for i in plan.q28):
-                code.append((_TEMPLATES / "graph_pool3.h").read_text(encoding="utf-8"))
-        if plan.static_strips and target != "auto":
+                code.append(embedded_source(_TEMPLATES / "graph_pool3.h"))
+        if plan.static_strips and not dsp:
             code.append("#define GRAPH_STATIC_PACK_ACTIVE 0")
         elif plan.packed or plan.static_strips:
-            code.append((_TEMPLATES / "graph_packed.h").read_text(encoding="utf-8"))
+            code.append(embedded_source(_TEMPLATES / "graph_packed.h"))
     if ops & RECURRENT:
         from .recurrent_graph_c import recurrent_source
         code.append(recurrent_source(ops, int8=flags.get("RECURRENT_S8", False)))
-    return "\n\n".join(code)
+    # Inline headers become part of the main translation unit in a single-file
+    # graph. Armclang otherwise diagnoses helpers for unselected kernel paths.
+    # Restore all diagnostics before the generated model and its public API.
+    return (
+        "/* 仅内嵌头文件允许保留其他目标分支的内联函数。 */\n"
+        "#if defined(__clang__)\n"
+        "#pragma clang diagnostic push\n"
+        '#pragma clang diagnostic ignored "-Wunused-function"\n'
+        "#endif\n\n"
+        + "\n\n".join(code)
+        + "\n\n#if defined(__clang__)\n"
+        "#pragma clang diagnostic pop\n"
+        "#endif\n"
+    )

@@ -20,8 +20,8 @@ TARGETS = {
 }
 
 # These instruction families lie outside the ARMv7-M integer / soft-float contract.
-OPTIONAL_MNEMONIC = re.compile(
-    r"v\w*|q(?:d?add|d?sub)|sel|pkh(?:bt|tb)|[us]xt(?:ab|b)16|"
+DSP_MNEMONIC = re.compile(
+    r"q(?:d?add|d?sub)|sel|pkh(?:bt|tb)|[us]xt(?:ab|b)16|"
     r"(?:s|q|sh|u|uq|uh)(?:add16|asx|sax|sub16|add8|sub8)|[us]sat16|"
     r"sml(?:a|s)(?:ldx?|dx?)|smm(?:ul|la|ls)r?|smu(?:ad|sd)x?|"
     r"sm(?:ul|la)(?:l?(?:bb|bt|tb|tt)|w[bt])|usada?8|umaal"
@@ -38,7 +38,7 @@ def _compiler_path(vitis, compiler):
     return vitis_binary(vitis, "arm-none-eabi-gcc", [f"gnu/aarch32/{osdir}/gcc-arm-none-eabi/bin"])
 
 
-def _audit_elf(elf, gcc, target, multilib, timeout):
+def _audit_elf(elf, gcc, target, multilib, timeout, abi="soft"):
     """Check the *linked* image because GCC flags cannot constrain prebuilt libgcc/newlib."""
     cwd = elf.parent
     readelf = gcc.with_name(gcc.name.replace("gcc", "readelf"))
@@ -55,24 +55,35 @@ def _audit_elf(elf, gcc, target, multilib, timeout):
     audit = {"a32_mapping_symbols": 0}
     if target != "f407-no-dsp":
         return audit
-    if (re.search(r"Tag_CPU_arch:\s*v7\s*$", attributes, re.M) is None
-            or "Microcontroller" not in attributes or "Tag_FP_arch:" in attributes):
-        raise ValueError(f"Unexpected Armv7-M soft-float ELF attributes:\n{attributes}")
+    allowed_arch = "v7" if abi == "soft" else "v7(?:E-M)?"
+    if (not re.search(rf"Tag_CPU_arch:\s*(?:{allowed_arch})\s*$", attributes, re.M)
+            or "Microcontroller" not in attributes
+            or ("Tag_FP_arch:" in attributes) != (abi != "soft")
+            or ("Tag_ABI_VFP_args: VFP registers" in attributes) != (abi == "hard")):
+        raise ValueError(f"Unexpected F407 {abi} ELF attributes:\n{attributes}")
     objdump = gcc.with_name(gcc.name.replace("gcc", "objdump"))
     asm = run_command([objdump, "-d", "--no-show-raw-insn", "-j", ".text", elf],
                       cwd=cwd, timeout=timeout)
     # Skip literal pools, constant arrays and jump tables intermixed with Thumb instructions.
     locations = [address for address, _ in mappings]
-    instructions = 0
+    instructions = vfp = 0
     for address, mnemonic in re.findall(r"^\s*([0-9a-f]+):[ \t]+([a-z][a-z0-9]*)\b", asm, re.M):
         index = bisect_right(locations, int(address, 16)) - 1
         if index >= 0 and mappings[index][1] == "t":
-            if OPTIONAL_MNEMONIC.fullmatch(mnemonic):
+            # IT blocks may append a condition to a DSP mnemonic.
+            dsp = DSP_MNEMONIC.fullmatch(mnemonic)
+            if mnemonic[-2:] in ("eq", "ne", "cs", "cc", "hs", "lo", "mi", "pl",
+                                 "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le"):
+                dsp = dsp or DSP_MNEMONIC.fullmatch(mnemonic[:-2])
+            if mnemonic.startswith("v"):
+                vfp += 1
+            if dsp or (abi == "soft" and vfp):
                 raise ValueError(f"Unexpected DSP/FPU instruction at {address}: {mnemonic}")
             instructions += 1
     if not instructions:
         raise ValueError("No Thumb instructions found in F407 validation image")
-    audit.update(thumb_instructions_checked=instructions, optional_dsp_or_fpu=[])
+    audit.update(thumb_instructions_checked=instructions, dsp_instructions=0,
+                 vfp_instructions=vfp, float_abi=abi)
     return audit
 
 
@@ -85,10 +96,13 @@ def run_target(target, work, package, harness, *, vitis, timeout=120, compiler=N
     gcc = _compiler_path(vitis, compiler or os.environ.get("ARM_NONE_EABI_GCC"))
     qemu = qemu_binary(vitis, "arm")
     runtime = json.loads((package / "manifest.json").read_text(encoding="utf-8"))["bundled_runtime"]
+    abi = "soft"
     if target == "f407-no-dsp":
-        if runtime["target"] != "stm32f407-no-dsp":
+        if runtime["target"] not in ("stm32f407-no-dsp", "cortex-m4-no-dsp",
+                                      "cortex-m4-no-dsp-soft", "cortex-m4-no-dsp-softfp"):
             raise ValueError("f407-no-dsp requires the STM32F407 no-DSP converter bundle")
         flags = list(runtime["arm_gcc_target_flags"])
+        abi = runtime.get("arm_float_abi", "soft")
     else:
         flags = ["-mthumb", "-mcpu=" + cpu]
         if target == "m3" or soft_float:
@@ -96,25 +110,35 @@ def run_target(target, work, package, harness, *, vitis, timeout=120, compiler=N
         else:
             fpu = "fpv4-sp-d16" if target == "m4" else "fpv5-sp-d16"
             flags += ["-mfpu=" + fpu, "-mfloat-abi=hard"]
-    flags += ["-O3", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fno-fast-math",
+    flags += ["-O3", "-std=c99", "-Wall", "-Wextra", "-Werror", "-fno-fast-math",
               "-ffp-contract=off", "-ffunction-sections", "-fdata-sections", *extra_cflags]
-    multilib = run_command([gcc, *flags, "-print-multi-directory"], cwd=work, timeout=timeout).strip()
+    link_flags = (runtime.get("arm_gcc_link_flags", flags)
+                  if target == "f407-no-dsp" else flags)
+    multilib = run_command([gcc, *link_flags, "-print-multi-directory"],
+                           cwd=work, timeout=timeout).strip()
     elf = work / "guest.elf"
     sources = [package / "runtime" / name for name in runtime["sources"]]
     link = ["-nostdlib", "-Wl,--gc-sections", "-Wl,--build-id=none",
             f"-Wl,--defsym,qemu_rom_base={rom:#x}", "-T", HERE / "m_image.ld",
             "-Wl,--start-group", "-lm", "-lc", "-lgcc", "-lnosys", "-Wl,--end-group"]
     try:
-        run_command([gcc, *flags, "-I", package, "-I", package / "runtime", HERE / "m_start.S",
-                     Path(harness).resolve(), package / "model.c", *sources, *link, "-o", elf],
-                    cwd=work, timeout=timeout)
+        compile_cmd = [gcc, *flags, "-I", package, "-I", package / "runtime",
+                       HERE / "m_start.S", Path(harness).resolve(), package / "model.c", *sources]
+        if target == "f407-no-dsp":
+            run_command([*compile_cmd, "-c"], cwd=work, timeout=timeout)
+            objects = [path.stem + ".o" for path in
+                       (HERE / "m_start.S", Path(harness), package / "model.c", *sources)]
+            command = [gcc, *link_flags, *objects]
+        else:
+            command = compile_cmd
+        run_command([*command, *link, "-o", elf], cwd=work, timeout=timeout)
     except RuntimeError as error:
         if "uses VFP register arguments" in str(error):
             raise RuntimeError(f"{cpu} hard-float ABI conflicts with GCC multilib '{multilib}'. "
                                f"Select a Cortex-M GCC with --m-compiler.\n{error}") from error
         raise
 
-    audit = _audit_elf(elf, gcc, target, multilib, timeout)
+    audit = _audit_elf(elf, gcc, target, multilib, timeout, abi)
     guest = run_command([qemu, "-no-user-config", "-M", machine, "-cpu", cpu,
                          "-display", "none", "-monitor", "none",
                          "-serial", "none", "-nic", "none", "-chardev", "stdio,id=guest,signal=off",

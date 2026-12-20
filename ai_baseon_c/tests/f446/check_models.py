@@ -44,7 +44,7 @@ FLAGS = [
     "-mfpu=fpv4-sp-d16",
     "-mfloat-abi=hard",
     "-O3",
-    "-std=c11",
+    "-std=c99",
     "-fno-fast-math",
     "-ffp-contract=off",
     "-ffunction-sections",

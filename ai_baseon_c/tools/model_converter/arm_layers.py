@@ -21,7 +21,7 @@ def _windows(meta: dict, source: bytes) -> list[_Window]:
     nodes = meta["nodes"]
     if (not isinstance(raw, list) or not raw or len(raw) > len(nodes)
             or b"#define GRAPH_LAYER_SCHEDULE 1" not in source):
-        raise ConversionError("Re-export an INT8 Q28 graph with eligible convolution windows")
+        raise ConversionError("Re-export an integer-rescaled INT8 graph with convolution windows")
     seen = set()
     windows = []
     for entry in raw:

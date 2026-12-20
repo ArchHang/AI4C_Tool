@@ -4,12 +4,21 @@ from collections import Counter
 from dataclasses import dataclass, field
 from functools import cached_property
 from math import prod
+from typing import Protocol
 
 from . import graph_stream
 from .graph_ops import AFFINE, CONVOLUTIONS, FUSED_ACTIVATIONS, VIEWS, tensor_shape
 from .model_types import depthwise_default, RECURRENT_CELLS
 from .quantization import INT8, INT16, QuantizationFormat
 from .schema import ConversionError, can_keep_depthwise_fp32, depthwise_indices
+
+
+class StageObserver(Protocol):
+    """Optional host-only hooks for materialized layers and final calibrated scales."""
+
+    def __call__(self, nodes, plan, offsets, index, final, quantized, encoded) -> tuple[str, str]: ...
+
+    def record_scale(self, index, step) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -47,6 +56,12 @@ class GraphPlan:
     channel_offsets: dict[int, int] = field(default_factory=dict)
     channel_capacity: int = 0
     resizes: dict = field(default_factory=dict)
+    # Set only on a private host copy. Exported graphs never request probes.
+    trace_inputs: frozenset[int] = frozenset()
+    # Optional observer on a private host build. Deployment plans leave it unset.
+    stage_observer: StageObserver | None = field(default=None, repr=False, compare=False)
+    # Private ReLU producer using all 256 byte codes for the final Linear.
+    unsigned_head: int | None = None
 
     @cached_property
     def resize_convs(self):
@@ -80,6 +95,16 @@ class GraphPlan:
             last[slot] = max(unit.readers)
             slots[index] = slot
         return slots
+
+    def forward_step(self, index: int) -> str:
+        """Forward the dynamic scale if a fork keeps its old slot live."""
+        if index not in self.dynamic_units:
+            return ""
+        slot = self.scale_slots[index]
+        previous = self.scale_slots[self.encoded_inputs[index]]
+        if slot == previous:
+            return ""
+        return f"workspace->q28_step[{slot}] = workspace->q28_step[{previous}];"
 
     @cached_property
     def merged_sums(self):

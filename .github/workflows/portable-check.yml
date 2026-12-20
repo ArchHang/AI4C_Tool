@@ -46,7 +46,7 @@ jobs:
           cache-dependency-path: |
             ai_baseon_c/requirements.txt
             ai_baseon_c/requirements-dev.txt
-            ai_baseon_c/tools/model_converter/requirements.txt
+            ai_baseon_c/requirements-onnx.txt
       # https://github.com/msys2/setup-msys2/releases/tag/v2.33.0
       - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
         if: runner.os == 'Windows'

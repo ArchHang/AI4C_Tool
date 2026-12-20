@@ -1,10 +1,20 @@
 /**
  * @file graph_quantization.h
- * @brief 有符号对称量化。权重和输入采用相同位宽，每行权重独立定标。
+ * @brief 有符号对称量化。权重逐行定标，混合精度路径可单独提高激活编码位宽。
  */
 
 #ifndef AI4C_GRAPH_QUANTIZATION_H_
 #define AI4C_GRAPH_QUANTIZATION_H_
+
+/* M4/M7 的标量浮点内核也适用于禁用 DSP 的目标。仅由编译器授予 FPU 指令能力。 */
+#if GRAPH_ALLOW_M_CORE && (defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_7M__)) \
+    && defined(__ARM_FP) && (__ARM_FP & 4) \
+    && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE) \
+    && (!defined(NN_FORCE_SCALAR) || !NN_FORCE_SCALAR)
+#define GRAPH_ARM_M_FPU 1
+#else
+#define GRAPH_ARM_M_FPU 0
+#endif
 
 #if GRAPH_INT16
 typedef int16_t graph_code_t;
@@ -41,7 +51,7 @@ static inline int32_t graph_check_scale(const float *values, size_t count, float
     return CNN_NORMAL;
 }
 
-#if GRAPH_INT16 || GRAPH_RECURRENT_Q28
+#if GRAPH_INT16
 /* 保留 64 位累加。常见区间只在最后一次转换时使用 32 位浮点转换指令。 */
 static inline float graph_s16_to_float(int64_t sum)
 {
@@ -66,10 +76,7 @@ static inline float graph_s16_to_float(int64_t sum)
 
 static inline float graph_rescale(graph_acc_t sum, float weight_scale, float input_scale)
 {
-#if GRAPH_INT16 && GRAPH_ALLOW_SIMD && defined(__ARM_ARCH_7EM__) && defined(__ARM_FP) \
-    && (__ARM_FP & 4) && !defined(__OPTIMIZE_SIZE__) && ((-1 >> 1) == -1) \
-    && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE) \
-    && (!defined(NN_FORCE_SCALAR) || !NN_FORCE_SCALAR)
+#if GRAPH_INT16 && GRAPH_ARM_M_FPU && !defined(__OPTIMIZE_SIZE__) && ((-1 >> 1) == -1)
     const float value = graph_s16_to_float(sum);
 #else
     const float value = (float)sum;
@@ -86,14 +93,11 @@ static inline float graph_rescale(graph_acc_t sum, float weight_scale, float inp
     return weighted * input_scale;
 }
 
-/* Cortex-M4/M7 硬浮点目标的 binary32 与整数字节序一致。便携包默认按浮点比较。
+/* Cortex-M4/M7 浮点目标的 binary32 与整数字节序一致。便携包默认按浮点比较。
  * 显式开启时也要求相同的存储顺序，浮点舍入模式为就近取偶。 */
 #ifndef NN_GRAPH_FAST_DYNAMIC
-#if GRAPH_ALLOW_SIMD && defined(__ARM_ARCH_7EM__) && defined(__ARM_FP) && (__ARM_FP & 4) \
-    && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ \
-    && (!defined(__FLOAT_WORD_ORDER__) || __FLOAT_WORD_ORDER__ == __BYTE_ORDER__) \
-    && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE) \
-    && (!defined(NN_FORCE_SCALAR) || !NN_FORCE_SCALAR)
+#if GRAPH_ARM_M_FPU && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ \
+    && (!defined(__FLOAT_WORD_ORDER__) || __FLOAT_WORD_ORDER__ == __BYTE_ORDER__)
 #define NN_GRAPH_FAST_DYNAMIC 1
 #else
 #define NN_GRAPH_FAST_DYNAMIC 0
@@ -104,7 +108,8 @@ static inline float graph_rescale(graph_acc_t sum, float weight_scale, float inp
 #error "NN_GRAPH_FAST_DYNAMIC must be 0 or 1"
 #endif
 
-static inline float graph_symmetric_scale(const float *input, size_t count)
+/* limit 是导出时选定的峰值编码。改变反馈投影的量程不影响输入和其他算子。 */
+static inline float graph_scale_for_limit(const float *input, size_t count, float limit)
 {
 #if NN_GRAPH_FAST_DYNAMIC
     uint32_t peak = 0u;
@@ -134,9 +139,14 @@ static inline float graph_symmetric_scale(const float *input, size_t count)
     }
 
 #endif
-    const float scale = maximum / GRAPH_CODE_LIMIT;
+    const float scale = maximum / limit;
 
     return scale > 1e-12f ? scale : 1e-12f;
+}
+
+static inline float graph_symmetric_scale(const float *input, size_t count)
+{
+    return graph_scale_for_limit(input, count, GRAPH_CODE_LIMIT);
 }
 
 /* 中点按最近偶数舍入。乘近似倒数可能把中点错分到相邻编码。 */
@@ -160,9 +170,10 @@ static inline void graph_encode(const float *input, size_t count, graph_code_t *
     }
 }
 
-static inline float graph_quantize(const float *input, size_t count, graph_code_t *codes)
+static inline float graph_quantize_limit(const float *input, size_t count,
+                                         graph_code_t *codes, float limit)
 {
-    const float scale = graph_symmetric_scale(input, count);
+    const float scale = graph_scale_for_limit(input, count, limit);
 
 #if NN_GRAPH_FAST_DYNAMIC
     /* 步长来自同一向量且有正下限。两次除法的最坏舍入偏差远低于半个码，
@@ -176,6 +187,11 @@ static inline float graph_quantize(const float *input, size_t count, graph_code_
 #endif
 
     return scale;
+}
+
+static inline float graph_quantize(const float *input, size_t count, graph_code_t *codes)
+{
+    return graph_quantize_limit(input, count, codes, GRAPH_CODE_LIMIT);
 }
 
 #if GRAPH_INT16

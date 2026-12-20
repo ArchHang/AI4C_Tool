@@ -211,7 +211,7 @@ def _entry(stream, prefix, entry, input_scale, zero_point):
         return CNN_POINTER_NULL;
     }}
 
-    if ((uintptr_t)stream % _Alignof({prefix}_stream_t) != 0u
+    if ((uintptr_t)stream % MODEL_STREAM_ALIGNMENT != 0u
         || elements > {upper}_INPUT_ELEMENTS
         || elements < {upper}_STREAM_MIN_STEPS * {upper}_STREAM_FEATURES
         || elements % {upper}_STREAM_FEATURES != 0u
@@ -261,7 +261,15 @@ def _entry(stream, prefix, entry, input_scale, zero_point):
 def source(stream: Stream, prefix: str, entries: list,
            input_scale: float, zero_point: int) -> str:
     """Render checked entry points, sharing both kernels and classification head."""
-    api = [f"""size_t {prefix}_stream_size(void)
+    api = [f"""/* 流上下文包含额外状态，按其自身类型核对对齐。 */
+struct model_stream_probe {{
+    unsigned char prefix;
+    {prefix}_stream_t value;
+}};
+
+#define MODEL_STREAM_ALIGNMENT offsetof(struct model_stream_probe, value)
+
+size_t {prefix}_stream_size(void)
 {{
     return sizeof({prefix}_stream_t);
 }}
@@ -272,7 +280,7 @@ int32_t {prefix}_stream_reset({prefix}_stream_t *stream, size_t bytes)
         return CNN_POINTER_NULL;
     }}
 
-    if (bytes < sizeof(*stream) || (uintptr_t)stream % _Alignof({prefix}_stream_t) != 0u) {{
+    if (bytes < sizeof(*stream) || (uintptr_t)stream % MODEL_STREAM_ALIGNMENT != 0u) {{
         return CNN_DATA_EXCEPTION;
     }}
 

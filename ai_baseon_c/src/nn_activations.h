@@ -26,8 +26,8 @@
 #error "Deterministic activations require binary32 without excess precision"
 #endif
 
-/* 通过 C11 联合体按位读取浮点编码，两个成员必须等宽。 */
-_Static_assert(sizeof(float) == sizeof(uint32_t), "Activations require a 32-bit float object");
+/* 浮点位编码要求两个成员等宽。类型不匹配时数组长度为负，编译立即失败。 */
+typedef char nn_require_float32_t[sizeof(float) == sizeof(uint32_t) ? 1 : -1];
 
 #define NN_F32_ABS_MASK UINT32_C(0x7fffffff)
 #define NN_F32_INF_BITS UINT32_C(0x7f800000)

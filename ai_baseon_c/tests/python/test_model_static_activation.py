@@ -438,7 +438,7 @@ int main(void) {{
 }}
 ''', encoding="utf-8")
         elf, binary = target / "check.elf", target / "check.bin"
-        subprocess.run([arm, "-g", "-std=c11", "-O3", "-ffp-contract=off", "-mthumb", "-mcpu=cortex-m4",
+        subprocess.run([arm, "-g", "-std=c99", "-O3", "-ffp-contract=off", "-mthumb", "-mcpu=cortex-m4",
                         "-mfpu=fpv4-sp-d16", "-mfloat-abi=hard", "-ffunction-sections", "-fdata-sections",
                         "-nostartfiles", "--specs=nosys.specs", "-Wl,--gc-sections,-e,main,-Ttext=0x10000",
                         "-I" + str(LIBRARY / "include"), str(target / "model.c"), str(harness),

@@ -1,10 +1,14 @@
-# AI4C C 算子库
+# AI4C C99 算子库
+
+[项目首页](../README.md) · [生成模型的调用方法](../docs/guide.md#c-api) · [English C API](../docs/guide.en.md#c-api)
+
+本目录下的 `include/` 和 `src/` 提供可单独链接的 C99 算子。`tools/` 负责在电脑上生成部署包，`packaging/` 和 `tests/` 用于打包和验证。嵌入式工程只需引入实际链接的库或部署包。
 
 如果已有转换器生成的 `model.c`，请先看部署包的 `README.txt` 和[整网调用方法](../docs/guide.md#c-api)。通用图已包含所需算子。以下步骤适用于直接调用底层算子，或为未附带运行库的时序模型链接静态库。
 
 ## 加到已有工程
 
-将 `ai_baseon_c/` 放到应用的源码目录，使用 C11 和 CMake 3.21 及以上版本。在创建应用目标 `my_app` 后加入以下两行。
+将 `ai_baseon_c/` 放到应用的源码目录，使用 C99 和 CMake 3.21 及以上版本。在创建应用目标 `my_app` 后加入以下两行。
 
 ```cmake
 add_subdirectory(ai_baseon_c)
@@ -12,6 +16,8 @@ target_link_libraries(my_app PRIVATE ai_baseon_c::ai_baseon_c)
 ```
 
 手动集成时，把 `include/` 加入头文件搜索路径，保留 `src/` 下的私有头文件和目录结构。编译 `src/platform.c` 和实际调用的组件。只使用 RNN 时加 `src/rnn.c`，只使用 LSTM 时加 `src/lstm.c`。两者均可独立完成隐藏状态量化、序列更新和分类。直接调用 `cnn.h` 的公开函数时加 `src/cnn.c`。使用 GCC 时链接数学库并保留 `-ffp-contract=off -fno-fast-math`。
+
+在 [Keil 工程](../docs/guide.md#keil-c99)中，Arm Compiler 5 选择 `--c99`，Arm Compiler 6 选择 `-std=c99`。如需先验证通用内核，可在全工程定义 `NN_FORCE_PORTABLE=1` 并移除强制启用的其他后端。所有编译单元使用一致的结构体对齐、浮点 ABI 和内核设置。
 
 使用随包运行库时，按 `manifest.json` 的 `bundled_runtime.sources` 列表编译 `runtime/` 下的文件，避免再链接同一套静态库。通用算子图的该列表为空，直接编译 `model.c`。
 
@@ -28,6 +34,8 @@ target_link_libraries(my_app PRIVATE ai_baseon_c::ai_baseon_c)
 
 工作区由调用者提供。并发任务应分别持有可写的状态和输出，初始化后可共享只读权重。每次调用成功后再读取结果。
 
+需要跟进源码时，参阅[从一次推理读懂代码](../CONTRIBUTING.md#runtime-flow)。其中给出了两条调用路径、张量地址的读法，以及卷积边界、重定标和循环状态的调试入口。
+
 ## 配置静态库
 
 在仓库根目录单独构建通用 C 库时运行以下命令。
@@ -41,4 +49,14 @@ cmake --build build/library --config Release
 
 RISC-V 交叉编译时，先在工具链文件或 SDK 中指定 [`-march` 和 `-mabi`](../docs/guide.md#riscv)。Make 使用 `BACKEND=rvv` 或 `BACKEND=nuclei_dsp`，CMake 使用 `-DNN_BACKEND=rvv` 或 `-DNN_BACKEND=nuclei_dsp`。手动指定后端时，指令集不满足要求会触发编译错误。可通过 `nn_get_platform_info()` 查询编译结果。RVV 的 `integer_vector_bits` 表示编译目标保证的最小向量位宽，实际运算每次按硬件返回的有效长度推进。
 
-[项目首页](../README.md) · [工程目录与开发](../CONTRIBUTING.md#layout) · [许可范围](../NOTICE.md)
+## 在主机上验证
+
+在仓库根目录使用现有的 CMake、Python 和 GCC 工具链。测试使用 [C 用例](tests/c/)和[固定参考数据](tests/fixtures/recurrent/)。若只构建静态库，可以省略此步骤。
+
+```sh
+cmake -S ai_baseon_c -B build/c-tests -DNN_BUILD_TESTS=ON -DNN_BACKEND=portable -DCMAKE_BUILD_TYPE=Release
+cmake --build build/c-tests --config Release
+ctest --test-dir build/c-tests -C Release --output-on-failure
+```
+
+[完整回归与可选验证](../CONTRIBUTING.md#checks) · [工程目录](../CONTRIBUTING.md#layout) · [许可范围](../NOTICE.md)

@@ -10,6 +10,9 @@ import re
 import sys
 from typing import NamedTuple
 
+import arm_profiles
+from arm_profiles import ARM_TARGETS, arm_preamble
+
 
 LIBRARY = (Path(sys._MEIPASS) / "source" / "ai_baseon_c" if getattr(sys, "frozen", False)
            else Path(__file__).absolute().parents[1])
@@ -37,14 +40,23 @@ RISCV_TARGETS = {
     "rv64gc": RiscvTarget("rv64gc", "lp64d"),
     "rv64gcv": RiscvTarget("rv64gcv", "lp64d", "rvv"),
 }
-RUNTIME_TARGETS = ("auto", "portable", "stm32f407-no-dsp", *RISCV_TARGETS)
-F407_FLAGS = ("-mthumb", "-march=armv7-m", "-mtune=cortex-m4", "-mfloat-abi=soft")
+
+
+RUNTIME_TARGETS = ("auto", "portable", *ARM_TARGETS, *RISCV_TARGETS)
+F407_FLAGS = ARM_TARGETS["stm32f407-no-dsp"].flags
+
+
+def supports_arm_dsp(target: str) -> bool:
+    """The automatic bundle can still be compiled for a DSP-capable M core."""
+    profile = ARM_TARGETS.get(target)
+    return target == "auto" or (profile is not None and profile.backend == "arm_dsp")
 
 
 def target_metadata(target: str) -> dict:
     """Keep planning, graph emission and bundled runtime build flags identical."""
-    if target == "stm32f407-no-dsp":
-        return {"arm_gcc_target_flags": list(F407_FLAGS)}
+    if target in ARM_TARGETS:
+        return ARM_TARGETS[target].metadata()
+
     if target in RISCV_TARGETS:
         profile = RISCV_TARGETS[target]
         return {"riscv_gcc_target_flags": profile.flags, "riscv_backend": profile.backend}
@@ -80,12 +92,15 @@ def riscv_preamble(target: str) -> str:
 
 def bundled_build_notes(runtime):
     sources = " ".join("runtime/" + name for name in runtime["sources"])
-    common = "-std=c11 -O3 -ffp-contract=off -fno-fast-math"
+    common = "-std=c99 -O3 -ffp-contract=off -fno-fast-math"
     if sources:
         common += " -Iruntime"
         sources = " " + sources
     target = runtime["target"]
     notes = f"Build from the export directory. Target: {target}.\n"
+    if target in ARM_TARGETS:
+        notes += arm_profiles.build_notes(ARM_TARGETS[target], common, sources)
+
     if target in RISCV_TARGETS:
         flags = " ".join(runtime["riscv_gcc_target_flags"])
         notes += (f"  riscv64-unknown-elf-gcc {flags} {common} -c model.c{sources}\n"
@@ -97,17 +112,6 @@ def bundled_build_notes(runtime):
                       "Enable vector state before inference and preserve it across RTOS switches.\n")
         if runtime["riscv_backend"] == "nuclei_dsp":
             notes += "Requires the Nuclei RV32 Xxldsp extension and rvp_intrinsic.h.\n"
-    if target == "stm32f407-no-dsp":
-        flags = " ".join(runtime["arm_gcc_target_flags"])
-        notes += (f"\nSTM32F407 / scalar Thumb-2, software float ABI:\n"
-                  f"  arm-none-eabi-gcc {flags} {common} -c model.c{sources}\n"
-                  "Apply the same CPU and ABI flags to the firmware build and link. "
-                  "Use the board startup and linker script from your F407 project.\n"
-                  "Use a Cortex-M toolchain whose libgcc, libc and libm support Thumb "
-                  "and the soft-float ABI. CPU flags alone cannot change prebuilt libraries.\n"
-                  f"  arm-none-eabi-gcc {flags} -print-libgcc-file-name\n"
-                  "Check the linked firmware with arm-none-eabi-readelf -A and -sW: "
-                  "Cortex-M executes Thumb, so A32 code ($a mapping symbols) is incompatible.\n")
     return (notes + f"\nHosted example:\n  cc {common} model.c example.c{sources} -lm -o model_example\n"
             "Optional activation approximation: compile all model and runtime C files with "
             "-DNN_FAST_ACTIVATIONS=1. Compare output scores and timing on your target before deployment.")
@@ -144,10 +148,11 @@ def _target_preamble(target, components, recurrent_block):
             ("rnn", 1): ('ROTATE',),
             ("rnn", 2): ('ROTATE', 'PAIR', 'FOLD'),
         }[(recurrent_targets[0], recurrent_block)]
-    if target == "auto":
-        return "".join(f"#ifndef NN_RECURRENT_DSP_{name}\n#define NN_RECURRENT_DSP_{name} 1\n#endif\n"
+    arm = ARM_TARGETS.get(target)
+    policy = arm_preamble(target) if arm else ""
+    if target == "auto" or (arm and arm.backend != "portable"):
+        return policy + "".join(f"#ifndef NN_RECURRENT_DSP_{name}\n#define NN_RECURRENT_DSP_{name} 1\n#endif\n"
                        for name in dsp_flags)
-    policy = ""
     if target in RISCV_TARGETS:
         policy = riscv_preamble(target)
         if RISCV_TARGETS[target].backend != "portable":
@@ -155,11 +160,6 @@ def _target_preamble(target, components, recurrent_block):
     policy += ('#if defined(NN_FORCE_PORTABLE) && NN_FORCE_PORTABLE != 1\n'
               '#error "This model bundle requires the portable backend"\n#endif\n'
               '#ifndef NN_FORCE_PORTABLE\n#define NN_FORCE_PORTABLE 1\n#endif\n')
-    if target == "stm32f407-no-dsp":
-        policy += ('#if defined(__arm__) && (!defined(__ARM_ARCH_7M__) || defined(__ARM_FEATURE_DSP) \\\n'
-                   '    || defined(__ARM_PCS_VFP) || (defined(__ARM_FP) && __ARM_FP != 0))\n'
-                   '#error "Use the Armv7-M soft-float compiler flags in README.txt for this bundle"\n'
-                   '#endif\n')
     return policy
 
 

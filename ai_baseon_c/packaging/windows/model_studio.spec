@@ -15,6 +15,11 @@ windows = Path(os.environ["SystemRoot"]).resolve(strict=True)
 system32 = windows / "System32"
 python = Path(sys.base_prefix).resolve(strict=True)
 environment = Path(sys.prefix).resolve(strict=True)
+extra_paths = []
+if os.environ.get("AI4C_ONNX_PACKAGES"):
+    optional = Path(os.environ["AI4C_ONNX_PACKAGES"]).resolve(strict=True)
+    extra_paths.append(optional)
+    sys.path.append(str(optional))
 # Windows hooks and dependency scanners consult PATH. IDEs and other installed
 # programs often prepend unrelated copies of Microsoft's CRT and UCRT there.
 os.environ["PATH"] = os.pathsep.join(map(str, (environment / "Scripts", python, python / "DLLs", system32, windows)))
@@ -39,11 +44,13 @@ def add_file(path, destination):
 
 # A second interpreter chosen by the user must see the project, but must load
 # its own torch, numpy and extension modules. Keep its script tree isolated.
-for name in ("model_studio_gui.py", "prepare_graph.py", "library_sources.py"):
+for name in ("model_studio_gui.py", "prepare_graph.py", "library_sources.py", "arm_profiles.py",
+             "ai4c_version.py"):
     add_file(tools_dir / name, source_tree / "tools")
 studio_modules = (
-    "__init__", "advanced_pruning", "analysis", "calibration_data", "compatibility",
-    "compression", "distillation", "gui", "help_ui", "joint", "preparation", "presentation",
+    "__init__", "advanced_pruning", "analysis", "bindings", "calibration_data", "check_view", "compatibility",
+    "compression", "distillation", "english", "factories", "gui", "help_ui", "i18n", "inspection", "joint",
+    "preparation", "presentation", "review", "workflow",
     "reconstruction_pruning", "scheduling", "services", "tables", "validation",
 )
 for name in studio_modules:
@@ -73,7 +80,8 @@ for name in ("tcl8.6", "tk8.6"):
 # Include the license texts from wheels (including bundled native components)
 # under stable paths. PyInstaller supplies the native bootloader.
 for name in ("torch", "numpy", "sympy", "mpmath", "networkx", "jinja2", "markupsafe",
-             "filelock", "typing_extensions", "fsspec", "setuptools", "pyinstaller", "zstandard"):
+             "filelock", "typing_extensions", "fsspec", "setuptools", "pyinstaller", "zstandard",
+             "onnx", "protobuf", "ml_dtypes"):
     distribution = metadata.distribution(name)
     for entry in distribution.files or ():
         if any(component.lower().startswith(("license", "licence", "copying", "notice"))
@@ -84,10 +92,12 @@ crt_names = ("msvcp140.dll", "msvcp140_atomic_wait.dll", "vcruntime140.dll", "vc
 crt = [(str((system32 / name).resolve(strict=True)), ".") for name in crt_names]
 a = Analysis(
     [str(tools_dir / "model_studio_gui.py")],
-    pathex=[str(tools_dir)], binaries=crt, datas=datas,
-    hiddenimports=[], hookspath=[],
+    pathex=[str(tools_dir), *map(str, extra_paths)], binaries=crt, datas=datas,
+    hiddenimports=["onnx", "google._upb._message", "ml_dtypes._ml_dtypes_ext",
+                   "onnx.onnx_cpp2py_export"], hookspath=[],
     runtime_hooks=[str(spec_dir / "windowed_streams.py"), str(spec_dir / "cpu_kernel.py")],
-    excludes=["IPython", "matplotlib", "pytest", "scipy", "torchaudio", "torchvision", "zstandard.backend_cffi"],
+    excludes=["IPython", "matplotlib", "pytest", "scipy", "torchaudio", "torchvision", "zstandard.backend_cffi",
+              "onnxruntime", "onnx.backend", "onnx.reference", "onnx.test"],
     noarchive=False,
 )
 # Deployment targets Windows 10/11, both of which supply the UCRT and API sets.
@@ -105,7 +115,7 @@ for name, location, kind in a.binaries:
     if (Path(name).parent == Path(".") and leaf.startswith(("msvcp14", "vcruntime14", "concrt14", "vcomp14"))
             and leaf.endswith(".dll")):
         source = (system32 / leaf).resolve(strict=True)
-    if not any(source.is_relative_to(root) for root in (environment, python, system32)):
+    if not any(source.is_relative_to(root) for root in (environment, python, system32, *extra_paths)):
         raise ValueError(f"Unexpected native dependency outside Python/Windows: {name} -> {source}")
     if Path(name).as_posix().lower() == "torch/lib/torch_cpu.dll":
         # Analysis has already collected this DLL's own native dependencies.
@@ -114,7 +124,9 @@ for name, location, kind in a.binaries:
         signature = packed.with_suffix(".sha256")
         digest = hashlib.sha256()
         with source.open("rb") as raw, packed.open("wb") as output:
-            encoder = zstandard.ZstdCompressor(level=15, write_checksum=True)
+            # Spend extra time once at build time. Runtime still verifies the
+            # original wheel bytes and decodes in bounded streaming chunks.
+            encoder = zstandard.ZstdCompressor(level=21, write_checksum=True)
             with encoder.stream_writer(output, size=source.stat().st_size) as writer:
                 while block := raw.read(1024 * 1024):
                     writer.write(block)

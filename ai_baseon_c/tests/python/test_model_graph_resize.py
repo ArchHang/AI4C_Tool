@@ -67,7 +67,7 @@ class GraphResizeTests(unittest.TestCase):
             options.update(activation_policy="static", calibration_data=path)
         info = convert_checkpoint(file, folder, precision=precision, **options)
         session = load_session(file)
-        native = ExportedModel(folder, session.spec, precision, ("-std=c11", *flags))
+        native = ExportedModel(folder, session.spec, precision, tuple(flags))
         self.addCleanup(native.close)
         return native, info, session
 

@@ -124,7 +124,7 @@ class GraphContinuationTests(unittest.TestCase):
         save_graph_checkpoint(model.eval(), sample, file)
         info = convert_checkpoint(file, folder, precision=precision, **options)
         native = ExportedModel(folder, load_session(file).spec, precision,
-                               ("-std=c11", "-fno-fast-math", *flags))
+                               ("-fno-fast-math", *flags))
         self.addCleanup(native.close)
         return native, info
 
@@ -430,8 +430,58 @@ class GraphContinuationTests(unittest.TestCase):
                 v = self.left(x)
                 return self.right(v) + torch.sigmoid(v)
 
-        with self.assertRaisesRegex(ConversionError, "Q28"):
+        with self.assertRaisesRegex(ConversionError, "整数重定标"):
             self.export(Mixed(), torch.randn(1, 4), "int8", q28=True)
+
+    @torch.no_grad()
+    def test_short_stacked_cells_match_one_direction_at_a_time(self):
+        """Fixed gates must reuse identical input and feedback rounding."""
+        class Stack(nn.Module):
+            def __init__(self, kind, width):
+                super().__init__()
+                self.cell = kind(8, width, num_layers=2, batch_first=True)
+                self.head = nn.Linear(width, 5)
+
+            def forward(self, sample):
+                seq, _ = self.cell(sample)
+                return self.head(seq[:, -1, :])
+
+        sample = torch.randn(1, 7, 8)
+        frames = (sample, torch.zeros_like(sample), -sample * 5)
+        # Enable the M-core schedule and binary32 finite checks on a host
+        # without granting the compiler instructions from another ISA.
+        mirror = ("-DNN_GRAPH_M_CORE=4", "-D__ARM_ARCH_7M__=1",
+                  "-D__ARM_FP=4", "-DNN_GRAPH_PACKED_REFERENCE=1")
+        for kind, width in ((nn.RNN, 8), (nn.GRU, 12), (nn.LSTM, 16)):
+            with self.subTest(cell=kind):
+                model = Stack(kind, width)
+                slow, _ = self.export(
+                    model, sample, "int8", fixed_gates=True, recurrent_block=1,
+                    flags=("-DNN_FORCE_PORTABLE=1", "-DNN_GRAPH_FAST_DYNAMIC=0"),
+                )
+                fast, info = self.export(
+                    model, sample, "int8", fixed_gates=True, recurrent_block=1,
+                    flags=mirror,
+                )
+                self.assertTrue(info["recurrent"]["compact_directions"])
+                for frame in frames:
+                    left = slow.run(frame.numpy(), "run_quantized")
+                    right = fast.run(frame.numpy(), "run_quantized")
+                    np.testing.assert_array_equal(left.view("u4"), right.view("u4"))
+
+        _, odd = self.export(Stack(nn.LSTM, 9), sample, "int8")
+        self.assertNotIn("compact_directions", odd["recurrent"])
+        _, paired = self.export(
+            Stack(nn.LSTM, 16), sample, "int8", recurrent_block=2,
+        )
+        self.assertTrue(paired["recurrent"]["compact_directions"])
+        self.export(
+            Stack(nn.GRU, 12), sample, "int8", optimize="flash",
+            fixed_gates=True,
+        )
+        source = self.root / f"case{self.index}" / "model.c"
+        self.assertNotIn("#define GRAPH_COMPACT_DIRECTIONS 1",
+                         source.read_text(encoding="utf-8"))
 
     @torch.no_grad()
     def test_projection_block_matches_single_step_on_odd_reverse_layers(self):
@@ -527,7 +577,76 @@ class GraphContinuationTests(unittest.TestCase):
         _, narrow = self.export(_Sequence(nn.RNN), torch.ones(1, 7, 5), "int8")
         self.assertEqual(narrow["recurrent"]["block"], 1)
 
-    def test_feedback_rejects_incompatible_modes_and_falls_back_on_range(self):
+    @torch.no_grad()
+    def test_mixed_feedback_preserves_small_hidden_values_and_odd_tails(self):
+        """A 0.002 state rounds to zero next to 1.0 in symmetric INT8."""
+        class Feedback(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.rnn = nn.RNN(1, 2, nonlinearity="relu", batch_first=True)
+                self.rnn.weight_ih_l0.copy_(torch.tensor([[1.0], [0.0]]))
+                self.rnn.weight_hh_l0.copy_(torch.tensor([[0.0, 100.0], [0.0, 0.0]]))
+                self.rnn.bias_ih_l0.copy_(torch.tensor([0.0, 0.002]))
+                self.rnn.bias_hh_l0.zero_()
+
+            def forward(self, x):
+                return self.rnn(x)[0][:, -1]
+
+        model = Feedback()
+        x = torch.tensor([[[1.0], [0.0]]])
+        baseline, base = self.export(model, x, "int8", recurrent_block=1)
+        self.assertEqual(baseline.run(x.numpy(), "run_quantized")[0], 0.0)
+        native, doc = self.export(model, x, "int8", recurrent_policy="mixed", recurrent_block=1)
+        result = native.run(x.numpy(), "run_quantized")
+        self.assertAlmostEqual(result[0], 100 * round(0.002 * 32767) / 32767, places=5)
+        self.assertEqual(doc["parameter_bytes"], base["parameter_bytes"])
+        self.assertEqual(doc["workspace_bytes_lower_bound"], base["workspace_bytes_lower_bound"] + 4)
+
+        for cell in (nn.RNN, nn.GRU, nn.LSTM):
+            model = _Sequence(cell, reverse=True, head="all").eval()
+            x = torch.randn(1, 5, 5)
+            opts = dict(recurrent_policy="mixed", input_zero_point=128)
+            a, doc = self.export(model, x, "both", recurrent_block=1, **opts,
+                                 flags=("-DNN_FORCE_PORTABLE=1", "-Wundef"))
+            b, _ = self.export(model, x, "both", recurrent_block=2, **opts)
+            self.assertEqual(len(doc["recurrent"]["int16_activations"]), 4)
+            np.testing.assert_allclose(a.run(x.numpy(), "run_fp32"), model(x).numpy().ravel(), atol=2e-6)
+            for name, frame in (("run_int8", np.arange(25, dtype=np.uint8)),
+                                ("run_quantized", x.numpy())):
+                np.testing.assert_array_equal(a.run(frame, name), b.run(frame, name))
+
+    @torch.no_grad()
+    def test_default_merge_invariant_to_inverse_scaling(self):
+        """Preserve tiny projection gains when rescaling large dot products."""
+        class TinyRow(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.rnn = nn.RNN(512, 1, batch_first=True, bias=False)
+                self.rnn.weight_hh_l0.fill_(0.125)
+
+            def forward(self, x):
+                return self.rnn(x)[0][:, -1]
+
+        model = TinyRow()
+        for exponent in (-16, 16):
+            x = torch.full((1, 1, 512), 2.0 ** -exponent)
+            model.rnn.weight_ih_l0.fill_(127 ** 2 * 1.5 * 2.0 ** (exponent - 28))
+            native, doc = self.export(model, x, "int8", fixed_gates=True)
+            self.assertEqual(doc["recurrent"]["merge"], "fp32")
+            self.assertAlmostEqual(native.run(x.numpy(), "run_quantized")[0],
+                                   model(x).item(), places=5)
+
+    def test_mixed_width_and_policy_validation(self):
+        model = _Sequence(nn.RNN)
+        model.rnn = nn.RNN(5, 513, batch_first=True)
+        model.out = nn.Linear(513, 4)
+        x = torch.ones(1, 2, 5)
+        with self.assertRaisesRegex(ConversionError, "512"):
+            self.export(model, x, "int8", recurrent_policy="mixed")
+        with self.assertRaisesRegex(ConversionError, "Sensitivity"):
+            self.export(model, x, "int8", recurrent_policy="mixed", calibration_method="sensitivity")
+
+    def test_feedback_rejects_incompatible_modes_and_preserves_dynamic_range(self):
         x = torch.randn(1, 7, 5)
         model = _Sequence(nn.RNN)
         for precision, options in (("int16", {"recurrent_block": 2}),
@@ -539,13 +658,16 @@ class GraphContinuationTests(unittest.TestCase):
             self.export(model, x[:, :1], "int8", recurrent_block=2)
         model.rnn = nn.RNN(5, 7, nonlinearity="relu", batch_first=True)
         with self.assertRaisesRegex(ConversionError, "ReLU"):
-            self.export(model, x, "int8", recurrent_policy="bounded_q28")
+            self.export(model, x, "int8", recurrent_policy="bounded")
+        for policy in ("bounded_q28", "q28", "adaptive", "mixed_adaptive"):
+            with self.subTest(policy=policy), self.assertRaisesRegex(ConversionError, "recurrent_policy"):
+                self.export(model, x, "int8", recurrent_policy=policy)
         with torch.no_grad():
             model.rnn.bias_ih_l0.fill_(12)
             model.rnn.bias_hh_l0.zero_()
         regular, _ = self.export(model, x, "int8", recurrent_block=1)
-        merged, info = self.export(model, x, "int8", recurrent_block=2, recurrent_policy="q28")
-        self.assertTrue(info["recurrent"]["experimental"])
+        merged, info = self.export(model, x, "int8", recurrent_block=2)
+        self.assertFalse(info["recurrent"]["experimental"])
         for frame in (x.numpy(), np.zeros_like(x.numpy())):
             np.testing.assert_array_equal(regular.run(frame, "run_quantized"),
                                           merged.run(frame, "run_quantized"))
@@ -563,7 +685,7 @@ class GraphContinuationTests(unittest.TestCase):
         ):
             model = _Sequence(cell, batch=batch, head=head)
             x = torch.randn((1, 6, 5) if batch else (6, 1, 5))
-            options = ({"recurrent_block": 2, "recurrent_policy": "bounded_q28"}
+            options = ({"recurrent_block": 2, "recurrent_policy": "bounded"}
                        if precision == "int8" else {})
             native, info = self.export(model, x, precision, flags=("-Wundef",), **options)
             self.assertEqual(info["streaming"]["min_steps"], 1)
@@ -635,7 +757,7 @@ class GraphContinuationTests(unittest.TestCase):
             for fixed in (0, 1):
                 native, report = self.export(
                     model, sample, "both", input_scale=1 / 32, input_zero_point=21,
-                    flags=(f"-DNN_GRAPH_FIXED_GATES={fixed}",),
+                    fixed_gates=bool(fixed), flags=(f"-DNN_GRAPH_FIXED_GATES={fixed}",),
                 )
                 self.assertTrue(report["graph_optimizations"]["state_only"])
                 self.assertEqual(report["streaming"]["materialized_output_steps"], 0)
@@ -718,7 +840,7 @@ int main(void)
             self.export(_Sequence(nn.GRU), torch.randn(1, 3, 5), precision)
             path = self.root / f"case{self.index}"
             probe = path / "probe.exe"
-            subprocess.run(["gcc", "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror",
+            subprocess.run(["gcc", "-std=c99", "-O3", "-Wall", "-Wextra", "-Werror",
                             "-DNN_GRAPH_FAST_DYNAMIC=1", "-I", str(path), "-x", "c", "-",
                             "-lm", "-o", str(probe)], input=source, text=True, check=True)
             subprocess.run([str(probe)], check=True)
@@ -752,12 +874,14 @@ int main(void)
     def test_fixed_gate_export_budget_and_host_precision(self):
         model = _Sequence(nn.GRU)
         x = torch.randn(1, 7, 5)
-        plain, before = self.export(model, x, "both")
+        plain, before = self.export(model, x, "both", fixed_gates=False)
         compiled, info = self.export(model, x, "both", fixed_gates=True)
-        macros, _ = self.export(model, x, "both", flags=("-DNN_GRAPH_FIXED_GATES=1",))
-        self.assertEqual(info["parameter_bytes"], before["parameter_bytes"] + 1028)
+        macros, _ = self.export(model, x, "both", fixed_gates=False, flags=("-DNN_GRAPH_FIXED_GATES=1",))
+        self.assertEqual(info["parameter_bytes"], before["parameter_bytes"] + 516)
         self.assertEqual(info["workspace_bytes_lower_bound"], before["workspace_bytes_lower_bound"])
-        self.assertEqual(info["fixed_gates"]["table_bytes"], 1028)
+        self.assertEqual(info["fixed_gates"]["table_bytes"], 516)
+        self.assertEqual(info["fixed_gates"]["method"], "quadratic_q20_v1")
+        self.assertEqual(info["fixed_gates"]["intervals"], 128)
         np.testing.assert_array_equal(plain.run(x.numpy(), "run_fp32"), compiled.run(x.numpy(), "run_fp32"))
         np.testing.assert_array_equal(macros.run(x.numpy(), "run_quantized"),
                                       compiled.run(x.numpy(), "run_quantized"))
@@ -778,6 +902,33 @@ int main(void)
         with self.assertRaisesRegex(ConversionError, "tanh"):
             self.export(model, x, "int8", fixed_gates=True)
 
+    def test_automatic_gates_obey_flash_limit_and_manual_override(self):
+        model = _Sequence(nn.GRU)
+        x = torch.randn(1, 7, 5)
+        _, default = self.export(model, x, "int8")
+        cost = default["parameter_bytes"]
+        self.assertEqual(default["fixed_gates"]["table_bytes"], 516)
+        self.assertEqual(default["optimization"]["gates"]["requested"], "auto")
+        self.assertIn("shared integer lookup", default["activation_quantization"])
+        for settings, enabled in (
+            (dict(flash_budget_bytes=cost), True),
+            (dict(flash_budget_bytes=cost - 1), False),
+            (dict(optimize="flash"), False),
+            (dict(optimize="manual"), False),
+            (dict(fixed_gates=False), False),
+            (dict(optimize="flash", fixed_gates=True), True),
+        ):
+            with self.subTest(settings=settings):
+                plan = plan_checkpoint(self.root / "1.pth", options=DeploymentOptions(**settings))
+                self.assertTrue(plan["fits_budget"])
+                self.assertEqual(plan["options"]["fixed_gates"], enabled)
+                self.assertEqual("fixed_gates" in plan["memory"], enabled)
+                self.assertEqual(plan["budget"]["parameter_bytes"], cost if enabled else cost - 516)
+        _, small = self.export(model, x, "int8", flash_budget_bytes=cost - 1)
+        self.assertTrue(small["optimization"]["gates"]["flash_fallback"])
+        self.assertNotIn("fixed_gates", small)
+        self.assertNotIn("shared integer lookup", small["activation_quantization"])
+
     def test_fixed_gate_full_grid(self):
         """Compile the exported table, including both changes of interpolation spacing."""
         self.export(_Sequence(nn.LSTM), torch.randn(1, 3, 5), "int8")
@@ -791,9 +942,9 @@ int main(void)
     float previous = 0.0f;
     double max_error = 0.0;
 
-    /* 遍历所有正向 Q20 坐标，并验证负半轴的奇对称性和 sigmoid 恒等式。 */
-    for (uint32_t i = 0; i <= (8u << 20); ++i) {
-        const float x = (float)i * (1.0f / 1048576.0f);
+    /* 遍历内核实际使用的全部输入坐标，并检查对称性和 Sigmoid 恒等式。 */
+    for (uint32_t i = 0; i <= (8u << 21); ++i) {
+        const float x = (float)i * (1.0f / 2097152.0f);
         const float y = graph_gate_tanh(x);
         const double error = fabs((double)y - tanh((double)x));
 
@@ -809,12 +960,12 @@ int main(void)
 
     printf("%.12g\n", max_error);
 
-    return max_error > 0.000025 || graph_gate_tanh(FLT_MAX) != 1.0f
+    return max_error > 0.0000016 || graph_gate_tanh(FLT_MAX) != 1.0f
            || graph_gate_sigmoid(-FLT_MAX) != 0.0f;
 }
 """
         subprocess.run([
-            "gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+            "gcc", "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror",
             "-DNN_GRAPH_FIXED_GATES=1", "-I", str(self.root / "case1"),
             "-x", "c", "-", "-lm", "-o", str(probe),
         ], input=source, text=True, check=True)

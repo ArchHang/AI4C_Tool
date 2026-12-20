@@ -32,7 +32,7 @@ def scale_counts(spec: ModelSpec, plan: GraphPlan, precision: str) -> dict[int, 
     return counts
 
 
-def _samples(spec, path, limit):
+def _samples(spec, path, limit, *, with_labels=False):
     from .input_data import MAX_SAMPLES, _numpy_data
 
     if type(limit) is not int or not 1 <= limit <= MAX_SAMPLES:
@@ -43,7 +43,7 @@ def _samples(spec, path, limit):
     if path.suffix.lower() not in (".npy", ".npz") or not path.is_file():
         raise ConversionError("Graph calibration requires an existing .npy or .npz file")
     try:
-        frames, _ = _numpy_data(path, spec, limit)
+        frames, labels = _numpy_data(path, spec, limit)
     except ConversionError:
         raise
     except (OSError, ValueError, TypeError, EOFError, KeyError,
@@ -69,7 +69,7 @@ def _samples(spec, path, limit):
         work += count
     if size > 64 * 1024**2 or work * len(frames) > 24_000_000_000:
         raise ConversionError("Calibration exceeds the CPU budget. Reduce calibration_samples.")
-    return frames
+    return (frames, labels) if with_labels else frames
 
 
 def _evaluate(node, values, arrays):
@@ -196,7 +196,7 @@ def calibrate_graph(spec: ModelSpec, counts: dict[int, int], path: Path | str,
                     output_peaks: dict[int, float] | None = None,
                     lookup_inputs: dict[int, list] | None = None, *,
                     numeric: QuantizationFormat = INT8, reconstruct: bool = False,
-                    lp3: bool = False) -> tuple:
+                    lp3: bool = False, observe_input=None) -> tuple:
     """Track node inputs and optional integer-region peaks in the same pass."""
     if lp3 and (reconstruct or numeric != INT8):
         raise ConversionError("LP3 requires INT8 activation ranges without weight reconstruction")
@@ -226,6 +226,8 @@ def calibrate_graph(spec: ModelSpec, counts: dict[int, int], path: Path | str,
             values = [live[j] for j in node["inputs"]]
             if rounding is not None and i in rounding.samples:
                 rounding.observe(i, sample, values[0].numpy())
+            if observe_input is not None and i in counts:
+                observe_input(i, sample, values[0].numpy())
             if i in peaks:
                 magnitude = values[0].abs().reshape(counts[i], -1).amax(dim=1)
                 torch.maximum(peaks[i], magnitude, out=peaks[i])

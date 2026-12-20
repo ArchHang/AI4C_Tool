@@ -111,8 +111,8 @@ def record_budget(directory: Path, manifest: dict, budget: dict) -> None:
             from .c_layout import render_c
             stream.write("\n" + render_c(
                 '/* 以目标编译器的结构体对齐结果再次核对工作区上限。 */\n'
-                f'_Static_assert(sizeof({manifest["prefix"]}_{kind}_t) <= {limit}ull,\n'
-                '               "AI4C workspace exceeds RAM budget");\n'
+                'typedef char model_workspace_exceeds_ram_budget_t[\n'
+                f'    sizeof({manifest["prefix"]}_{kind}_t) <= {limit}ULL ? 1 : -1];\n'
             ))
     (directory / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False) + "\n",

@@ -1,5 +1,6 @@
 """Export boundaries and provenance, independent of a compiler or desktop."""
 
+import csv
 import hashlib
 import json
 import os
@@ -91,7 +92,7 @@ class ServicesTests(unittest.TestCase):
         def broken(spec, directory, **options):
             (Path(directory) / "partial.c").write_text("partial", encoding="utf-8")
             raise RuntimeError("interrupted")
-        with patch("model_studio.services.emit_deployment", side_effect=broken):
+        with patch("model_studio.services.emit_resolved", side_effect=broken):
             with self.assertRaisesRegex(RuntimeError, "interrupted"):
                 export_session(self.session, self.directory / "incomplete")
         self.assertFalse((self.directory / "incomplete").exists())
@@ -129,6 +130,31 @@ class ServicesTests(unittest.TestCase):
             write_analysis_report(analysis, json_path)
         with self.assertRaises(ConversionError):
             write_analysis_report(analysis, self.directory / "bad.pth")
+
+    def test_inventory_groups_and_csv_do_not_claim_trainable_parameters(self):
+        path = self.directory / "group.pth"
+        torch.save({"layers.0.weight": torch.ones(4, 3), "layers.1.running_mean": torch.zeros(2),
+                    "layers.1.num_batches_tracked": torch.tensor(2), "  =unsafe": torch.tensor(1.)}, path)
+        report = analyze_session(load_session(path))
+        self.assertIsNone(report["summary"]["total_parameters"])
+        self.assertIsNone(report["summary"]["macs"])
+        info = report["inventory"]
+        self.assertEqual(info["tensor_count"], 4)
+        self.assertEqual(info["running_stat_names"], {"tensors": 2, "elements": 3, "bytes": 16})
+        self.assertEqual([row["name"] for row in info["groups"]], ["layers", None])
+        for key in ("groups", "dtypes"):
+            self.assertEqual(sum(row["bytes"] for row in info[key]), 68)
+            self.assertEqual(sum(row["zero_elements"] for row in info[key]), 2)
+        self.assertEqual([row["status"] for row in report["compatibility"]["checks"]],
+                         ["passed", "needs_input", "not_run", "not_run"])
+        csv_path = self.directory / "weights.csv"
+        write_analysis_report(report, csv_path)
+        with csv_path.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual(len(rows), 4)
+        self.assertIn("'  =unsafe", [row["name"] for row in rows])
+        self.assertEqual(sum(int(row["bytes"]) for row in rows), 68)
+        self.assertNotIn("macs", rows[0])
 
     def test_custom_graph_export_rejects_template_overrides_atomically(self):
         from model_converter import save_graph_checkpoint

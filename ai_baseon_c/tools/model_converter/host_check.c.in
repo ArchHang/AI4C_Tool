@@ -7,11 +7,73 @@
 
 #include <stdio.h>
 
+#if @streaming@
+static @prefix@_stream_t stream;
+static uint32_t controls[@count@][2];
+#else
 static @prefix@_workspace_t workspace;
+#endif
 static @input_type@ features[@UPPER@_INPUT_ELEMENTS];
 static float scores[@UPPER@_OUTPUT_ELEMENTS];
 
-/* 每帧使用同一份已初始化的工作区，检查连续调用是否成功。 */
+#if @capture@
+/* 仅主机拟合时记录输入。写入节点编号、各域步长和原始整数，供逐帧核对。 */
+static FILE *activation_trace;
+
+int32_t ai4c_trace_input(uint32_t index, const int8_t *codes, size_t elements,
+                         const float *scales, size_t domains)
+{
+    if (activation_trace == NULL) {
+        activation_trace = fopen("activations.bin", "wb");
+    }
+
+    if (activation_trace == NULL
+            || fwrite(&index, sizeof(index), 1u, activation_trace) != 1u
+            || fwrite(scales, sizeof(*scales), domains, activation_trace) != domains
+            || fwrite(codes, sizeof(*codes), elements, activation_trace) != elements) {
+        return 1;
+    }
+
+    return 0;
+}
+#endif
+
+#if @streaming@
+/* 每行给出是否开始新序列和当前块的有效步数。主机检查后按本机字节序写入。 */
+static int32_t load_controls(void)
+{
+    FILE *file = fopen("controls.bin", "rb");
+
+    if (file == NULL) {
+        return 1;
+    }
+
+    const size_t read_count = fread(controls, sizeof(controls), 1u, file);
+    const int close_status = fclose(file);
+
+    return (read_count != 1u || close_status != 0 || controls[0][0] != 1u) ? 1 : 0;
+}
+
+/* 同一条序列保留反馈状态。尾块只送入前 steps 步，填充值不参与推理。 */
+static int32_t run_block(size_t frame)
+{
+    const uint32_t reset = controls[frame][0];
+    const uint32_t steps = controls[frame][1];
+
+    if (reset > 1u || steps < @UPPER@_STREAM_MIN_STEPS || steps > @UPPER@_STREAM_MAX_STEPS) {
+        return 3;
+    }
+
+    if (reset == 1u && @prefix@_stream_reset(&stream, sizeof(stream)) != 0) {
+        return 3;
+    }
+
+    return @prefix@_stream_@entry@(features, steps * @UPPER@_STREAM_FEATURES,
+                                  scores, @UPPER@_OUTPUT_ELEMENTS, &stream);
+}
+#endif
+
+/* 每个块保留一行输出，便于将异常定位到原始输入。 */
 static int32_t run_frames(FILE *input, FILE *output)
 {
     for (size_t frame = 0u; frame < @count@u; frame++) {
@@ -19,8 +81,12 @@ static int32_t run_frames(FILE *input, FILE *output)
             return 2;
         }
 
+#if @streaming@
+        const int32_t status = run_block(frame);
+#else
         const int32_t status = @prefix@_@entry@(features, @UPPER@_INPUT_ELEMENTS,
                                                scores, @UPPER@_OUTPUT_ELEMENTS, &workspace);
+#endif
 
         if (status != 0) {
             fprintf(stderr, "frame %zu, status %ld\n", frame, (long)status);
@@ -30,6 +96,14 @@ static int32_t run_frames(FILE *input, FILE *output)
         if (fwrite(scores, sizeof(scores), 1u, output) != 1u) {
             return 4;
         }
+
+#if @hidden@ > 0
+        /* 仅供电脑端优选。写出已提交的各层隐藏状态，跳过 LSTM 的细胞状态。 */
+        if (stream.bank > 1u || @hidden@u > sizeof(stream.state[0]) / sizeof(float)
+                || fwrite(stream.state[stream.bank], sizeof(float), @hidden@u, output) != @hidden@u) {
+            return 4;
+        }
+#endif
     }
 
     return 0;
@@ -37,9 +111,15 @@ static int32_t run_frames(FILE *input, FILE *output)
 
 int main(void)
 {
+#if @streaming@
+    if (sizeof(stream) != @stream_bytes@u || load_controls() != 0) {
+        return 1;
+    }
+#else
     if (@prefix@_init(&workspace, sizeof(workspace)) != 0) {
         return 1;
     }
+#endif
 
     FILE *input = fopen("frames.bin", "rb");
 
@@ -56,6 +136,12 @@ int main(void)
 
     int32_t status = run_frames(input, output);
 
+#if @capture@
+    if (activation_trace == NULL || fclose(activation_trace) != 0) {
+        status = 4;
+    }
+
+#endif
     if (fclose(input) != 0) {
         status = 2;
     }
@@ -64,7 +150,7 @@ int main(void)
         status = 4;
     }
 
-    if (printf("%zu\n", sizeof(workspace)) < 0) {
+    if (printf("%zu\n", sizeof(@prefix@_workspace_t)) < 0) {
         return 4;
     }
 

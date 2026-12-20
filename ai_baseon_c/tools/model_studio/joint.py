@@ -9,6 +9,7 @@ import sys
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from .i18n import tr
 from . import presentation
 
 
@@ -32,17 +33,18 @@ def _receipt(study: dict, path: Path) -> str:
     result = next(c for c in study["candidates"] if c["id"] == study["selected"])
     layout = study["layouts"][result["layout"]]
     lines = [
-        f"{len(study['layouts'])} 种布局，{study['eligible_count']} 个合格组合",
-        f"RAM {result['ram_bytes']:,} B，含工作区 {result['workspace_bytes']:,} B"
-        f" 和模型栈估算 {result['model_stack_bytes']:,} B",
-        f"Flash 估算 {result['flash_bytes']:,} B，额外乘加 {layout['extra_macs']:,} 次",
+        tr("{0} 种布局，{1} 个合格组合", len(study['layouts']), study['eligible_count']),
+        tr(
+            "RAM {0:,} B，含工作区 {1:,} B 和模型栈估算 {2:,} B",
+            result['ram_bytes'], result['workspace_bytes'], result['model_stack_bytes']),
+        tr("Flash 估算 {0:,} B，额外乘加 {1:,} 次", result['flash_bytes'], layout['extra_macs']),
     ]
     if "measurement" in study:
         winner = study["measurement"]["candidates"][0]
-        lines.append(f"实测选中 {result['id']}，中位数 {winner['median_cycles']:,} 周期。")
+        lines.append(tr("实测选中 {0}，中位数 {1:,} 周期。", result['id'], winner['median_cycles']))
     else:
-        lines.append(f"暂用 {result['id']}。请按各自的布局测速，再导入计时文件。")
-    lines.extend(("使用根目录的 model.o 和 model.h，链接后复核容量。", str(path)))
+        lines.append(tr("暂用 {0}。请按各自的布局测速，再导入计时文件。", result['id']))
+    lines.extend((tr("使用根目录的 model.o 和 model.h，链接后复核容量。"), str(path)))
     return "\n".join(lines)
 
 
@@ -52,15 +54,15 @@ class JointDialog(tk.Toplevel):
     def __init__(self, app):
         super().__init__(app.root)
         self.app = app
-        self.title("联合规划 · 动态 INT8 Q28")
+        self.title(tr("联合规划 · 动态 INT8 整数重定标"))
         self.transient(app.root)
         self.resizable(True, False)
         panel = ttk.Frame(self, padding=18)
         panel.pack(expand=True, fill="both")
         panel.columnconfigure(1, weight=1)
-        ttk.Label(panel, text="为当前卷积图选择内存布局和内核",
+        ttk.Label(panel, text=tr("为当前卷积图选择内存布局和内核"),
                   style="Title.TLabel").grid(row=0, columnspan=3, sticky="w")
-        ttk.Label(panel, text="请填写模型可用容量。预先扣除系统、外部库和中断用量。"
+        ttk.Label(panel, text=tr("请填写模型可用容量。预先扣除系统、外部库和中断用量。")
                   ).grid(row=1, columnspan=3, sticky="w", pady=(4, 12))
 
         def amount(key: str) -> str:
@@ -82,7 +84,7 @@ class JointDialog(tk.Toplevel):
                 side="left", padx=(8, 18))
         ttk.Combobox(sizes, textvariable=self.core, values=("M4", "M7"),
                      state="readonly", width=6).pack(side="left")
-        ttk.Label(panel, text="RAM 已包含工作区、单帧输入输出、静态数据和模型栈。"
+        ttk.Label(panel, text=tr("RAM 已包含工作区、单帧输入输出、静态数据和模型栈。")
                   ).grid(row=3, columnspan=3, sticky="w", pady=(0, 10))
 
         def field(index, label, variable, browse=None):
@@ -90,19 +92,19 @@ class JointDialog(tk.Toplevel):
             ttk.Entry(panel, textvariable=variable, width=48).grid(
                 row=index, column=1, sticky="ew", padx=10, pady=4)
             if browse:
-                ttk.Button(panel, text="浏览…", command=browse).grid(
+                ttk.Button(panel, text=tr("浏览…"), command=browse).grid(
                     row=index, column=2)
 
         field(4, "Arm GCC", self.compiler, lambda: self._file(self.compiler))
-        field(5, "栈上限 B（可选）", self.stack)
-        field(6, "计时 JSON（可选）", self.timings, lambda: self._file(self.timings))
-        field(7, "新输出目录", self.destination, self._directory)
-        ttk.Label(panel, text="首次生成合格方案和测速模板。导入实测记录后按中位周期选择。"
+        field(5, tr("栈上限 B（可选）"), self.stack)
+        field(6, tr("计时 JSON（可选）"), self.timings, lambda: self._file(self.timings))
+        field(7, tr("新输出目录"), self.destination, self._directory)
+        ttk.Label(panel, text=tr("首次生成合格方案和测速模板。导入实测记录后按中位周期选择。")
                   ).grid(row=8, columnspan=3, sticky="w", pady=10)
         actions = ttk.Frame(panel)
         actions.grid(row=9, columnspan=3, sticky="e")
-        ttk.Button(actions, text="取消", command=self.destroy).pack(side="left", padx=8)
-        ttk.Button(actions, text="开始规划", style="Accent.TButton",
+        ttk.Button(actions, text=tr("取消"), command=self.destroy).pack(side="left", padx=8)
+        ttk.Button(actions, text=tr("开始规划"), style="Accent.TButton",
                    command=self.submit).pack(side="left")
         self.bind("<Escape>", lambda event: self.destroy())
         self.grab_set()
@@ -113,7 +115,7 @@ class JointDialog(tk.Toplevel):
             variable.set(path)
 
     def _directory(self):
-        path = filedialog.askdirectory(parent=self, title="选择父目录")
+        path = filedialog.askdirectory(parent=self, title=tr("选择父目录"))
         if path:
             name = "selected" if self.timings.get().strip() else "trials"
             self.destination.set(str(Path(path) / ("joint-" + name)))
@@ -124,7 +126,7 @@ class JointDialog(tk.Toplevel):
             try:
                 self._start()
             except ValueError as exc:
-                messagebox.showerror("检查联合规划条件", str(exc), parent=self)
+                messagebox.showerror(tr("检查联合规划条件"), str(exc), parent=self)
 
     def _start(self):
         from model_converter import joint_schedule, DeploymentOptions
@@ -135,16 +137,16 @@ class JointDialog(tk.Toplevel):
         stack = self.stack.get().strip()
         if stack and (not stack.isascii() or not stack.isdecimal()
                       or len(stack) > 10 or not 0 < int(stack) <= 0xffffffff):
-            raise ValueError("栈上限应为正整数字节数或留空。")
+            raise ValueError(tr("栈上限应为正整数字节数或留空。"))
         limits = joint_schedule.Limits(
             budgets["ram_budget_bytes"], budgets["flash_budget_bytes"],
             int(stack) if stack else None)
         destination = Path(self.destination.get().strip())
         if not self.destination.get().strip() or destination.exists():
-            raise ValueError("请选择尚未创建的输出目录。")
+            raise ValueError(tr("请选择尚未创建的输出目录。"))
         evidence = self.timings.get().strip()
         if evidence and not Path(evidence).is_file():
-            raise ValueError("请选择已填写的计时 JSON 或留空。")
+            raise ValueError(tr("请选择已填写的计时 JSON 或留空。"))
         current = app.current
         settings = app._report_options()
         options = DeploymentOptions(
@@ -167,10 +169,10 @@ class JointDialog(tk.Toplevel):
                 emit_trials=not evidence)
 
         def done(report):
-            app.status.set("联合规划完成 · " + report["selected"])
+            app.status.set(tr("联合规划完成 · ") + report["selected"])
             summary = _receipt(report, destination)
             app.append_log(summary)
-            messagebox.showinfo("联合规划完成", summary, parent=app.root)
+            messagebox.showinfo(tr("联合规划完成"), summary, parent=app.root)
 
         self.destroy()
-        app._start("正在搜索布局并编译合格内核", run, done)
+        app._start(tr("正在搜索布局并编译合格内核"), run, done)

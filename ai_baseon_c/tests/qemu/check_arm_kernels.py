@@ -32,7 +32,8 @@ TARGETS = ("m3", "m4", "m4-soft", "m7", "f407-no-dsp", "virt-a7", "zynq-a9",
 CASES = ("spatial", "dynamic", "static", "wide", *RECURRENT, "tails", "both", "packed",
          "separable", "partial", "chain", "resize", "resize-static", "resize-tables",
          "adaptive", "reconstruct", "auto-ram", "planes-static", "tile-static", "norm-select",
-         "panel-static", "strip-static", "pool-dynamic", "pool-mixed")
+         "panel-static", "strip-static", "pool-dynamic", "pool-mixed", "narrow",
+         "narrow-static")
 M_VARIANTS = {
     "m4-soft": ("-DNN_GRAPH_M_CORE=4", "-mno-unaligned-access"),
     "m4-forced": ("-DNN_GRAPH_USE_WINDOW=1", "-DNN_GRAPH_DUAL_ROW=0"),
@@ -102,6 +103,14 @@ class PointwiseResidual(nn.Module):
 
 def fixture(case):
     """Build one graph covering spatial windows or a recurrent projection."""
+    if case in ("narrow", "narrow-static"):
+        # Both horizontal borders are in the same tile. Odd height leaves
+        # one unpooled row. The classifier still exercises the dot backend.
+        return nn.Sequential(
+            nn.Conv2d(2, 5, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(5, 7, 3, padding=1), nn.ReLU(),
+            nn.MaxPool2d(2), nn.Flatten(), nn.Linear(7 * 3 * 4, 5),
+        ), (1, 2, 7, 8)
     if case == "norm-select":
         return NormalizedGate(), (1, 4, 3, 7)
     if case == "panel-static":
@@ -237,7 +246,7 @@ def prepare(work, case, profile):
         probe = DeploymentOptions(activation_policy="static", q28=True, ram_budget_bytes=0)
         opts["ram_budget_bytes"] = plan_checkpoint(file, options=probe)["budget"]["context_bytes"]
     if case in ("static", "resize-static", "adaptive", "reconstruct", "planes-static",
-                "tile-static", "panel-static", "strip-static"):
+                "tile-static", "panel-static", "strip-static", "narrow-static"):
         calibration = rng.random((16, *shape[1:]), dtype=np.float32)
         np.save(path / "calibration.npy", calibration)
         opts.update(activation_policy="static", calibration_data=path / "calibration.npy")
@@ -256,7 +265,7 @@ def prepare(work, case, profile):
                                              "partial", "chain", "resize", "resize-static",
                                              "resize-tables", "planes-static", "tile-static",
                                              "panel-static", "strip-static", "pool-dynamic",
-                                             "pool-mixed"), **opts)
+                                             "pool-mixed", "narrow", "narrow-static"), **opts)
     if case == "pool-mixed" and profile == "auto":
         switches = report["q28"]["kernel_candidates"]["layer_windows"]
         if not (switches[0]["pool3"] and switches[2]["packed"]):
@@ -327,6 +336,14 @@ def check_static_dispatch(case, name, compiler, flags, folder, directory):
         kernel, expected = "graph_direct_max", m4
     elif case == "strip-static":
         kernel, expected = "graph_static_conv1d", m4
+    elif case in ("narrow", "narrow-static"):
+        if name in m_targets.TARGETS or name in M_VARIANTS:
+            kernel = "graph_four_columns_int8"
+            # The four-column loop only requires scalar multiply-adds.
+            expected = name in ("m4", "m4-soft", "m7", "f407-no-dsp")
+        else:
+            kernel = "graph_eight_columns"
+            expected = case == "narrow" and name not in ("a53-size", "a53-scalar")
     else:
         return {}
     source = run_command([compiler, *flags, "-I", folder, "-I", folder / "runtime",
@@ -364,8 +381,9 @@ def run(name, directory, folder, reference, vitis, compiler, case):
     # Newlib and the host CRT can round tanhf/expf differently. Isolate the
     # kernel change by also executing scalar C with the identical target libm.
     exact = reference
-    if case in RECURRENT or (case in ("panel-static", "strip-static", "pool-dynamic", "pool-mixed")
-                             and name in ("m4", "m7", "m4-soft")):
+    paired = ("panel-static", "strip-static", "pool-dynamic", "pool-mixed")
+    if (case in (*RECURRENT, "narrow", "narrow-static")
+            or (case in paired and name in ("m4", "m7", "m4-soft"))):
         scalar_flags = [*flags, "-DNN_FORCE_PORTABLE=1", "-fno-tree-vectorize"]
         scalar = runner.run_target(target, directory / "scalar", folder, harness, vitis=vitis,
                                    extra_cflags=scalar_flags, **options)

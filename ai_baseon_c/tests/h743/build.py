@@ -12,7 +12,7 @@ import board_build
 HERE = Path(__file__).resolve().parent
 FLAGS = [
     "-mcpu=cortex-m7", "-mthumb", "-mfpu=fpv5-d16", "-mfloat-abi=hard",
-    "-std=c11", "-O3", "-fno-fast-math", "-ffp-contract=off",
+    "-std=c99", "-O3", "-fno-fast-math", "-ffp-contract=off",
     "-ffunction-sections", "-fdata-sections",
 ]
 

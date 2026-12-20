@@ -34,6 +34,10 @@
  * 特征按 [通道][行][列] 连续排列。浮点卷积按通道、核行、核列的顺序累加；
  * INT8 卷积先求 int32 点积，再按输出通道重定标。动态量化可复用调用方的
  * 累加缓冲，省去第二遍卷积。静态 Q28 系数在模型导出时确定。
+ *
+ * 调用顺序见 conv2d_int8_run_with_scratch。这里负责形状、读写范围和执行路径选择。
+ * kernels/nn_conv_window.h 实现通用点积，nn_conv_patch.h 负责 DSP 双窗口，
+ * nn_conv_requant.h 统一处理定点舍入和饱和。三个文件都由本编译单元引入。
  */
 
 #include "../include/ai_baseon_c/cnn.h"
@@ -47,58 +51,20 @@
 #include "kernels/nn_affine_u8.h"
 #include "kernels/nn_dot.h"
 #include "kernels/nn_fir_f32.h"
+#include "kernels/nn_requant.h"
 #include "kernels/nn_silu_s8.h"
 #include "nn_math.h"
 #include "quantization.h"
 
+#include "cnn_validation.h"
+#include "kernels/nn_conv_window.h"
+#include "kernels/nn_conv_requant.h"
+#include "kernels/nn_conv_patch.h"
+
 #define BN_EPS (1e-5f)
 
-/* 补零时输入坐标可能为负。乘法前先检查上限，保证尺寸也能用 int32_t 表示。 */
-static int32_t nn_shape_product(uint32_t first, uint32_t second, uint32_t *result)
-{
-    if (first == 0u || second == 0u || first > (uint32_t)INT32_MAX / second) {
-        return 0;
-    }
-
-    *result = first * second;
-
-    return 1;
-}
-
-typedef struct nn_memory_span {
-    const void *data;
-    size_t size;
-} nn_memory_span_t;
-
-static int32_t nn_memory_span_valid(nn_memory_span_t memory)
-{
-    return memory.data != NULL && memory.size != 0
-           && memory.size - 1 <= UINTPTR_MAX - (uintptr_t)memory.data;
-}
-
-static int32_t nn_memory_span_overlap(nn_memory_span_t first, nn_memory_span_t second)
-{
-    const uintptr_t first_address = (uintptr_t)first.data;
-    const uintptr_t second_address = (uintptr_t)second.data;
-
-    /* 比较起点间距，避免计算末尾地址时回绕。间距恰好等于长度时两段相邻。 */
-    return first_address <= second_address ? second_address - first_address < first.size
-                                           : first_address - second_address < second.size;
-}
-
-/* 前两段分别写入输出数据和描述符，必须彼此独立，也不能覆盖任何只读段。 */
-static int32_t nn_output_spans_valid(const nn_memory_span_t *spans, size_t count)
-{
-    for (size_t index = 0; index < count; index++) {
-        if (!nn_memory_span_valid(spans[index])
-            || (index > 0 && nn_memory_span_overlap(spans[0], spans[index]))
-            || (index > 1 && nn_memory_span_overlap(spans[1], spans[index]))) {
-            return 0;
-        }
-    }
-
-    return 1;
-}
+/* 三种动态卷积共用此下限。全零输出仍要为下一层保留正的量化步长。 */
+#define NN_CONV_MIN_RELU_SCALE 1e-9f
 
 int32_t conv1d_fp32_relu_maxpool2(const conv2d_data_t *input, const conv1d_folded_filter_t *filter,
                                   conv2d_data_t *output, size_t output_capacity)
@@ -107,9 +73,9 @@ int32_t conv1d_fp32_relu_maxpool2(const conv2d_data_t *input, const conv1d_folde
         return CNN_POINTER_NULL;
     }
 
-    if ((uintptr_t)input % _Alignof(conv2d_data_t) != 0
-        || (uintptr_t)filter % _Alignof(conv1d_folded_filter_t) != 0
-        || (uintptr_t)output % _Alignof(conv2d_data_t) != 0
+    if ((uintptr_t)input % NN_ALIGN(conv2d_data_t) != 0
+        || (uintptr_t)filter % NN_ALIGN(conv1d_folded_filter_t) != 0
+        || (uintptr_t)output % NN_ALIGN(conv2d_data_t) != 0
         || !nn_memory_span_valid((nn_memory_span_t){input, sizeof(*input)})
         || !nn_memory_span_valid((nn_memory_span_t){filter, sizeof(*filter)})
         || !nn_memory_span_valid((nn_memory_span_t){output, sizeof(*output)})) {
@@ -122,10 +88,10 @@ int32_t conv1d_fp32_relu_maxpool2(const conv2d_data_t *input, const conv1d_folde
     }
 
     if (input->row != 1 || input->channel != filter->input_channels || filter->kernel == 0
-        || filter->kernel >= input->col || (uintptr_t)input->data % _Alignof(float) != 0
-        || (uintptr_t)filter->weights % _Alignof(float) != 0
-        || (uintptr_t)filter->bias % _Alignof(float) != 0
-        || (uintptr_t)output->data % _Alignof(float) != 0) {
+        || filter->kernel >= input->col || (uintptr_t)input->data % NN_ALIGN(float) != 0
+        || (uintptr_t)filter->weights % NN_ALIGN(float) != 0
+        || (uintptr_t)filter->bias % NN_ALIGN(float) != 0
+        || (uintptr_t)output->data % NN_ALIGN(float) != 0) {
         return CNN_DATA_EXCEPTION;
     }
 
@@ -505,704 +471,7 @@ uint32_t argmax(const float *inp, uint32_t size, float *max_val)
     return idx;
 }
 
-/* ============================= 量化算子 ============================= */
-
-typedef struct nn_conv_shape {
-    uint32_t output_row;
-    uint32_t output_col;
-    uint32_t input_plane;
-    uint32_t output_plane;
-    uint32_t kernel_plane;
-    uint32_t kernel_size;
-    uint32_t output_size;
-} nn_conv_shape_t;
-
-typedef struct nn_requant {
-    int64_t multiplier;
-    int64_t bias;
-    float real_multiplier;
-    float real_bias;
-    float scale;
-    int32_t has_fixed;
-} nn_requant_t;
-
-typedef struct nn_conv_context {
-    const conv2d_data_i8_t *input;
-    const conv2d_config_i8_t *config;
-    const int8_t *weights;
-    const nn_conv_shape_t *shape;
-    int32_t correction;
-} nn_conv_context_t;
-
-static int32_t nn_quant_valid(const quant_param_t *quant)
-{
-    return nn_quant_metadata_is_valid(quant->scale, quant->zp);
-}
-
-static int32_t nn_conv_validate_params(const conv2d_data_i8_t *input,
-                                       const conv2d_config_i8_t *config, nn_conv_shape_t *shape,
-                                       int32_t float_params)
-{
-    uint32_t total, weight_size;
-
-    if (input == NULL || config == NULL) {
-        return CNN_POINTER_NULL;
-    }
-
-    if ((uintptr_t)input % _Alignof(conv2d_data_i8_t) != 0u
-        || (uintptr_t)config % _Alignof(conv2d_config_i8_t) != 0u) {
-        return CNN_DATA_EXCEPTION;
-    }
-
-    const conv2d_filter_i8_t *filter = config->filter;
-
-    if (input->data == NULL || filter == NULL || config->out_act == NULL) {
-        return CNN_POINTER_NULL;
-    }
-
-    if ((uintptr_t)filter % _Alignof(conv2d_filter_i8_t) != 0u
-        || (uintptr_t)config->out_act % _Alignof(quant_param_t) != 0u) {
-        return CNN_DATA_EXCEPTION;
-    }
-
-    if (filter->data == NULL || (float_params && (filter->scale == NULL || filter->bias == NULL))) {
-        return CNN_POINTER_NULL;
-    }
-
-    /* 动态模式会根据本帧重新写出量化参数，只有静态模式要求调用方预先填好输出尺度。 */
-    if (!nn_quant_valid(&config->in_act) || (config->dynamic != 0 && config->dynamic != 1)
-        || (!config->dynamic && !nn_quant_valid(config->out_act)) || input->row == 0
-        || input->col == 0 || input->channel == 0 || filter->row == 0 || filter->col == 0
-        || filter->filter_num == 0 || filter->channel != input->channel || config->stride == 0
-        || config->stride > (uint32_t)INT32_MAX || input->row > (uint32_t)INT32_MAX
-        || input->col > (uint32_t)INT32_MAX || config->pad > ((uint32_t)INT32_MAX - input->row) / 2
-        || config->pad > ((uint32_t)INT32_MAX - input->col) / 2
-        || filter->row > input->row + 2 * config->pad
-        || filter->col > input->col + 2 * config->pad) {
-        return CNN_DATA_EXCEPTION;
-    }
-
-    shape->output_row =
-        input->row == 1 && filter->row == 1
-            ? 1
-            : cal_conv_out_len(input->row, config->pad, filter->row, config->stride);
-    shape->output_col = cal_conv_out_len(input->col, config->pad, filter->col, config->stride);
-
-    /* 核大小限制单次点积的累加范围。输出总量还要能换算成 int32_t 暂存区的字节数。 */
-    if (!nn_shape_product(input->row, input->col, &shape->input_plane)
-        || !nn_shape_product(shape->input_plane, input->channel, &total)
-        || !nn_shape_product(filter->row, filter->col, &shape->kernel_plane)
-        || !nn_shape_product(shape->kernel_plane, input->channel, &shape->kernel_size)
-        || shape->kernel_size > NN_MAX_MACS
-        || !nn_shape_product(shape->kernel_size, filter->filter_num, &weight_size)
-        || !nn_shape_product(shape->output_row, shape->output_col, &shape->output_plane)
-        || !nn_shape_product(shape->output_plane, filter->filter_num, &shape->output_size)
-        || shape->output_size > (uint32_t)INT32_MAX / sizeof(int32_t)) {
-        return CNN_DATA_EXCEPTION;
-    }
-
-    /* 使用预计算定点系数的路径不读取浮点权重尺度和偏置。 */
-    if (!float_params) {
-        return CNN_NORMAL;
-    }
-
-    const size_t row_bytes = (size_t)filter->filter_num * sizeof(float);
-
-    if ((uintptr_t)filter->scale % _Alignof(float) != 0u
-        || (uintptr_t)filter->bias % _Alignof(float) != 0u
-        || !nn_memory_span_valid((nn_memory_span_t){filter->scale, row_bytes})
-        || !nn_memory_span_valid((nn_memory_span_t){filter->bias, row_bytes})) {
-        return CNN_DATA_EXCEPTION;
-    }
-
-    for (uint32_t channel = 0; channel < filter->filter_num; channel++) {
-        const float multiplier = filter->scale[channel] * config->in_act.scale;
-
-        if (!isfinite(filter->scale[channel]) || filter->scale[channel] <= 0.0f
-            || !isfinite(multiplier) || multiplier <= 0.0f || !isfinite(filter->bias[channel])) {
-            return CNN_DATA_EXCEPTION;
-        }
-    }
-
-    return CNN_NORMAL;
-}
-
-static int32_t nn_conv_validate(const conv2d_data_i8_t *input, const conv2d_config_i8_t *config,
-                                nn_conv_shape_t *shape)
-{
-    return nn_conv_validate_params(input, config, shape, 1);
-}
-
-static int32_t nn_conv_point(const nn_conv_context_t *context, int32_t row, int32_t col)
-{
-    const conv2d_data_i8_t *input = context->input;
-    const conv2d_config_i8_t *config = context->config;
-    const int8_t *weights = context->weights;
-    const nn_conv_shape_t *shape = context->shape;
-    const conv2d_filter_i8_t *filter = config->filter;
-
-    /* 完整窗口先累加原始字节，最后统一减去 zp * sum(w)。
-     * 边缘只累加有效位置的 (x - zp) * w，跳过补零项，因此不能再减整核的修正量。 */
-    const int32_t inside = row >= 0 && col >= 0 && filter->row <= input->row
-                           && filter->col <= input->col && (uint32_t)row <= input->row - filter->row
-                           && (uint32_t)col <= input->col - filter->col;
-    int32_t sum = 0;
-
-    for (uint32_t channel = 0; channel < input->channel; channel++) {
-        const uint8_t *plane = input->data + (size_t)channel * shape->input_plane;
-        const int8_t *kernel = weights + (size_t)channel * shape->kernel_plane;
-
-        for (uint32_t kernel_row = 0; kernel_row < filter->row; kernel_row++) {
-            const int32_t source_row = row + (int32_t)kernel_row;
-            const int8_t *kernel_values = kernel + (size_t)kernel_row * filter->col;
-
-            if (inside) {
-                sum += nn_dot_u8_s8(plane + (size_t)source_row * input->col + (uint32_t)col,
-                                    kernel_values, filter->col);
-            } else if (source_row >= 0 && (uint32_t)source_row < input->row) {
-                for (uint32_t kernel_col = 0; kernel_col < filter->col; kernel_col++) {
-                    const int32_t source_col = col + (int32_t)kernel_col;
-
-                    if (source_col >= 0 && (uint32_t)source_col < input->col) {
-                        sum += (int32_t)kernel_values[kernel_col]
-                               * ((int32_t)
-                                      plane[(size_t)source_row * input->col + (uint32_t)source_col]
-                                  - config->in_act.zp);
-                    }
-                }
-            }
-        }
-    }
-
-    return inside ? sum - context->correction : sum;
-}
-
-static void nn_conv_tile(const nn_conv_context_t *context, int32_t row, int32_t col,
-                         int32_t sums[8])
-{
-    const conv2d_data_i8_t *input = context->input;
-    const conv2d_config_i8_t *config = context->config;
-    const int8_t *weights = context->weights;
-    const nn_conv_shape_t *shape = context->shape;
-    const conv2d_filter_i8_t *filter = config->filter;
-
-#if NN_HAS_AVX2
-    __m256i accum = _mm256_setzero_si256();
-#elif NN_HAS_NEON
-    int32x4_t accum_first = vdupq_n_s32(0);
-    int32x4_t accum_second = vdupq_n_s32(0);
-#else
-    for (uint32_t lane = 0; lane < 8; lane++) {
-        sums[lane] = 0;
-    }
-#endif
-
-    /* 一次计算相邻八列，lane 是块内列号。八个窗口共用同一组权重，各自累加。 */
-    for (uint32_t channel = 0; channel < input->channel; channel++) {
-        const uint8_t *plane = input->data + (size_t)channel * shape->input_plane
-                               + (size_t)(uint32_t)row * input->col + (uint32_t)col;
-        const int8_t *kernel = weights + (size_t)channel * shape->kernel_plane;
-
-        for (uint32_t kr = 0; kr < filter->row; kr++) {
-            const uint8_t *source = plane + (size_t)kr * input->col;
-
-#if NN_HAS_ARM_DSP
-            const int8_t *kernel_row = kernel + (size_t)kr * filter->col;
-            uint32_t kc = 0;
-
-            for (; filter->col - kc >= 4; kc += 4) {
-                const uint32_t packed_weights = nn_read_u32(kernel_row + kc);
-                const uint32_t even_weights = nn_arm_sxtb16(packed_weights);
-                const uint32_t odd_weights = nn_arm_sxtb16(nn_arm_ror8(packed_weights));
-
-                /* 四个权重按偶、奇位置扩展成两对半字。每个窗口用两次 SMLAD。 */
-                for (uint32_t lane = 0; lane < 8; lane++) {
-                    const uint32_t packed = nn_read_u32(source + kc + lane);
-                    const uint32_t even = nn_arm_uxtb16(packed);
-                    const uint32_t odd = nn_arm_uxtb16(nn_arm_ror8(packed));
-
-                    sums[lane] = (int32_t)nn_arm_smlad(even, even_weights, sums[lane]);
-                    sums[lane] = (int32_t)nn_arm_smlad(odd, odd_weights, sums[lane]);
-                }
-            }
-
-            for (; kc < filter->col; kc++) {
-                const int32_t weight = (int32_t)kernel_row[kc];
-
-                for (uint32_t lane = 0; lane < 8; lane++) {
-                    sums[lane] += weight * (int32_t)source[kc + lane];
-                }
-            }
-#else
-            for (uint32_t kc = 0; kc < filter->col; kc++) {
-                const int32_t weight = (int32_t)kernel[(size_t)kr * filter->col + kc];
-
-#if NN_HAS_AVX2
-                const __m256i values = _mm256_cvtepu8_epi32(
-                    _mm_loadl_epi64((const __m128i *)(const void *)(source + kc)));
-
-                accum =
-                    _mm256_add_epi32(accum, _mm256_mullo_epi32(values, _mm256_set1_epi32(weight)));
-#elif NN_HAS_NEON
-                const int16x8_t values = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(source + kc)));
-                const int16x4_t coefficient = vdup_n_s16((int16_t)weight);
-
-                accum_first = vmlal_s16(accum_first, vget_low_s16(values), coefficient);
-                accum_second = vmlal_s16(accum_second, vget_high_s16(values), coefficient);
-#else
-                for (uint32_t lane = 0; lane < 8; lane++) {
-                    sums[lane] += weight * (int32_t)source[kc + lane];
-                }
-#endif
-            }
-#endif
-        }
-    }
-
-#if NN_HAS_AVX2
-    accum = _mm256_sub_epi32(accum, _mm256_set1_epi32(context->correction));
-    _mm256_storeu_si256((__m256i *)(void *)sums, accum);
-#elif NN_HAS_NEON
-    const int32x4_t correction = vdupq_n_s32(context->correction);
-
-    vst1q_s32(sums, vsubq_s32(accum_first, correction));
-    vst1q_s32(sums + 4, vsubq_s32(accum_second, correction));
-#else
-    for (uint32_t lane = 0; lane < 8; lane++) {
-        sums[lane] -= context->correction;
-    }
-#endif
-}
-
-static uint32_t nn_conv_sums(const nn_conv_context_t *context, uint32_t row, uint32_t col,
-                             int32_t sums[8])
-{
-    const conv2d_data_i8_t *input = context->input;
-    const conv2d_config_i8_t *config = context->config;
-    const nn_conv_shape_t *shape = context->shape;
-    const conv2d_filter_i8_t *filter = config->filter;
-    const int32_t source_row = input->row == 1 && filter->row == 1
-                                   ? 0
-                                   : (int32_t)(row * config->stride) - (int32_t)config->pad;
-    const int32_t source_col = (int32_t)(col * config->stride) - (int32_t)config->pad;
-
-    /* 第八个窗口比第一个向右偏 7 列。整块都在输入内才能连续读取，否则只算当前点。 */
-    if (config->stride == 1 && shape->output_col - col >= 8 && source_row >= 0 && source_col >= 0
-        && (uint32_t)source_row + filter->row <= input->row
-        && (uint64_t)(uint32_t)source_col + filter->col + 7 <= input->col) {
-        nn_conv_tile(context, source_row, source_col, sums);
-        return 8;
-    }
-
-    sums[0] = nn_conv_point(context, source_row, source_col);
-
-    return 1;
-}
-
-static nn_requant_t nn_prepare_requant(float multiplier, float bias, float scale,
-                                       uint32_t kernel_size)
-{
-    nn_requant_t quant = {0, 0, multiplier, bias, scale, 0};
-
-    /* 目标是 (sum * multiplier + bias) / scale。先把乘数和偏置换算到输出尺度，
-     * 再放大 2^28 倍保存为整数，这样每个通道只需做一次系数转换。 */
-    const double unit = (double)(UINT64_C(1) << NN_QUANT_BITS);
-    const double fixed_multiplier = (double)multiplier / (double)scale * unit;
-    const double fixed_bias = (double)bias / (double)scale * unit;
-
-    /* 每项绝对值至多为 255 * 128。再为两个系数取整预留余量。
-     * 若乘加可能超出 int64_t 范围，保留浮点系数，交给 nn_requantize 处理。 */
-    const double bound = fabs(fixed_multiplier) * (double)(kernel_size * 32640u) + fabs(fixed_bias)
-                         + (double)(kernel_size * 32640u) + 1.0;
-
-    if (isfinite(bound) && bound < 9.0e18) {
-        quant.multiplier = (int64_t)llrint(fixed_multiplier);
-        quant.bias = (int64_t)llrint(fixed_bias);
-        quant.has_fixed = 1;
-    }
-
-    return quant;
-}
-
-static uint8_t nn_q28_to_u8(int64_t value)
-{
-    const uint64_t unit = UINT64_C(1) << NN_QUANT_BITS;
-
-    if (value <= 0) {
-        return 0;
-    }
-
-    if ((uint64_t)value >= 255u * unit) {
-        return 255;
-    }
-
-    /* 按最近值舍入，中点取偶数。例如 2.5 舍入到 2，3.5 舍入到 4。 */
-    const uint64_t remainder = (uint64_t)value & (unit - 1u);
-    uint32_t result = (uint32_t)((uint64_t)value >> NN_QUANT_BITS);
-
-    if (remainder > unit / 2u || (remainder == unit / 2u && (result & 1u))) {
-        result++;
-    }
-
-    return (uint8_t)result;
-}
-
-static uint8_t nn_requantize(int32_t sum, const nn_requant_t *quant)
-{
-    if (quant->has_fixed) {
-        return nn_q28_to_u8((int64_t)sum * quant->multiplier + quant->bias);
-    }
-
-    const float value = (float)sum * quant->real_multiplier + quant->real_bias;
-
-    return nn_quantize_u8_scalar(value > 0.0f ? value : 0.0f, quant->scale, 0);
-}
-
-#ifndef NN_M4_PATCH_MAX
-#define NN_M4_PATCH_MAX 160u
-#endif
-#if NN_M4_PATCH_MAX < 4u || NN_M4_PATCH_MAX > 256u || (NN_M4_PATCH_MAX % 4u) != 0u
-#error "NN_M4_PATCH_MAX must be a multiple of 4 between 4 and 256"
-#endif
-
-/* 每四项按 0、2、1、3 排列，与 SXTB16 从权重中取出的偶数对和奇数对一一对应。 */
-static inline uint32_t nn_patch_lane(uint32_t index)
-{
-    return (index & ~3u) | ((index & 1u) << 1) | ((index & 2u) >> 1);
-}
-
-#if NN_HAS_ARM_DSP
-typedef struct nn_conv_patch_context {
-    const conv2d_data_i8_t *input;
-    const conv2d_config_i8_t *config;
-    const nn_conv_shape_t *shape;
-} nn_conv_patch_context_t;
-
-static int32_t nn_conv_patch_eligible(const conv2d_data_i8_t *input,
-                                      const conv2d_config_i8_t *config,
-                                      const nn_conv_shape_t *shape)
-{
-    return input->row == 1 && config->filter->row == 1 && config->stride == 1 && config->pad == 0
-           && shape->kernel_size >= 4 && shape->kernel_size <= NN_M4_PATCH_MAX
-           && config->filter->filter_num >= 4 && config->filter->filter_num <= 32;
-}
-
-/* 两个调用点分别指定动态或静态输出。内联后编译器可以删去用不到的分支和局部数组。 */
-#if defined(__GNUC__) || defined(__clang__)
-#define NN_PATCH_INLINE inline __attribute__((always_inline))
-#else
-#define NN_PATCH_INLINE inline
-#endif
-/* 两个窗口的同一组输入相邻存放。点积循环每次从同一基址读取四对半字。 */
-typedef struct nn_patch_group {
-    int16_t values[2][4];
-} nn_patch_group_t;
-
-typedef struct nn_patch_windows {
-    _Alignas(uint32_t) nn_patch_group_t groups[NN_M4_PATCH_MAX / 4u];
-} nn_patch_windows_t;
-
-typedef struct nn_patch_dot {
-    int32_t first;
-    int32_t second;
-} nn_patch_dot_t;
-
-typedef struct nn_patch_target {
-    int32_t *scratch;
-    const cnn_requant_q28_t *coefficients;
-    uint8_t *quantized;
-    int32_t is_pooled;
-} nn_patch_target_t;
-
-/* 所有输出通道共用两个窗口。展开输入占 4 * NN_M4_PATCH_MAX 字节，与序列长度无关。 */
-static inline void nn_patch_fill(const nn_conv_patch_context_t *context, uint32_t first_col,
-                                 uint32_t second_col, nn_patch_windows_t *patches)
-{
-    const conv2d_data_i8_t *input = context->input;
-    const uint32_t width = context->config->filter->col;
-
-    /* 跨通道连续编号，核宽不足四项也能成组。减零点后用有符号半字保存。 */
-    for (uint32_t channel = 0; channel < input->channel; channel++) {
-        const uint8_t *source = input->data + (size_t)channel * input->col;
-
-        for (uint32_t tap = 0; tap < width; tap++) {
-            const uint32_t index = channel * width + tap;
-            const uint32_t lane = nn_patch_lane(index) & 3u;
-            nn_patch_group_t *group = &patches->groups[index / 4u];
-
-            group->values[0][lane] =
-                (int16_t)((int32_t)source[first_col + tap] - context->config->in_act.zp);
-            group->values[1][lane] =
-                (int16_t)((int32_t)source[second_col + tap] - context->config->in_act.zp);
-        }
-    }
-}
-
-/* 四个累加器同时占用寄存器。单独编译点积，避免量化和池化的临时量挤占寄存器。 */
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
-#endif
-static void nn_patch_dot_two(const nn_patch_windows_t *patches, const int8_t *first_weights,
-                             uint32_t kernel_size, nn_patch_dot_t result[2])
-{
-    const int8_t *second_weights = first_weights + kernel_size;
-    const uint32_t packed_size = kernel_size & ~3u;
-    int32_t sum00 = 0, sum01 = 0, sum10 = 0, sum11 = 0;
-    const nn_patch_group_t *group = patches->groups;
-    const nn_patch_group_t *tail_group = group + kernel_size / 4u;
-
-    /* 先处理末尾不足四项的部分，主循环随后可直接推进两个权重指针。
-     * 入口将核大小限制在 256 以内，单个累加值的绝对值不超过 256 * 255 * 128。 */
-    for (uint32_t tail = 0; tail < kernel_size - packed_size; tail++) {
-        const uint32_t lane = nn_patch_lane(tail);
-        const int32_t first_input = (int32_t)tail_group->values[0][lane];
-        const int32_t second_input = (int32_t)tail_group->values[1][lane];
-
-        sum00 += first_input * (int32_t)first_weights[packed_size + tail];
-        sum01 += second_input * (int32_t)first_weights[packed_size + tail];
-        sum10 += first_input * (int32_t)second_weights[packed_size + tail];
-        sum11 += second_input * (int32_t)second_weights[packed_size + tail];
-    }
-
-    /* sum 后的两位依次表示通道和窗口。例如 sum01 是第一组权重与第二个窗口的点积。 */
-    NN_ARM_UNROLL_4
-    for (; group != tail_group; group++) {
-        const uint32_t input00 = nn_read_u32(group->values[0]);
-        const uint32_t input01 = nn_read_u32(group->values[0] + 2);
-        const uint32_t input10 = nn_read_u32(group->values[1]);
-        const uint32_t input11 = nn_read_u32(group->values[1] + 2);
-        const uint32_t packed_first = nn_read_u32(first_weights);
-        const uint32_t first_even = nn_arm_sxtb16(packed_first);
-        const uint32_t first_odd = nn_arm_sxtb16_odd(packed_first);
-
-        sum00 = nn_arm_smlad(input00, first_even, sum00);
-        sum00 = nn_arm_smlad(input01, first_odd, sum00);
-        sum01 = nn_arm_smlad(input10, first_even, sum01);
-        sum01 = nn_arm_smlad(input11, first_odd, sum01);
-
-        const uint32_t packed_second = nn_read_u32(second_weights);
-        const uint32_t second_even = nn_arm_sxtb16(packed_second);
-        const uint32_t second_odd = nn_arm_sxtb16_odd(packed_second);
-
-        sum10 = nn_arm_smlad(input00, second_even, sum10);
-        sum10 = nn_arm_smlad(input01, second_odd, sum10);
-        sum11 = nn_arm_smlad(input10, second_even, sum11);
-        sum11 = nn_arm_smlad(input11, second_odd, sum11);
-        nn_arm_advance_weight_rows(&first_weights, &second_weights);
-    }
-
-    result[0] = (nn_patch_dot_t){sum00, sum01};
-    result[1] = (nn_patch_dot_t){sum10, sum11};
-}
-
-/* 输出通道数为奇数时，最后一个通道仍计算两个窗口，但只读取自身权重。 */
-static NN_PATCH_INLINE nn_patch_dot_t nn_patch_dot_one(const nn_patch_windows_t *patches,
-                                                       const int8_t *weights, uint32_t kernel_size)
-{
-    const uint32_t packed_size = kernel_size & ~3u;
-    int32_t sum0 = 0, sum1 = 0;
-    uint32_t index = 0;
-
-    for (; index < packed_size; index += 4) {
-        const nn_patch_group_t *group = &patches->groups[index / 4u];
-        const uint32_t packed = nn_read_u32(weights + index);
-        const uint32_t even = nn_arm_sxtb16(packed);
-        const uint32_t odd = nn_arm_sxtb16(nn_arm_ror8(packed));
-
-        sum0 = nn_arm_smlad(nn_read_u32(group->values[0]), even, sum0);
-        sum0 = nn_arm_smlad(nn_read_u32(group->values[0] + 2), odd, sum0);
-        sum1 = nn_arm_smlad(nn_read_u32(group->values[1]), even, sum1);
-        sum1 = nn_arm_smlad(nn_read_u32(group->values[1] + 2), odd, sum1);
-    }
-
-    /* 末组只读实际存在的项，仍按展开输入时的顺序查找对应半字。 */
-    for (; index < kernel_size; index++) {
-        const nn_patch_group_t *group = &patches->groups[index / 4u];
-        const uint32_t lane = nn_patch_lane(index) & 3u;
-
-        sum0 += (int32_t)group->values[0][lane] * (int32_t)weights[index];
-        sum1 += (int32_t)group->values[1][lane] * (int32_t)weights[index];
-    }
-
-    return (nn_patch_dot_t){sum0, sum1};
-}
-
-typedef struct nn_patch_position {
-    uint32_t column;
-    uint32_t stored_width;
-    int32_t has_second;
-} nn_patch_position_t;
-
-/* 同一通道的映射单调不减，最大池化可以先比较整数累加值，再对较大者做一次量化。 */
-static NN_PATCH_INLINE void nn_patch_store(const nn_patch_target_t *target,
-                                           const nn_patch_position_t *position, uint32_t channel,
-                                           nn_patch_dot_t pair, int32_t *channel_maximum)
-{
-    const size_t offset = (size_t)channel * position->stored_width;
-    const uint32_t col = position->column;
-    const int32_t peak = pair.first > pair.second ? pair.first : pair.second;
-
-    if (target->coefficients != NULL) {
-        const cnn_requant_q28_t quant = target->coefficients[channel];
-
-        target->quantized[offset + col / 2u] = nn_q28_to_u8(peak * quant.multiplier + quant.bias);
-        return;
-    }
-
-    /* 动态尺度取自池化前的峰值。落单的末列也参与统计，但只在不池化时写入。 */
-    if (peak > channel_maximum[channel]) {
-        channel_maximum[channel] = peak;
-    }
-
-    if (target->is_pooled) {
-        if (position->has_second) {
-            target->scratch[offset + col / 2u] = peak;
-        }
-    } else {
-        target->scratch[offset + col] = pair.first;
-        if (position->has_second) {
-            target->scratch[offset + col + 1u] = pair.second;
-        }
-    }
-}
-
-static NN_PATCH_INLINE int32_t nn_conv_patch_compute(const nn_conv_patch_context_t *context,
-                                                     const nn_patch_target_t *target,
-                                                     float *maximum)
-{
-    const conv2d_config_i8_t *config = context->config;
-    const conv2d_filter_i8_t *filter = config->filter;
-    const uint32_t kernel_size = context->shape->kernel_size;
-    const uint32_t width = context->shape->output_col;
-    const uint32_t stored = target->is_pooled ? width / 2u : width;
-
-    /* 静态池化已知尺度，只算完整窗口对。动态模式还要查看可能落单的末列。 */
-    const uint32_t end = target->coefficients == NULL ? width : stored * 2u;
-    nn_patch_windows_t patches;
-    int32_t channel_maximum[32];
-
-    if (target->coefficients == NULL) {
-        for (uint32_t channel = 0; channel < filter->filter_num; channel++) {
-            channel_maximum[channel] = INT32_MIN;
-        }
-    }
-
-    /* 每对窗口只展开一次，随后遍历所有输出通道。末列落单时复制自身，避免读过行尾。 */
-    for (uint32_t col = 0; col < end; col += 2u) {
-        const nn_patch_position_t position = {col, stored, col + 1u < width};
-
-        nn_patch_fill(context, col, position.has_second ? col + 1u : col, &patches);
-
-        uint32_t channel = 0;
-
-        for (; filter->filter_num - channel >= 2u; channel += 2u) {
-            const int8_t *weights = filter->data + (size_t)channel * kernel_size;
-            nn_patch_dot_t result[2];
-
-            nn_patch_dot_two(&patches, weights, kernel_size, result);
-            nn_patch_store(target, &position, channel, result[0], channel_maximum);
-            nn_patch_store(target, &position, channel + 1u, result[1], channel_maximum);
-        }
-
-        if (channel < filter->filter_num) {
-            const int8_t *weights = filter->data + (size_t)channel * kernel_size;
-            const nn_patch_dot_t result = nn_patch_dot_one(&patches, weights, kernel_size);
-
-            nn_patch_store(target, &position, channel, result, channel_maximum);
-        }
-    }
-
-    if (target->coefficients != NULL) {
-        return CNN_NORMAL;
-    }
-
-    /* 各通道的尺度和偏置不同，先将各自峰值还原到实数域再比较。以零为下限对应 ReLU。 */
-    *maximum = 0.0f;
-
-    for (uint32_t channel = 0; channel < filter->filter_num; channel++) {
-        const float value =
-            (float)channel_maximum[channel] * (filter->scale[channel] * config->in_act.scale)
-            + filter->bias[channel];
-
-        if (!isfinite(value)) {
-            return CNN_DATA_EXCEPTION;
-        }
-
-        if (value > *maximum) {
-            *maximum = value;
-        }
-    }
-
-    return CNN_NORMAL;
-}
-
-#undef NN_PATCH_INLINE
-
-static int32_t nn_conv_patch_collect(const nn_conv_patch_context_t *context, int32_t *scratch,
-                                     int32_t pooled, float *maximum)
-{
-    const nn_patch_target_t target = {scratch, NULL, NULL, pooled};
-
-    return nn_conv_patch_compute(context, &target, maximum);
-}
-
-static void nn_conv_patch_q28(const nn_conv_patch_context_t *context,
-                              const cnn_requant_q28_t *coefficients, uint8_t *output)
-{
-    /* 入口已校验 Q28 系数。静态路径直接写池化结果，不访问 maximum，因此可传 NULL。 */
-    const nn_patch_target_t target = {NULL, coefficients, output, 1};
-
-    (void)nn_conv_patch_compute(context, &target, NULL);
-}
-#endif
-
-/* 输出尺度确定后，按通道连续读取暂存的点积，将结果映射到 0 至 255。 */
-static void nn_requantize_buffer(const int32_t *sums, uint32_t size, const nn_requant_t *quant,
-                                 uint8_t *output)
-{
-#if NN_HAS_ARM_DSP
-    if (quant->has_fixed && quant->multiplier <= INT32_MAX && quant->multiplier >= INT32_MIN) {
-        /* 系数能放进 32 位时，Cortex-M4 可用 SMULL 得到完整的 64 位乘积。 */
-        const int32_t multiplier = (int32_t)quant->multiplier;
-        const int64_t bias = quant->bias;
-        const uint64_t unit = UINT64_C(1) << NN_QUANT_BITS;
-
-        for (uint32_t index = 0; index < size; index++) {
-            const int64_t value = (int64_t)sums[index] * multiplier + bias;
-            uint32_t result;
-
-            if (value <= 0) {
-                result = 0;
-            } else if ((uint64_t)value >= 255u * unit) {
-                result = 255;
-            } else {
-                const uint32_t remainder = (uint32_t)value & (uint32_t)(unit - 1u);
-
-                result = (uint32_t)((uint64_t)value >> NN_QUANT_BITS);
-
-                /* 加半个单位减一，再加整数最低位。恰好一半时只有奇数进位，
-                 * 与 nn_q28_to_u8 舍入一致，且无需单独判断中点。 */
-                result += (remainder + (uint32_t)(unit / 2u - 1u) + (result & 1u)) >> NN_QUANT_BITS;
-            }
-
-            output[index] = (uint8_t)result;
-        }
-
-        return;
-    }
-#endif
-
-    if (quant->has_fixed) {
-        for (uint32_t index = 0; index < size; index++) {
-            output[index] = nn_q28_to_u8((int64_t)sums[index] * quant->multiplier + quant->bias);
-        }
-    } else {
-        for (uint32_t index = 0; index < size; index++) {
-            output[index] = nn_requantize(sums[index], quant);
-        }
-    }
-}
-
+/* 量化卷积的第一遍只需要峰值。提供暂存区时一并记录点积，第二遍可以跳过卷积。 */
 static int32_t nn_conv_collect(const conv2d_data_i8_t *input, const conv2d_config_i8_t *config,
                                const nn_conv_shape_t *shape, int32_t *scratch, float *maximum)
 {
@@ -1270,10 +539,9 @@ static void nn_conv_output(const conv2d_data_i8_t *input, const conv2d_config_i8
         const int8_t *weights = filter->data + (size_t)channel * shape->kernel_size;
         const float multiplier = filter->scale[channel] * config->in_act.scale;
         const float bias = filter->bias[channel];
-        const nn_requant_t quant =
-            config->dynamic
-                ? nn_prepare_requant(multiplier, bias, config->out_act->scale, shape->kernel_size)
-                : (nn_requant_t){0, 0, 0.0f, 0.0f, 0.0f, 0};
+        const nn_affine_t quant = config->dynamic
+                                      ? nn_prepare_requant(multiplier, bias, config->out_act->scale)
+                                      : (nn_affine_t){0};
 
         /* 有暂存区就复用点积。否则动态模式重算，静态模式在这里完成唯一一次卷积。 */
         if (scratch != NULL) {
@@ -1344,7 +612,7 @@ static int32_t nn_conv_check_buffers(const conv2d_data_i8_t *input,
     const size_t work_bytes = io->output_size * sizeof(*io->scratch);
 
     if (io->scratch != NULL
-        && (io->scratch_size < work_bytes || (uintptr_t)io->scratch % _Alignof(int32_t) != 0u)) {
+        && (io->scratch_size < work_bytes || (uintptr_t)io->scratch % NN_ALIGN(int32_t) != 0u)) {
         return CNN_DATA_EXCEPTION;
     }
 
@@ -1406,7 +674,7 @@ int32_t conv2d_int8_run_with_scratch(const conv2d_data_i8_t *input,
     nn_conv_shape_t shape;
     int32_t status;
 
-    if ((uintptr_t)output % _Alignof(conv2d_data_i8_t) != 0u) {
+    if ((uintptr_t)output % NN_ALIGN(conv2d_data_i8_t) != 0u) {
         return CNN_DATA_EXCEPTION;
     }
 
@@ -1438,9 +706,10 @@ int32_t conv2d_int8_run_with_scratch(const conv2d_data_i8_t *input,
             return status;
         }
 
-        /* ReLU 输出从零开始。给尺度设正下限，整帧为零时下一层仍可正常量化。 */
-        config->out_act->scale = fmaxf(maximum / 255.0f, 1e-9f);
+        /* ReLU 的输出范围从零开始。正峰值映射到最大输出码，负值在写出时归零。 */
+        config->out_act->scale = fmaxf(maximum / 255.0f, NN_CONV_MIN_RELU_SCALE);
         config->out_act->zp = 0;
+
         if (maximum <= 0.0f) {
             memset(output->data, 0, shape.output_size);
         } else {
@@ -1457,6 +726,7 @@ int32_t conv2d_int8_run_with_scratch(const conv2d_data_i8_t *input,
     return CNN_NORMAL;
 }
 
+/* 一维卷积融合两点最大池化。池化缩短存储长度，动态定标仍需观察未池化的末列。 */
 static int32_t nn_conv_pool2_validate(const conv2d_data_i8_t *input,
                                       const conv2d_config_i8_t *config, nn_conv_shape_t *shape)
 {
@@ -1553,8 +823,8 @@ static void nn_conv_pool2_output(const conv2d_data_i8_t *input, const conv2d_con
     for (uint32_t channel = 0; channel < filter->filter_num; channel++) {
         const int8_t *weights = filter->data + (size_t)channel * shape->kernel_size;
         const float multiplier = filter->scale[channel] * config->in_act.scale;
-        const nn_requant_t quant = nn_prepare_requant(multiplier, filter->bias[channel],
-                                                      config->out_act->scale, shape->kernel_size);
+        const nn_affine_t quant =
+            nn_prepare_requant(multiplier, filter->bias[channel], config->out_act->scale);
         uint8_t *destination = output + (size_t)channel * pooled_col;
 
         /* 输出量化步长已确定。缓存里的每个整数恰好对应一个池化输出。 */
@@ -1592,6 +862,7 @@ static void nn_conv_pool2_output(const conv2d_data_i8_t *input, const conv2d_con
     }
 }
 
+/* 静态定点卷积和全连接。先逐行验证系数与累加范围，再执行无需峰值扫描的内核。 */
 static int32_t nn_q28_rows_valid(const cnn_requant_q28_t *coefficients, uint32_t rows,
                                  uint32_t columns)
 {
@@ -1671,7 +942,7 @@ static int32_t nn_static_weights_valid(const cnn_static_conv_params_t *params,
     const nn_memory_span_t packed = {params->packed_weights, bytes};
 
     if (params->packed_bytes < bytes || !nn_memory_span_valid(packed)
-        || (uintptr_t)packed.data % _Alignof(int32_t) != 0u
+        || (uintptr_t)packed.data % NN_ALIGN(int32_t) != 0u
         || nn_memory_span_overlap(writes[0], packed) || nn_memory_span_overlap(writes[1], packed)) {
         return 0;
     }
@@ -1697,13 +968,13 @@ int32_t conv2d_int8_maxpool2_run_static(const conv2d_data_i8_t *input,
         return CNN_POINTER_NULL;
     }
 
-    if ((uintptr_t)input % _Alignof(conv2d_data_i8_t) != 0
-        || (uintptr_t)output % _Alignof(conv2d_data_i8_t) != 0
-        || (uintptr_t)params % _Alignof(cnn_static_conv_params_t) != 0
-        || (uintptr_t)config % _Alignof(conv2d_config_i8_t) != 0
-        || (uintptr_t)config->filter % _Alignof(conv2d_filter_i8_t) != 0
-        || (uintptr_t)config->out_act % _Alignof(quant_param_t) != 0
-        || (uintptr_t)params->coefficients % _Alignof(cnn_requant_q28_t) != 0) {
+    if ((uintptr_t)input % NN_ALIGN(conv2d_data_i8_t) != 0
+        || (uintptr_t)output % NN_ALIGN(conv2d_data_i8_t) != 0
+        || (uintptr_t)params % NN_ALIGN(cnn_static_conv_params_t) != 0
+        || (uintptr_t)config % NN_ALIGN(conv2d_config_i8_t) != 0
+        || (uintptr_t)config->filter % NN_ALIGN(conv2d_filter_i8_t) != 0
+        || (uintptr_t)config->out_act % NN_ALIGN(quant_param_t) != 0
+        || (uintptr_t)params->coefficients % NN_ALIGN(cnn_requant_q28_t) != 0) {
         return CNN_DATA_EXCEPTION;
     }
 
@@ -1778,7 +1049,7 @@ int32_t linear_int8_q28(const uint8_t *input, uint32_t columns, const int8_t *we
         return CNN_POINTER_NULL;
     }
 
-    if ((uintptr_t)coefficients % _Alignof(cnn_requant_q28_t) != 0
+    if ((uintptr_t)coefficients % NN_ALIGN(cnn_requant_q28_t) != 0
         || !nn_shape_product(columns, rows, &total) || columns > NN_MAX_MACS
         || rows > (uint32_t)INT32_MAX / sizeof(*coefficients)) {
         return CNN_DATA_EXCEPTION;
@@ -1849,7 +1120,7 @@ int32_t conv2d_int8_maxpool2_run_with_scratch(const conv2d_data_i8_t *input,
 {
     nn_conv_shape_t shape;
 
-    if ((uintptr_t)output % _Alignof(conv2d_data_i8_t) != 0u) {
+    if ((uintptr_t)output % NN_ALIGN(conv2d_data_i8_t) != 0u) {
         return CNN_DATA_EXCEPTION;
     }
 
@@ -1884,9 +1155,10 @@ int32_t conv2d_int8_maxpool2_run_with_scratch(const conv2d_data_i8_t *input,
         return status;
     }
 
-    /* 按 ReLU 后的峰值定标，并限制最小量化步长。峰值为零时可直接写零，跳过第二遍。 */
-    config->out_act->scale = fmaxf(maximum / 255.0f, 1e-9f);
+    /* 定标使用池化前的峰值。每个窗口只需对较大的点积执行一次重定标。 */
+    config->out_act->scale = fmaxf(maximum / 255.0f, NN_CONV_MIN_RELU_SCALE);
     config->out_act->zp = 0;
+
     if (maximum <= 0.0f) {
         memset(output->data, 0, output_size);
     } else {
@@ -1900,6 +1172,7 @@ int32_t conv2d_int8_maxpool2_run_with_scratch(const conv2d_data_i8_t *input,
     return CNN_NORMAL;
 }
 
+/* 预打包权重路径。权重格式由调用方提供，输入窗口仍在推理时构造。 */
 /* 在进入点积循环前选好权重格式，避免每次乘加都判断是否已展开。 */
 typedef struct nn_packed_conv {
     const conv2d_data_i8_t *input;
@@ -1910,7 +1183,7 @@ typedef struct nn_packed_conv {
 
 size_t conv2d_int8_packed_weights_size(const conv2d_filter_i8_t *filter)
 {
-    if (filter == NULL || (uintptr_t)filter % _Alignof(conv2d_filter_i8_t) != 0) {
+    if (filter == NULL || (uintptr_t)filter % NN_ALIGN(conv2d_filter_i8_t) != 0) {
         return 0;
     }
 
@@ -1933,7 +1206,7 @@ int32_t conv2d_int8_pack_weights(const conv2d_filter_i8_t *filter, int16_t *outp
         return CNN_POINTER_NULL;
     }
 
-    if ((uintptr_t)filter % _Alignof(conv2d_filter_i8_t) != 0) {
+    if ((uintptr_t)filter % NN_ALIGN(conv2d_filter_i8_t) != 0) {
         return CNN_DATA_EXCEPTION;
     }
 
@@ -1943,7 +1216,7 @@ int32_t conv2d_int8_pack_weights(const conv2d_filter_i8_t *filter, int16_t *outp
 
     const size_t required = conv2d_int8_packed_weights_size(filter);
 
-    if (required == 0 || output_size < required || (uintptr_t)output % _Alignof(int32_t) != 0) {
+    if (required == 0 || output_size < required || (uintptr_t)output % NN_ALIGN(int32_t) != 0) {
         return CNN_DATA_EXCEPTION;
     }
 
@@ -1984,6 +1257,12 @@ int32_t conv2d_int8_pack_weights(const conv2d_filter_i8_t *filter, int16_t *outp
 
     return CNN_NORMAL;
 }
+
+/* 两行共享同一块按字对齐的存储，打包内核始终按半字写入。 */
+typedef union nn_packed_windows {
+    int16_t values[2][64];
+    int32_t alignment;
+} nn_packed_windows_t;
 
 static void nn_packed_patch_fill(const nn_packed_conv_t *conv, uint32_t col, int16_t patches[2][64])
 {
@@ -2063,10 +1342,10 @@ static void nn_q28_packed_output(const conv2d_data_i8_t *input, const conv2d_con
     const uint32_t rows = config->filter->filter_num;
 
     /* 填窗只更新有效位置。补齐到四的倍数所需的空位在整个循环中保持为零。 */
-    _Alignas(int32_t) int16_t patches[2][64] = {{0}};
+    nn_packed_windows_t patches = {0};
 
     for (uint32_t col = 0; col < width; col++) {
-        nn_packed_patch_fill(&conv, col * 2, patches);
+        nn_packed_patch_fill(&conv, col * 2, patches.values);
 
         for (uint32_t row = 0; row < rows; row += 2) {
             const int16_t *first = params->packed_weights + (size_t)row * row_size;
@@ -2074,7 +1353,7 @@ static void nn_q28_packed_output(const conv2d_data_i8_t *input, const conv2d_con
             const int16_t *weights[2] = {first, row + 1 < rows ? first + row_size : first};
             int32_t sums[4];
 
-            nn_packed_patch_pair((const int16_t (*)[64])patches, weights, row_size, sums);
+            nn_packed_patch_pair((const int16_t (*)[64])patches.values, weights, row_size, sums);
 
             for (uint32_t lane = 0; lane < 2 && row + lane < rows; lane++) {
                 const cnn_requant_q28_t quant = params->coefficients[row + lane];
@@ -2094,8 +1373,7 @@ static int32_t nn_packed_patch_collect(const nn_packed_conv_t *conv, float *maxi
     const uint32_t packed_size = (conv->shape->kernel_size + 3u) & ~3u;
     const uint32_t pooled_col = conv->shape->output_col / 2;
 
-    _Alignas(int32_t) int16_t patches[2][64] = {{0}};
-
+    nn_packed_windows_t patches = {0};
     int32_t channel_maximum[32];
 
     for (uint32_t channel = 0; channel < filter->filter_num; channel++) {
@@ -2103,7 +1381,7 @@ static int32_t nn_packed_patch_collect(const nn_packed_conv_t *conv, float *maxi
     }
 
     for (uint32_t col = 0; col < conv->shape->output_col; col += 2) {
-        nn_packed_patch_fill(conv, col, patches);
+        nn_packed_patch_fill(conv, col, patches.values);
 
         for (uint32_t channel = 0; channel < filter->filter_num; channel += 2) {
             const int32_t has_second = channel + 1 < filter->filter_num;
@@ -2111,7 +1389,7 @@ static int32_t nn_packed_patch_collect(const nn_packed_conv_t *conv, float *maxi
             const int16_t *weights[2] = {first, has_second ? first + packed_size : first};
             int32_t sums[4];
 
-            nn_packed_patch_pair((const int16_t (*)[64])patches, weights, packed_size, sums);
+            nn_packed_patch_pair((const int16_t (*)[64])patches.values, weights, packed_size, sums);
 
             const int32_t first_maximum = sums[0] > sums[1] ? sums[0] : sums[1];
             const int32_t second_maximum = sums[2] > sums[3] ? sums[2] : sums[3];
@@ -2166,10 +1444,10 @@ static int32_t nn_packed_metadata_valid(const conv2d_data_i8_t *input,
     }
 
     /* 逐级检查描述符的地址与对齐，再读取它所指向的下一层字段。 */
-    if ((uintptr_t)input % _Alignof(conv2d_data_i8_t) != 0
-        || (uintptr_t)config % _Alignof(conv2d_config_i8_t) != 0
-        || (uintptr_t)output % _Alignof(conv2d_data_i8_t) != 0
-        || (uintptr_t)context % _Alignof(conv2d_packed_context_t) != 0) {
+    if ((uintptr_t)input % NN_ALIGN(conv2d_data_i8_t) != 0
+        || (uintptr_t)config % NN_ALIGN(conv2d_config_i8_t) != 0
+        || (uintptr_t)output % NN_ALIGN(conv2d_data_i8_t) != 0
+        || (uintptr_t)context % NN_ALIGN(conv2d_packed_context_t) != 0) {
         return CNN_DATA_EXCEPTION;
     }
 
@@ -2178,10 +1456,10 @@ static int32_t nn_packed_metadata_valid(const conv2d_data_i8_t *input,
         return CNN_POINTER_NULL;
     }
 
-    if ((uintptr_t)config->filter % _Alignof(conv2d_filter_i8_t) != 0
-        || (uintptr_t)config->out_act % _Alignof(quant_param_t) != 0
-        || (uintptr_t)context->weights % _Alignof(int32_t) != 0
-        || (uintptr_t)context->scratch % _Alignof(int32_t) != 0) {
+    if ((uintptr_t)config->filter % NN_ALIGN(conv2d_filter_i8_t) != 0
+        || (uintptr_t)config->out_act % NN_ALIGN(quant_param_t) != 0
+        || (uintptr_t)context->weights % NN_ALIGN(int32_t) != 0
+        || (uintptr_t)context->scratch % NN_ALIGN(int32_t) != 0) {
         return CNN_DATA_EXCEPTION;
     }
 
@@ -2189,8 +1467,8 @@ static int32_t nn_packed_metadata_valid(const conv2d_data_i8_t *input,
         return CNN_POINTER_NULL;
     }
 
-    if ((uintptr_t)config->filter->scale % _Alignof(float) != 0
-        || (uintptr_t)config->filter->bias % _Alignof(float) != 0) {
+    if ((uintptr_t)config->filter->scale % NN_ALIGN(float) != 0
+        || (uintptr_t)config->filter->bias % NN_ALIGN(float) != 0) {
         return CNN_DATA_EXCEPTION;
     }
 
@@ -2306,7 +1584,8 @@ int32_t conv2d_int8_maxpool2_run_packed(const conv2d_data_i8_t *input,
         return status;
     }
 
-    config->out_act->scale = fmaxf(maximum / 255.0f, 1e-9f);
+    /* 预打包只改变点积的读取顺序，输出步长与普通池化路径相同。 */
+    config->out_act->scale = fmaxf(maximum / 255.0f, NN_CONV_MIN_RELU_SCALE);
     config->out_act->zp = 0;
 
     const size_t output_size = (size_t)(shape.output_col / 2) * config->filter->filter_num;
@@ -2604,6 +1883,7 @@ int maxpool_u8_run(const conv2d_data_i8_t *input, const max_pool_config_t *param
     return CNN_NORMAL;
 }
 
+/* 全连接的量化投影与循环网络共享 nn_affine_u8.h 中的逐行点积。 */
 int linear_int8_run(const uint8_t *input, const linear_param_i8_t *config,
                     const quant_param_t *in_act, float *output)
 {
@@ -2612,9 +1892,8 @@ int linear_int8_run(const uint8_t *input, const linear_param_i8_t *config,
     }
 
     const nn_vector_u8_t vector = {input, in_act->scale, in_act->zp};
-    const nn_affine_s8_t head = {
-        config->inp_size, config->fea_size, config->weight, config->scale, config->bias
-    };
+    const nn_affine_s8_t head = {config->inp_size, config->fea_size, config->weight, config->scale,
+                                 config->bias};
 
     return nn_affine_u8_run(&vector, &head, output);
 }
@@ -2810,6 +2089,7 @@ int linear_layer_dsp(float *inp, linear_param_t *linear_config, float *output)
     return linear_layer(inp, linear_config, output);
 }
 
+/* 逐元素激活。查表路径将与量化尺度相关的准备工作移到逐元素循环外。 */
 void sigmoid(float *values, uint32_t size)
 {
     if (values == NULL) {
@@ -2967,6 +2247,7 @@ int32_t cnn_silu_s8(int8_t *codes, uint32_t size, const cnn_silu_s8_table_t *tab
     return CNN_NORMAL;
 }
 
+/* 全局平均池化。通道均值也用于后面的 ECA 通道注意力计算。 */
 static float nn_finite_row_mean(const float *row, uint32_t width)
 {
     double sum = 0.0;
@@ -3002,7 +2283,7 @@ int32_t cnn_global_avgpool1d_f32(float *values, uint32_t channels, uint32_t widt
     uint32_t count;
 
     if (!nn_shape_product(channels, width, &count) || count > capacity
-        || count > (uint32_t)INT32_MAX / sizeof(float) || (uintptr_t)values % _Alignof(float) != 0
+        || count > (uint32_t)INT32_MAX / sizeof(float) || (uintptr_t)values % NN_ALIGN(float) != 0
         || !nn_memory_span_valid((nn_memory_span_t){values, count * sizeof(float)})) {
         return CNN_DATA_EXCEPTION;
     }
@@ -3090,7 +2371,7 @@ static int32_t nn_eca_validate(const void *data, size_t capacity, size_t element
 
     const nn_memory_span_t descriptor = {params, sizeof(*params)};
 
-    if ((uintptr_t)params % _Alignof(cnn_eca1d_params_t) != 0
+    if ((uintptr_t)params % NN_ALIGN(cnn_eca1d_params_t) != 0
         || !nn_memory_span_valid(descriptor)) {
         return CNN_DATA_EXCEPTION;
     }
@@ -3106,9 +2387,9 @@ static int32_t nn_eca_validate(const void *data, size_t capacity, size_t element
         || params->channels > (uint32_t)INT32_MAX / sizeof(float)
         || params->channels > workspace.capacity || params->kernel_size > NN_ECA_MAX_TAPS
         || (params->kernel_size & 1u) == 0u
-        || (element_size == sizeof(float) && (uintptr_t)data % _Alignof(float) != 0)
-        || (uintptr_t)workspace.data % _Alignof(float) != 0
-        || (uintptr_t)params->kernel % _Alignof(float) != 0) {
+        || (element_size == sizeof(float) && (uintptr_t)data % NN_ALIGN(float) != 0)
+        || (uintptr_t)workspace.data % NN_ALIGN(float) != 0
+        || (uintptr_t)params->kernel % NN_ALIGN(float) != 0) {
         return CNN_DATA_EXCEPTION;
     }
 

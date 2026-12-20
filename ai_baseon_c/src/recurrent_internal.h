@@ -1,6 +1,10 @@
 /**
  * @file recurrent_internal.h
  * @brief RNN 和 LSTM 共用的状态管理、参数检查、量化及分类计算。
+ *
+ * 每个时间步先用 nn_recurrent_frame 读取输入和前一行，再由各自的单元更新状态。
+ * 整行计算成功后，nn_recurrent_store_hidden 同时写入隐藏码、步长与零点。
+ * 只有输入矩阵可以提前投影。反馈矩阵必须等上一行及其量化参数就绪。
  */
 
 #ifndef AI_BASEON_C_SRC_RECURRENT_INTERNAL_H_
@@ -126,9 +130,8 @@ static inline int32_t nn_recurrent_classify_int8(const nn_sequence_int8_t *seq,
                                                  const nn_affine_s8_t *head)
 {
     const uint32_t last = (seq->frames - 1u) & seq->row_mask;
-    const nn_vector_u8_t input = {
-        seq->hidden + (size_t)last * head->width, seq->scales[last], seq->zero_points[last]
-    };
+    const nn_vector_u8_t input = {seq->hidden + (size_t)last * head->width, seq->scales[last],
+                                  seq->zero_points[last]};
 
     return nn_affine_u8_run(&input, head, seq->logits);
 }

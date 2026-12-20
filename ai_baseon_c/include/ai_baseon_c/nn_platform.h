@@ -163,7 +163,7 @@
 #define NN_HAS_AVX2 (NN_SELECTED_BACKEND == NN_BACKEND_AVX2)
 #define NN_HAS_RVV (NN_SELECTED_BACKEND == NN_BACKEND_RVV)
 #define NN_HAS_NUCLEI_DSP (NN_SELECTED_BACKEND == NN_BACKEND_NUCLEI_DSP)
-#define NN_HAS_VECTOR_DOT \
+#define NN_HAS_VECTOR_DOT                                                                          \
     (NN_HAS_ARM_DSP || NN_HAS_NEON || NN_HAS_AVX2 || NN_HAS_RVV || NN_HAS_NUCLEI_DSP)
 
 typedef enum nn_backend {

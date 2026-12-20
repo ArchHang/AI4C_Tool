@@ -96,6 +96,10 @@ def load_checkpoint(path, trusted_module=False):
     path = Path(path)
     if not path.is_file():
         raise ConversionError(f"Checkpoint not found: {path}")
+    if path.suffix.lower() == ".onnx":
+        from .onnx_import import load
+
+        return load(path)
     allowed = [CNNVoiceClassifier, nn.Sequential, nn.Conv1d, nn.BatchNorm1d,
                nn.ReLU, nn.MaxPool1d, nn.Flatten, nn.Dropout, nn.Linear, set]
     try:

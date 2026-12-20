@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.21)
 project(ai_baseon_c VERSION 1.0.0 LANGUAGES C)
 
+# Apply the same strict language mode to the library and desktop tests.
+set(CMAKE_C_STANDARD 99)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
 # Some packaged GCC launchers live away from the actual binutils directory.
 # Ask the configured compiler instead of assuming ar/ranlib are its siblings.
 if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
@@ -44,8 +49,7 @@ add_library(ai_baseon_c::ai_baseon_c ALIAS ai_baseon_c)
 if(NN_FAST_ACTIVATIONS)
     target_compile_definitions(ai_baseon_c PUBLIC NN_FAST_ACTIVATIONS=1)
 endif()
-target_compile_features(ai_baseon_c PUBLIC c_std_11)
-set_target_properties(ai_baseon_c PROPERTIES C_EXTENSIONS OFF)
+target_compile_features(ai_baseon_c PUBLIC c_std_99)
 target_include_directories(ai_baseon_c PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
@@ -70,7 +74,7 @@ function(nn_set_compile_options target)
             target_compile_options(${target} PRIVATE /fp:strict)
         endif()
     elseif(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-        target_compile_options(${target} PRIVATE -Wall -Wextra)
+        target_compile_options(${target} PRIVATE -Wall -Wextra -pedantic-errors)
         if(NN_WARNINGS_AS_ERRORS)
             target_compile_options(${target} PRIVATE -Werror)
         endif()
@@ -91,9 +95,9 @@ if(NN_BUILD_TESTS)
     endif()
     enable_testing()
     foreach(nn_test kernels fused rnn lstm backend weight_cache folded_pool recurrent_compact fast_math)
-        add_executable(test_${nn_test} tests/test_${nn_test}.c)
+        add_executable(test_${nn_test} tests/c/test_${nn_test}.c)
         # Existing Python validators intentionally use the same suffix on every desktop OS.
-        set_target_properties(test_${nn_test} PROPERTIES SUFFIX ".exe" C_EXTENSIONS OFF)
+        set_target_properties(test_${nn_test} PROPERTIES SUFFIX ".exe")
         target_link_libraries(test_${nn_test} PRIVATE ai_baseon_c)
         target_include_directories(test_${nn_test} PRIVATE src)
         if(nn_test MATCHES "^(rnn|lstm)$")

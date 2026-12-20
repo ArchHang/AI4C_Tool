@@ -16,7 +16,7 @@
 #define BOARD_ERROR ((volatile uint32_t *)(uintptr_t)UINT32_C(0x20000004))
 
 /* 错误码放在 DTCM 中，调试器可以直接读取，无需刷新数据缓存。 */
-static _Noreturn void board_fail(uint32_t code)
+static void board_fail(uint32_t code)
 {
     *BOARD_ERROR = code;
     __DSB();

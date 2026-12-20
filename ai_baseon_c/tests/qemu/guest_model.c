@@ -15,9 +15,9 @@
 /* Each target supplies a serial or semihosted console. */
 extern void qemu_write(const char *text);
 
-_Static_assert(sizeof(float) == sizeof(uint32_t) && FLT_RADIX == 2 && FLT_MANT_DIG == 24
-                   && FLT_MAX_EXP == 128,
-               "binary32 output required");
+typedef char guest_requires_binary32_t[
+    sizeof(float) == sizeof(uint32_t) && FLT_RADIX == 2 && FLT_MANT_DIG == 24
+    && FLT_MAX_EXP == 128 ? 1 : -1];
 
 #define CASE_GUARD UINT32_C(0xa5c33c5a)
 

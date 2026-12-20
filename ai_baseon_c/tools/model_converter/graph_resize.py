@@ -220,12 +220,7 @@ def expand_stage(item, shape, pointer, encoded):
 def stage(index, shape, src, dst, encoded, plan):
     """A resize preserves its parent's byte scale, including across a fork."""
     item = plan.resizes[index]
-    steps = ""
-    if encoded and index in plan.dynamic_units:
-        slot = plan.scale_slots[index]
-        previous = plan.scale_slots[plan.encoded_inputs[index]]
-        if slot != previous:
-            steps = f"workspace->q28_step[{slot}] = workspace->q28_step[{previous}];"
+    steps = plan.forward_step(index) if encoded else ""
     if item.virtual:
         return steps
     code = _config(item, shape)

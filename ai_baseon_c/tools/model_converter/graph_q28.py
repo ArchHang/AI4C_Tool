@@ -103,6 +103,10 @@ def _dynamic_units(spec, plan, float_outputs=frozenset()):
             if i in plan.floating or (i in plan.per_channel and node["shape"][0] != 1):
                 skipped[i] = "floating depthwise or multiple batches"
                 continue
+        elif node["op"] in graph_integer.TRANSPORT:
+            if graph_integer.eligible(nodes, i, plan):
+                live[i] = graph_integer.transport_unit(nodes, i, uses)
+            continue
         elif node["op"] in {"add", "mul", "resize"} | graph_integer.MEAN:
             if not graph_integer.eligible(nodes, i, plan):
                 continue
@@ -124,9 +128,10 @@ def _dynamic_units(spec, plan, float_outputs=frozenset()):
             continue
         unit, edge = _dynamic_tail(nodes, i, uses)
         # Replace an existing input quantizer. Rounding two separate branches
-        # before a gate or residual would introduce a new error source.
+        # before a gate or residual would introduce a new error source. The
+        # pruning pass accepts transport chains only if they end in projections.
         if edge.activation in SMOOTH_GATES and any(
-                t < len(nodes) and nodes[t]["op"] not in AFFINE | ADAPTIVE_MAX
+                t < len(nodes) and nodes[t]["op"] not in AFFINE | ADAPTIVE_MAX | graph_integer.TRANSPORT
                 for t in unit.readers):
             skipped[i] = "preserve gate precision before a non-affine reader"
             continue
@@ -166,7 +171,8 @@ def available(spec: ModelSpec, static: bool, depthwise: str) -> bool:
     plan = make_plan(spec, "int8", depthwise == "fp32", depthwise == "channel")
     if static:
         return bool(graph_integer.select_units(spec, plan))
-    return bool(_dynamic_units(spec, plan)[1])
+    edges = _dynamic_units(spec, plan)[1]
+    return any(edge.activation not in ("sigmoid", "tanh") for edge in edges.values())
 
 
 def _static_pool(nodes, index, units):
@@ -269,7 +275,7 @@ def select(spec: ModelSpec, plan: GraphPlan, enabled: bool, precision: str,
                 skipped[i] = ("model output" if i == spec.metadata["output"] else
                               "float output or incompatible reader/scale")
     if not edges:
-        raise NoIntegerPath("没有可用的 Q28 层间连接。请使用自动规划，或检查分支、激活与池化条件。")
+        raise NoIntegerPath("没有可用的 INT8 整数重定标连接。请检查分支、激活与池化条件。")
     for i in float_outputs:
         skipped[i] = "floating rescale selected by the deployment planner"
     consumers = {j for u in (units or dynamic).values() for j in u.readers}
@@ -473,6 +479,12 @@ def describe(spec: ModelSpec, plan: GraphPlan) -> dict:
         "paths": paths,
         "lookup_entries": {nodes[u.lookup]["name"]: 2 * graph_integer.LUT_RADIUS + 1
                            for u in plan.integer_units.values() if u.lookup is not None},
+        "lookup_storage_bytes": {
+            nodes[u.lookup]["name"]: graph_integer.lookup_bytes(nodes[u.lookup]["op"])
+            for u in plan.integer_units.values() if u.lookup is not None},
+        "scale_preserving_nodes": [nodes[i]["name"] for i in
+                                   (plan.integer_units or plan.dynamic_units)
+                                   if nodes[i]["op"] in graph_integer.TRANSPORT],
         "integer_operators": [nodes[i]["name"] for i in sorted(
             set(plan.dynamic_units) | set(plan.integer_units) | plan.encoded_tail | plan.encoded_pools)],
         "float_boundaries": {nodes[i]["name"]: why for i, why in plan.q28_skips.items()},
@@ -527,7 +539,7 @@ def static_rows(spec: ModelSpec, plan: GraphPlan, index: int, weights: np.ndarra
     # A silent ReLU can give the next node a step of only 1e-12. Increase
     # that private step just enough to represent the entire int32 envelope.
     # Reserve room for both coefficient roundings and round the step upward.
-    minimum = (worst + 127 * residual) * (1 << 28) / (8.0e18 - bound - 128)
+    minimum = (worst + 127 * residual) * (1 << fraction_bits) / (8.0e18 - bound - 128)
     floor = np.nextafter(minimum.astype(np.float32), np.float32(np.inf))
     if np.ndim(sy):
         sy = np.maximum(sy, floor)
@@ -535,8 +547,7 @@ def static_rows(spec: ModelSpec, plan: GraphPlan, index: int, weights: np.ndarra
     else:
         sy = max(float(sy), float(floor.max()))
         divisor = sy
-    # The output step is independent of the chosen coefficient precision.
-    # Always quantize from the real coefficients, never shift rounded Q28 rows.
+    # Always quantize from the real coefficients, never shift rounded rows.
     factor = 1 << fraction_bits
     rows = np.rint(np.column_stack((gain, bias)) / divisor * factor)
     # Leave headroom for rounding the bound itself, even on binary64 hosts.
@@ -544,8 +555,8 @@ def static_rows(spec: ModelSpec, plan: GraphPlan, index: int, weights: np.ndarra
     if residual:
         maximum += round(residual * factor / sy) * 127
     if not np.all(maximum < 9.0e18):
-        raise ConversionError(f"Q28 overflow risk at {nodes[index]['name']}. "
-                              "Check calibration data or use floating requantization.")
+        raise ConversionError(f"Integer rescaling overflow at {nodes[index]['name']}. "
+                              "Check calibration data or reduce fraction_bits.")
     return rows.astype(np.int64), sy
 
 
@@ -788,10 +799,14 @@ def stage(spec, index, plan, names, weights, src, offsets, step) -> str:
     relu = int(edge.relu)
     if plan.scales:
         lookup = ""
+        activation = plan.integer_units[index].lookup
         if any(u.lookup is not None for u in plan.integer_units.values()):
-            name = f"q28_lut_{index}" if plan.integer_units[index].lookup is not None else "NULL"
+            name = f"q28_lut_{index}" if activation is not None else "NULL"
             lookup = f", {name}"
         fields = f"{weights}, q28_rows_{index}{lookup}, {relu}"
+        if lookup and graph_integer.common_parity(nodes, plan) is None:
+            op = nodes[activation]["op"] if activation is not None else ""
+            fields += f", {graph_integer.LOOKUP_PARITY.get(op, 0)}"
     else:
         bias = names[params["bias"]] if "bias" in params else "NULL"
         scale = offset = "NULL"
@@ -801,9 +816,10 @@ def stage(spec, index, plan, names, weights, src, offsets, step) -> str:
         height = 0
         if edge.pool is not None:
             height = 2 if nodes[edge.pool]["op"] == "maxpool2d" else 1
+        activation = "RELU_U8" if plan.unsigned_head == index else edge.activation.upper()
         fields = (f"{weights}, {names[params['weight']]}_scale, {bias}, "
                   f"{scale}, {offset}, {plan.recompute.get(index, 0)}, "
-                  f"{height}, GRAPH_DYN_{edge.activation.upper()}, {relu}")
+                  f"{height}, GRAPH_DYN_{activation}, {relu}")
         if plan.channel_readers:
             reader = plan.channel_links.get(index)
             fields += (f", {plan.channel_offsets.get(index, -1)}, "

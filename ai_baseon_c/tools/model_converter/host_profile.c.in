@@ -1,0 +1,200 @@
+/**
+ * @file host_profile.c
+ * @brief 仅在主机临时目录编译。首次运行采集数值，计时阶段禁止写出张量。
+ */
+
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "model.h"
+
+#include <stdio.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+
+#define PROFILE_STAGES @nodes@u
+#define PROFILE_ROUNDS 7u
+
+static @prefix@_workspace_t workspace;
+static @input_type@ features[@count@][@UPPER@_INPUT_ELEMENTS];
+static float scores[@UPPER@_OUTPUT_ELEMENTS];
+static FILE *trace;
+static double started;
+static double elapsed[PROFILE_STAGES];
+static int failed;
+
+#ifdef _WIN32
+static double nanoseconds_per_tick;
+#endif
+
+/** @brief 单调时钟。以纳秒表示时间，实际分辨率由主机决定。 */
+static double timestamp(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER counter;
+
+    if (!QueryPerformanceCounter(&counter)) {
+        failed = 1;
+        return 0.0;
+    }
+
+    return (double)counter.QuadPart * nanoseconds_per_tick;
+#else
+    struct timespec counter;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &counter) != 0) {
+        failed = 1;
+        return 0.0;
+    }
+
+    return (double)counter.tv_sec * 1.0e9 + (double)counter.tv_nsec;
+#endif
+}
+
+/** @brief 一个执行段可包含多个融合算子。 */
+void ai4c_probe_start(void)
+{
+    started = timestamp();
+}
+
+/** @brief 记录执行段总时间，张量复制不参与计时。 */
+void ai4c_probe_end(uint32_t index)
+{
+    const double duration = timestamp() - started;
+
+    if (index >= PROFILE_STAGES || duration < 0.0) {
+        failed = 1;
+        return;
+    }
+
+    elapsed[index] += duration;
+}
+
+/** @brief 记录仍在生命周期内的浮点张量。 */
+void ai4c_probe_f32(const float *values, size_t count)
+{
+    if (trace != NULL && fwrite(values, sizeof(*values), count, trace) != count) {
+        failed = 1;
+    }
+}
+
+/** @brief 动态编码连同步长向量写出。静态编码的步长取自生成器最终定标值。 */
+void ai4c_probe_i8(const int8_t *values, size_t count, const float *steps, size_t domains)
+{
+    if (trace == NULL) {
+        return;
+    }
+
+    if ((domains > 0u && fwrite(steps, sizeof(*steps), domains, trace) != domains)
+            || fwrite(values, sizeof(*values), count, trace) != count) {
+        failed = 1;
+    }
+}
+
+/** @brief 全部输入常驻主机内存。整网计时不含文件读写。 */
+static int run_batch(FILE *output)
+{
+    for (size_t i = 0u; i < @count@u; i++) {
+        const int32_t status = @prefix@_@entry@(features[i], @UPPER@_INPUT_ELEMENTS,
+                                                scores, @UPPER@_OUTPUT_ELEMENTS, &workspace);
+
+        if (status != 0 || failed != 0) {
+            return 1;
+        }
+
+        if (output != NULL && fwrite(scores, sizeof(float), @UPPER@_OUTPUT_ELEMENTS,
+                                    output) != @UPPER@_OUTPUT_ELEMENTS) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+/** @brief 预热采集输出。短模型重复执行到约 1 ms，避免单次计时低于时钟分辨率。 */
+int main(void)
+{
+    FILE *input = fopen("frames.bin", "rb");
+    FILE *output = NULL;
+    FILE *timing = NULL;
+    size_t repeats = 1u;
+    double start = 0.0;
+#ifdef _WIN32
+    LARGE_INTEGER frequency;
+
+    if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0) {
+        return 1;
+    }
+
+    nanoseconds_per_tick = 1.0e9 / (double)frequency.QuadPart;
+#endif
+
+    if (input == NULL || fread(features, sizeof(features), 1u, input) != 1u
+            || fclose(input) != 0 || @prefix@_init(&workspace, sizeof(workspace)) != 0) {
+        return 2;
+    }
+
+    output = fopen("scores.bin", "wb");
+    trace = fopen("trace.bin", "wb");
+    if (trace == NULL || output == NULL || run_batch(output) != 0
+            || fclose(trace) != 0 || fclose(output) != 0) {
+        return 3;
+    }
+
+    trace = NULL;
+    start = timestamp();
+    while (1) {
+        if (run_batch(NULL) != 0) {
+            return 4;
+        }
+
+        if (timestamp() - start >= 1.0e6 || repeats >= 1024u) {
+            break;
+        }
+
+        repeats++;
+    }
+
+    timing = fopen("timing.bin", "wb");
+    if (timing == NULL) {
+        return 4;
+    }
+
+    for (size_t round = 0u; round < PROFILE_ROUNDS; round++) {
+        double begin = 0.0;
+
+        for (size_t i = 0u; i < PROFILE_STAGES; i++) {
+            elapsed[i] = 0.0;
+        }
+
+        begin = timestamp();
+        for (size_t i = 0u; i < repeats; i++) {
+            if (run_batch(NULL) != 0) {
+                return 5;
+            }
+        }
+
+        elapsed[PROFILE_STAGES - 1u] = timestamp() - begin;
+        for (size_t i = 0u; i < PROFILE_STAGES; i++) {
+            elapsed[i] /= (double)repeats;
+        }
+
+        if (failed != 0 || fwrite(elapsed, sizeof(elapsed), 1u, timing) != 1u) {
+            return 6;
+        }
+    }
+
+    if (fclose(timing) != 0) {
+        return 7;
+    }
+
+    printf("%zu\n", sizeof(workspace));
+
+    return 0;
+}

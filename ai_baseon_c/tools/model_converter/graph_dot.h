@@ -55,6 +55,19 @@
 #define GRAPH_USE_ARM_DSP 0
 #endif
 
+/* 让 Arm Compiler 在短图上同时看到卷积参数和窗口边界。只在已启用 DSP 的
+ * 速度优化构建中使用。其他工具链、尺寸优化和手动关闭窗口时保留原有调度。 */
+#if defined(GRAPH_COMPACT_Q28) && GRAPH_USE_ARM_DSP && defined(__ARM_ARCH_7EM__) \
+    && defined(__ARMCOMPILER_VERSION) && defined(__clang__) && defined(__OPTIMIZE__) \
+    && !defined(__OPTIMIZE_SIZE__) && (!defined(NN_GRAPH_USE_WINDOW) || NN_GRAPH_USE_WINDOW) \
+    && (!defined(NN_GRAPH_INLINE_Q28) || NN_GRAPH_INLINE_Q28)
+#define GRAPH_INLINE_Q28 1
+#define GRAPH_Q28_INLINE inline __attribute__((always_inline))
+#else
+#define GRAPH_INLINE_Q28 0
+#define GRAPH_Q28_INLINE inline
+#endif
+
 /* 目标自身声明点积扩展后才允许生成 SDOT。普通 NEON 内核不依赖此指令。 */
 #if GRAPH_USE_NEON && defined(__ARM_FEATURE_DOTPROD) && __ARM_FEATURE_DOTPROD                    \
     && (!defined(NN_GRAPH_USE_DOTPROD) || NN_GRAPH_USE_DOTPROD)
@@ -73,14 +86,10 @@
 #define GRAPH_PACK_WINDOW (GRAPH_USE_ARM_DSP || GRAPH_PACK_REFERENCE)
 
 /* 整数 DSP 与浮点调用约定相互独立。内核型号只影响调度，不授予指令集能力。
- * 优先采用工程指定的内核，再读 CMSIS 宏。编译器未提供型号时按 FPU 配置估计。 */
+ * 优先采用工程指定的内核，再读 CMSIS 宏。浮点精度无法区分 M4 与单精度 M7。 */
 #ifndef NN_GRAPH_M_CORE
 #if defined(__CORTEX_M) && (__CORTEX_M == 4 || __CORTEX_M == 7)
 #define NN_GRAPH_M_CORE __CORTEX_M
-#elif GRAPH_USE_ARM_DSP && defined(__ARM_FP) && __ARM_FP == 4
-#define NN_GRAPH_M_CORE 4
-#elif GRAPH_USE_ARM_DSP && defined(__ARM_FP) && (__ARM_FP & 8)
-#define NN_GRAPH_M_CORE 7
 #else
 #define NN_GRAPH_M_CORE 0
 #endif
@@ -88,6 +97,18 @@
 
 #if NN_GRAPH_M_CORE != 0 && NN_GRAPH_M_CORE != 4 && NN_GRAPH_M_CORE != 7
 #error "NN_GRAPH_M_CORE must be 0, 4 or 7"
+#endif
+
+/* 小型堆叠循环层的输入宽度在调用点已知。只在 GCC 速度构建中展开调用，
+ * 让两行权重共用一次输入扩展，避免在每个门内重新判断点积尾部。 */
+#if defined(GRAPH_COMPACT_DIRECTIONS) && NN_GRAPH_M_CORE != 0 \
+    && (GRAPH_USE_ARM_DSP || GRAPH_ARM_M_FPU) \
+    && defined(__GNUC__) && !defined(__clang__) && defined(__OPTIMIZE__) \
+    && !defined(__OPTIMIZE_SIZE__) && (!defined(NN_GRAPH_INLINE_RECURRENT) \
+    || NN_GRAPH_INLINE_RECURRENT)
+#define GRAPH_INLINE_DIRECTIONS 1
+#else
+#define GRAPH_INLINE_DIRECTIONS 0
 #endif
 
 /* M7 的短向量优先展开单行。显式启用双行时仍保留最小宽度要求。 */
@@ -99,7 +120,7 @@
 #ifndef NN_GRAPH_DUAL_ROW
 #define NN_GRAPH_DUAL_ROW \
     (GRAPH_USE_NEON || GRAPH_PACK_REFERENCE || NN_GRAPH_M_CORE == 4 || GRAPH_USE_NUCLEI \
-     || GRAPH_USE_RVV || (GRAPH_INT16 && NN_GRAPH_M_CORE == 7))
+     || GRAPH_USE_RVV || GRAPH_INLINE_DIRECTIONS || (GRAPH_INT16 && NN_GRAPH_M_CORE == 7))
 #endif
 #if NN_GRAPH_DUAL_ROW != 0 && NN_GRAPH_DUAL_ROW != 1
 #error "NN_GRAPH_DUAL_ROW must be 0 or 1"
@@ -308,6 +329,10 @@ static inline int32_t graph_dot_s8(const int8_t *input, const int8_t *weights, s
 #endif
 #elif GRAPH_USE_ARM_DSP
     /* SXTB16 提取第 0、2 字节。右移一字节后再提取第 1、3 字节。 */
+#if GRAPH_INLINE_Q28
+    /* 点积长度在内联后成为常数，限制展开倍数以控制指令和栈占用。 */
+    #pragma clang loop unroll_count(4)
+#endif
     for (; count - i >= 4u; i += 4u) {
         const uint32_t x = graph_load_four(input + i);
         const uint32_t w = graph_load_four(weights + i);

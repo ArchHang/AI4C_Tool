@@ -37,19 +37,21 @@ static int32_t graph_pad_index(int32_t index, int32_t size, graph_pad_mode_t mod
     }
 }
 
+/* GRAPH_PAD_KERNEL */
 /** 只处理行两端的扩展区，避免在原始数据上逐点判断模式。 */
-static void graph_pad_border(const graph_pad_t *cfg, const float *row, float *dst,
-                             int32_t begin, int32_t end)
+static void graph_pad_copy_border(const graph_pad_t *cfg, const graph_pad_value_t *row,
+                                  graph_pad_value_t *dst, int32_t begin, int32_t end)
 {
     for (int32_t x = begin; x < end; x++) {
         const int32_t source = graph_pad_index(x - cfg->left, cfg->width, cfg->mode);
 
-        dst[x] = source < 0 ? cfg->value : row[source];
+        dst[x] = source < 0 ? GRAPH_FILL : row[source];
     }
 }
 
 /** 输入和输出分开存放。单轴填充时每个平面只有一行。 */
-static void graph_pad(const graph_pad_t *cfg, const float *src, float *dst)
+static void graph_pad_copy(const graph_pad_t *cfg, const graph_pad_value_t *src,
+                           graph_pad_value_t *dst)
 {
     const int32_t right = cfg->left + cfg->width;
 
@@ -59,14 +61,14 @@ static void graph_pad(const graph_pad_t *cfg, const float *src, float *dst)
 
             if (index < 0) {
                 for (int32_t x = 0; x < cfg->output_width; x++) {
-                    dst[x] = cfg->value;
+                    dst[x] = GRAPH_FILL;
                 }
             } else {
-                const float *row = src + index * cfg->width;
+                const graph_pad_value_t *row = src + index * cfg->width;
 
-                graph_pad_border(cfg, row, dst, 0, cfg->left);
-                memcpy(dst + cfg->left, row, (size_t)cfg->width * sizeof(float));
-                graph_pad_border(cfg, row, dst, right, cfg->output_width);
+                graph_pad_copy_border(cfg, row, dst, 0, cfg->left);
+                memcpy(dst + cfg->left, row, (size_t)cfg->width * sizeof(*row));
+                graph_pad_copy_border(cfg, row, dst, right, cfg->output_width);
             }
 
             dst += cfg->output_width;

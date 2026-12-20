@@ -97,7 +97,7 @@ def host_reference(package, host_cc="gcc", *, extra_cflags=()):
         exe = Path(temp) / ("host.exe" if os.name == "nt" else "host")
         runtime = package / "runtime"
         sources = [runtime / name for name in manifest["bundled_runtime"]["sources"]]
-        command = [str(host_cc), "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror",
+        command = [str(host_cc), "-std=c99", "-O3", "-Wall", "-Wextra", "-Werror",
                    "-fno-fast-math", "-ffp-contract=off", "-DNN_FORCE_PORTABLE=1", *extra_cflags,
                    "-I", str(package), "-I", str(runtime), str(entry), str(HERE / "guest_model.c"),
                    str(package / "model.c"), *map(str, sources), "-lm", "-o", str(exe)]

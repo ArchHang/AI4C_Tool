@@ -3,24 +3,51 @@
 from math import prod, tanh
 from pathlib import Path
 
+from .c_layout import embedded_source
 from .model_types import RECURRENT_CELLS, RECURRENT_GATES
+from .recurrent_schedule import GATE_TABLE_BYTES
+
+
+def _gate_table() -> list[int]:
+    """Pack a Q20 knot and nonnegative curvature in each 32-bit entry.
+
+    At an interval's midpoint, t*(1-t) is 1/4. Fit the bend to the
+    unrounded midpoint gap. Bounding it by the endpoint difference keeps
+    the integer interpolator monotone even in the nearly flat tail.
+    """
+    knots = [i / 32 for i in range(64)]
+    knots.extend(i / 16 for i in range(32, 64))
+    knots.extend(i / 8 for i in range(32, 65))
+    values = [tanh(x) * (1 << 20) for x in knots]
+    codes = [round(y) for y in values]
+    packed = []
+    for i, (left, right) in enumerate(zip(knots, knots[1:])):
+        midpoint = tanh((left + right) * 0.5) * (1 << 20)
+        gap = midpoint - (values[i] + values[i + 1]) * 0.5
+        delta = codes[i + 1] - codes[i]
+        bend = min(delta, max(0, round(4 * gap)))
+        if not 0 <= bend < (1 << 11) or not 0 <= delta <= 32768:
+            raise ValueError("Q20 gate coefficients exceed the C kernel limits")
+        packed.append(codes[i] | (bend << 21))
+    packed.append(codes[-1])
+    if len(packed) * 4 != GATE_TABLE_BYTES:
+        raise ValueError("Q20 gate table does not match its Flash budget")
+    return packed
 
 
 def recurrent_source(ops: set[str], *, int8: bool = False) -> str:
     """Generate Q20 samples on the host. The C compiler removes unused tables."""
     if ops & RECURRENT_CELLS:
         source = Path(__file__).with_name("recurrent_graph_kernel.h")
-        knots = [i / 64 for i in range(128)] + [i / 32 for i in range(64, 128)]
-        knots.extend(i / 16 for i in range(64, 129))
-        samples = [str(round(tanh(x) * (1 << 20))) for x in knots]
-        rows = ["        " + ", ".join(samples[i:i + 8]) + ","
-                for i in range(0, len(samples), 8)]
-        code = source.read_text(encoding="utf-8").replace(
+        samples = [f"{word}u" for word in _gate_table()]
+        rows = ["        " + ", ".join(samples[i:i + 6]) + ","
+                for i in range(0, len(samples), 6)]
+        code = embedded_source(source).replace(
             "/* GRAPH_TANH_SAMPLES */", "\n".join(rows)
         )
         feedback = source.with_name("graph_feedback.h")
         return code.replace("/* GRAPH_FEEDBACK */",
-                            feedback.read_text(encoding="utf-8").strip() if int8 else "")
+                            embedded_source(feedback).strip() if int8 else "")
     return ""
 
 
@@ -34,7 +61,7 @@ def recurrent_code_count(node, input_shape):
     return max(input_shape[-1], widest) + hidden
 
 
-def recurrent_scratch(node, input_shape, quantized=True, *, block=1):
+def recurrent_scratch(node, input_shape, quantized=True, *, block=1, promoted=()):
     """Shared peak scratch in float slots. Include byte codes only for INT8 builds."""
     if node["op"] not in RECURRENT_CELLS:
         return 0
@@ -47,8 +74,21 @@ def recurrent_scratch(node, input_shape, quantized=True, *, block=1):
     gates = RECURRENT_GATES[node["op"]] * hidden
     if not quantized:
         return intermediate + gates
-    inputs = recurrent_code_count(node, input_shape) - hidden
-    return intermediate + block * gates + (block * inputs + hidden + 3) // 4
+    if not promoted:
+        inputs = recurrent_code_count(node, input_shape) - hidden
+        return intermediate + block * gates + (block * inputs + hidden + 3) // 4
+    # A direction reads exactly one input matrix and one feedback matrix.
+    # Reserve their joint peak, not a sum of unrelated maxima across layers.
+    peak = 0
+    for role, key in node["params"].items():
+        if not role.startswith("weight_ih"):
+            continue
+        suffix = role[len("weight_ih"):]
+        inputs = input_shape[-1] if suffix in ("_l0", "_l0_reverse") else width
+        feedback = node["params"]["weight_hh" + suffix]
+        codes = block * inputs * (2 if key in promoted else 1)
+        peak = max(peak, codes + hidden * (2 if feedback in promoted else 1))
+    return intermediate + block * gates + (peak + 3) // 4
 
 
 def _select(a, source, out):
@@ -81,7 +121,7 @@ def _matrix(params, part, suffix):
 
 
 def recurrent_stages(node, inputs, out, params, scratch, *, halfwords=False,
-                     streaming=False, external=False, state_only=False):
+                     streaming=False, external=False, state_only=False, promoted=()):
     """Keep both directions of a layer together. Only workspace data crosses layers."""
     op, a, source = node["op"], node["attrs"], inputs[0]
     if op == "tensor_slice":
@@ -124,13 +164,18 @@ def recurrent_stages(node, inputs, out, params, scratch, *, halfwords=False,
             h_start = state_start + (layer * directions + d) * hidden
             cell = f"{out} + {h_start + all_hidden}u" if op == "lstm" else "NULL"
             relu = int(a.get("nonlinearity") == "relu")
+            widths = ""
+            if promoted:
+                wide_x = node["params"]["weight_ih" + suffix] in promoted
+                wide_h = node["params"]["weight_hh" + suffix] in promoted
+                widths = f", {int(wide_x)}, {int(wide_h)}"
             if layer % layers_per_block or d:
                 body.append("")
             body.extend([
                 f"    static const graph_direction_t {name} = {{",
                 f"        {_matrix(params, 'ih', suffix)},",
                 f"        {_matrix(params, 'hh', suffix)},",
-                f"        {steps}u, {width}u, {hidden}u, {directions}u, {d}u, {gates}u, {relu}",
+                f"        {steps}u, {width}u, {hidden}u, {directions}u, {d}u, {gates}u, {relu}{widths}",
                 "    };",
                 f"    const graph_state_t state_{layer}_{d} = {{",
                 f"        {out} + {h_start}u, {cell}, {gate_ptr}{codes}",

@@ -146,6 +146,7 @@ static inline int32_t graph_pool3_run(const graph_conv_t *cfg,
         const float a = graph_q28_real(filter, oc, low, scale.input);
         const float b = graph_q28_real(filter, oc, high, scale.input);
 
+        graph_track_limit(&scale, low, high);
         if (graph_q28_peak(filter, a, &peak) != CNN_NORMAL
                 || graph_q28_peak(filter, b, &peak) != CNN_NORMAL) {
             return CNN_DATA_EXCEPTION;
@@ -154,7 +155,7 @@ static inline int32_t graph_pool3_run(const graph_conv_t *cfg,
 
     graph_q28_scale(&scale, peak, filter);
     *io->step = scale.output;
-    graph_q28_pack(filter, &scale, io->output, layout);
+    graph_q28_pack(filter, &scale, io->output, layout, peak);
 
     return CNN_NORMAL;
 }

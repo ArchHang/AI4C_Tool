@@ -35,6 +35,9 @@
  * 两条路径共用 nn_tanh_f32。INT8 路径用 int32 累加点积，反量化后再做激活，
  * 并将本帧隐藏状态量化为 uint8 供下一帧使用。常数向量等特殊情况由
  * nn_recurrent_quant_params 统一处理。
+ *
+ * 从 rnn_classify_int8_run 进入分类路径。rnn_run_int8 管理时间循环，
+ * rnn_step_int8 只更新一帧。行号和步长的对应关系见 recurrent_internal.h。
  */
 
 #include "../include/ai_baseon_c/rnn.h"
@@ -342,9 +345,19 @@ int rnn_forward_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out,
                      uint8_t *restrict h_q_seq, float *restrict h_scale_seq, int *restrict h_zp_seq,
                      float *restrict h_work, float *restrict logits)
 {
-    const nn_sequence_int8_t sequence = {x_q,     seq_len,     x_scale,  x_zp,   NN_HISTORY_ALL,
-                                         h_q_seq, h_scale_seq, h_zp_seq, h_work, NULL,
-                                         logits};
+    const nn_sequence_int8_t sequence = {
+        .input = x_q,
+        .frames = seq_len,
+        .input_scale = x_scale,
+        .input_zero_point = x_zp,
+        .row_mask = NN_HISTORY_ALL,
+        .hidden = h_q_seq,
+        .scales = h_scale_seq,
+        .zero_points = h_zp_seq,
+        .work = h_work,
+        .projection = NULL,
+        .logits = logits,
+    };
 
     return rnn_run_int8(p, out, &sequence);
 }
@@ -369,9 +382,19 @@ int rnn_classify_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out, cons
         return CNN_DATA_EXCEPTION;
     }
 
-    const nn_sequence_int8_t sequence = {x_q,    seq_len, x_scale,     x_zp, NN_HISTORY_ONE,
-                                         hidden, &scale,  &zero_point, work, projection,
-                                         logits};
+    const nn_sequence_int8_t sequence = {
+        .input = x_q,
+        .frames = seq_len,
+        .input_scale = x_scale,
+        .input_zero_point = x_zp,
+        .row_mask = NN_HISTORY_ONE,
+        .hidden = hidden,
+        .scales = &scale,
+        .zero_points = &zero_point,
+        .work = work,
+        .projection = projection,
+        .logits = logits,
+    };
 
     return rnn_run_int8(p, out, &sequence);
 }

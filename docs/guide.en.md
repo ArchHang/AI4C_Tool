@@ -1,0 +1,754 @@
+# AI4C Tool User Guide
+
+[Project home](../README.md) · [中文使用手册](guide.md) · [Quick start](#quick-start) · [Operators](#operators) · [C API](#c-api) · [Troubleshooting](#validation)
+
+AI4C Tool turns a PyTorch model or a supported ONNX graph into C99 source, a header, an example and a deployment manifest. The host captures the computation graph, quantizes weights and plans memory. The target needs contiguous input and output buffers and an initialized workspace. No Python interpreter, GPU or operating system is required on the target.
+
+**To switch to English**, open **语言 / Language → English** in Model Studio. To switch back, use **Language → 中文**. Chinese is the default on first launch. Menu choices are saved for your user account. Switching leaves the current model and deployment options in place. Close any child dialogs and let running jobs finish first. Paths, tensor names, generated code, command-line options and manifest keys are independent of the display language. Existing log entries and external diagnostics keep their original wording.
+
+| I want to… | Start here |
+|---|---|
+| Check a checkpoint and its input layout | [Files and shapes](#supported-models) · [Operator constraints](#operators) |
+| Try the desktop app | [Installation](#installation) · [Studio workflow](#gui) |
+| Repeat a deployment or understand a trade-off | [Projects](#projects) · [Comparison](#compare-plans) · [Layer diagnostics](#diagnose) · [ONNX inputs](#onnx) |
+| Use my own model | [Weights and training code](#custom-checkpoint) · [Model instance](#save-graph) · [Named inputs and outputs](#named-ports) |
+| Generate and run an example | [First export](#quick-start) · [Plan before exporting](#plan) |
+| Automate a deployment | [Headless CLI, MCP and Skill](#ai-agent) |
+| Reduce error or memory use | [Quantization](#quantization) · [Calibration and pruning](#compression) |
+| Build firmware | [Compilation and scheduling](#platforms) · [Runtime calls](#c-api) · [Streaming](#streaming) |
+| Confirm a deployment | [Verification and troubleshooting](#validation) |
+
+<a id="supported-models"></a>
+## 1. Check the model and input layout
+
+A filename ending in `.pth` or `.pt` tells you how a file is named. The contents determine which import route works.
+
+| What you have | What to do |
+|---|---|
+| Captured `torch_graph_v1` checkpoint | Open it directly. The graph and parameters travel together. |
+| A `state_dict` or a dictionary with a `state_dict`, `model_state_dict` or `model` mapping | Open it to inspect tensors. Supply the model factory and an input example to recover connections. |
+| A runnable `nn.Module` in a training project | Capture it in evaluation mode with [the Python API](#save-graph). |
+| A recognized built-in time-series classifier checkpoint | Confirm dimensions and the forward computation before using the available model-specific options. |
+| Self-contained FP32 ONNX model | Check the [ONNX subset](#onnx) and open the file directly. |
+| TFLite, TorchScript, a quantized QAT graph or an arbitrary pickled module | Return to the training project and capture a supported floating-point model. These formats have no general direct import route. |
+
+Use a fixed shape and a batch size of one. A new resolution, sequence length or branch configuration can require a new capture. Keep the same cropping, color order, normalization and signal processing used during training. Apply each preprocessing step exactly once.
+
+| Example | Shape | Contiguous storage |
+|---|---|---|
+| RGB image | `[1,3,16,24]` | All red pixels in row order, then green, then blue. Reorder interleaved camera input first. |
+| 1D feature map | `[1,8,64]` | All 64 positions of one channel, then the next channel. |
+| Sequence | `[1,64,8]` or `[64,1,8]` | Eight adjacent features per step. Check `batch_first`. |
+
+Check the meaning of the output. Scores before Softmax are logits. For a single multiclass head, the largest logit gives the predicted class. For binary or multilabel tasks, reproduce the training threshold and activation. For regression, undo target normalization if applicable. For spatial or multi-head outputs, interpret each position or head separately.
+
+<a id="installation"></a>
+## 2. Install or launch
+
+Use the [source installation](#from-source) for Python or automation. A local Windows candidate package includes its own runtime. If you received one, start with `START_HERE.html` and compare the file hashes against `SHA256SUMS.txt`. Keep the entire versioned directory together.
+
+<a id="windows-exe"></a>
+### Windows x64
+
+Open `AI4C-Model-Studio.exe`. The standalone build includes a CPU environment. Leave space in the system temporary directory for extraction. If the model factory imports additional training dependencies, run the second command below and select the matching interpreter. From the executable's directory in PowerShell:
+
+```powershell
+.\AI4C-Model-Studio.exe --language en
+.\AI4C-Model-Studio.exe --choose-python --language en
+```
+
+`--language en` and `--language zh` override the saved language for this launch. Changing the menu selection saves a preference. If the preference is unreadable or invalid, Studio starts in Chinese.
+
+<a id="from-source"></a>
+### Run from source
+
+Run the examples from the repository root using Python 3.10 or newer, NumPy and PyTorch 2.6 or newer. A CPU build is sufficient. The desktop UI requires Tk. Install GCC separately for compiling the examples, host verification and data-driven searches that compile candidate C packages.
+
+```sh
+python -m pip install -r ai_baseon_c/requirements.txt
+python ai_baseon_c/tools/model_studio_gui.py --check-environment
+python ai_baseon_c/tools/model_studio_gui.py --language en
+```
+
+Windows users can also run `ai_baseon_c/start_model_studio.cmd`. For a system without a desktop, use the [CLI](#quick-start). If you already have the exported package, go to [compilation](#platforms).
+
+<a id="gui"></a>
+## 3. Export from Model Studio
+
+Hover over the circled exclamation mark or press `Tab` to focus it, then press Space or Enter. Press `Esc` to dismiss the hint. For quantization, pruning and memory settings, the hint explains the selected option. For example, prioritizing RAM may reduce temporary storage by repeating some calculations. After changing a setting, choose **Update estimates** and compare outputs on the same held-out samples.
+
+![The English Model Studio graph view for the image example, showing shapes, MACs and resource estimates](assets/model-studio.en.png)
+
+The [quick-start model](#quick-start) has 340 parameters. With the single INT8 path shown here, exported parameters occupy 480 bytes. The 15 KiB minimum workspace is a separate RAM estimate.
+
+1. Choose **File → Open model** or press `Ctrl+O`. Select a checkpoint. If the graph is missing, see [weight inventory](#inventory).
+2. In **Import and analyze**, check the input and output shapes, branches and operators. Press `Ctrl+F` to find a layer. Inspect weights and computation in the detailed tables.
+3. In **Quantize and export**, choose a target, precision and optimization goal. Start with the default dynamic INT8 and **Balanced (recommended)**. Choose **INT8 + FP32 · Both** for a numerical comparison.
+4. Click **Update estimates** after changing settings. Under **Tools → Check memory budget**, set capacities and reserves. Choose **Apply to exports** to enforce the limits.
+5. For a host check, expand **Verify C before export**, select **Run locally with GCC** and provide independent validation inputs. See [validation data](#validation).
+6. Select **Export C model** or press `Ctrl+E`. Choose a parent directory. Studio creates a separate deployment folder. Read `README.txt` and `manifest.json` before compiling.
+
+| Metric | How to read it |
+|---|---|
+| Parameters | A count of model values. Quantization usually changes how many bytes each value occupies. |
+| MACs | Dense multiply–accumulates per inference. A reshape, copy or activation may have zero MACs and still consume cycles. |
+| Parameter size / constant size | Storage for exported arrays. Include executable code, padding and other firmware when checking Flash. |
+| Min. workspace | A lower bound. Include ABI padding, stack, state and input/output buffers when checking total RAM. |
+
+<a id="inventory"></a>
+### When Studio can only show weights
+
+Tensor names, shapes, types, element counts, byte counts and statistics can be inspected and saved. A tensor may be a parameter or a buffer. Weights alone generally omit pooling, activation placement, branches and data layout. An unavailable MAC count does not mean zero work. Review the compatibility report and follow the import wizard. A successful match to a known weight layout still requires checking the training model's `forward`.
+
+<a id="projects"></a>
+### Reopen a deployment project on another computer
+
+Select a candidate, input encoding, CPU policy and budget. To rerun checks later, enable C verification and select independent samples and limits. Choose **File → Save deployment project as…** and select the parent folder. A new folder contains `project.ai4c`, a snapshot of the active candidate as `model.pth` and any selected data. ONNX inputs become captured graphs. Training code, prior verdicts, optimization history, compilers and installed packages are outside the snapshot.
+
+Copy the entire folder to a computer with the same AI4C Tool version. Use **File → Open deployment project…**. Export again to run the checks. For CLI-only settings, use `--project` without overrides. The project records Python, PyTorch and NumPy versions. Recheck results when changing environments. File hashes help detect changes but cannot authenticate the sender. Use trusted files only. Check privacy before sharing the model and the **entire** selected `.npy` or `.npz` files. CSV references and custom device measurement files are outside the portable format.
+
+From the repository root, use fresh output folders. The Windows candidate also accepts `.\AI4C-Model-Studio.exe --convert` in place of `python ai_baseon_c/tools/convert_model.py`.
+
+```sh
+python ai_baseon_c/tools/convert_model.py --demo image --output-dir demo
+python ai_baseon_c/tools/convert_model.py --save-project demo/model.pth --io-contract demo/io.json --runtime-target portable --verify-data demo/samples.npz --verify-max-abs 0.01 --verify-min-accuracy 1 --output-dir image_project
+python ai_baseon_c/tools/convert_model.py --project image_project/project.ai4c --output-dir image_c
+```
+
+<a id="compare-plans"></a>
+### Compare deployment options
+
+Choose **Tools → Compare deployment options…**. With C verification off, choose No for resource estimates alone or Yes to provide samples. With verification on, the selected samples and limits apply. The comparison uses default strategies per precision while retaining the CPU, objective, input encoding and resource limits. Custom caching, channel policies, fractional precision, recurrent projections and calibration searches are outside this baseline comparison. Use projects to replay a specific configuration.
+
+| Input | Evidence |
+|---|---|
+| None | Estimated known RAM and parameter bytes for FP32, dynamic INT8 and INT16. No training set or compiler required |
+| `inputs` | Native GCC runs generated C and compares quantized results with FP32 C. Host time for independent frames |
+| Add `reference` | Validate against original floating-point scores. This can catch a conversion error affecting both C versions |
+| Add `labels` or `task_targets` | Classification accuracy or regression RMSE. Supply one of these two |
+| Separate calibration inputs | Adds MinMax static INT8. Use representative samples separate from evaluation. No retraining is required |
+
+```sh
+python ai_baseon_c/tools/convert_model.py --compare demo/model.pth --output-dir sizes
+python ai_baseon_c/tools/convert_model.py --compare demo/model.pth --verify-data demo/samples.npz --verify-min-accuracy 1 --output-dir checked
+```
+
+In `report.json`, inspect every status and failure reason. A star means the candidate belongs to `frontier.candidates`. No other eligible candidate equals or improves all common metrics and improves at least one. Without samples, the metrics are known RAM and parameter bytes. With samples, only successfully measured candidates that satisfy the configured limits qualify. The list can be empty. Always verify linked firmware size and actual target timing separately.
+
+<a id="diagnose"></a>
+### Locate numerical differences and slow segments
+
+Select an integer format, then **Tools → Layer error and timing…**. Use independent frames and standard quantization. Use regular export for continuous streams, calibration search and device measurements.
+
+```sh
+python ai_baseon_c/tools/convert_model.py --diagnose demo/model.pth --precision int8 --verify-data demo/samples.npz --output-dir trace
+```
+
+Start with `output_error`. Check the first observable difference and segments where error grows sharply. `worst_sample` and `element` are zero-based sample and flattened output indices. Differences include errors inherited from earlier layers. Inspect those inputs against the training framework before attributing the error to any one operator.
+
+The profiler uses up to the first 64 frames and limits each trace to 32 MiB. Reduce the sample count if necessary. Fused segments expose only materialized boundaries. Missing errors indicate unavailable comparisons. Fixed classifiers may only report final scores. The uninstrumented host entry supplies the overall median of seven per-sample means after warm-up. Segment measurements carry probe overhead and should not be added together. Check acceptance separately in the final deployment manifest.
+
+<a id="onnx"></a>
+### Open an ONNX model
+
+Open a `.onnx` file directly or run `python ai_baseon_c/tools/convert_model.py model.onnx --plan --precision fp32`. The Windows candidate includes the parser. For source installs add `python -m pip install -r ai_baseon_c/requirements-onnx.txt` to the active environment. Provision matching wheels in advance for offline use. Generated C requires no ONNX libraries.
+
+Use one fixed FP32 input with leading batch 1 and one fixed FP32 output, ranks 1–4, standard domain opset 13–21 and 1–4096 nodes. Each file and the expanded parameters must fit 64 MiB. Constants are FP32 or INT64 shapes and axes. External weights, custom domains, control flow, ONNX recurrent nodes, dynamic shapes and prequantized graphs are unsupported.
+
+| Nodes | Conditions |
+|---|---|
+| Conv, BatchNormalization, MaxPool, AveragePool, GlobalAveragePool, GlobalMaxPool | Channel-first 1D or 2D, symmetric or no padding, fixed weights and inference statistics. MaxPool values only. No dilated averages |
+| Gemm, MatMul | Constant right matrix. Gemm supports transB, alpha, beta and scalar or per-output bias with transA=0 |
+| Relu, LeakyRelu, Tanh, Sigmoid, HardSwish, Gelu, Abs, Neg, Clip, Softmax, LogSoftmax | Constant parameters, at least one bound for Clip, default last axis for Softmax |
+| Add, Sub, Mul, Concat, ReduceMean, ReduceSum, ReduceMin, ReduceMax | Compatible broadcasting, runtime tensors for Concat, fixed reduction axes and rank ≥1 output |
+| Identity, Constant, Flatten, Reshape, Transpose | Tensor-valued Constant, fixed INT64 shape and allowzero=0 for Reshape |
+
+The converter checks each node and the declared output shape. Verify with independent `reference` scores from the original framework or ONNX Runtime.
+
+<a id="custom-checkpoint"></a>
+## 4. Bring your own PyTorch model
+
+### From weights and training code
+
+Choose **Tools → Build graph from training code**. Select the original Python source file. The source scan lists potential factories and hints without running the file. It covers UTF-8 source up to 2 MiB. Enter a factory manually if needed. A hint can refer to an unused branch. A clean scan still requires capture and a forward check.
+
+| Field | Example | Meaning |
+|---|---|---|
+| Weights | `training/weights.pth` | One unambiguous set of floating-point weights. |
+| Import root | `training` | Directory from which Python can import the top-level module. |
+| Model factory | `network:build_model` | A class or function callable without arguments. Wrap a constructor if it needs the training configuration. |
+| Input | `1 3 16 24` or `sample.npy` | Shape for a zero input or one preprocessed, finite FP32 example including the batch dimension. |
+| Output | `build/network_graph.pth` | Use a new filename in an existing directory. |
+
+**Trust and run checks executes the selected module and its dependencies.** Only run trusted code. The worker process does not provide security isolation. The loader reads weights with `weights_only=True`, tries exact keys first and can remove shared `module.` or `_orig_mod.` prefixes up to four times. Keys, shapes and dtypes must match. The wizard compares PyTorch and the captured FX graph on the example before saving. Repeat with independent real inputs for deployment validation.
+
+The same workflow is available on the command line. Create the parent directory first.
+
+```sh
+python ai_baseon_c/tools/prepare_graph.py training/weights.pth --project-dir training --factory network:build_model --input-shape 1 3 16 24 --output build/network_graph.pth --compatibility-report build/checks.json
+python ai_baseon_c/tools/convert_model.py build/network_graph.pth --output-dir build/network --precision both
+```
+
+<a id="save-graph"></a>
+### From a model instance
+
+Run this in the training environment with the repository root as the working directory. Replace `model` and `sample` with the trained instance and an example of the actual input.
+
+```python
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path("ai_baseon_c/tools").resolve()))
+from model_converter import convert_checkpoint, save_graph_checkpoint
+
+Path("build").mkdir(exist_ok=True)
+model = model.float().eval()
+graph = save_graph_checkpoint(model, sample.float(), "build/network_graph.pth")
+info = convert_checkpoint(graph, "build/network", precision="both")
+```
+
+<a id="named-ports"></a>
+### Named inputs and dictionary outputs
+
+Use keyword inputs and a flat dictionary of output tensors. For a model with `forward(self, hour, minute)`, match the keyword names exactly. Each port uses FP32 and a leading batch axis of size one. If necessary, wrap a single tensor output as `{"score": score}`.
+
+```python
+from model_converter import save_named_graph_checkpoint
+
+samples = {"hour": x_hour.float(), "minute": x_min.float()}
+path = save_named_graph_checkpoint(model.float().eval(), samples, "build/dual.pth")
+info = convert_checkpoint(path, "build/dual", precision="fp32")
+```
+
+Use letters, digits and underscores, start with a non-digit, limit names to 48 characters and keep names unique ignoring case within each direction. Inputs and outputs each follow insertion order. Copy a flattened port to its offset, for example `input + AI_MODEL_INPUT_HOUR_OFFSET`. Read a head from `output + AI_MODEL_OUTPUT_SCORE_OFFSET`. The matching `_ELEMENTS` macros and offsets use elements. Supply calibration and verification data as `[N,total_input_elements]` in that order. The byte interface shares one scale and zero point across ports. Prefer floating-point input when the ports have very different ranges.
+
+<a id="conversion"></a>
+<a id="quick-start"></a>
+## 5. Generate and run a C package
+
+### Start with known answers
+
+Open `START_HERE.html` in the local Windows package or choose **Image classification** or **Sensor trend** on the welcome screen. No external weights, GPU or board are needed. From source, provision the dependencies first and use fresh output directories.
+
+```sh
+python ai_baseon_c/tools/convert_model.py --demo image --output-dir build/first-image
+python ai_baseon_c/tools/convert_model.py --demo sensor --output-dir build/first-sensor
+```
+
+The image example divides 4×4 grayscale pixels by 255. A bright second row scores 1 for horizontal and 0.25 for vertical. The sensor example divides eight percentages by 100. Four zeros followed by four ones score 1 for rising and 0 for falling. These synthetic cases check integration. They say nothing about accuracy on real data.
+
+- Open `demo.json`. **preview** shows expected scores only. Add a native host GCC to PATH, restart and repeat in a new folder to run C. An MCU cross-compiler alone cannot run a host check.
+- **host_verified** means that FP32 and INT8 each classified four inputs correctly with a maximum absolute error of 0.01 or less against the provided reference. Compile `c99/example.c` following `c99/README.txt` to inspect the two entry points on the first sample.
+- Import `model.pth`. Enable host verification, select `wrong_order.npz` and enter 0.9 for minimum accuracy. This input swaps height and width or reverses time while keeping the original labels. Expect a blocked export. Retry with `samples.npz`. The samples are already normalized.
+
+### Try an untrained image model
+
+Use a fresh `build/examples` directory. The following commands create untrained example checkpoints, export an image model and compile the example.
+
+```sh
+python ai_baseon_c/tools/generate_example_models.py --image-graph --output-dir build/examples
+python ai_baseon_c/tools/convert_model.py build/examples/image.pth --output-dir build/image --precision both
+gcc -std=c99 -O2 -ffp-contract=off -fno-fast-math build/image/model.c build/image/example.c -lm -o build/image_example
+```
+
+Run `./build/image_example` on Linux or macOS, or `.\build\image_example.exe` in Windows PowerShell. Expect four scores from an all-zero input. This exercises the toolchain. The generated weights have no trained classification accuracy.
+
+The standalone executable also provides `--convert`, `--prepare-graph`, `--joint` and `--schedule` as first arguments. For example, use `.\AI4C-Model-Studio.exe --convert model.pth --output-dir build/network`. Use the source CLI for console help and JSON output when your host does not display output from a windowed executable.
+
+<a id="plan"></a>
+### Plan before writing files
+
+```sh
+python ai_baseon_c/tools/convert_model.py build/examples/image.pth --plan --precision int8 --ram-budget-bytes 65536
+python ai_baseon_c/tools/convert_model.py --help
+```
+
+`--plan` produces a JSON assessment. Choose either `--plan` or `--output-dir`. A plan is an estimate. Confirm the final package after calibration and linking. Keep application files outside the export directory because CLI exports can update existing generated files.
+
+<a id="ai-agent"></a>
+### Automate a deployment with the CLI, MCP and Skill
+
+The CLI runs directly in a terminal. MCP exposes the same operations to an AI client, and the [repository Skill](../.agents/skills/ai4c-deploy/SKILL.md) explains when to stop and what to verify. All three paths use the existing converter. Install the [source dependencies](#installation) in the selected Python 3.10+ environment. Isolated Python (`-I`) ignores user-site packages. The server needs no additional MCP package, GUI or GPU.
+
+**Run from the repository root.** Reuse the example inputs above. Supply model and data paths relative to `--root`. Export only after checking that `ok` and `fits_budget` are true. Choose a fresh output name for every export.
+
+```sh
+python -I -B ai_baseon_c/tools/ai4c.py info --root build/examples
+python -I -B ai_baseon_c/tools/ai4c.py plan image.pth --root build/examples --ram-budget-bytes 65536
+python -I -B ai_baseon_c/tools/ai4c.py export image.pth image_int8 --root build/examples --ram-budget-bytes 65536
+```
+
+| MCP tool | CLI | Check |
+|---|---|---|
+| `ai4c_info` | `info` | Inspect `root`, `targets`, packages, `gcc_found` and limits without loading a model. |
+| `ai4c_plan` | `plan` | Check `dimensions`, `inferred_from_weights`, `budget`, `calibration_required` and `checkpoint_sha256`. Only supplied limits apply. Account for code, stack and I/O separately. |
+| `ai4c_export` | `export` | Inspect `verification`, the C99 files and `manifest.json` in the new directory. Built-in classifiers include the runtime. |
+
+In automation, pass the plan digest as `--expected-sha256` and keep all deployment options unchanged. A different checkpoint is rejected before deserialization. Dynamic INT8 is the default. For static INT8, set `--activation-policy static` on both calls and add `--calibration-data train.npy` at export only.
+
+To run generated C with host GCC, add `--verify-data eval.npz`. Use independent samples in a NumPy array or an NPZ with `inputs`. An NPZ can also contain `labels` for accuracy and float32 `reference` scores shaped `[N, output_count]`. The `--verify-max-abs` threshold compares against these scores when available, otherwise against FP32 C for quantized models. The `--verify-min-accuracy` threshold requires labels. Failed checks prevent publication. The status values `not_run`, `measured` and `passed` distinguish no replay, measurements only and successful threshold checks. Measure target latency separately.
+
+**Connect a client.** Print the configuration for the chosen Python environment and data directory. Merge the first format into the [Codex MCP configuration](https://developers.openai.com/codex/mcp/) or use the second format with clients that read `mcpServers`. No client settings are edited. Regenerate the configuration if the interpreter, repository or root moves.
+
+```sh
+python -I -B ai_baseon_c/tools/ai4c.py config --root build/examples
+python -I -B ai_baseon_c/tools/ai4c.py config --root build/examples --format json
+```
+
+The client starts `mcp --root …` over [local stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio). The server opens no listening port. It accepts per-request version `2026-07-28` and handshake versions including `2025-11-25`. You can also use `$ai4c-deploy` with the CLI alone. For example, ask it to plan `image.pth` with 64 KiB of workspace, export to `image_new` only if it fits and explain which checks ran.
+
+Use snake_case for MCP arguments. Pass `{"checkpoint":"image.pth","ram_budget_bytes":65536}` to `ai4c_plan`, then add `output_dir` and `expected_sha256` for export. The three CLI operations emit one line of UTF-8 JSON. Exit codes are 0 for success, 3 for an oversized plan and 2 for failure. For MCP, inspect `isError`, then `ok`, `fits_budget` or the returned `code` and `message`.
+
+For 64 KiB of total device RAM, use `device_ram_bytes` with optional `reserved_ram_bytes`, `stack_bytes` and `instances`. Check the [device estimates](#deployment-budget) in `resources`. Supply `io_contract` as a relative JSON path under the configured root on export. Inspect `acceptance.numerical` and `acceptance.task` separately. The legacy `verification.status` only summarizes requested host gates. Passing a numerical gate alone does not establish task accuracy.
+
+**Limits.** Select a local directory containing only trusted data. Each server handles one conversion at a time with a 120-second timeout. Windows caps committed memory for the worker job at 3072 MiB by default. Linux caps virtual address space per process at 6144 MiB by default. Other systems have no enforced memory ceiling here. Set `--timeout-seconds` and `--memory-mib` on the CLI or when generating the configuration. Tool calls cannot increase them. Separate server processes have independent limits.
+
+Files must be `.pth`, `.pt`, `.npy` or `.npz`, up to 64 MiB each. ZIP archives may expand to 128 MiB with up to 8192 entries. Traversal, symlinks, junctions and existing output paths are rejected. There is no arbitrary command, deletion or flashing tool. Resource limits and [restricted loading](https://docs.pytorch.org/docs/stable/notes/serialization.html) do not secure arbitrary untrusted files. Use section 4 and the full `convert_model.py` CLI for custom architecture capture and streaming options.
+
+<a id="auto-plan"></a>
+### Choose an optimization goal
+
+First subtract the space needed by the application, I/O, stack and other tasks. Supply the remaining capacities in bytes. Omit an unknown limit. The planner compares eligible strategies at the selected precision on the host.
+
+| Studio goal | `--optimize` | What it favors |
+|---|---|---|
+| Balanced (recommended) | `balanced` | Limit extra work, consider memory traffic and integer connections, then reduce workspace among comparable plans. |
+| Minimize latency | `speed` | Fewer extra operations and more values passed between layers in integer form. Measure on the target to establish actual latency. |
+| Minimize RAM | `ram` | Lower total context memory. Dynamic INT8 can retain part of an accumulator buffer and recompute the rest. |
+| Minimize constant size | `flash` | Fewer bytes for weights, scales, biases and tables. Executable size still depends on the target build. |
+
+For explicit control use `--optimize manual`. Inspect `manifest.json` for the chosen plan. On operator graphs, `memory.optimization.projection_outputs` lists the output of each convolution or linear layer. The machine-readable values `q28`, `channel_encoded` and `fp32` indicate the fixed-point path, per-channel encoding and floating-point output respectively. A floating-point output can follow an integer dot product. Read `integer_rescale` for the actual coefficient precision.
+
+<a id="quantization"></a>
+## 6. Choose a numerical format
+
+Choose **tensor bit width**, **activation ranges** and **requantization precision** separately. Start by comparing the uncompressed FP32 graph with PyTorch. Use the same inputs to measure the additional error from quantization.
+
+| Export | Dot product | Common use |
+|---|---|---|
+| `fp32` | FP32 | Reference for capture and numerical checks. |
+| `int8` | INT8 weights and inputs, INT32 accumulation on supported paths | First choice for small weight arrays. Compatible connections can pass integer activations directly. Other operators and output scores may use FP32. |
+| `int16` | INT16 weights and inputs, INT64 accumulation | Try when INT8 error is too large. Supported graphs need a convolution, linear layer or recurrent projection. Allow more memory and check target speed. |
+| `both` | Separate FP32 and INT8 paths | Compare both versions in one program. Export a single precision for production if only one is needed. |
+
+<a id="int16"></a>
+One million densely stored weights require about 4 MB in FP32, 2 MB in INT16 or 1 MB in INT8, before scales, biases and code. A narrower type does not change the number of model parameters. INT16 uses wider accumulators because three full-scale same-sign products can exceed INT32. INT16 cannot be combined with `--integer-rescale`.
+
+### Scales and rounding
+
+For a real value $x$, scale $s>0$ and zero point $z$, the affine encoding and its reconstruction are
+
+$$
+q=\operatorname{clip}(\operatorname{round}(x/s)+z,q_{\min},q_{\max}),
+\qquad \hat{x}=s(q-z).
+$$
+
+**Dynamic** activation quantization finds ranges from the current input. It needs no calibration data. **Static** quantization fixes ranges using representative training samples. Inputs outside a calibrated range can saturate. For many convolutional models, use dynamic ranges until you have validated the static model on independent data. Recurrent graphs use dynamic activation quantization.
+
+<a id="refine"></a>
+### Weight scale estimation
+
+The graph exporter treats an output channel of a convolution or one row of a linear layer as one weight group. Each method below runs on the host without calibration examples. A lower weight reconstruction error may still change the final prediction.
+
+| `--weight-scaling` | Studio | What it does |
+|---|---|---|
+| `maxabs` | Maximum absolute value | The default maps the largest magnitude to the signed limit, 127 for INT8 or 32767 for INT16, with a small positive scale floor. |
+| `mse` | Minimum MSE | By default, try 101 scales from 50% to 100% of the maximum-based scale. Choose the smallest mean squared weight error. Larger outliers may clip. |
+| `refine` | Least-squares refinement | Start from the MSE search. For fixed codes, try $s=\sum_j w_j q_j/\sum_j q_j^2$ when the denominator is positive. Re-encode and retain improvements for up to eight iterations. |
+
+<a id="q28"></a>
+<a id="adaptive-q28"></a>
+### Requantization precision
+
+Open **Quantize and export → Memory and operators → Requantization precision** on a compatible INT8 graph. Requantization converts an accumulator to the next tensor's codes. If $A_c$ is the zero-point-corrected dot product and the bias $b_c$ is in real units, an illustrative affine step before activation and clipping is
+
+$$
+m_c=\frac{s_xs_{w,c}}{s_y},\quad d_c=\frac{b_c}{s_y},\qquad
+q_{y,c}\approx z_y+
+\operatorname{round}\!\left(\frac{\operatorname{round}(2^K m_c)A_c+
+\operatorname{round}(2^K d_c)}{2^K}\right).
+$$
+
+$K$ counts fractional bits of the coefficients. For $m_c=0.25$, $K=16$ encodes the multiplier as 16384. With $A_c=120$, $d_c=z_y=0$, the output code is 30. Increasing $K$ changes the resolution of the coefficients and the range required for intermediates. It cannot restore an input value already rounded to zero.
+
+| Option | Use it when | CLI |
+|---|---|---|
+| Auto · Weight-based | Start here. The exporter estimates dot-product bounds from quantized weights and chooses a base precision. Dynamic ranges still depend on input data. | Omit both precision overrides. Add `--integer-rescale` to require an eligible connection. |
+| Manual · Fixed bits | Match another implementation or reproduce a test. Enter **Fractional bits**, 16 through 48. Dynamic integer safety checks remain active. | `--fraction-bits 23` |
+| Normalized multiplier | Check whether small multipliers or long dot products are sensitive to precision. Dynamic projections select per output channel. Static projections share a safe precision chosen after calibration. | `--normalize-multiplier` |
+
+Use one override at a time. These controls apply to eligible INT8 connections. Requesting integer requantization on a graph with no eligible connection produces a diagnostic. A compatible subgraph may use integer lookup tables for nonlinearities and scaled integer arithmetic for branches. An unsupported consumer, incompatible scale or final score can still require a floating-point boundary.
+
+In `manifest.json`, inspect `q28.paths` and `q28.scale_preserving_nodes`. Zero padding, reflection, replication, circular padding, axis permutations and negation can operate on signed bytes when the tensor shares one symmetric scale and every branch ends at a compatible convolution or linear layer. A nonzero constant fill or a reader requiring per-channel input scales can break this path.
+
+For calibrated activation tables, `q28.lookup_entries` counts logical grid points and `q28.lookup_storage_bytes` counts stored bytes. Tanh and Abs each cover 1,023 points with a 512-byte table. Check the linked image for code size and alignment costs.
+
+```sh
+python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/auto --precision int8 --integer-rescale
+python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/manual --precision int8 --fraction-bits 23
+python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/normalized --precision int8 --normalize-multiplier
+```
+
+In `manifest.json → integer_rescale` check `selection`, `fraction_bits` and `signed_dot_bound`. A null fractional-bit count indicates runtime normalization where applicable. Dynamic channels can adjust precision to protect tiny nonzero multipliers and prevent overflow. Check predictions and latency before choosing an override.
+
+The terminology follows the affine scale and zero point in the [LiteRT quantization specification](https://developers.google.com/edge/litert/quantization/quantization_spec) and the fixed-point multiplier and shift described by [Jacob et al., CVPR 2018](https://arxiv.org/abs/1712.05877). The three menu options and range protections are specific to AI4C Tool.
+
+<a id="depthwise-quantization"></a>
+### Depthwise convolution
+
+**Depthwise precision** controls the input activation scale of a depthwise convolution. In a tensor with shape `[1,32,28,28]`, **Per channel** uses 32 scales, one for each 784-element plane. **Per tensor** shares one across 25,088 values. Both use one byte per INT8 code. If two channel peaks are 12.7 and 0.0127, a shared step of 0.1 rounds the entire weaker channel to zero.
+
+- Start with **Per channel** (`--depthwise-per-channel`), the default for eligible depthwise layers.
+- Try **Per tensor** (`--depthwise-per-tensor`) only after measuring accuracy and speed.
+- Use **Keep FP32** (`--fp32-depthwise`) to isolate the error from those layers. At least one other quantizable operator must remain. These three switches are mutually exclusive.
+
+<a id="resize"></a>
+### Resize, buffers and weight access
+
+For compatible resize and convolution patterns, `--resize-policy auto` considers compact windows under memory pressure. Use `compact` to request them or `off` for an explicit resize baseline. Verify output shape, interpolation convention and boundaries on a small nonuniform input.
+
+The default `--cache-policy none` reads constant weights directly. `copy` uses part of the workspace to copy eligible INT8 convolution weights during initialization. `packed` can pre-expand eligible weights for Cortex-M DSP kernels. Set `--cache-budget-bytes` when needed. Compare one-time initialization, repeated inference, workspace and binary size on the actual device.
+
+<a id="compression"></a>
+## 7. Calibrate and compress
+
+### Prepare the data once
+
+Use representative training inputs for calibration. Keep separate, unseen inputs for final verification. For example, a graph with input `[1,3,32,32]` accepts a batch of examples shaped `[N,3,32,32]` or `[N,3072]` in the same order. Built-in 1D CNNs use `[N,C,L]`. Recurrent classifiers use `[N,T,F]`. Store an array in `.npy` or use `.npz` with named arrays:
+
+```python
+import numpy as np
+
+np.savez("train.npz", inputs=x_train, labels=y_train)
+np.savez("eval.npz", inputs=x_eval, labels=y_eval, reference=fp32_scores)
+```
+
+Use finite, preprocessed floating-point data or `uint8` codes matching the export scale and zero point. Labels are optional zero-based integers of shape `[N]`. Use `reference` for FP32 output vectors of shape `[N,output_elements]` at the same processing stage as C. With no ground truth you can measure agreement, not task accuracy. For multiple output heads use numerical comparisons.
+
+<a id="joint-ptq"></a>
+<a id="weight-matching"></a>
+### Improve dynamic INT8 using training samples
+
+In **Quantization and calibration**, enable **Tune with training data**. Start with **Search dynamic INT8 settings**. Leave **Allow static activation ranges** unchecked to require dynamic activations. The host compiles and runs candidates. GCC must be on PATH. Start with at least 16 representative inputs and a separate validation set.
+
+```sh
+python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/tuned --precision int8 --calibration-method dynamic_fit --calibration-data train.npz --verify-data eval.npz
+```
+
+| `--calibration-method` | Use |
+|---|---|
+| `dynamic_fit` | Search weight encodings and applicable projection precisions while retaining dynamic ranges. |
+| `match` | Evaluate weight choices and eligible output-layer or feedback adjustments against model outputs. |
+| `sensitivity` | Test mixed input precision per recurrent matrix with actual generated C. |
+| `joint` | Allow applicable static feed-forward or mixed recurrent alternatives. Read the selected policy in the manifest. |
+
+Use `labels` for classification or `task_targets` for regression during supported searches. Preserving previously correct classifications can increase score error. Use `calibration_groups` to distinguish conditions when evaluating supported recurrent heads. Inspect overall and per-group results. Fitting on a small sample cannot guarantee a benefit on the target distribution.
+
+<a id="static-calibration"></a>
+### Use static activation ranges
+
+Choose **Activation quantization → Static · Calibrated**, then provide a representative sample file. The default limit is 256 samples. Shuffle a class-sorted dataset or select a balanced subset first. Static quantization is available on supported feed-forward graphs and built-in CNNs.
+
+```sh
+python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/static --precision int8 --activation-policy static --calibration-data train.npz --calibration-method minmax --verify-data eval.npz
+```
+
+| Method | Where and why |
+|---|---|
+| MinMax calibration (`minmax`) | Baseline observed ranges. Also available on supported INT16 feed-forward graphs. |
+| L3 range search (`lp3`) | INT8 graphs. Balance clipping against rounding using an absolute error raised to the third power. No labels required. Check large inputs separately. |
+| Output reconstruction (`reconstruct`) | Eligible INT8 graphs with at least 16 training samples. Adjust weight rounding on the host to improve layer outputs. Verify end-to-end error. |
+| Class-balanced calibration (`balanced`) | Built-in CNN with labels. A protected class may gain recall while false positives increase. Fit and reuse a classifier profile only with matching model, ranges and calibration settings. |
+
+The distinction between calibration and scale granularity is discussed in [Wu et al., Integer Quantization for Deep Learning Inference](https://arxiv.org/abs/2004.09602). [Nagel et al., AdaRound](https://arxiv.org/abs/2004.10568) describe optimizing weight rounding through reconstruction. The table names the choices implemented by this exporter. It does not imply equivalence to a particular research implementation.
+
+### Compare pruning candidates
+
+General operator graphs can be quantized directly. Prune and fine-tune a custom graph in its training project, then capture it again. Studio offers structural pruning only for recognized classifier layouts with known layer dependencies.
+
+1. Under **Compress and validate**, record the original model's results on independent data.
+2. Select a method and a target reduction. A structured percentage applies to each eligible layer, with at least one unit retained. The overall parameter reduction will vary.
+3. Click **Create candidate**. Compare task metrics, parameter bytes, MACs and workspace with the baseline.
+4. Click **Restore original** before comparing another method. Applying a second operation to the current candidate compresses it again. Save an editable checkpoint if needed, then verify the final C package.
+
+| Method | Trade-off |
+|---|---|
+| Structured L1 pruning | Removes channels or hidden units with small weight norms. No examples required. |
+| FPGM channel pruning | Uses distances between weight vectors to identify redundant units. See [He et al., CVPR 2019](https://arxiv.org/abs/1811.00250). |
+| Pruning and distillation | Uses the original model's soft predictions to fit the smaller model. Provide at least eight training examples. |
+| Taylor and reconstruction / Channel reconstruction | Uses calibration inputs to estimate sensitivity or restore outputs. Channel reconstruction requires the supported built-in CNN. |
+| CNN classifier SVD | Factorizes consecutive linear layers with no intervening nonlinearity. The available rank limits compression. |
+| Unstructured pruning | Zeros selected weights. Dense arrays and dense MAC counts stay the same. |
+
+<a id="platforms"></a>
+## 8. Compile for an embedded target
+
+<a id="keil-c99"></a>
+### Files and compiler settings
+
+Begin with the package's `README.txt`. The required files depend on the exported model.
+
+| File | Action |
+|---|---|
+| `model.c`, `model.h` | Compile the source and include the header. A self-contained operator graph carries its implementation. |
+| `runtime/` if present | Add this include directory and compile the sources listed in `bundled_runtime.sources`. For a built-in classifier, `--bundle-runtime` can package the required library files. Otherwise link the matching [C library](../ai_baseon_c/README.md). |
+| `example.c` | Standalone entry point for a smoke test. Omit it when your firmware already has a `main`. |
+| `manifest.json` | Host record of model identity, layout, precision and resource estimates. Keep it with the build. |
+| `README.txt` | Use the target-specific compiler flags and source list provided here. |
+
+Enable C99 in Keil or use `-std=c99` in GCC. Start with strict floating-point behavior and disable contraction where required by the package. Avoid fast math for reference comparisons. Check the target's math library, linker map, startup code, FPU enablement and task context handling. To link several models, use unique `--prefix` values and separate include paths for the generated headers.
+
+<a id="arm-targets"></a>
+### Arm CPU, integer backend and floating-point ABI
+
+Use automatic selection if the target project supplies suitable architecture flags. Select portable scalar C for a common baseline. Select an explicit core and features only after checking the actual processor. A CPU family name alone may leave optional units unspecified.
+
+- On Cortex-M4, M7 and M33, DSP and the FPU are separate settings. A scalar integer backend can still use hardware floating point. Check single versus double precision on M7.
+- On Cortex-A7 and A9, check NEON and floating-point support. Cortex-A35 and A53 profiles target AArch64.
+- `hard` and `softfp` can both use hardware floating-point instructions. The calling conventions differ. `soft` uses software floating point. Match all linked objects and libraries to the project ABI.
+
+For example, request scalar integer kernels and a single-precision FPU using the hard-float ABI:
+
+```sh
+python ai_baseon_c/tools/convert_model.py model.pth --runtime-target cortex-m4 --arm-backend scalar --arm-fpu single --arm-float-abi hard --plan
+```
+
+<a id="riscv"></a>
+### RISC-V
+
+Match the ISA, ABI and runtime state to the chip. RV32IMC and RV32IMAC profiles use software floating point. RV32IMAFC can use a single-precision FPU. Use Nuclei Xxldsp only on compatible RV32 implementations. Zve32x and RV64GCV require vector support and enabled vector state. Confirm the exact flags in the generated package and the toolchain's supported ISA strings.
+
+```sh
+python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/rv32 --runtime-target rv32imc --ram-budget-bytes 32768
+```
+
+<a id="deployment-budget"></a>
+### Enforce memory limits
+
+Choose **Model limits** for the amount left for inference alone. Choose **From device capacity** for total available RAM or Flash. Enter KiB in Studio and bytes on the command line or through MCP. Leave an unknown device capacity blank.
+
+```sh
+python ai_baseon_c/tools/convert_model.py model.pth --plan --device-ram-bytes 65536 --device-flash-bytes 262144 --reserved-ram-bytes 8192 --reserved-flash-bytes 32768 --stack-bytes 2048
+```
+
+The planner subtracts reserved space, the total stack allowance and additional float I/O buffers before selecting kernels. If a model-only limit is also given, the tighter constraint wins. Keep the same options for export. Inspect `resources` in the plan or manifest.
+
+- Known RAM equals all aligned workspaces, persistent states, float input and output arrays, application reserves and the stack allowance, minus I/O already included in application reserves. Each concurrent instance owns its buffers. Counts are totals across instances. The default float API uses four bytes per element even with INT8 weights.
+- Use `--reuse-input` or `--reuse-output` only for application buffers already counted in reserved RAM. Input, output and workspace still require disjoint storage. An unspecified stack allowance leaves peak stack use unknown.
+- Known Flash includes shared parameters once and the application reserve. `within_known_limits` only applies to declared limits and known costs. For `exceeded`, inspect `ram_shortfall_bytes` and `flash_shortfall_bytes` for this candidate. Changing a limit can change the selected candidate. Confirm final code size, alignment and stack usage in the firmware.
+
+#### Model-only limits
+
+- **Flash budget** covers model arrays. Reserve space for executable code, libraries, read-only application data and alignment separately.
+- **RAM budget** covers the configured contexts. For `--usage stream`, include persistent state. Use `--instances` for concurrent contexts. They may share read-only constants. Reserve the input, output, stacks, interrupts and other tasks separately.
+- **Contiguity** matters. A workspace must fit in one available region. If memory is fragmented, optionally supply sizes using repeated `--ram-region`. The planner does not concatenate separate banks into one buffer.
+- Confirm `deployment_budget` and target `sizeof` checks, then examine the linked ELF or map file. The compiler's actual alignment and the firmware's stack use matter.
+
+```sh
+python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/limited --precision int8 --flash-budget-bytes 262144 --ram-budget-bytes 65536
+python ai_baseon_c/tools/convert_model.py stream.pth --plan --usage stream --instances 2 --ram-region 65536 --ram-region 65536
+```
+
+<a id="joint-plan"></a>
+<a id="arm-schedule"></a>
+### Compare schedules on Arm
+
+Use **Tools → Plan RAM and Flash** for an eligible dynamic INT8 convolution graph with automatic target selection and integer requantization. This search needs available sizes rather than addresses. It evaluates memory layout, recomputation and kernel choices. For a compatible existing export, use **Tools → Compile and schedule for Arm**. Install a supported cross-compiler or pass its path with `--compiler`.
+
+```sh
+python ai_baseon_c/tools/convert_model.py --joint model.pth --ram-bytes 24576 --flash-bytes 147456 --emit-trials --output-dir build/joint
+```
+
+Read `schedule.json`. An unmeasured selection is provisional. Link one object at a time with the header for its layout. Copy `timings.template.json` to `timings.json` and enter measured cycles from at least five identical, ordered inputs per candidate. Keep clocks, compiler, memory placement and timing boundaries constant. Check the outputs against the same host C reference and retain the required integrity fields. Then run:
+
+```sh
+python ai_baseon_c/tools/convert_model.py --joint model.pth --ram-bytes 24576 --flash-bytes 147456 --timings build/joint/timings.json --output-dir build/selected
+```
+
+For an existing package, `python ai_baseon_c/tools/convert_model.py --schedule build/network --core m4 --output-dir build/trial --emit-trials` generates eligible trials. Studio does not program a board automatically. Verify the selected firmware again after linking.
+
+<a id="c-api"></a>
+## 9. Call the model from C
+
+The default prefix is `ai_model`. Initialize one workspace per concurrent caller. Call `predict` once per input after a successful initialization. The following example uses static storage for a single serial caller.
+
+```c
+#include "model.h"
+
+static ai_model_workspace_t workspace;
+
+/** @brief Initialize once. Zero means the workspace is ready. */
+int32_t init_inference(void)
+{
+    return ai_model_init(&workspace, sizeof(workspace));
+}
+
+/** @brief Run the default path on one preprocessed, contiguous input. */
+int32_t predict(const float *input, size_t input_count, float *output, size_t output_capacity)
+{
+    return ai_model_run(input, input_count, output, output_capacity, &workspace);
+}
+```
+
+Pass **bytes** to `ai_model_init`. Pass **elements** to inference functions. Use exactly `AI_MODEL_INPUT_ELEMENTS` for the input and at least `AI_MODEL_OUTPUT_ELEMENTS` for output capacity. The generated RGB example has 1,152 input elements and four output elements. Read outputs only on success. Keep input, output and workspace separate. When using a memory pool, call `ai_model_workspace_size()` and `ai_model_workspace_alignment()`. Both values are in bytes.
+
+| Entry point | Input | Availability and behavior |
+|---|---|---|
+| `ai_model_run` | `const float *` | All packages. Uses the selected precision in a single-path build. **Defaults to FP32 in a dual-path build.** |
+| `ai_model_run_fp32` | `const float *` | `fp32` or `both`. Explicit reference path. |
+| `ai_model_run_quantized` | `const float *` | `int8`, `int16` or `both`. Explicit quantized path with floating-point input. |
+| `ai_model_run_int8` | `const uint8_t *` | Quantized packages. Accepts unsigned input bytes. The selected internal precision still applies. |
+
+The byte input uses $x=(q-z)s$. Defaults are `--input-scale` of $1/255$ and `--input-zero-point` of 0, representing $[0,1]$. Use the real training convention. The value 255 does not necessarily occur in each sample. Avoid stretching a frame just to fill the byte range. For signed floating-point inputs to a general graph, prefer `ai_model_run_quantized`. Built-in time-series classifiers can encode floats through the byte interface and clip values outside its range.
+
+To trace a call, start at the default entry near the end of `model.c`. In a general graph, the node numbers match `manifest.json`. Each execution block identifies its output type, shape and byte offset from the start of `workspace->arena`. Inspect the result before a later node reuses the same storage. See the [execution walkthrough in Chinese](../CONTRIBUTING.md#runtime-flow).
+
+<a id="recurrent-projection"></a>
+### Recurrent input and feedback projections
+
+In **Memory and operators**, select the projection strategy and **Recurrent projections and state** when available. By default the planner considers input shape, activation traffic and memory limits.
+
+- `--recurrent-block 1` uses less temporary storage. `--recurrent-block 2` can read one weight row for two available input steps. Each step retains its own scale. Hidden-state updates remain sequential. An odd final step runs alone.
+- `--recurrent-policy dynamic` is the default. It scales the input and hidden vectors independently per step.
+- `--recurrent-policy mixed` temporarily encodes feedback as INT16 while keeping INT8 weights. Check long sequences and allow additional workspace. Hidden width must not exceed 512.
+- `--recurrent-policy bounded` uses a fixed hidden scale of $1/127$ for bounded tanh RNN, GRU or standard LSTM states. Avoid this policy for ReLU RNNs.
+
+Check `memory.recurrent` in the plan and `recurrent` in the manifest for block size and estimated weight reads. The estimates exclude cache effects. In GRU, the reset gate multiplies the projected hidden contribution including its bias. In LSTM, both the hidden and cell states matter.
+
+<a id="fixed-gates"></a>
+### Gate functions
+
+**Recurrent gate functions** selects the implementation of Sigmoid and Tanh. The automatic policy can share a 516-byte integer lookup table across eligible INT8 layers. With a tight constant budget, a size-focused plan or manual scheduling, the planner can use floating point. Use `--fixed-gates` to request the table or `--no-fixed-gates` to select floating-point gates. The table's fractional precision is independent of feed-forward requantization. Hidden and cell states stay FP32. Evaluate long sequences because errors feed into later steps.
+
+<a id="streaming"></a>
+### Preserve state across blocks
+
+Ordinary inference starts from zero state on every call. Look for `AI_MODEL_STREAM_FEATURES` in `model.h` and `streaming` in the manifest. A stream is supported when one unidirectional recurrent module consumes the model input directly and no other branch rereads that input. That module may have multiple layers. A bidirectional model needs future data.
+
+```sh
+python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/stream --precision int8 --usage stream --fixed-gates
+```
+
+For a quantized stream, reset once per independent sequence. Submit nonoverlapping blocks in time order. The stream context includes workspace and state. Use `ai_model_stream_size()` or `streaming.total_bytes` per stream.
+
+```c
+#include "model.h"
+
+static ai_model_stream_t stream;
+
+/** @brief Start a new independent sequence. */
+int32_t start_sequence(void)
+{
+    return ai_model_stream_reset(&stream, sizeof(stream));
+}
+
+/** @brief Append a block to the current sequence. */
+int32_t push_block(const float *features, size_t elements, float *scores, size_t capacity)
+{
+    return ai_model_stream_run_quantized(features, elements, scores, capacity, &stream);
+}
+```
+
+<a id="stream-data"></a>
+### Prepare a streaming check
+
+Use one row per input block in an NPZ file. Keep blocks from the same sequence together. `stream_start` has one 0 or 1 per block. The first entry and each new sequence start use 1. For supported short blocks, pad the row on the right and supply the valid length in `stream_steps`. Check `streaming.min_steps` and `max_steps`. A head that reads earlier time positions may require a full block.
+
+For a model accepting up to eight steps with eight features each, the following example sends 11 steps from `first` and eight from `second`.
+
+```python
+import numpy as np
+
+blocks = np.zeros((3, 8, 8), dtype=np.float32)
+blocks[0] = first[:8]
+blocks[1, :3] = first[8:11]
+blocks[2] = second[:8]
+np.savez("eval_stream.npz", inputs=blocks.reshape(3, -1),
+         stream_start=[1, 0, 1], stream_steps=[8, 3, 8])
+```
+
+Generate optional reference outputs with the same resets and valid lengths. To tune feedback, use a separate training file with at least 16 blocks from at least four sequences. Set `--calibration-samples` high enough to include the whole file. Compare early and late blocks. Do not replay overlapping windows into a persistent state.
+
+<a id="matrix-sensitivity"></a>
+<a id="device-profile"></a>
+### Test mixed precision and measured costs
+
+For supported single-output recurrent graphs, start from the dynamic policy. Under **Tune with training data**, select the automatic search or disable it and choose **Mixed precision per matrix**. The host compiles candidate C paths. Eligible input, feedback and linear projections can use temporary INT16 encodings. Check both workspace and error on long sequences.
+
+```sh
+python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/mixed --precision int8 --usage stream --fixed-gates --calibration-method sensitivity --calibration-data train_stream.npz --calibration-samples 10000 --verify-data eval_stream.npz
+```
+
+For device-aware selection, enable **Use target measurements → Export benchmark.zip first** or add `--profile-candidates` to an eligible search. Build each candidate separately and fill in `profile.json` with the device and build, clock frequency, P95 cycles, firmware bytes and stack high-water mark. Keep candidate IDs and signatures. Repeat with identical model, samples and settings, disable the first checkbox and supply the measured JSON via `--device-profile` or the file chooser. This profile compares quantization candidates. The `timings.json` file in [Arm scheduling](#arm-schedule) compares compiled schedules.
+
+<a id="validation"></a>
+## 10. Verify the result and troubleshoot
+
+<a id="host-check"></a>
+### Build a repeatable acceptance test
+
+Open **Input and output contract** in Studio or pass `--io-contract io.json` on export. Use a UTF-8 JSON object up to 64 KiB. For example, a grayscale binary classifier can declare the following fields.
+
+```json
+{"layout":"NCHW","channels":["gray"],"unit":"gray level","mean":[0],"std":[255],"labels":["horizontal","vertical"],"state_reset":"each_call"}
+```
+
+Omit unknown fields. Layouts include `NC`, `NT`, `NCL`, `NLC`, `NTC`, `TNC`, `NCT`, `NCHW`, `NHWC`, `NCTHW` and `NTHWC`. List channels in C-axis order and labels in zero-based output order. The caller applies `(raw − mean) / std` with equally sized lists of length one or the channel count. Use `each_call` for independent inputs and `stream_start` for streams. The exporter records these declarations in `io_contract` and checks dimensions. It cannot infer channel semantics or detect swapped axes of equal length. It does not add preprocessing.
+
+Set maximum absolute error and minimum accuracy independently. Leave a field blank to measure without enforcing it. Read `acceptance.numerical` for error and reference, and `acceptance.task` for task quality. Missing labels cannot produce a classification pass. **Checks and errors** lists up to 20 errors with zero-based indices into `inputs`. Threshold failures block publication. The automation interfaces include the measured evidence in the failure response.
+
+1. Match the preprocessing, input order and output semantics of the training model. Keep real, small, large, boundary and all-zero inputs.
+2. Compare PyTorch with FP32 C on the same samples to isolate capture or layout issues.
+3. Compare FP32 C with quantized C. In a `both` build call the explicit functions. Check maximum absolute error, RMSE and the metric for the task. Classification accuracy needs labels. Recall for class $c$ is $TP_c/(TP_c+FN_c)$. Macro recall weights each evaluated class equally.
+4. Repeat with the final target compiler and firmware. Check workspace size, stack high-water mark, linked image, output differences, repeated calls, cold initialization and steady-state cycles. Use the same memory placement and inputs for timing comparisons.
+
+In **Compress and validate**, **Compare FP32 outputs** compares the baseline and current candidate before quantization. Accuracy changes are shown in percentage points (pp). A drop from 90% to 70% is −20 pp. Run the separate C check below for quantization error.
+
+With GCC on PATH, request a host check before publishing a package. The following thresholds are examples for a labeled classifier.
+
+```sh
+python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/checked --precision int8 --verify-data eval.npz --verify-min-accuracy 0.90 --verify-protect 0
+```
+
+`--verify-max-abs` limits the largest output error against an explicit reference or, for a quantized path without a supplied reference, the FP32 C baseline. `--verify-min-accuracy` needs labels. Repeat `--verify-protect` to protect class recall. Include examples for every protected class. See `manifest.json → host_check` for entry points, metrics and the first lost or recovered predictions. Indices start at zero.
+
+| Symptom | Check first |
+|---|---|
+| The import only lists tensors | Supply the factory and input. Check the model version and any shared key prefixes. |
+| The wizard stops | Read the first failed stage. A later stage marked as skipped has not been verified. Check the Python environment and model factory before retrying. |
+| A supported operator is rejected | Check the exact function, ranks, arguments, consumer of any indices, evaluation mode and [operator limits](#operators). |
+| A graph has no integer connection | Inspect branch consumers, activations and pooling. Omit forced requantization for a baseline. Review the resulting manifest. |
+| A deployment exceeds the budget | Check the largest contiguous block, stream count, tables and reserves. Try the RAM or constant-size goal and compare the new plan. |
+| INT8 looks identical in speed to FP32 | Check the selected C entry point in a dual build, actual layer coverage, compiler flags and memory traffic. |
+| Predictions change after several blocks | Compare sequence boundaries, valid step counts, reset rules and gate functions. Verify a full sequence in its original order. |
+| Compilation or linking fails | Match the package source list, include paths, C99 mode, ABI, math library and unique model prefixes. Check for a duplicate `main`. |
+
+<a id="operators"></a>
+## Appendix. PyTorch operator checklist
+
+This checklist covers PyTorch. For a single-file ONNX graph, use the [ONNX import steps](#onnx) and the [node and attribute table](operators.md#onnx). For the exact PyTorch signatures, see the [full reference](operators.md#pytorch). The command `python ai_baseon_c/tools/convert_model.py model.pth --plan --precision fp32` checks a supported checkpoint without writing a deployment package.
+
+Here `nn` means `torch.nn` and `F` means `torch.nn.functional`. Capture checks the operations visible to Torch FX, including their arguments. Use finite FP32 tensors with one to four nonempty dimensions. A general graph may reuse a layer or branch. Loops with a fixed iteration count can be unrolled during capture. Tensor-dependent Python control flow cannot be captured this way.
+
+A supported graph can use FP32 operators inside a quantized package. INT8 needs a quantizable projection or an eligible Abs or SiLU operation. INT16 needs a quantizable projection. Read the manifest for actual integer connections and fusions. See the [full function index in Chinese](operators.md) for additional aliases.
+
+| Family | PyTorch forms | Key constraints |
+|---|---|---|
+| Convolution | `nn.Conv1d`, `nn.Conv2d`, `F.conv1d`, `F.conv2d`, `torch.conv1d`, `torch.conv2d` | NCL or NCHW. Fixed parameters. Groups divide input and output channels. For depthwise, groups equal input channels greater than one. Same padding requires unit stride. |
+| Linear | `nn.Linear`, `F.linear` | Last dimension equals `in_features`. Fixed weights, optional bias. |
+| Normalization | `nn.BatchNorm1d/2d`, `nn.InstanceNorm1d/2d`, `nn.LayerNorm`, `nn.GroupNorm` and corresponding `F.batch_norm`, `F.instance_norm`, `F.layer_norm`, `F.group_norm` | BatchNorm needs fixed running statistics. LayerNorm uses trailing dimensions. GroupNorm splits axis 1 into equal groups. |
+| Inference identity | `nn.Identity`, `nn.Dropout`, `nn.Dropout1d`, `nn.Dropout2d` | Evaluation mode. Remove randomness and forward hooks. |
+| Padding | `F.pad` and 1D/2D ZeroPad, ConstantPad, ReflectionPad, ReplicationPad and CircularPad modules | Fixed nonnegative sizes, last axis first. Each reflected side is shorter than its axis. Circular padding per side cannot exceed the axis length. |
+| Pooling | 1D and 2D `nn.MaxPool`, `nn.AvgPool`, `nn.AdaptiveMaxPool` and `nn.AdaptiveAvgPool` families and their functional forms | Keep values only. If indices are returned, leave them unused. Fixed windows support stride and padding. Adaptive pooling uses a fixed output size. |
+| Reductions | `torch.mean`, `sum`, `amax`, `amin` and tensor methods. `torch.max` or `min` with a single fixed axis | Use explicit dimensions and retain at least one output dimension. For max/min use only `.values` or item 0. |
+| Resize | `nn.Upsample`, `F.interpolate`, `nn.UpsamplingNearest2d`, `nn.UpsamplingBilinear2d` | Specify either size or scale. Use nearest or nearest-exact for 1D/2D, linear for 1D, bilinear for 2D. Omit `align_corners` for nearest modes. Antialiasing is unsupported. |
+| Activations | `nn.ReLU`, `ReLU6`, `LeakyReLU`, `Hardtanh`, `Sigmoid`, `Tanh`, `Hardsigmoid`, `Hardswish`, `SiLU`, `GELU`, `Softplus` and their supported functional forms | GELU accepts `none` and `tanh` approximations. Softplus needs a positive constant beta and finite threshold. |
+| Magnitude and clipping | `abs(x)`, `torch.abs`, `torch.absolute`, `x.abs()`, `x.absolute()`, `torch.clamp`, `torch.clip` and tensor methods | Clipping needs at least one finite scalar bound. |
+| Probabilities | `nn.Softmax`, `nn.Softmax2d`, `nn.LogSoftmax`, `F.softmax`, `F.log_softmax` | Specify the class axis where applicable. Avoid applying Softmax twice. |
+| Arithmetic | `+`, `-`, unary minus, `*`, `torch.add`, `sub`, `subtract`, `neg`, `negative`, `mul`, `multiply` and tensor methods | Broadcasting aligns trailing dimensions. Use `alpha=1` for addition and subtraction. A per-channel 2D gate usually needs shape `[1,C,1,1]`. |
+| Selection and joins | `torch.where(x >= 0, a, b)`, `torch.cat`, `concat`, `concatenate`, `stack` | For this selection pattern the three runtime tensors have equal shape and the comparison uses a finite scalar. Both branches execute. Stack needs equal shapes. Concatenation needs equal sizes outside the join axis. |
+| Layout | `nn.Flatten`, `torch.flatten`, `reshape`, `squeeze`, `unsqueeze`, `transpose`, `swapaxes`, `swapdims`, `permute`, their tensor forms, `x.view`, `x.contiguous()` | Preserve element count when reshaping. At most one inferred dimension. A view must match the underlying layout. |
+| Shapes and indexing | `x.shape`, `x.size`, `x.dim()`, `x.ndim`, `len(x)`, `torch.numel`, `x[:, -1, :]`, `x[..., ::2]` | Static dimensions, integer indices, positive slice steps and at most one ellipsis. Use `unsqueeze` for a new axis. Empty tensors, scalars and tensor masks are unsupported. |
+| Recurrent | `nn.RNN` (tanh or ReLU), `nn.GRU`, `nn.LSTM` | Fixed sequences, optional bias, multiple layers and bidirectional inference. Omit explicit initial states. LSTM requires `proj_size=0`. For persistent state see [streaming](#streaming). |
+
+Prefer out-of-place expressions for shared tensors, input tensors and views. Some in-place activations and arithmetic can be used on fresh, single-use intermediates. Keep `argmax`, index-dependent unpooling, general `torch.matmul`, transposed or 3D convolution, cell-by-cell recurrent modules and data-dependent Python branches outside the captured graph. If you change a model to make it exportable, compare its output with the trained model before quantization.

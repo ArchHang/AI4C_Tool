@@ -3,31 +3,33 @@
 import decimal
 import re
 
-METHODS = {
-    "线性头 SVD（CNN）": "svd",
-    "剪枝后蒸馏（需训练数据）": "distillation",
-    "重建引导通道剪枝（CNN，需校准）": "reconstruction",
-    "Taylor + 重建（需校准）": "taylor",
-    "FPGM 冗余通道": "fpgm",
-    "L1 结构化（基线）": "structured",
-    "非结构化置零（实验）": "unstructured",
-}
+from .i18n import labels, tr
 
-PRECISIONS = {"INT8 · 量化推理": "int8", "INT16 · 高精度量化": "int16",
-              "FP32 · 浮点参考": "fp32", "INT8 + FP32 · 双版本": "both"}
-DEPLOYMENT_GOALS = {
-    "自动均衡（推荐）": "balanced",
+METHODS = labels({
+    "分类头低秩分解 · SVD": "svd",
+    "结构化剪枝与知识蒸馏": "distillation",
+    "基于重建的通道剪枝": "reconstruction",
+    "Taylor 剪枝与重建": "taylor",
+    "几何中位数剪枝 · FPGM": "fpgm",
+    "L1 范数结构化剪枝": "structured",
+    "非结构化剪枝": "unstructured",
+})
+
+PRECISIONS = labels({"INT8 · 量化推理": "int8", "INT16 · 整数量化": "int16",
+              "FP32 · 浮点参考": "fp32", "INT8 + FP32 · 同时导出": "both"})
+DEPLOYMENT_GOALS = labels({
+    "均衡（推荐）": "balanced",
     "推理速度优先": "speed",
     "RAM 占用优先": "ram",
-    "Flash 参数空间优先": "flash",
-}
-SCALINGS = {"最大绝对值 · MaxAbs": "maxabs", "最小重建误差 · MSE": "mse",
-            "最小二乘细化 · Refine": "refine"}
-DEPTHWISE_MODES = {"整张量定标": "tensor", "逐通道定标": "channel", "保留 FP32": "fp32"}
-CACHE_POLICIES = {"常量直读": "none", "复制到工作区 RAM · 跨平台": "copy", "SRAM 预打包 · Cortex-M DSP": "packed"}
+    "最小化常量存储": "flash",
+})
+SCALINGS = labels({"最大绝对值 · MaxAbs": "maxabs", "最小均方误差 · MSE": "mse",
+            "最小二乘优化": "refine"})
+DEPTHWISE_MODES = labels({"逐张量量化": "tensor", "逐通道量化": "channel", "保留 FP32": "fp32"})
+CACHE_POLICIES = labels({"直接读取常量": "none", "复制到工作区": "copy", "DSP 权重预打包": "packed"})
 GRAPH_CANDIDATE_HINT = ("此算子图可直接量化并导出 C。要剪枝，请在训练环境缩减网络后重新保存计算图，"
                         "并用相同输入比较原模型和压缩模型的输出。")
-METHOD_HINTS = {
+METHOD_HINTS = labels({
     "distillation": "先裁去通道，再让小模型学习原模型的输出。至少需要 8 个代表性训练样本。",
     "svd": "压缩 CNN 分类头；完整有效秩通常更稳妥。",
     "reconstruction": "用校准激活选择通道并补偿权重；仅支持当前 CNN。",
@@ -35,105 +37,266 @@ METHOD_HINTS = {
     "fpgm": "根据权重相似性删除冗余单元，无需校准数据。",
     "structured": "按权重 L1 大小删除通道，用于建立对照。",
     "unstructured": "仅置零，不缩小稠密数组，也不会自动加速。",
-}
+})
 
-HELP = {
-    "goal": "先满足已应用的预算，再比较同一精度的执行方案。\n"
-            "均衡模式尽量避免重算，在整数方案中优先节省 RAM。速度优先更看重"
-            "可直接传递整数的输出规模。两者均按计算图估算，不代表实测耗时。\n"
-            "RAM 优先允许重算部分点积。Flash 优先比较常量数组，不含程序代码。"
-            "导出后请用目标设备和独立数据验证。",
-    "adaptive": "仅用于静态 INT8。启用后要求图中存在可用的定点连接，"
-                "根据溢出边界为卷积、全连接选择 28 至 48 位小数。"
-                "请检查导出后的分数变化。",
-    "static_head_profile": "选择训练时保存的静态输出层 JSON，并沿用拟合时的权重定标方式。导出时核对模型、激活量程、校准样本及分类头量化。留空使用普通均衡校准。",
-    "target": "自动模式按目标编译选项选择可用内核。需要跨平台标量实现时请选择通用 C。"
-              "F407 严格模式给出 Armv7-M 软浮点编译参数。\n"
-              "RISC-V 请按芯片指令集和 ABI 选择。IMC、IMAC 使用软浮点，IMAFC 使用单精度。"
-              "Xxldsp 只适用于支持该扩展的芯来 RV32。Zve32x 和 RV64GCV 需要启用向量状态。"
-              "使用导出包 README.txt 中的参数编译和链接整个固件。",
-    "depthwise": "仅影响量化路径中的深度卷积。\n"
-                 "默认逐通道定标。每个输入通道有独立步长，适合幅度相差大的特征。\n"
-                 "整张量定标共用一个步长，较弱通道可能全部变为零。仅在验证集确认无损后选用。\n"
-                 "保留 FP32 可避免该层量化误差，通常会增加参数占用。需要至少一个其他可量化算子。\n"
-                 "建议用同一批验证输入比较精度和目标设备耗时。",
-    "calibration_method": "MinMax 按观测范围定标。LP3 用无标签校准数据搜索静态 INT8 激活范围，"
-                          "平衡舍入与截断误差，可能损失极端值。请用独立数据验证。"
-                          "输出重建用至少 16 个训练样本调整权重舍入，"
-                          "无需标签，不增加板端参数。导出耗时较长，请用独立数据核对任务精度。"
-                          "均衡校准使用带标签的训练数据拟合分类偏置，保护类别可能增加误报。",
-    "precision": "INT8 对矩阵权重逐输出通道量化。通用图的绝对值和 SiLU 直接处理有符号整数码，也可独立导出。\n"
-                 "INT16 用 16 位权重与输入编码做乘法，64 位累加。激活函数保留浮点。适合对误差敏感的通用图，可能更慢。\n"
-                 "FP32 保留原始参数。双版本同时导出 INT8 与 FP32，便于对拍。\n"
-                 "改变精度不会改变稠密图的理论 MAC。",
-    "maxabs": "maxabs · 最大绝对值\n每行 s=max(max(|w|)/L, 1e−12)，q=clip(round(w/s),−L,L)。INT8 的 L=127，INT16 的 L=32767。\n"
-              "优点：计算快，覆盖该通道的权重范围。\n缺点：少数异常大值可能使大多数小权重的量化步长过粗。",
-    "refine": "最小二乘细化 · Refine\n在 MSE 网格搜索后，逐行调整量化步长并重新编码。"
-              "只保留能降低该行权重误差的更新，最多迭代 8 次。\n"
-              "增加转换时间，不增加模型数组和推理计算。任务精度仍需验证。",
-    "mse": "mse · 最小重建均方误差\n逐通道搜索 maxabs 范围的 50%～100%（101 个候选，含基线），"
-           "选使 mean((w-q×s)²) 更小的尺度。\n优点：可降低权重重建误差。\n"
-           "缺点：转换较慢，可能裁剪大权重；权重误差变小不保证分类准确率提高。",
-    "pruning": "蒸馏：先做结构化剪枝，再使用原模型的软输出拟合小模型。部署形状和同配置 FPGM 相同。\n"
-               "SVD：只压缩当前 CNN 无非线性的两层线性头；保留完整秩可近似保持浮点映射。\n"
-               "重建引导：用下一层激活协方差评估删除代价，贪心删卷积通道并做岭回归补偿，再压缩分类头。仅当前 CNN。\n"
-               "Taylor：利用独立校准输入估计敏感性，联动删除通道/隐藏单元，再重建分类头。\n"
-               "FPGM：根据权重向量之间的距离删除冗余单元，无需数据。\n"
-               "L1：优先移除权重绝对值之和较小的通道或隐藏单元。\n"
-               "置零：不改变尺寸，本库稠密 C 内核不因此减少 MAC 或数组。",
-    "amount": "结构化方法：每个可剪层请求删除此比例，至少保留 1 个单元；不是全网参数减少比例。\n"
-              "SVD：只改变 CNN 线性头的秩，保留数受输出类别数限制；不剪卷积。\n"
-              "重复执行会继续压缩当前候选。精度需用独立验证数据确认。",
-    "calibration": "校准输入用于选择要保留的单元和重建权重，不是最终验收数据。\n"
-                   "Taylor 与重建引导方法使用原模型输出，不使用文件中的类别标签；最多 128 个样本。\n"
-                   "请从训练数据中准备具有代表性的 .npy/.npz 或 manifest.csv，"
-                   "与验证集分开。输入格式、scale/zp 与验证数据相同。",
-    "metrics": "MAC：batch=1 的稠密乘加次数，无法直接换算 MCU 耗时。\n"
-               "常量负载：导出数组的字节数，不含代码、链接器布局，不等于 Flash。\n"
-               "工作区下界：缓冲区成员之和，不含 ABI 对齐、栈和调用方 I/O。",
-    "input": "uint8 输入按 x=(q-zero_point)×scale 还原。浮点数据应已完成训练所用预处理。\n"
-             "scale 必须为有限正数，zero point 为 0～255 的整数；请勿凭默认值猜测训练预处理。",
-    "cache": "常量直读：权重留在只读常量区，不增加卷积权重缓存。\n"
-             "RAM 原样复制：初始化时把预算内的 INT8 卷积核复制到可写工作区，推理复用。默认预算 4096 字节。\n"
-             "SRAM 预打包：为合适的卷积预先扩展和排列权重，减少 Cortex-M4/M7 DSP 内核的重复读取与转换。\n"
-             "代价：增加工作区 RAM，并有首次初始化成本；其他后端自动回退。\n"
-             "速度取决于目标芯片与内存配置，必须分别实测；该选项不是所有平台的加速保证。",
-    "activations": "动态模式按当前输入定标，不需要数据集。静态模式使用训练样本预先固定步长，"
-                   "超出范围会饱和。INT8 可另选 Q28 减少层间浮点转换。循环图使用动态定标。",
-    "recurrent_block": "1 步需要较少的工作区。2 步让相邻输入共享权重，"
-                       "增加投影暂存。隐藏状态始终按时间顺序更新。"
-                       "自动模式按形状、优化目标与预算选择，速度请在目标设备复核。",
-    "recurrent_policy": "建议使用逐步动态定标。实验选项适合比较独立短序列。\n"
-                        "固定步长按 1/127 编码隐藏状态，仅限 Tanh RNN 或标准 LSTM。"
-                        "Q28 合并两路点积，部分处理器会变慢。\n"
-                        "两种选项都可能改变预测，长时间连续输入请保留默认值。",
-    "structure": "结构图展示逻辑节点。融合层或 Flatten 可以复用缓冲区。\n"
-                 "理论 MAC 只统计乘加，不含偏置、激活、池化及量化开销。\n"
-                 "未知 state_dict 不能仅凭权重形状可靠还原连接关系。",
-    "reconstruction": "重建引导通道剪枝（仅本工程 CNN）\n"
-                      "根据下一层校准激活的协方差，以组 OBS 方式贪心删除卷积通道，并用岭回归补偿中间层；"
-                      "末端拟合原模型 logits，再用 SVD 合并连续线性分类头。\n"
-                      "优点：真正缩小稠密形状，同时考虑通道相关性与输出重建。\n"
-                      "限制：只拟合校准分布，免训练不代表无精度损失；必须使用独立验证集。",
-}
+# Each base key explains the usual choice. Suffixes are stable option IDs,
+# independent of the language used to display the drop-down list.
+HELP = labels({
+    "goal": (
+        "均衡适合第一次导出。工具先检查预算，再尽量少重复计算、少用 RAM。\n"
+        "速度和存储难以兼顾时，再选择最紧张的那一项。"
+    ),
+    "goal.speed": (
+        "速度优先会尽量让更多中间结果直接用整数传给下一层，可能多用 RAM。\n"
+        "这是根据计算图做的估算。请在目标设备上计时确认。"
+    ),
+    "goal.ram": (
+        "RAM 不够时选这项。工具可以重新计算部分结果，少留一份临时数据。\n"
+        "这样可能省内存，也可能让每次推理变慢。"
+    ),
+    "goal.flash": (
+        "Flash 紧张时选这项。工具优先缩小权重和其他常量数组，可能放弃部分加速。\n"
+        "程序代码还要占空间，请核对最终链接结果。"
+    ),
+    "adaptive": (
+        "自动模式按权重选择小数位数，用来把乘加结果换算到下一层的范围。\n"
+        "通常保留自动即可。改小数位数不会把 INT8 权重变成更宽的整数。"
+    ),
+    "adaptive.manual": (
+        "手动指定 16 到 48 位小数。位数太少会增加舍入误差，太多会缩小可表示的范围。\n"
+        "适合复现实验。动态推理仍会在可能溢出或倍率接近零时调整。"
+    ),
+    "adaptive.adaptive": (
+        "各通道的换算倍率差距很大时可试倍率归一化。动态模式分通道选位，静态模式共用安全位数。\n"
+        "小倍率可能更准确。请用同一批样本核对误差和耗时。"
+    ),
+    "static_head_profile": (
+        "一般留空。只有为这份模型和校准数据拟合过分类头时，才选择对应的 JSON。\n"
+        "它会改变分类分数。权重定标等配置不匹配时导出会停止。"
+    ),
+    "target": (
+        "不确定芯片型号时先选自动，由目标工程的编译选项决定可用指令。需要标量代码时选通用 C。\n"
+        "指定内核前请核对芯片支持的指令集，再按部署包 README.txt 编译。"
+    ),
+    "arm_integer": (
+        "芯片支持 DSP 或 NEON 时，开启后可一次处理多个数据。选错可能导致程序无法运行。\n"
+        "关闭 DSP 仍可使用浮点单元。A7、A9 使用 NEON 需要启用硬件浮点。"
+    ),
+    "arm_float": (
+        "已有工程时优先沿用其设置。没有浮点单元或未启用时选 soft。\n"
+        "hard 和 softfp 都能使用硬件浮点，但传参规则不同。模型和固件必须使用兼容的规则，否则可能链接失败。"
+    ),
+    "depthwise": (
+        "逐张量让所有通道共用一个量化步长，所需的步长数据较少。\n"
+        "如果强信号掩盖了弱信号，改用逐通道，再比较同一批输入的结果。"
+    ),
+    "depthwise.channel": (
+        "逐通道为每个通道单独选择量化步长。信号强弱差别大时，能更好地保留弱信号。\n"
+        "需要额外保存步长，计算开销也可能增加。"
+    ),
+    "depthwise.fp32": (
+        "只有深度卷积保留浮点，便于排查这一层的量化误差。参数通常更大。\n"
+        "图中还需要其他可量化的算子。"
+    ),
+    "calibration_method": (
+        "MinMax 用校准样本里看到的最小值和最大值确定范围，适合快速试跑。\n"
+        "少量极端值可能拉宽范围，使普通输入的细节变少。"
+    ),
+    "calibration_method.lp3": (
+        "L3 会尝试多个范围，优先减小较大的误差。无需标签，校准更久。\n"
+        "少数极端值可能被截断，验证时请包含这些情况。"
+    ),
+    "calibration_method.reconstruct": (
+        "输出重建用至少 16 个无标签训练样本调整权重的取整方向，使输出更接近浮点模型。\n"
+        "导出更慢，设备端无需额外参数。"
+    ),
+    "calibration_method.balanced": (
+        "类别均衡校准需要带标签的样本。它会调整分类偏置，可用于减少指定类别的漏检。\n"
+        "漏检减少时，误报也可能增多。请同时检查两项。"
+    ),
+    "precision": (
+        "INT8 适合先试。每个量化权重占 1 字节，通常比 FP32 省空间。\n"
+        "取整会改变输出。请用独立样本验证，实际速度取决于芯片和算子。"
+    ),
+    "precision.int16": (
+        "INT8 误差偏大时可试 INT16。每个量化权重占 2 字节，能保留更多细节。\n"
+        "使用 64 位累加，部分计算仍用浮点，可能比 INT8 慢。"
+    ),
+    "precision.fp32": (
+        "FP32 保留原始浮点权重，适合作为精度对照。每个权重占 4 字节。\n"
+        "如果设备放不下，可换 INT8 或 INT16，再比较输出。"
+    ),
+    "precision.both": (
+        "同时导出 INT8 和 FP32，便于用相同输入检查量化前后的输出。\n"
+        "保留两套参数会增加存储占用。正式部署时可只导出验证过的一种。"
+    ),
+    "maxabs": (
+        "MaxAbs 按每个通道最大的权重绝对值确定步长。转换快，适合第一次尝试。\n"
+        "若少数特别大的权重让小权重都变成零，可改试 MSE。"
+    ),
+    "refine": (
+        "最小二乘会在 MSE 的基础上继续微调步长，只有权重误差变小时才保留调整。\n"
+        "转换更慢，设备上的数组和计算量不增加。"
+    ),
+    "mse": (
+        "MSE 会尝试多个步长，选择能让还原后的权重整体更接近原值的一个。\n"
+        "转换更慢，少数大权重可能被截断。权重误差变小不保证分类准确率提高。"
+    ),
+    "pruning": (
+        "压缩会生成一个候选模型，原文件保留。先尝试较小比例，再用独立数据检查输出。\n"
+        "如果效果变差，可以恢复原模型。"
+    ),
+    "pruning.svd": (
+        "SVD 只压缩兼容 CNN 末尾连续的线性层，不改卷积层。\n"
+        "保留的维度越少，分类头通常越小，也越可能丢失区分类别的信息。"
+    ),
+    "pruning.distillation": (
+        "蒸馏先删通道，再让小模型模仿原模型的输出。至少准备 8 个有代表性的训练样本。\n"
+        "比直接剪枝耗时，可能找回部分精度。"
+    ),
+    "pruning.reconstruction": (
+        "通道重建会尝试删除影响较小的卷积通道，再用校准数据调整剩余权重。\n"
+        "只适用于兼容的 CNN。校准数据要覆盖实际场景，否则新输入可能误差很大。"
+    ),
+    "pruning.taylor": (
+        "Taylor 用校准样本估计删掉哪些通道或隐藏单元影响最小，再调整分类头。\n"
+        "需要额外计算。样本与实际输入差异大时可能选错。"
+    ),
+    "pruning.fpgm": (
+        "FPGM 优先删掉功能可能重复的通道或隐藏单元，依据是权重相似程度。\n"
+        "无需样本即可剪枝。相似的权重仍可能各有用途，导出前请验证。"
+    ),
+    "pruning.structured": (
+        "L1 优先删除权重绝对值总和较小的通道或隐藏单元。无需样本，适合快速试验。\n"
+        "小权重也可能很关键，先用较小比例。"
+    ),
+    "pruning.unstructured": (
+        "非结构化剪枝把部分权重改成零，数组尺寸保持不变。\n"
+        "当前稠密内核仍会做这些乘加。若想减小部署文件，请选能删除整个通道的方法。"
+    ),
+    "amount": (
+        "例如填 20，结构化剪枝会尝试从每个可剪层删去约 20% 的单元。全网参数量的降幅会不同。SVD 只调整分类头。\n"
+        "再次压缩会继续处理当前候选。"
+    ),
+    "calibration": (
+        "从训练集挑选典型输入，用于决定保留哪些通道或调整权重。可选 .npy、.npz 或 manifest.csv。\n"
+        "预处理要与实际使用时一致。另留一批样本做最终验证。"
+    ),
+    "metrics": (
+        "MAC 是一次输入的乘加次数，不能直接换算成毫秒。参数存储量只算导出数组，程序代码也要占 Flash。\n"
+        "工作区下限不含对齐、栈和输入输出缓冲。给设备分配 RAM 时要留余量。"
+    ),
+    "inventory": (
+        "这里统计文件里的权重、偏置和运行统计等所有张量，共享数据可能重复计数。\n"
+        "补充模型结构后，才能估算计算量和部署时需要的内存。"
+    ),
+    "input": (
+        "每增加 1 个 uint8 编码，实际输入增加一个步长。例如零点为 0、步长为 1/255 时，255 还原为 1。\n"
+        "请填写对应的小数并沿用训练时的预处理。步长必须大于 0。"
+    ),
+    "zero_point": (
+        "输入零点是表示实际数值 0 的 uint8 编码，范围为 0 到 255。\n"
+        "例如零点填 128，编码 128 就代表 0。填错会让整批输入一起偏移。"
+    ),
+    "cache": (
+        "直接从常量区读取权重，不额外占用缓存 RAM。内存紧张时先用这项。\n"
+        "如果常量区读取慢且有空闲 RAM，可试复制到工作区。"
+    ),
+    "cache.copy": (
+        "初始化时把预算内的 INT8 卷积权重复制到 RAM，后续推理可以重复读取。\n"
+        "常量区较慢时可能加速。需要更多 RAM，首次初始化也会更久。"
+    ),
+    "cache.packed": (
+        "提前按 DSP 计算顺序整理适用的卷积权重，减少运行时的重复转换。\n"
+        "需要更多 RAM 和初始化时间。不支持的内核仍使用常规路径，请实测速度。"
+    ),
+    "cache_budget": (
+        "填写愿意分给卷积权重缓存的 RAM 字节数，留空使用默认预算。它只限制这部分缓存。\n"
+        "数值增大可能容纳更多层，也会挤占其他功能可用的内存。"
+    ),
+    "activations": (
+        "动态模式每次根据当前输入确定范围，无需校准数据。输入变化大时先选它。\n"
+        "每次推理需要额外计算范围。"
+    ),
+    "activations.static": (
+        "静态模式用代表性训练样本提前确定范围，可减少推理时的计算。\n"
+        "超出范围的值会被截断。请用独立数据检查少见和极端输入。"
+    ),
+    "recurrent_block": (
+        "自动模式按网络形状、优化目标和预算选择一次处理几个时间步。\n"
+        "无论选哪项，隐藏状态仍按原来的时间顺序更新。"
+    ),
+    "recurrent_block.1": (
+        "单步投影一次只处理一个时间步，需要的临时空间较小。\n"
+        "适合 RAM 紧张的设备，但可能多次读取相同权重。"
+    ),
+    "recurrent_block.2": (
+        "双步投影让相邻两个时间步共用一次权重读取，可能加快推理。\n"
+        "需要额外暂存结果，隐藏状态仍按顺序更新。"
+    ),
+    "gates": (
+        "自动模式按资源预算在整数查表与浮点计算之间选择。优先省 Flash 时可能改用浮点。\n"
+        "两种方法的输出会有细微差异，请用完整序列验证。"
+    ),
+    "gates.q20": (
+        "整数查表用预先算好的数值近似门函数。多层共用 516 字节的表，可能减少重复计算。\n"
+        "表格有精度限制，请检查长序列的输出。"
+    ),
+    "gates.float": (
+        "直接用浮点计算门函数，省去整数查找表。适合 Flash 紧张或需要排查查表误差时使用。\n"
+        "没有硬件浮点的设备可能更慢。"
+    ),
+    "recurrent_policy": (
+        "逐时间步调整隐藏状态的量化范围，适合幅度随时间变化的序列。\n"
+        "每步都要计算范围。如果误差随时间累积，可试混合精度。"
+    ),
+    "recurrent_policy.mixed": (
+        "用 INT16 临时保存反馈给下一步的隐藏状态，权重仍为 INT8，有助于减少长序列误差。\n"
+        "每个隐藏单元约多用 1 字节，支持的隐藏宽度不超过 512。"
+    ),
+    "recurrent_policy.bounded": (
+        "隐藏状态有明确上下限时可固定范围，省去每步寻找峰值的工作。\n"
+        "较小的状态值可能被舍成零，请先检查长序列结果。"
+    ),
+    "match": (
+        "用 GCC 比较多种量化设置，耗时更长。只有输入时比较与浮点输出的差距，有标签时还会检查分类结果。\n"
+        "至少 16 个样本。连续流需至少 4 条序列、共 16 块，并在 .npz 中提供 stream_start，样本上限要覆盖整份文件。"
+    ),
+    "device": (
+        "没有实测数据可以留空。要按设备耗时选择方案，先导出性能测试包，逐个测量并填写 profile.json。\n"
+        "再取消勾选并选取该文件。两次的模型、训练数据和设置要一致。工具不会连接设备。"
+    ),
+    "verify": (
+        "选择未参与校准的样本，检查导出的 C 模型。带标签时还能统计准确率。\n"
+        "连续流请用 .npz。stream_start 中 1 表示新序列，0 表示延续。短块用 stream_steps 标明实际步数。"
+    ),
+    "max_error": (
+        "填入允许的最大输出差值，例如 0.05。任何一个输出超过上限，验证就会失败。\n"
+        "留空表示不设这项门槛。差值按模型输出的单位计算。"
+    ),
+    "min_accuracy": (
+        "有分类标签时可设最低准确率，例如 0.95 表示至少 95% 的样本要判对。\n"
+        "低于门槛会验证失败。没有标签时请留空。"
+    ),
+})
 
 
 def _kib_bytes(text: str, label: str) -> int:
     """Accept plain decimal KiB amounts that represent exact, nonnegative byte counts."""
     value = text.strip()
     if len(value) > 24 or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value):
-        raise ValueError(f"{label}请填写非负数，单位 KiB。")
+        raise ValueError(tr("{0}请填写非负数，单位 KiB。", label))
     amount = decimal.Decimal(value) * 1024
     if amount != int(amount):
-        raise ValueError(f"{label}换算后需为整数个字节。")
+        raise ValueError(tr("{0}换算后需为整数个字节。", label))
     return int(amount)
 
 
 def _available(name: str, capacity: str, reserve: str) -> int:
-    total = _kib_bytes(capacity, name + " 总容量")
-    reserved = _kib_bytes(reserve, name + " 预留")
+    total = _kib_bytes(capacity, name + tr(" 总容量"))
+    reserved = _kib_bytes(reserve, name + tr(" 预留"))
     if total == 0 or reserved > total:
-        raise ValueError(f"{name} 总容量须大于零，预留不能超过总容量。")
+        raise ValueError(tr("{0} 总容量须大于零，预留不能超过总容量。", name))
     return total - reserved
 
 
@@ -146,9 +309,10 @@ def export_limits(flash: str, ram: str, flash_reserve: str, ram_reserve: str) ->
 def _budget_line(name: str, capacity: str, reserve: str, required: int) -> tuple[str, bool]:
     available = _available(name, capacity, reserve)
     difference = available - required
-    status = "至少超出" if difference < 0 else "最多余下"
-    return (f"{name}    可分配 {available:,} B    下界 {required:,} B    "
-            f"{status} {abs(difference):,} B", difference < 0)
+    status = tr("至少超出") if difference < 0 else tr("最多余下")
+    return (tr(
+        "{0}    可分配 {1:,} B    下界 {2:,} B    {3} {4:,} B",
+        name, available, required, status, abs(difference)), difference < 0)
 
 
 def selection_summary(search: dict) -> str:
@@ -158,22 +322,24 @@ def selection_summary(search: dict) -> str:
     if decision == "native":
         return ""
     if decision == "budget_exceeded":
-        return "当前预算不足"
+        return tr("当前预算不足")
     if decision == "projection_grouping":
-        return f"循环层使用 {row['recurrent_block']} 步输入投影"
+        return tr("循环层使用 {0} 步输入投影", row['recurrent_block'])
     if decision == "no_integer_path":
-        return "没有可直连的整数层，保留浮点后处理"
+        return tr("没有可直连的整数层，保留浮点后处理")
     if decision == "integer_over_budget":
-        return "定点方案超出预算，使用浮点重定标"
+        return tr("定点方案超出预算，使用浮点重定标")
     if decision == "floating_ranked_first":
-        return "按当前目标选用浮点重定标"
+        return tr("按当前目标选用浮点重定标")
     outputs = search["projection_outputs"]
     count = sum(value == "q28" for value in outputs.values())
-    text = f"{count} 个卷积或全连接输出直接传递整数"
+    text = tr("{0} 个卷积或全连接输出直接传递整数", count)
     if decision in ("without_tables", "fewer_tables"):
-        text += "，部分激活使用浮点以节省查表空间"
+        text += tr("，部分激活使用浮点以节省查表空间")
     if decision == "without_replay_layers":
-        text += "，部分输出使用浮点以减少重算"
+        text += tr("，部分输出使用浮点以减少重算")
+    if decision == "without_transport":
+        text += tr("，部分数据变换保留浮点以满足存储预算")
     return text
 
 
@@ -184,7 +350,7 @@ def deployment_budget(report: dict, flash: str, sram: str, flash_reserve: str,
     parameters = summary.get("deployed_parameter_bytes")
     workspace = summary.get("workspace_bytes_lower_bound")
     if parameters is None or workspace is None:
-        raise ValueError("缺少部署估算，请导入支持导出的模型并更新估算。")
+        raise ValueError(tr("缺少部署估算，请导入支持导出的模型并更新估算。"))
     from model_converter.budget import aligned_workspace
     info = report["deployment"]
     if info.get("workspace_members"):
@@ -195,87 +361,90 @@ def deployment_budget(report: dict, flash: str, sram: str, flash_reserve: str,
     memory, sram_exceeded = _budget_line("SRAM", sram, sram_reserve, required)
     lines = [constants, memory, ""]
     if budget:
-        mode = "连续流" if budget["usage"] == "stream" else "单次推理"
-        lines.append(f"{mode}    {budget['instances']} 份 × {budget['context_bytes']:,} B")
+        mode = tr("连续流") if budget["usage"] == "stream" else tr("单次推理")
+        lines.append(tr("{0}    {1} 份 × {2:,} B", mode, budget['instances'], budget['context_bytes']))
     if info.get("streaming"):
         stream = info["streaming"]
-        lines.append(f"可选流式上下文    {stream['total_bytes']:,} B（已含单次工作区，"
-                     f"另需预留状态 {stream['additional_bytes']:,} B）")
+        lines.append(tr(
+            "可选流式上下文    {0:,} B（已含单次工作区，另需预留状态 {1:,} B）",
+            stream['total_bytes'], stream['additional_bytes']))
     buffers = info.get("q28", {}).get("dynamic_buffers", {})
     if buffers:
         replay = sum(item["dot_passes"] == 2 for item in buffers.values())
-        lines.append(f"动态 Q28    保留累加值 {len(buffers) - replay} 层，重算点积 {replay} 层")
+        lines.append(tr("动态整数重定标    保留累加值 {0} 层，重算点积 {1} 层", len(buffers) - replay, replay))
         if replay:
             partial = [item for item in buffers.values() if item.get("mode") == "partial"]
             if partial:
                 saved = sum(item["retained_channels"] for item in partial)
-                lines.append(f"部分重算    其中 {len(partial)} 层合计可复用 {saved:,} 个通道的结果")
+                lines.append(tr("部分重算    其中 {0} 层合计可复用 {1:,} 个通道的结果", len(partial), saved))
             extra = sum(item["extra_macs"] for item in buffers.values())
-            lines.append(f"重算开销    约增加 {extra:,} 次乘加（按稠密卷积或全连接估算）")
+            lines.append(tr("重算开销    约增加 {0:,} 次乘加（按稠密卷积或全连接估算）", extra))
     arena = info.get("arena", {})
     largest = arena.get("largest_peak_buffers", [])
     if largest:
-        items = "、".join(f"{v['owner']} 占 {v['bytes']:,} B" for v in largest[:2])
-        lines.append(f"峰值节点 {arena['peak_live_index']}    {items}")
+        items = "、".join(tr("{0} 占 {1:,} B", v['owner'], v['bytes']) for v in largest[:2])
+        lines.append(tr("峰值节点 {0}    {1}", arena['peak_live_index'], items))
     tiles = info.get("q28", {}).get("channel_tiles")
     if tiles:
-        lines.append(f"静态分块    {len(tiles)} 组卷积按通道分块，点积次数不变")
+        lines.append(tr("静态分块    {0} 组卷积按通道分块，点积次数不变", len(tiles)))
     if info.get("scratch_reuse_bytes"):
-        lines.append(f"临时缓冲复用    已节省 {info['scratch_reuse_bytes']:,} B")
+        lines.append(tr("临时缓冲复用    已节省 {0:,} B", info['scratch_reuse_bytes']))
     arrays = info.get("array_payload_by_parameter", {})
     if arrays:
         largest = max(arrays, key=arrays.get)
-        lines.append(f"最大参数    {largest}    {arrays[largest]:,} B")
+        lines.append(tr("最大参数    {0}    {1:,} B", largest, arrays[largest]))
     widths = {"float": 4, "int32_t": 4, "int": 4, "int16_t": 2, "int8_t": 1, "uint8_t": 1}
     buffers = {m["name"]: widths[m["type"]] * m["elements"] for m in info.get("workspace_members", [])}
     if buffers:
         largest = max(buffers, key=buffers.get)
-        lines.append(f"最大工作区成员    {largest}    {buffers[largest]:,} B")
+        lines.append(tr("最大工作区成员    {0}    {1:,} B", largest, buffers[largest]))
     if info.get("workspace_peak_node"):
-        lines.append(f"浮点区峰值节点    {info['workspace_peak_node']}")
+        lines.append(tr("浮点区峰值节点    {0}", info['workspace_peak_node']))
     if info.get("quant_scratch_node"):
         size = f"    {buffers['codes']:,} B" if "codes" in buffers else ""
-        lines.append(f"编码区峰值节点    {info['quant_scratch_node']}{size}")
+        lines.append(tr("编码区峰值节点    {0}{1}", info['quant_scratch_node'], size))
     return "\n".join(lines), flash_exceeded or sram_exceeded
 
 
 def percent(value):
-    return "未提供标签" if value is None else f"{100 * value:.2f}%"
+    return tr("未提供标签") if value is None else f"{100 * value:.2f}%"
 
 
 def reduction(before, after):
     if before is None or after is None:
-        return "未知"
+        return tr("未知")
     if before == 0:
-        return "无变化" if after == 0 else "新增"
+        return tr("无变化") if after == 0 else tr("新增")
     ratio = 100 * (before - after) / before
-    return f"减少 {ratio:.2f}%" if ratio >= 0 else f"增加 {-ratio:.2f}%"
+    return tr("减少 {0:.2f}%", ratio) if ratio >= 0 else tr("增加 {0:.2f}%", -ratio)
 
 
 def validation_view(result):
     if not result:
-        return {"headline": "尚未验证当前候选", "tone": "pending", "reference": "—", "candidate": "—",
-                "delta": "—", "agreement": "—", "scope": "选择独立验证数据后点击“比较原始与候选”。",
+        return {"headline": tr("尚未验证当前候选"), "tone": "pending", "reference": "—", "candidate": "—",
+                "delta": "—", "agreement": "—", "scope": tr("选择独立验证数据后点击“运行 FP32 对比”。"),
                 "errors": ""}
     old, new = result.get("reference_accuracy"), result.get("candidate_accuracy")
     if old is None or new is None:
-        headline, tone, delta = "已比较输出 · 任务准确率未知", "pending", "无标签"
+        headline, tone, delta = tr("已比较输出 · 任务准确率未知"), "pending", tr("无标签")
     else:
         difference = (new - old) * 100
-        delta = f"{difference:+.2f} 个百分点"
-        headline = "此批样本准确率下降 · 请降低压缩强度或恢复模型" if difference < 0 else "此批样本准确率未下降 · 仍需独立验收"
+        delta = tr("{0:+.2f} 个百分点", difference)
+        headline = tr("此批样本准确率下降 · 请降低压缩强度或恢复模型") if difference < 0 else tr("此批样本准确率未下降 · 仍需独立验收")
         tone = "warning" if difference < 0 else "good"
     agreement = result.get("prediction_agreement")
     elapsed = result.get("elapsed_seconds")
-    scope = f"{result.get('samples', 0):,} 个样本 · CPU / PyTorch FP32"
+    scope = tr("{0:,} 个样本 · CPU / PyTorch FP32", result.get('samples', 0))
     if elapsed is not None:
-        scope += f" · 比较用时 {elapsed:.2f} s（含准备，不是设备推理耗时）"
+        scope += tr(" · 比较用时 {0:.2f} s（含准备，不是设备推理耗时）", elapsed)
     context = result.get("evaluation_context", {})
     if context.get("calibration_overlap"):
-        headline, tone = "验证数据与校准数据相同 · 仅供诊断", "warning"
+        headline, tone = tr("验证数据与校准数据相同 · 仅供诊断"), "warning"
     return {"headline": headline, "tone": tone, "reference": percent(old), "candidate": percent(new),
             "delta": delta, "agreement": "—" if agreement is None else percent(agreement), "scope": scope,
-            "errors": f"输出误差：RMSE {result.get('rmse', 0):.4g} · 最大绝对误差 {result.get('max_abs_error', 0):.4g}"}
+            "errors": tr(
+                "输出误差：RMSE {0:.4g} · 最大绝对误差 {1:.4g}",
+                result.get('rmse', 0), result.get('max_abs_error', 0))}
 
 
 def change_description(change):
@@ -283,11 +452,11 @@ def change_description(change):
     names = {value: key for key, value in METHODS.items()}
     title = names.get(method, method)
     old, new = change.get("weights_before"), change.get("weights_after")
-    detail = f" · 矩阵权重 {old:,} → {new:,}" if old is not None and new is not None else ""
+    detail = tr(" · 矩阵权重 {0:,} → {1:,}", old, new) if old is not None and new is not None else ""
     if method == "svd" and "rank" in change:
-        detail += f" · 保留秩 {change['rank']}"
+        detail += tr(" · 保留秩 {0}", change['rank'])
         if change.get("exact_linear_rank_retained"):
-            detail += "（完整有效秩，FP32 仅有舍入差异）"
+            detail += tr("（完整有效秩，FP32 仅有舍入差异）")
         else:
-            detail += "（截断秩，可能损失精度）"
+            detail += tr("（截断秩，可能损失精度）")
     return title + detail

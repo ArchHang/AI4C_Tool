@@ -1,20 +1,22 @@
 # AI4C Tool 开发与维护
 
-[用户使用手册](docs/guide.md) · [算子速查](docs/operators.md) · [许可范围](NOTICE.md) · [收尾要求](AGENTS.md)
+[中文手册](docs/guide.md) · [English user guide](docs/guide.en.md) · [算子速查](docs/operators.md) · [算法技术手册](docs/algorithms.md) · [许可范围](NOTICE.md) · [收尾要求](AGENTS.md)
 
 <a id="layout"></a>
 ## 工程目录
 
-从仓库根目录运行本文命令。产品代码与验证代码放在 `ai_baseon_c/`，用户文档集中在 `docs/`。
+从仓库根目录运行本文命令。要集成模型，先读[使用手册](docs/guide.md)。要修改工具，先找下面的代码入口，再按[验证范围](#checks)选择测试。开发环境以仓库内的依赖清单为准。
 
 | 要修改的内容 | 位置及职责 |
 |---|---|
 | C 算子和平台支持 | [include/ai_baseon_c/](ai_baseon_c/include/ai_baseon_c) 声明公共接口。[src/](ai_baseon_c/src) 实现 CNN、RNN、LSTM 和平台选择，`src/kernels/` 放平台内核 |
 | 构建和安装 | [CMakeLists.txt](ai_baseon_c/CMakeLists.txt)、[Makefile](ai_baseon_c/Makefile) 与 `cmake/` |
 | 用户入口 | [prepare_graph.py](ai_baseon_c/tools/prepare_graph.py) 准备计算图，[convert_model.py](ai_baseon_c/tools/convert_model.py) 执行转换，[model_studio_gui.py](ai_baseon_c/tools/model_studio_gui.py) 启动桌面程序 |
-| 转换器 | [tools/model_converter/](ai_baseon_c/tools/model_converter) 负责图捕获、形状校验、量化、内存规划和 C 生成。`tools/library_sources.py` 收集独立运行库文件 |
+| AI 与脚本 | [ai4c.py](ai_baseon_c/tools/ai4c.py) 和 [ai4c_agent/](ai_baseon_c/tools/ai4c_agent/) 共用参数表与受限子进程。新增字段时同步检查 CLI、MCP、[Skill](.agents/skills/ai4c-deploy/SKILL.md) 及 [集成测试](ai_baseon_c/tests/python/test_model_agent.py)。量化与代码生成统一调用转换器 API |
+| 转换器 | [tools/model_converter/](ai_baseon_c/tools/model_converter) 负责图捕获、形状校验、量化、内存规划和 C 生成。`tools/arm_profiles.py` 定义 Arm 目标组合、编译检查与链接参数，`tools/library_sources.py` 收集独立运行库文件 |
 | 图形工作台 | [tools/model_studio/](ai_baseon_c/tools/model_studio) 负责导入、分析、剪枝、验证和交付。Windows 打包方案在 [packaging/windows/](ai_baseon_c/packaging/windows) |
-| 回归和兼容性验证 | [tests/](ai_baseon_c/tests) 下的 `test_*.c` 覆盖算子，`python/` 覆盖转换和桌面服务，`verify_*.py` 覆盖跨模块功能。目标专用程序按目录隔离 |
+| 单元测试 | [tests/c/](ai_baseon_c/tests/c) 放 C 单测与编译探针，[tests/python/](ai_baseon_c/tests/python) 放 Python 回归用例 |
+| 独立验收 | [tests/validation/](ai_baseon_c/tests/validation) 放跨模块验证脚本。[QEMU](ai_baseon_c/tests/qemu)、[F446](ai_baseon_c/tests/f446) 和 [H743](ai_baseon_c/tests/h743) 各用独立目录 |
 | 固定测试输入 | [tests/fixtures/](ai_baseon_c/tests/fixtures) 中的 `recurrent/` 同时保存 C 头文件及 Python 的 NPZ 参考。`benchmark-summary.json` 用于检验报告计算与绘图，`studio_packaged_factory.py` 用于打包流程检查 |
 
 ### 从输入到部署包
@@ -28,7 +30,7 @@
 | 规划通用图 | 确定融合、定标、重算、上采样、流式状态和每个缓冲区的生存期，得到 `GraphLayout` | `graph_ops.py` 定义算子类别和张量约束，`graph_plan.py` 处理融合，`graph_q28.py` 和 `graph_resize.py` 选择路径，`graph_resources.py` 调用 `graph_memory.py` 分配空间 |
 | 生成 C | 依据选定布局执行可选校准和权重量化，生成 C、头文件和清单 | `emitter.py` 分派，`c_graph.py` 生成公共接口和内置分类器。通用图由 `graph_kernels.py` 选择内核和配置，`graph_execution.py` 连接调用，`graph_emit.py` 组装文件 |
 | 发布 | 在临时目录完成导出和验证后发布完整目录。部署包中的 `manifest.json` 描述实际配置 | `publication.py` 管理目录及冲突恢复，`tools/library_sources.py` 收集依赖。Studio 的 `services.py` 复用同一次规划并补充分析和来源 |
-| [动态 Q28 联合规划](docs/guide.md#joint-plan) | 由同一张已校验图生成一组连续工作区布局，按布局重新编译，核对总 RAM、Flash 和可选栈上限 | `graph_resources.joint_layouts` 调用现有生命周期校验和重算规划，`joint_schedule.py` 管理候选和发布，`arm_object.py` 核算段与帧，`measurements.select_joint` 只对可比较的设备计时排序 |
+| [动态整数重定标联合规划](docs/guide.md#joint-plan) | 由同一张已校验图生成一组连续工作区布局，按布局重新编译，核对总 RAM、Flash 和可选栈上限 | `graph_resources.joint_layouts` 调用现有生命周期校验和重算规划，`joint_schedule.py` 管理候选和发布，`arm_object.py` 核算段与帧，`measurements.select_joint` 只对可比较的设备计时排序 |
 | [可选的 Arm 编译与调度](docs/guide.md#arm-schedule) | 保持已发布的图、量化和工作区不变，编译若干内核实现并选择一份 `model.o` | `graph_q28.py` 判断层的适用条件，`arm_layers.py` 组合逐层候选，`compiler_schedule.py` 编译、去重和发布。`arm_object.py` 分析目标文件，`measurements.py` 核对实测数据并排序 |
 
 **供脚本和 AI 助手使用。** 先用 [`--plan`](docs/guide.md#plan) 或下方的 Python 接口检查部署方案。修改的是模型定义、导出选项或生成器时，重新生成整包。应用层仅通过生成的 `model.h` 调用，避免把手工改动留在可重建的文件中。
@@ -48,7 +50,60 @@ else:
     print(plan["budget"])
 ```
 
-### 修改时怎样划分职责
+<a id="runtime-flow"></a>
+### 从一次推理读懂代码
+
+先打开导出目录的 `model.h`，确认输入元素数、工作区和公开入口。再从 `model.c` 末尾的 `ai_model_run` 跟进实际分支。下图使用默认前缀，虚线表示只在符合条件时出现的路径。两条路线共用调用约定，断点位置由导出方式决定。
+
+```mermaid
+flowchart TD
+    Init["初始化工作区 ai_model_init"] --> Run["每次输入调用 ai_model_run"]
+    Run -->|fp32 或 both| Float["ai_model_run_fp32"]
+    Run -->|int8 或 int16| Quant["ai_model_run_quantized"]
+    Byte["已编码的字节输入 ai_model_run_int8"] --> Check["检查长度、对齐和缓冲区"]
+    Float --> Check
+    Quant --> Check
+    Check --> Graph["通用图在 model.c 内执行"]
+    Check --> Builtin["内置分类器调用运行库"]
+    Graph -.-> First["first 直接处理首层输入"]
+    Graph -.-> Advance["advance 推进循环状态"]
+    Graph --> Execute["execute 执行余下节点"]
+    First --> Execute
+    Advance --> Execute
+    Builtin --> Conv["cnn.c 卷积块和分类头"]
+    Builtin --> Cell["rnn.c 或 lstm.c 时间循环"]
+```
+
+**通用计算图**的 `manifest.json` 包含 `nodes`。节点编号从 0 开始，输入编号 `-1` 表示模型输入。用编号在执行段搜索 `节点`，可以看到来源、合并执行的算子、结果类型、形状和字节偏移。深图可能拆成多个 `_part_` 函数，按调用顺序读。视图可以与原张量共享地址，融合的中间值也可能只在寄存器中存在。流式模型的 `_advance_` 负责更新状态，`_execute_` 负责后续计算。普通单次调用从零状态开始，连续输入要使用导出的流式接口。
+
+**内置分类器**在 `model.c` 中组装参数，调用独立的 C 库。量化入口中的 `_infer_int8` 接收输入码。若包内有 `runtime/`，按 `bundled_runtime.sources` 编译，调试时打开该包中的对应文件。单独链接静态库时检查使用的头文件和库是否来自同一版本。
+
+#### 跟踪一个通用图中的张量
+
+用 [generate_example_models.py](ai_baseon_c/tools/generate_example_models.py) 的 `--image-graph` 示例导出动态 INT8 包。模型输入形状为 `[1, 3, 16, 24]`。下面以一种实际布局为例。修改形状、精度或内存预算后，地址以重新导出的代码为准。
+
+| 在执行段查找 | 计算与存储 | 适合检查的值 |
+|---|---|---|
+| 节点 0 至 1 | 卷积与 ReLU 产生 FP32 特征图 | 首层入口的 `input_step` 和输入编码。量化点积也可以写出浮点结果 |
+| 节点 2 | 最大池化写入 `workspace->arena + 3072u` | 指针类型为 `float *`，起始字节偏移为 `3072 × 4 = 12288` |
+| 节点 3 至 4 | 深度卷积逐通道读取输入步长，ReLU 后保留 INT8 编码 | 输入步长见 `channel_steps`，输出码从偏移 0 开始，输出步长见 `q28_step[0]` |
+| 节点 5 至 6 | 全局平均池化输出 8 个编码，展平只改变形状 | 先转换为字节指针，再加 `768u`，实际偏移为 768 字节。此时 `q28_step[0]` 已更新 |
+| 节点 7 | 全连接读取节点 5 的视图 6 和新步长，得到 4 个 FP32 分数 | 在复制到 `logits` 前查看结果。偏移 0 此时已经复用 |
+
+在目标节点完成后、下一次写入前设置断点，成对记录编码和步长。按 `实数值 ≈ (编码 − 零点) × 步长` 与浮点参考比较。检查 `manifest.json` 的 `unsigned_relu`，若当前节点使用全部 256 个码值，内存中仍按有符号字节保存，零点为 −128。不要把 `scratch_offsets_bytes` 中的临时输入位置当作节点输出。
+
+#### 根据问题定位源码
+
+| 观察到的现象 | 先看哪里 | 接着检查什么 |
+|---|---|---|
+| 通用图中某层数值首先偏离 | [graph_execution.py](ai_baseon_c/tools/model_converter/graph_execution.py) 中的 `_stages` 和生成的 `graph_cfg_编号` | 对照该调用引用的参数和步长。搜索 `内嵌源码` 找到对应模板，由 [graph_kernels.py](ai_baseon_c/tools/model_converter/graph_kernels.py) 选择实现 |
+| 融合后看不到某个输出，或同一地址出现不同值 | [graph_plan.py](ai_baseon_c/tools/model_converter/graph_plan.py) 与 [graph_memory.py](ai_baseon_c/tools/model_converter/graph_memory.py) | 核对最后一个消费者和下一次写入。`graph_comments.py` 只解释已选方案，执行和地址分配分别由生成器与规划器负责 |
+| 独立卷积的边缘或奇数列出错 | [cnn.c](ai_baseon_c/src/cnn.c) 的 `conv2d_int8_run_with_scratch` 与 [cnn_validation.h](ai_baseon_c/src/cnn_validation.h) | [nn_conv_window.h](ai_baseon_c/src/kernels/nn_conv_window.h) 区分完整窗口和补零边界。[nn_conv_patch.h](ai_baseon_c/src/kernels/nn_conv_patch.h) 处理 DSP 双窗口和末列 |
+| 独立卷积点积一致，输出码相差一位 | [nn_conv_requant.h](ai_baseon_c/src/kernels/nn_conv_requant.h) | 对照逐通道倍率、偏置、舍入与限幅。动态路径可缓存点积，空间不足时由调用方选择不带暂存区的重算路径 |
+| 循环分类器仅从第二帧开始偏离 | [recurrent_internal.h](ai_baseon_c/src/recurrent_internal.h) 中的 `nn_recurrent_frame` 和 `nn_recurrent_store_hidden` | 先核对上一帧的状态码、步长和零点，再进入 [rnn.c](ai_baseon_c/src/rnn.c) 或 [lstm.c](ai_baseon_c/src/lstm.c) 的单步函数。LSTM 的记忆状态保留 FP32 |
+| 只在某个后端变慢 | 对同一模型和输入检查实际编译选项及反汇编 | 独立库从 [nn_dot.h](ai_baseon_c/src/kernels/nn_dot.h) 查后端选择，通用图看内嵌内核。对照目标文件的代码段和编译器栈报告，再用目标设备测时 |
+
+## 修改代码时的职责边界
 
 - **增加算子**时，在 `graph_ir_capture.py` 解析 PyTorch 调用，用 `graph_ir_lower.py` 处理卷积、填充、池化和归一化的等价转换。先在 `graph_ir_ops.py` 独立校验参数与形状，再同步静态校准、工作区复用规则、C 代码生成和[算子速查](docs/operators.md)。使用 `test_model_graph_operators.py` 对照生成的 C 与 PyTorch，覆盖正常、拒绝、分支和量化路径。
 - **改变内存或量化策略**时，在规划器里同时计算启用条件和开销。静态校准在导出时通过 `input_data.py` 读取数据。预览只计入表的大小。新增的逐行常量、对齐填充或临时数据必须有对应的预算边界测试。
@@ -56,21 +111,25 @@ else:
 - **修改前端或自动化接口**时，保持 `model_converter` 独立于 `model_studio` 和 Tk。新增影响部署的选项应进入 `DeploymentOptions`，经命令行、Python、Studio 逐一验证。`test_model_deployment_plan.py` 对照规划、预览、清单和独立编译，`test_repository_tools.py` 检查导入方向与循环依赖。
 - **新增调度策略**时，在 `optimization.py` 中限制合法候选并记录可复算的成本。所有候选共用部署评估器，禁止借机切换精度、定标粒度或校准方式。只在确定方案后读取校准样本和生成 C。检查 `ArenaTrace.verify` 是否覆盖新临时区的完整生命周期。用 `test_model_auto_compiler.py` 验证边界、候选选择和生成代码的结果。
 - **增加导出后的卷积选择**时，先在图规划中证明几何、缓冲区、定标和融合顺序等价，再让生成代码在层入口选路。编译参数只从固定开关和已校验的节点序号生成。保留整网对照，检查默认构建、尺寸优先、禁用 DSP、负 BN、奇数边缘与累加值重算。测试见 `test_model_graph_deployment.py`、`test_model_ports.py` 和 `tests/qemu/check_arm_kernels.py`。
+- **修改行窗口或循环层内联**时，运行 `tests/qemu/check_arm_kernels.py --cases narrow separable pool-mixed rnn-fixed lstm-fixed` 和 `tests/qemu/check_riscv.py --cases narrow rnn-fixed lstm-fixed`，按本机安装位置提供工具链路径。使用 `narrow` 核对包含边界补零的整行与标量输出。还需检查 `--optimize flash`、不对齐的层宽和双模式导出，避免用单一模型的加速结果扩大适用条件。
 
 - **新增导出后的内核开关**时，保留未定义宏时的行为，确认开关不会关闭必要的数值或内存检查。改变优化等级、目标内核或编译器后重新生成候选。用 `test_model_ports.py` 检查资源上限和错误计时，使用 `test_model_graph_deployment.py` 和 `tests/qemu/check_arm_kernels.py` 对照标量输出。禁止用目标文件大小或汇编指令数推断实测延迟。
 
-### 文件如何归类
+## 文件保留与清理
 
 | 内容 | 存放与保留方式 |
 |---|---|
-| 部署包、编译和打包结果 | `build/` 或 `ai_baseon_c/build/`。GNU Make 的 `BUILD_DIR` 必须在后者内。Windows 桌面成品在 `ai_baseon_c/build/windows-x64/` |
+| 部署包、编译和打包结果 | 仓库根目录的 `build/` 或 `ai_baseon_c/build/`。GNU Make 的 `BUILD_DIR` 在后者内。Windows 打包输出到 `windows-x64/`，核验后的候选包放 `releases/<版本>/`，目录和校验清单一起保留 |
 | 一次性文件 | `.work/<任务>/`。确认交付物和复核流程不再使用后清理 |
 | 公开测试结果 | [实板验证报告](results/README.md)记录适用条件、测量方法、取舍和已知风险。[汇总表](results/benchmarks.csv)只包含脱敏的配置和聚合指标 |
-| 原始输出、固件、恢复备份和详细实验记录 | 本地 `results/<项目>_<日期>/`，同组材料放在一起。保留原始数据、版本、限制和复现命令，不放入用户手册 |
+| 原始输出、固件、恢复备份和详细实验记录 | 按项目和日期放在本地 `results/`。无外部路径引用的已结束项目可整组移入 `results/archive/`。保留输入、命令、版本和失败记录 |
 | 训练数据、业务模型及开发环境 | 本地 `datasets/`、`speech/`、`vision/`、`integration/`、`environment_migration/` 等独立目录。公开源码检出不依赖这些内容 |
 
 `tools/train_models.py` 默认在 `ai_baseon_c/build/marker-training/run-*/model/` 生成合成模型的参考数组、头文件、检查点和 C 部署包。只有显式指定 `--refresh-fixtures` 才更新四个固定参考文件。`tools/test_platform_matrix.py` 和 `tools/verify_cnn_model.py` 的默认结果分别位于库内 `build/platform-matrix/` 和 `build/cnn-verification/`。可用 `--output-dir` 指定新目录。
 
+清理前检查脚本、构建入口、清单和复现命令。可直接重建的编译缓存和一次性导出目录随任务清理。固定参考数据、外部依赖、原始测量和带校验值的候选包应单独管理。已被脚本引用的路径要同步迁移并复测。
+
+<a id="checks"></a>
 ## 提交前检查
 
 使用 Python 3.10+、Tk、GCC 兼容编译器和 CMake 3.21+，默认生成器为 Ninja。安装依赖后在根目录运行以下命令。
@@ -93,20 +152,30 @@ python ai_baseon_c/tests/qemu/check_riscv.py --toolchain "NucleiStudio/toolchain
 
 第一条命令按目标分别导出，第二条让多种处理器复用同一个自动选择的部署包。用 `--cases backend` 可单独核对点积边界，用 `--report` 指定本地 JSON 输出文件。新增目标时检查目标配置、生成的编译参数、反汇编和标量对照结果。QEMU 的运行时间不能用于估计芯片延迟。
 
-- 新增算子时，先确认 `graph_ir_capture.py` 支持的 PyTorch 写法，在 `graph_ir_ops.py` 中独立复核形状、属性和参数。循环层另见 `recurrent_graph.py`。
-- 通用图用 `graph_plan.py` 规划融合与张量复用，`graph_memory.py` 为临时数组寻找空闲区间。参考 [TFLite Micro 内存规划](https://android.googlesource.com/platform/external/tensorflow/%2B/632ff3f6169ef18a6947c53bd6f3cb5bf7fc26a6/tensorflow/lite/micro/docs/memory_management.md)，偏移在导出时确定。新增算子需核对最后一次读取、视图、原位写入和共享分支。除了已证明可以原位覆盖的同一块存储，同一步的读写按冲突处理。INT32 写入临时峰值与压缩后保留的 INT8 区间分开检查。
-- 内核的适用条件和临时存储需求应能在 PC 上计算，可对照 [CMSIS-NN 卷积分派](https://raw.githubusercontent.com/ARM-software/CMSIS-NN/main/Source/ConvolutionFunctions/arm_convolve_wrapper_s8.c)和 [NMSIS-NN 卷积缓冲区查询](https://doc.nucleisys.com/nmsis/nn/api/public/nnconv/api_getbuffersizennconv.html)。本工程使用自己的 C 内核。引入形状特化时同时提供通用路径、资源估算和两条路径的数值对照。编译目标未提供所需指令时，生成包仍须能够选择标量实现。
-- `graph_calibration.py` 在 CPU 上按白名单重放前馈图。新增前馈算子需同步验证校准语义。`graph_emit.py` 与同目录 C 模板生成通用图，专用结构使用 `schema.py`、`c_graph.py` 和 `emitter.py`。两条路径共用 `budget.py`，均需检查工作台估算与实际导出的一致性。
-- `graph_q28.py` 处理动态连接和定点投影，`graph_integer.py` 规划静态整数分支并生成常量和激活表，`graph_resources.py` 按预算选择保留、搬移或重算。分别保护首遍写入的 INT32 区和压缩后仍在使用的 INT8 前缀。若搬移池化结果，复制期间源和目标必须同时存活且互不重叠，候选布局需通过 `ArenaTrace.verify`。核对三种路径的逐位一致性，同时检查步长传递、累加上界、负 BN 缩放、分支共享、广播别名、浮点回退和双版本包中的 FP32 入口。
+### 按改动追加验证
+
+| 改动 | 复核入口 | 重点 |
+|---|---|---|
+| 算子、形状或融合 | [边界验证](ai_baseon_c/tests/validation/verify_operator_boundaries.py) 与 [上采样](ai_baseon_c/tests/validation/verify_resize.py) | 对照 PyTorch 与 C，覆盖不支持的组合、输入边界和校准重放 |
+| 工作区或整数连接 | [算法验证流程](docs/algorithms.md#validation) 与 [规划代码](ai_baseon_c/tools/model_converter/graph_memory.py) | 检查视图、别名、尾部、分支最后一次读取，以及 INT32 写入和 INT8 保留两个时段的峰值 |
+| 硬件内核 | [平台矩阵](ai_baseon_c/tools/test_platform_matrix.py) 与 [QEMU](ai_baseon_c/tests/qemu/) | 同一输入与标量版对照，区分执行通过、只编译通过和缺少工具链 |
+| 模型或剪枝 | [图像](ai_baseon_c/tests/validation/verify_image_digits.py)、[序列](ai_baseon_c/tests/validation/verify_sequence_compatibility.py) 与 [压缩](ai_baseon_c/tests/validation/verify_compression_digits.py) | 先保存相同的输入和模型，再比较压缩前后数值及任务指标 |
+| 桌面与打包 | [桌面性能](#desktop-performance) 与 [离线包](ai_baseon_c/tests/validation/verify_windows_exe.py) | 重复打开、失败后恢复、双语、已有项目重放及干净环境导出 |
+
+这些独立脚本按需运行。先用 `--help` 确认各自的输入和可选依赖。涉及图像训练和压缩的脚本可能需要 scikit-learn、torchvision 或本地数据。独立 ONNX 验收另需 ONNX Runtime。
+
 - 同步更新[算子速查](docs/operators.md)中的模块、函数、精度和限制。检查捕获、检查点加载、GUI 分析、导出、独立编译及数值结果。加入不兼容参数或形状的失败用例，避免把仅含权重的文件误识别为完整推理图。
+- 更新工作台时，请同时核对中英文手册中的菜单路径和选项。固定文案用 `model_studio.i18n.tr`，需在切换语言后重新显示的报告提示用 `message`，导入时创建的选项表用 `labels`。在 `model_studio/english.py` 补齐英文模板，保留参数编号、格式和单位。路径、张量名、导出参数和清单字段不参与翻译。运行 `test_model_studio_gui` 检查词表覆盖、设置持久化和两种语言下的导出一致性。
 - 内核与量化变更应使用独立参考，覆盖边界、溢出、对齐、缓冲重叠、异常后恢复、重复调用及不同优化级别。性能对照须固定模型、输入、编译参数和计时范围，分别记录参数量、常量字节、固件和运行内存。区分实际运行、编译检查和模拟结果。
 
 ## C 代码约定
 
-采用 C11，保持公开 ABI、调用方持有工作区和浮点舍入约定。使用[格式配置](ai_baseon_c/.clang-format)，每级缩进四个空格，每行最多 100 列，控制语句使用花括号，指针星号紧贴变量名。
+采用 C99，保持公开 ABI、调用方持有工作区和浮点舍入约定。使用[格式配置](ai_baseon_c/.clang-format)，每级缩进四个空格，每行最多 100 列，控制语句使用花括号，指针星号紧贴变量名。
+
+运行库、生成器模板、随包示例和 C 测试统一用 C99。GCC 和 Clang 的验收命令加入 `-std=c99 -pedantic-errors`。检查预处理条件内的代码，避免只在当前平台编译成功。编译期断言可使用带有明确错误含义的定长数组类型，工作区对齐使用具名结构体和 `offsetof`。平台内建函数和内联汇编须受后端能力开关保护，并保留通用路径。修改导出器时同时验证单文件模型、随包运行库和连续流接口。
 
 - 局部声明、最外层控制块之后空一行。参数检查、准备、计算、写回和最终返回之间按职责分段。说明性注释放在对应代码的正上方，调用与对应错误检查放在一起，花括号内侧不留空行。
-- 公共头文件可独立被 C11 和 C++ 包含。说明缓冲区类型、容量单位、所有权、可否重叠和返回值。参数较多时优先使用描述符。保留版权与许可声明。
+- 公共头文件可独立被 C99 和 C++ 包含。说明缓冲区类型、容量单位、所有权、可否重叠和返回值。参数较多时优先使用描述符。保留版权与许可声明。
 - C 源码和生成代码统一使用 UTF-8 简体中文注释。声明处写调用约束，实现处说明算法、数据流与边界原因。平台专用算术放在内核头文件。调整热点函数后同时核对结果和目标机器码。
 - 两条生成路径采用相同规范。`c_layout.py` 在符号替换后处理可选段和折行，权重数组单独流式输出。拆分长图时要确认跨函数张量已安排在工作区中，保留每步错误检查。
 
@@ -128,11 +197,50 @@ py -3.10 -m venv ai_baseon_c/build/studio-venv
 $py = (Resolve-Path -LiteralPath 'ai_baseon_c/build/studio-venv/Scripts/python.exe').Path
 & $py -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch==2.12.1+cpu'
 & $py -m pip install 'numpy==2.2.6' 'pyinstaller==6.22.3' 'pyinstaller-hooks-contrib==2026.10' 'zstandard==0.25.0'
+& $py -m pip install -r ai_baseon_c/requirements-onnx.txt
 & $py -m PyInstaller --noconfirm --distpath ai_baseon_c/build/windows-x64 --workpath ai_baseon_c/build/studio-work ai_baseon_c/packaging/windows/model_studio.spec
 & $py -B -m unittest discover -s ai_baseon_c/tests/python -p test_model_studio_windows_cpu_kernel.py
-& $py -B ai_baseon_c/tests/verify_windows_exe.py ai_baseon_c/build/windows-x64/AI4C-Model-Studio.exe
+& $py -B ai_baseon_c/tests/validation/verify_windows_exe.py ai_baseon_c/build/windows-x64/AI4C-Model-Studio.exe
+```
+
+<a id="desktop-performance"></a>
+### 复测桌面性能
+
+在同一台空闲电脑上依次测试两个版本，保持 Python、PyTorch、NumPy、GCC、显示缩放与电源模式相同。只将 `--tools` 指向可信的源码目录。该命令会导入其中的 Python 代码。
+
+```powershell
+& $py -B ai_baseon_c/tests/validation/verify_studio_performance.py --tools ai_baseon_c/tools --runs 3
+& $py -B ai_baseon_c/tests/validation/verify_windows_exe.py $exe --startup-runs 5
+& $py -B ai_baseon_c/tests/validation/verify_windows_exe.py $exe --export-runs 5 --checkpoint $graph
+```
+
+第一条命令需要 Tk 和主机 GCC。它测量 500 节点下 200 次滚动和选择的画布处理时间、约 944 万个 FP32 权重的统计时间，以及同一合成图的逐层诊断和三方案比较。画布和统计各预热一次，诊断与比较每轮重新建立临时目录。先核对视口、图元数和数值摘要，再比较耗时中位数。计时不包含屏幕刷新，无法推断设备推理速度。
+
+后两条命令在 Windows 上运行。请在各自版本的源码目录中执行，启动检查会读取该版本号来匹配窗口。将 `$exe` 设为候选程序路径，`$graph` 设为两版共用的图模型文件。每轮都用新进程，保留首次运行结果。导出同时生成 FP32 和 INT8，请核对输入和 `model.c` 的 SHA-256。
+
+### 独立检查 ONNX 导入
+
+转换只用 ONNX 解析器，独立数值验收另需 ONNX Runtime。完成打包后用测试环境运行下面的命令。省略 `--exe` 可测试源码。使用能在本机运行的 GCC。
+
+- 三张合成图覆盖二维卷积与归一化、一维分组卷积与残差、全连接与广播。每张图用 17 个输入运行 ONNX Runtime，对照 FP32 和 INT8 C99 的分数。
+- 以二维卷积图执行项目迁移，核对重放的 `model.c`、`model.h`、`example.c` 和验收记录。分别执行无数据估算和四种精度配置的主机比较，再对照动态与静态量化诊断。主机时间只用来验证测量功能，不作为芯片性能基线。
+- 在 CPU 上构建含深度可分离卷积的 PyTorch 模型，通过 `torch.onnx.export` 的 `dynamo=False` 路径导出 opset 17。用导出前的模块计算 29 组参考分数，分别验证 FP32、INT8 和 INT16 C99。误差上限仅适用于这些固定样例。异常输入由源码入口单独检查。
+
+```powershell
+& $py -m pip install 'onnxruntime==1.23.2'
+& $py -B ai_baseon_c/tests/validation/verify_onnx.py --exe ai_baseon_c/build/windows-x64/AI4C-Model-Studio.exe --report ai_baseon_c/build/onnx.json
 ```
 
 ## 版本管理
 
 提交前检查 `git diff --cached --stat` 和 `git diff --cached --check`。说明修改范围、兼容性影响、已执行的检查和未覆盖场景。只提交必要的源码、合成测试输入和文档。不要提交真实录音、私有权重、凭据、环境快照、SDK 或构建产物。
+
+### 组装本地候选包
+
+版本由 `ai_baseon_c/tools/ai4c_version.py` 提供。先核对 `git ls-files --cached --others --exclude-standard`，本地快照会包含当前受管文件及未忽略的新文件。使用同一份源码构建和验收 EXE。候选目录必须尚不存在，先前版本单独保留。
+
+```powershell
+& $py -B ai_baseon_c/packaging/local_release.py ai_baseon_c/build/windows-x64/AI4C-Model-Studio.exe ai_baseon_c/build/releases/AI4C-Tool-1.0.0-rc.3 --onnx-check ai_baseon_c/build/onnx.json
+```
+
+脚本复查 EXE 的版本和两个离线示例，保存源码 ZIP、SHA-256 校验值、离线入门页、变更记录及原有授权声明。可以在运行 `verify_windows_exe.py` 时用 `--report` 保存验收 JSON，再将同一文件用 `--windows-check` 传给组装脚本。脚本会先比对 EXE 摘要。可另用 `--suite-check` 传入同一工作区的 `check_repository.py` 结果，记录 Python 回归统计。核对 `RELEASE.json` 的基线、未提交改动标志和逐文件摘要。该流程仅在本机组装，未自动签名、打标签或上传。授权范围确认前保留本地评估用途。

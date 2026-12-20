@@ -4,7 +4,7 @@ AR = $(shell "$(CC)" -print-prog-name=ar)
 PYTHON ?= python
 BACKEND ?= auto
 BUILD_DIR ?= build/make/$(BACKEND)
-CFLAGS ?= -O3 -std=c11 -Wall -Wextra -Werror
+CFLAGS ?= -O3 -std=c99 -pedantic-errors -Wall -Wextra -Werror
 NN_CPPFLAGS = -Iinclude -Isrc
 ARCH_FLAGS ?=
 NN_ARCH_FLAGS =
@@ -50,7 +50,7 @@ $(CONFIG): FORCE
 $(BUILD_DIR)/%.o: src/%.c $(CONFIG)
 	"$(CC)" $(CPPFLAGS) $(NN_CPPFLAGS) $(CFLAGS) $(FP_FLAGS) $(ARCH_FLAGS) $(NN_ARCH_FLAGS) -MMD -MP -c $< -o "$@"
 
-$(BUILD_DIR)/test_%.o: tests/test_%.c $(CONFIG)
+$(BUILD_DIR)/test_%.o: tests/c/test_%.c $(CONFIG)
 	"$(CC)" $(CPPFLAGS) $(NN_CPPFLAGS) $(CFLAGS) $(FP_FLAGS) $(ARCH_FLAGS) $(NN_ARCH_FLAGS) $(TEST_FLAGS) -MMD -MP -c $< -o "$@"
 
 $(BUILD_DIR)/test_kernels.o: TEST_FLAGS = -DTEST_HAS_SCRATCH=1

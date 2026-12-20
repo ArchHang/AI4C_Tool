@@ -24,6 +24,33 @@ from verification_output import fresh_run_directory
 
 
 class LayeringTests(unittest.TestCase):
+    def test_source_selection_neither_imports_nor_guesses_the_factory(self):
+        from model_studio.factories import inspect_source
+
+        with tempfile.TemporaryDirectory() as folder:
+            package = Path(folder) / "training"
+            package.mkdir()
+            (package / "__init__.py").write_text("raise RuntimeError", encoding="utf-8")
+            file = package / "models.py"
+            file.write_text(
+                "raise RuntimeError('never import')\n"
+                "class Model(nn.Module):\n    def forward(self,x):\n"
+                "        if x.dim() == 3: return x\n"
+                "class Required(nn.Module):\n    def __init__(self, width): pass\n"
+                "def build(*, width=2): pass\n"
+                "def required(*, width): pass\n"
+                "def positional(x, /): pass\n", encoding="utf-8")
+            info = inspect_source(file)
+            self.assertEqual(info.project, Path(folder).resolve())
+            self.assertEqual(info.candidates, ("training.models:Model", "training.models:build"))
+            self.assertIn("第 4 行", info.hints[0])
+            file.write_text("def (", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                inspect_source(file)
+            file.write_bytes(b" " * (2 * 1024 * 1024 + 1))
+            with self.assertRaisesRegex(ValueError, "2 MiB"):
+                inspect_source(file)
+
     def test_new_model_test_modules_are_classified(self):
         """Portable modules must be run, hardware-specific suites opted out explicitly."""
         external = {"test_model_studio_board_matrix", "test_model_studio_windows_cpu_kernel"}
@@ -64,13 +91,21 @@ class DocumentationTests(unittest.TestCase):
         root = TOOLS.parents[1]
         pages = [
             root / "README.md",
+            root / "CHANGELOG.md",
             root / "CONTRIBUTING.md",
+            root / "NOTICE.md",
+            root / ".agents/skills/ai4c-deploy/SKILL.md",
             root / "results/README.md",
             TOOLS.parent / "README.md",
             *sorted((root / "docs").glob("*.md")),
         ]
         for page in pages:
             content = page.read_text(encoding="utf-8")
+            with self.subTest(page=page.relative_to(root)):
+                anchors = re.findall(r'<a id="([^"]+)"></a>', content)
+                self.assertEqual(len(anchors), len(set(anchors)), "Duplicate link target")
+                self.assertEqual(content.count("<details>"), content.count("</details>"))
+                self.assertEqual(len(re.findall(r"^```", content, re.MULTILINE)) % 2, 0)
             for link in re.findall(r"\]\(([^)]+)\)", content):
                 if link.startswith(("https://", "http://", "mailto:")):
                     continue
@@ -106,7 +141,8 @@ class DocumentationTests(unittest.TestCase):
         if "`abs(x)`" in supported:
             documented.add(abs)
         for table in (
-            capture._POOL_TYPES, capture._POOL_FUNCTIONS,
+            capture._POOL_TYPES, capture._POOL_FUNCTIONS, capture._INDEXED_POOLS,
+            capture._INDEXED_REDUCTIONS,
             capture._UNARY_TYPES, capture._UNARY_FUNCTIONS, capture._PADDING_TYPES,
             capture._PROBABILITY_CALLS, capture._REDUCTION_CALLS,
         ):

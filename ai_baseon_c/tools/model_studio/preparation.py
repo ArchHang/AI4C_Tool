@@ -2,6 +2,8 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import json
+from math import prod
 import os
 from pathlib import Path
 import subprocess
@@ -9,6 +11,11 @@ import sys
 import tempfile
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+
+from .bindings import WriteTraces
+from .i18n import tr
+from .check_view import CheckView
+from .factories import inspect_source
 
 
 @dataclass(frozen=True)
@@ -19,23 +26,30 @@ class Preparation:
     project: Path | None = None
     shape: tuple | None = None
     example: Path | None = None
+    code: Path | None = None
+    hints: tuple[str, ...] = ()
 
 
 @contextmanager
-def prepared_checkpoint(request):
+def prepared_checkpoint(request, *, report=None):
     """Publish a new file exclusively after the caller successfully imports the staged graph."""
     from model_converter.schema import ConversionError
     target = request.output.absolute()
     if target.exists() or target.is_symlink():
-        raise ConversionError(f"请选择新的输出文件名，目标已经存在：{target}")
+        raise ConversionError(tr("请选择新的输出文件名，目标已经存在：{0}", target))
     if not target.parent.is_dir():
-        raise ConversionError(f"输出目录不存在：{target.parent}")
+        raise ConversionError(tr("输出目录不存在：{0}", target.parent))
     tool = Path(__file__).resolve().parents[1] / "prepare_graph.py"
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=".studio-graph-") as directory:
         staged = Path(directory) / "graph.pth"
         frozen = getattr(sys, "frozen", False)
         command = [sys.executable, "--prepare-graph"] if frozen else [sys.executable, "-B", str(tool)]
         args = [*command, str(request.source), "--factory", request.factory, "--output", str(staged)]
+        checks = Path(directory) / "checks.json"
+        if report is not None:
+            args.extend(("--compatibility-report", str(checks)))
+        if request.code is not None:
+            args.extend(("--factory-file", str(request.code)))
         if request.project is not None:
             args.extend(("--project-dir", str(request.project)))
         if request.example is not None:
@@ -50,6 +64,10 @@ def prepared_checkpoint(request):
         with tempfile.TemporaryFile(dir=directory) as log:
             result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                     env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if report is not None and checks.is_file():
+                report.update(json.loads(checks.read_text(encoding="utf-8")))
+                if request.hints and "path_checks" not in report:
+                    report["source_hints"] = list(request.hints)
             if result.returncode:
                 if worker_log.exists():
                     with worker_log.open("rb") as worker:
@@ -59,7 +77,12 @@ def prepared_checkpoint(request):
                     log.seek(max(0, log.tell() - 6000))
                     detail = log.read()
                 detail = detail.decode("utf-8", errors="replace").strip()
-                raise ConversionError(f"计算图准备失败（退出码 {result.returncode}）\n{detail}")
+                if report and any(item["status"] == "failed" for item in report["checks"]):
+                    failed = next(item for item in report["checks"] if item["status"] == "failed")
+                    raise ConversionError(f"{report['title']}\n{report['action']}\n\n{failed['detail'][:360]}")
+                raise ConversionError(tr("计算图准备失败（退出码 {0}）\n{1}", result.returncode, detail))
+            if report is not None and not report.get("checks"):
+                raise ConversionError(tr("训练进程未返回检查结果，请检查运行环境。"))
         yield staged
         # Both operations fail if another writer published the chosen name meanwhile.
         if os.name == "nt":
@@ -69,29 +92,120 @@ def prepared_checkpoint(request):
 
 
 class PreparationDialog:
-    """Edit paths and an explicit module:factory before starting the worker."""
+    """Collect the original model entry point and one representative input."""
+
     def __init__(self, parent, source, submit, previous=None):
         self.window = win = tk.Toplevel(parent)
-        win.title("从训练权重准备计算图")
+        win.title(tr("导入向导 · 用训练代码补充结构"))
         if parent.winfo_viewable():
             win.transient(parent)
         win.resizable(True, False)
-        body = ttk.Frame(win, padding=16)
+        body = ttk.Frame(win, padding=(16, 12))
         body.pack(expand=True, fill="both")
         body.columnconfigure(1, weight=1)
-        ttk.Label(body, text="在独立的 Python 进程中，运行你指定的训练模块和无参构造函数，"
-                  "匹配权重并用样例检查前向输出。请选择你信任的训练代码。",
-                  wraplength=545, justify="left").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        self.paths = {}
+
         self.source = tk.StringVar(win, source)
-        self.factory = tk.StringVar(win)
         self.project = tk.StringVar(win)
+        self.factory = tk.StringVar(win)
         self.shape = tk.StringVar(win)
         self.example = tk.StringVar(win)
         self.mode = tk.StringVar(win, "shape")
-        initial = Path(source)
-        suggested = initial.with_name(initial.stem + "_graph.pth") if source and initial.name else ""
-        self.output = tk.StringVar(win, str(suggested))
+        self.suggested = self._suggest_output(source)
+        self.output = tk.StringVar(win, self.suggested)
+        traces = WriteTraces(win)
+        traces.add(self.source, self._source_changed)
+        self.source_file = None
+        self.source_info = None
+
+        def heading(row, label):
+            ttk.Label(body, text=label, font=("Microsoft YaHei UI", 11, "bold")).grid(
+                row=row, column=0, columnspan=3, sticky="w", pady=(5, 4))
+
+        def field(row, label, variable, pick=None):
+            ttk.Label(body, text=label).grid(row=row, column=0, sticky="w", padx=(0, 12))
+            entry = ttk.Entry(body, textvariable=variable, width=49)
+            entry.grid(row=row, column=1, sticky="ew", pady=4)
+
+            if pick is None:
+                entry.grid_configure(columnspan=2)
+                return
+            self.paths[str(variable)] = entry
+
+            def browse():
+                choice = pick()
+                if choice:
+                    variable.set(choice)
+                    self._show_filename(entry)
+
+            button = ttk.Button(body, text=tr("浏览…"), command=browse, width=9)
+            button.grid(row=row, column=2, padx=(8, 0))
+
+        heading(0, tr("1   选择权重和原模型"))
+        field(1, tr("模型权重"), self.source, lambda: filedialog.askopenfilename(
+            parent=win, filetypes=[(tr("PyTorch 检查点"), "*.pth *.pt"), (tr("所有文件"), "*.*")]))
+        choose = ttk.Frame(body)
+        choose.grid(row=2, column=0, columnspan=3, sticky="ew", pady=4)
+        ttk.Button(choose, text=tr("选择模型 .py…"), command=self._browse_source).pack(side="left")
+        self.code_label = ttk.Label(choose, text=tr("只读取源码，列出可能的无参入口。也可手动填写。"),
+                                    foreground="#536782", wraplength=385)
+        self.code_label.pack(side="left", padx=8)
+        self.hint_button = ttk.Button(choose, command=self._show_hints)
+        field(3, tr("导入根目录"), self.project, lambda: filedialog.askdirectory(parent=win))
+        ttk.Label(body, text=tr("模型入口")).grid(row=4, column=0, sticky="w")
+        self.factory_box = ttk.Combobox(body, textvariable=self.factory)
+        self.factory_box.grid(row=4, column=1, columnspan=2, sticky="ew", pady=4)
+        ttk.Label(body, text=tr("选择无参模型类或工厂函数，如 models:build_model。模块已安装时根目录可留空。"),
+                  foreground="#536782").grid(row=5, column=0, columnspan=3, sticky="w")
+        heading(6, tr("2   提供一条与训练时格式相同的输入"))
+        options = ttk.Frame(body)
+        options.grid(row=7, column=0, columnspan=3, sticky="w", pady=(0, 4))
+        for code, label in (("shape", tr("按形状生成全零输入")), ("example", tr("使用预处理好的 float32 样例"))):
+            ttk.Radiobutton(options, text=label, value=code, variable=self.mode).pack(side="left", padx=(0, 14))
+        field(8, tr("输入形状"), self.shape)
+        shape_tip = ttk.Label(body, text=tr("含 batch，示例为图像 1 3 32 32，序列 1 16 8 或 16 1 8。"),
+                              foreground="#536782")
+        shape_tip.grid(row=9, column=0, columnspan=3, sticky="w")
+        field(10, tr("输入样例"), self.example, lambda: filedialog.askopenfilename(
+            parent=win, filetypes=[(tr("NumPy 张量"), "*.npy")]))
+        example_tip = ttk.Label(body, text=tr("仅支持一个 .npy 张量，包含批次维度，batch 为 1。"),
+                                foreground="#536782")
+        example_tip.grid(row=11, column=0, columnspan=3, sticky="w")
+
+        def mode_changed(*_):
+            for row in (8, 9, 10, 11):
+                for widget in self.input_rows[row]:
+                    if (row < 10) == (self.mode.get() == "shape"):
+                        widget.grid()
+                    else:
+                        widget.grid_remove()
+        self.input_rows = {row: body.grid_slaves(row=row) for row in (8, 9, 10, 11)}
+        traces.add(self.mode, mode_changed)
+        mode_changed()
+
+        heading(12, tr("3   检查并保存计算图"))
+        field(13, tr("新图文件"), self.output, lambda: filedialog.asksaveasfilename(
+            parent=win, defaultextension=".pth", filetypes=[(tr("图检查点"), "*.pth")]))
+        ttk.Label(body, text=tr("仅在检查通过后创建新文件，不覆盖原权重。运行时会执行训练代码，独立进程没有安全隔离。请确认来源可信。"), wraplength=555, foreground="#945021",
+                  justify="left").grid(row=14, column=0, columnspan=3, sticky="w", pady=4)
+        buttons = ttk.Frame(body)
+        buttons.grid(row=15, column=0, columnspan=3, sticky="e", pady=(8, 0))
+        ttk.Button(buttons, text=tr("取消"), command=win.destroy).pack(side="left")
+
+        def start():
+            try:
+                request = self.request()
+            except (OSError, ValueError) as exc:
+                messagebox.showerror(tr("请检查导入设置"), str(exc), parent=win)
+                return
+            win.destroy()
+            submit(request)
+
+        self.start_button = ttk.Button(buttons, text=tr("信任并运行检查"), command=start, style="Accent.TButton")
+        self.start_button.pack(side="left", padx=(8, 0))
         if previous is not None:
+            if previous.code and previous.code.is_file():
+                self.select_source(previous.code)
             self.factory.set(previous.factory)
             self.project.set(str(previous.project or ""))
             self.output.set(str(previous.output))
@@ -100,88 +214,118 @@ class PreparationDialog:
                 self.example.set(str(previous.example))
             else:
                 self.shape.set(" ".join(map(str, previous.shape)))
-
-        def field(row, label, variable, pick=None):
-            ttk.Label(body, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=5)
-            entry = ttk.Entry(body, textvariable=variable, width=42)
-            entry.grid(row=row, column=1, sticky="ew")
-            if pick:
-                def browse():
-                    selected = pick()
-                    if selected:
-                        variable.set(selected)
-                button = ttk.Button(body, text="选择…", command=browse)
-                button.grid(row=row, column=2, padx=(6, 0))
-                return entry, button
-            return entry, None
-
-        field(1, "PyTorch 权重", self.source, lambda: filedialog.askopenfilename(
-            parent=win, filetypes=[("PyTorch 检查点", "*.pth *.pt"), ("所有文件", "*.*")]))
-        field(2, "训练工程目录（可选）", self.project, lambda: filedialog.askdirectory(parent=win))
-        factory_entry, _ = field(3, "构造函数", self.factory)
-        ttk.Label(body, text="例如 my_training.models:build_model", foreground="#52696b").grid(
-            row=4, column=1, sticky="w")
-        options = ttk.Frame(body)
-        options.grid(row=5, column=0, columnspan=3, sticky="w", pady=(8, 2))
-        for code, label in (("shape", "按固定形状生成全零样例"), ("example", "使用真实 float32 .npy 样例")):
-            ttk.Radiobutton(options, text=label, value=code, variable=self.mode).pack(side="left")
-        shape_entry, _ = field(6, "输入形状（含 batch）", self.shape)
-        ttk.Label(body, text="例如 RGB 图像填 1 3 16 24", foreground="#52696b").grid(row=7, column=1, sticky="w")
-        example_entry, example_button = field(8, "预处理后的样例", self.example,
-            lambda: filedialog.askopenfilename(parent=win, filetypes=[("NumPy 张量", "*.npy")]))
-        field(9, "保存为新图文件", self.output, lambda: filedialog.asksaveasfilename(
-            parent=win, defaultextension=".pth", filetypes=[("图检查点", "*.pth")]))
-
-        def mode_changed(*_):
-            by_shape = self.mode.get() == "shape"
-            shape_entry.configure(state="normal" if by_shape else "disabled")
-            for widget in (example_entry, example_button):
-                widget.configure(state="disabled" if by_shape else "normal")
-        self.mode.trace_add("write", mode_changed)
-        mode_changed()
-        buttons = ttk.Frame(body)
-        buttons.grid(row=10, column=0, columnspan=3, sticky="e", pady=(9, 0))
-        ttk.Button(buttons, text="取消", command=win.destroy).pack(side="left")
-
-        def start():
-            try:
-                request = self.request()
-            except ValueError as exc:
-                messagebox.showerror("请检查计算图设置", str(exc), parent=win)
-                return
-            win.destroy()
-            submit(request)
-        self.start_button = ttk.Button(buttons, text="运行构造函数并打开新图", command=start, style="Accent.TButton")
-        self.start_button.pack(side="left", padx=(8, 0))
         win.bind("<Escape>", lambda event: win.destroy())
         win.update_idletasks()
+        for entry in self.paths.values():
+            self._show_filename(entry)
         if win.winfo_viewable():
             win.grab_set()
-        factory_entry.focus_set()
+        self.factory_box.focus_set()
+
+    @staticmethod
+    def _show_filename(entry: ttk.Entry) -> None:
+        # Tk may recompute horizontal scrolling from the cursor on first layout.
+        entry.icursor("end")
+        entry.xview_moveto(1)
+
+    @staticmethod
+    def _suggest_output(source: str) -> str:
+        if not source or not Path(source).name:
+            return ""
+        initial = Path(source)
+        return str(initial.with_name(initial.stem + "_graph.pth"))
+
+    def _source_changed(self, *_):
+        suggested = self._suggest_output(self.source.get().strip())
+        if not self.output.get() or self.output.get() == self.suggested:
+            self.output.set(suggested)
+            self._show_filename(self.paths[str(self.output)])
+        self.suggested = suggested
+
+    def _browse_source(self):
+        file = filedialog.askopenfilename(parent=self.window, title=tr("选择原模型定义"),
+                                          filetypes=[(tr("Python 源码"), "*.py")])
+        if file:
+            self.select_source(Path(file))
+
+    def select_source(self, file: Path) -> None:
+        """Offer candidates, requiring a choice when the file has multiple entries."""
+        try:
+            info = inspect_source(file)
+        except (OSError, ValueError) as exc:
+            self.source_file = self.source_info = None
+            self.factory_box.configure(values=())
+            self.factory.set("")
+            self.project.set("")
+            self.hint_button.pack_forget()
+            self.code_label.configure(text=tr("请重新选择源码，或手动填写模型入口。"))
+            messagebox.showerror(tr("未能列出入口"), str(exc), parent=self.window)
+            return
+        self.source_file = file.resolve()
+        self.source_info = info
+        self.project.set(str(info.project))
+        self._show_filename(self.paths[str(self.project)])
+        self.factory_box.configure(values=info.candidates)
+        count = len(info.candidates)
+        self.factory.set(info.candidates[0] if count == 1 else "")
+        hint = (tr("请手动填写入口") if not count else
+                tr("请确认入口") if count == 1 else tr("有 {0} 个候选，请选择入口", count))
+        self.code_label.configure(text=f"{file.name}  ·  {hint}")
+        self.hint_button.configure(text=tr("源码检查 ({0} 条提示)", len(info.hints)) if info.hints else tr('源码检查…'))
+        self.hint_button.pack(side="right")
+        self.factory_box.focus_set()
+
+    def _show_hints(self):
+        window = tk.Toplevel(self.window)
+        window.title(tr("源码检查 · ") + self.source_file.name)
+        window.geometry("710x470")
+        view = CheckView(window, None)
+        view.pack(fill="both", expand=True)
+        view.show(self.source_info.report(self.source_file.name))
+
+        def close(*_):
+            window.destroy()
+            if self.window.winfo_viewable():
+                self.window.grab_set()
+
+        window.protocol("WM_DELETE_WINDOW", close)
+        window.bind("<Escape>", close)
+        if self.window.winfo_viewable():
+            window.transient(self.window)
+            window.grab_set()
+        return view
 
     def request(self):
         def path(var):
             return Path(var.get().strip()).expanduser().absolute() if var.get().strip() else None
         source, target, project = path(self.source), path(self.output), path(self.project)
         if source is None or not source.is_file():
-            raise ValueError("请选择现有的权重文件。")
+            raise ValueError(tr("请选择现有的权重文件。"))
         if target is None or not target.parent.is_dir() or target.exists() or target.is_symlink():
-            raise ValueError("请选择现有目录下尚未使用的新图文件名。")
+            raise ValueError(tr("请选择现有目录下尚未使用的新图文件名。"))
         if project is not None and not project.is_dir():
-            raise ValueError("请选择包含训练模块的目录，或留空使用已安装的模块。")
+            raise ValueError(tr("请选择包含训练模块的目录，或留空使用已安装的模块。"))
         factory = self.factory.get().strip()
         module, _, attribute = factory.partition(":")
         if not attribute.isidentifier() or not all(s.isidentifier() for s in module.split(".")):
-            raise ValueError("请填写可导入的 模块名:无参构造函数，例如 my_training.models:build_model。")
+            raise ValueError(tr("请填写可导入的 模块名:无参构造函数，例如 my_training.models:build_model。"))
+        code = None
+        if self.source_info and module == self.source_info.module:
+            code = self.source_file
+        hints = self.source_info.hints if code else ()
         if self.mode.get() == "example":
             example = path(self.example)
             if example is None or not example.is_file():
-                raise ValueError("请选择一个预处理后的 float32 .npy 输入。")
-            return Preparation(source, factory, target, project, example=example)
+                raise ValueError(tr("请选择一个预处理后的 float32 .npy 输入。"))
+            return Preparation(source, factory, target, project, example=example, code=code, hints=hints)
         try:
             shape = tuple(int(s) for s in self.shape.get().replace(",", " ").replace("，", " ").split())
         except ValueError:
             shape = ()
         if not 1 <= len(shape) <= 4 or any(n < 1 for n in shape):
-            raise ValueError("输入形状需要 1 至 4 个正整数，用空格或逗号分隔。")
-        return Preparation(source, factory, target, project, shape=shape)
+            raise ValueError(tr("输入形状需要 1 至 4 个正整数，用空格或逗号分隔。"))
+        if shape[0] != 1 and not (len(shape) == 3 and shape[1] == 1):
+            raise ValueError(tr("一次只接受一个样本。第一维应为 1，三维序列也可将第二维设为 1。"))
+        if prod(shape) > (2**31 - 1) // 4:
+            raise ValueError(tr("输入过大，超出 32 位浮点缓冲区的寻址范围。"))
+        return Preparation(source, factory, target, project, shape=shape, code=code, hints=hints)

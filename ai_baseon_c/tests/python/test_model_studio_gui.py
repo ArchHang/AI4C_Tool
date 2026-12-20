@@ -1,9 +1,13 @@
 """Tk controller tests for model inspection, conversion, and deployment feedback."""
 
-from collections import deque
+import ast
+from collections import Counter, deque
 from copy import deepcopy
+import gc
 import json
 from pathlib import Path
+import re
+from string import Formatter
 import subprocess
 import sys
 import tempfile
@@ -39,11 +43,56 @@ def report_fixture(session=None, **options):
                          "bytes": 8, "zero_fraction": 0, "min": -2.0, "max": 1.0}]}
 
 
+class LocalizationTests(unittest.TestCase):
+    def test_catalog_covers_ui_and_preserves_format_fields(self):
+        from model_studio.english import MESSAGES
+
+        def fields(template):
+            return Counter((name, fmt, conversion)
+                           for _, name, fmt, conversion in Formatter().parse(template)
+                           if name is not None)
+
+        chinese = re.compile(r"[\u3400-\u9fff]")
+        sources = set()
+        for path in [TOOLS / "model_studio_gui.py", *(TOOLS / "model_studio").glob("*.py")]:
+            if path.name == "english.py":
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            sources.update(node.value for node in ast.walk(tree)
+                           if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                           and chinese.search(node.value))
+        # The language selector always shows each language in its native script.
+        self.assertEqual(sources - {"中文"}, set(MESSAGES))
+        for source, translated in MESSAGES.items():
+            with self.subTest(source=source):
+                self.assertTrue(translated.strip())
+                self.assertNotRegex(translated, chinese)
+                self.assertEqual(fields(source), fields(translated))
+
+    def test_translated_budget_and_opaque_backend_messages(self):
+        from model_studio import i18n
+        from model_converter.budget import require_budget
+
+        self.addCleanup(i18n.set_language, "zh")
+        i18n.set_language("en")
+        with self.assertRaises(ConversionError) as caught:
+            require_budget(dict(flash_budget_bytes=6, ram_budget_bytes=7, parameter_bytes=8,
+                                ram_required_bytes=10, flash_shortfall_bytes=2, ram_shortfall_bytes=3,
+                                ram_regions=[7], context_bytes=10, context_limit_bytes=7))
+        text = i18n.diagnostic(caught.exception)
+        self.assertIn("Flash requires 8 B", text)
+        self.assertIn("7 contiguous bytes", text)
+        for text in ("模型.pth: 缺少输入", "部署预算超限。来自外部模块", "模型参数"):
+            self.assertEqual(i18n.diagnostic(ValueError(text)), text)
+
+
 class GuiControllerTests(unittest.TestCase):
     def test_empty_window_runs_without_scientific_packages_or_worker_polling(self):
         script = """
+import gc
 import sys
 import tkinter as tk
+import weakref
 sys.path.insert(0, sys.argv[1])
 from model_studio.gui import ModelStudio
 root = tk.Tk()
@@ -52,24 +101,38 @@ app = ModelStudio(root)
 root.update()
 assert app.poll_id is None
 assert 'torch' not in sys.modules and 'numpy' not in sys.modules
+app.change_language("en")
+root.update()
+controller = weakref.ref(app)
+tracked = weakref.ref(app.model_path)
 app.close()
+app.close()
+del app, root
+gc.collect()
+assert controller() is None and tracked() is None
 """
         run = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", script, str(TOOLS)],
                              capture_output=True, text=True, timeout=25)
         self.assertEqual(run.returncode, 0, run.stderr)
 
     def setUp(self):
+        # Some dialogs and their mocks keep callbacks in cycles until the next
+        # GC. Finish the previous test's cleanup before starting a new worker.
+        gc.collect()
         try:
             self.root = tk.Tk()
         except tk.TclError as error:
             self.skipTest(f"Tk display unavailable: {error}")
         self.root.withdraw()
-        self.errors = []
-        self.error_patch = patch("model_studio.gui.messagebox.showerror", side_effect=lambda *a, **k: self.errors.append(a))
+        # A mock retaining the TestCase also retains its Tk interpreter. Capture
+        # only the messages so the next worker cannot finalize a prior window.
+        errors = self.errors = []
+        self.error_patch = patch("model_studio.gui.messagebox.showerror",
+                                 side_effect=lambda *a, **k: errors.append(a))
         self.error_patch.start()
         self.app = ModelStudio(self.root)
-        self.recent_sizes = deque(maxlen=5)
-        self.root.bind("<Configure>", lambda e: self.recent_sizes.append(
+        recent_sizes = self.recent_sizes = deque(maxlen=5)
+        self.root.bind("<Configure>", lambda e: recent_sizes.append(
             (str(e.widget), e.width, e.height)), add="+")
 
     def tearDown(self):
@@ -112,6 +175,89 @@ app.close()
              patch("model_studio.analysis.analyze_session", side_effect=report_fixture):
             self.app.import_model()
             self.wait_idle()
+
+    def test_project_roundtrip_and_report_windows(self):
+        from model_studio import review, workflow
+
+        app = self.app
+        with tempfile.TemporaryDirectory() as folder, \
+             patch("model_studio.gui.messagebox.askokcancel", return_value=True), \
+             patch("model_studio.gui.messagebox.askyesno", return_value=True), \
+             patch("model_studio.gui.messagebox.showinfo"), \
+             patch("model_studio.gui.filedialog.askdirectory", return_value=folder):
+            review.demo(app, "image")
+            self.wait_idle(60)
+            self.assertFalse(self.errors)
+            app.prefix.set("test_model")
+            app.runtime_target.set("portable")
+            app.verify_c.set(True)
+            app.export_limits = {"flash_budget_bytes": 8192, "ram_budget_bytes": 16384}
+            workflow.save_project(app)
+            self.wait_idle(60)
+            self.assertFalse(self.errors)
+            saved, = Path(folder).glob("ai4c_project_*/project.ai4c")
+            app.prefix.set("discard")
+            app.runtime_target.set("auto")
+            with patch("model_studio.gui.filedialog.askopenfilename", return_value=str(saved)):
+                workflow.open_project(app)
+                self.wait_idle(60)
+            self.assertFalse(self.errors)
+            self.assertEqual(app.prefix.get(), "test_model")
+            self.assertEqual(app.runtime_target.get(), "portable")
+            self.assertEqual(tuple(map(float, app.budget_values)), (8.0, 16.0, 0.0, 0.0))
+            self.assertEqual(app.io_contract["layout"], "NCHW")
+            self.assertEqual(float(app.verify_min_accuracy.get()), 1.0)
+            self.assertIsNone(app._last_manifest)
+            self.assertTrue(app.verify_c.get())
+            app.verify_c.set(False)
+            with patch("model_studio.gui.messagebox.askyesnocancel", return_value=False):
+                workflow.run(app, "--compare")
+                self.wait_idle(60)
+            self.assertFalse(self.errors)
+            workflow.show(app, dict(samples=1, layers=[], output_error={"max_abs": 0.0},
+                                    latency={"median_us": 2.0}, scope="output_only"))
+            self.wait_idle()
+            self.assertGreaterEqual(sum(isinstance(w, tk.Toplevel)
+                                        for w in self.root.winfo_children()), 2)
+
+    def test_offline_demo_import_budget_and_verification(self):
+        from model_studio import review
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        app = self.app
+        with patch("model_studio.review.messagebox.askokcancel", return_value=True), \
+             patch("model_studio.review.messagebox.askyesno", return_value=True), \
+             patch("model_studio.review.filedialog.askdirectory", return_value=folder.name):
+            review.demo(app, "sensor")
+            self.wait_idle(60)
+            self.assertFalse(self.errors)
+            self.assertEqual(app.io_contract["layout"], "NCT")
+            self.assertEqual(app.verify_min_accuracy.get(), "1")
+            app.budget_values = ("32", "16", "1", "1")
+            dialog = app._open_budget()
+
+            def invoke(title):
+                for frame in dialog.winfo_children():
+                    for widget in frame.winfo_children():
+                        if "text" in widget.keys() and widget.cget("text") == title:
+                            widget.invoke()
+                            return
+                self.fail(title)
+
+            invoke("从设备总量估算")
+            invoke("检查预算")
+            text = next(w for w in dialog.winfo_children() if isinstance(w, tk.Text))
+            self.assertIn("整机尚未链接", text.get("1.0", "end"))
+            invoke("应用到导出")
+            self.wait_idle()
+            self.assertFalse(app._estimate_changed())
+            app.verify_c.set(True)
+            app.export_c()
+            self.wait_idle(60)
+            self.assertFalse(self.errors)
+            self.assertEqual(app._last_manifest["resources"]["device_ram_bytes"], 16384)
+            self.assertEqual(app._last_manifest["acceptance"]["task"]["status"], "passed")
 
     def test_joint_dialog_uses_current_weights_and_two_capacities(self):
         from model_converter import save_graph_checkpoint
@@ -431,6 +577,70 @@ app.close()
             self.assertEqual(self.app.analysis["deployment"]["resize"], manifest["resize"])
             self.assertIn("直接读取原图", self.app.export_summary.get())
 
+    def test_arm_presets_include_backend_and_compiler_guidance(self):
+        from arm_profiles import ARM_CPUS, ARM_TARGETS
+        from library_sources import RISCV_TARGETS
+        from model_studio.gui import TARGETS
+
+        self.assertEqual(set(TARGETS.values()), {"auto", "portable", *ARM_CPUS, *RISCV_TARGETS})
+        self.load_fixture()
+        self.app._select_step("export")
+        for name, profile in ARM_TARGETS.items():
+            with self.subTest(name=name):
+                self.app.runtime_target.set(name)
+                self.assertIn(profile.label, self.app.deploy_values["target"].get())
+                self.assertIn(" ".join(profile.flags), self.app.deploy_guidance.get())
+                self.assertIn({"project": "沿用工程", "aapcs64": "AArch64"}.get(profile.abi, profile.abi),
+                              self.app.deploy_values["target"].get())
+
+    def test_integer_and_float_selections_reach_the_export(self):
+        from model_studio.gui import TARGETS
+
+        self.load_fixture()
+        self.app._select_step("export")
+
+        def choose(box, text):
+            value, = [s for s in box.cget("values") if text in s]
+            box.set(value)
+            box.event_generate("<<ComboboxSelected>>")
+
+        app = self.app
+        self.assertFalse(any(part in name for name in TARGETS for part in ("F407", "F446", "H743")))
+        choose(app.cpu_box, "Cortex-M4")
+        self.assertTrue(app.arm_options.winfo_manager())
+        self.assertEqual(app.runtime_target.get(), "cortex-m4-project")
+        self.assertNotIn("-mfpu", app.deploy_guidance.get())
+        choose(app.arm_float, "单精度 FPU · hard")
+        self.assertEqual(app.runtime_target.get(), "cortex-m4")
+        choose(app.arm_integer, "禁用 DSP")
+        self.assertEqual(app.runtime_target.get(), "cortex-m4-no-dsp")
+        self.assertIn("单精度", app.arm_float.get())
+        self.assertIn("链接", app.deploy_guidance.get())
+        choose(app.arm_float, "softfp")
+        self.assertEqual(app._report_options()["runtime_target"], "cortex-m4-no-dsp-softfp")
+        choose(app.arm_integer, "DSP 加速")
+        self.assertEqual(app.runtime_target.get(), "cortex-m4-softfp")
+        choose(app.cpu_box, "Cortex-M7")
+        self.assertEqual(app.runtime_target.get(), "cortex-m7-project")
+        choose(app.arm_integer, "禁用 DSP")
+        self.assertEqual(app.runtime_target.get(), "cortex-m7-no-dsp-project")
+        choose(app.arm_integer, "DSP 加速")
+        choose(app.arm_float, "单精度 FPU · hard")
+        self.assertEqual(app.runtime_target.get(), "cortex-m7-sp")
+        choose(app.cpu_box, "M33")
+        choose(app.arm_integer, "禁用 DSP")
+        choose(app.arm_float, "单精度 FPU · hard")
+        self.assertEqual(app.runtime_target.get(), "cortex-m33-no-dsp-sp")
+        choose(app.cpu_box, "Cortex-A9")
+        self.assertNotIn("软浮点", str(app.arm_float.cget("values")))
+        choose(app.arm_integer, "禁用 NEON")
+        choose(app.arm_float, "软浮点")
+        self.assertEqual(app.runtime_target.get(), "cortex-a9-soft")
+        choose(app.cpu_box, "自动选择")
+        self.assertFalse(app.arm_options.winfo_manager())
+        self.assertEqual(app.runtime_target.get(), "auto")
+        self.assertEqual(TARGETS[app.cpu_box.get()], "auto")
+
     def test_riscv_target_displays_isa_and_abi(self):
         from library_sources import RISCV_TARGETS
         from model_studio.gui import TARGETS
@@ -478,8 +688,18 @@ app.close()
             self.assertFalse(self.errors)
             self.assertFalse(self.app._estimate_changed())
             self.app.activation_policy.set("dynamic")
-            self.assertEqual(self.app.affine_bits.get(), "standard")
+            self.assertTrue(self.app.coefficient_fields.winfo_manager())
+            self.assertTrue(self.app._report_options()["adaptive_q28"])
+            self.app.affine_bits.set("standard")
             self.assertEqual(self.app.deployment_goal.get(), "ram")
+            self.app.match_check.invoke()
+            self.assertEqual(self.app._report_options()["calibration_method"], "dynamic_fit")
+            self.assertEqual(self.app.static_candidate.winfo_manager(), "pack")
+            self.app.static_candidate.invoke()
+            self.assertEqual(self.app._report_options()["calibration_method"], "joint")
+            self.app.match_check.invoke()
+            self.assertFalse(self.app.allow_static.get())
+            self.assertFalse(self.app.static_candidate.winfo_manager())
 
     def test_sequence_controls_apply_to_captured_graph_and_clear_on_fp32(self):
         from model_converter import save_graph_checkpoint
@@ -504,7 +724,7 @@ app.close()
             self.assertEqual(self.app.recurrent_block.get(), "auto")
             self.assertEqual(self.app.feedback_fields.winfo_manager(), "pack")
             self.app.recurrent_block.set("2")
-            self.app.recurrent_policy.set("bounded_q28")
+            self.app.recurrent_policy.set("bounded")
             self.assertTrue(self.app._estimate_changed())
             with patch("model_studio.gui.filedialog.askdirectory", return_value=temp):
                 self.app._export_shortcut()
@@ -513,7 +733,7 @@ app.close()
             package = Path(self.app.export_location.get())
             saved = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved["recurrent"]["block"], 2)
-            self.assertEqual(saved["recurrent"]["policy"], "bounded_q28")
+            self.assertEqual(saved["recurrent"]["policy"], "bounded")
             self.app.precision.set("fp32")
             self.assertFalse(self.app.feedback_fields.winfo_manager())
             self.assertEqual(self.app.recurrent_policy.get(), "dynamic")
@@ -544,9 +764,36 @@ app.close()
             self.app._select_step("export")
             self.assertEqual(self.app.analysis["summary"]["macs"], 3 * 3 * 7 * (5 + 7))
             self.assertEqual(self.app.match_check.winfo_manager(), "pack")
-            self.assertEqual(self.app.gate_check.winfo_manager(), "pack")
-            self.app.fixed_gates.set(True)
-            self.app.match_weights.set(True)
+            self.assertEqual(self.app.gate_fields.winfo_manager(), "pack")
+            self.assertEqual(self.app.gate_mode.get(), "auto")
+            self.assertEqual(self.app.analysis["deployment"]["fixed_gates"]["table_bytes"], 516)
+            self.app.gate_mode.set("float")
+            self.assertFalse(self.app._report_options()["fixed_gates"])
+            self.assertTrue(self.app._estimate_changed())
+            self.app.gate_mode.set("q20")
+            self.app.match_check.invoke()
+            self.assertTrue(self.app.joint_search.get())
+            self.assertEqual(self.app._report_options()["calibration_method"], "dynamic_fit")
+            self.assertFalse(self.app.static_candidate.winfo_manager())
+            self.assertTrue(self.app.profile_panel.winfo_manager())
+            self.assertFalse(self.app.sensitivity_check.winfo_manager())
+            self.app.joint_check.invoke()
+            self.app.sensitivity.set(True)
+            self.assertEqual(self.app.sensitivity_check.winfo_manager(), "pack")
+            self.assertTrue(self.app.sensitivity.get())
+            self.assertEqual(self.app._report_options()["calibration_method"], "sensitivity")
+            self.assertTrue(self.app.profile_panel.winfo_manager())
+            self.app.sensitivity.set(False)
+            self.assertFalse(self.app.profile_panel.winfo_manager())
+            self.app._sync_ptq_options()
+            self.assertEqual(self.app._report_options()["calibration_method"], "match")
+            self.app.sensitivity.set(True)
+            self.app.recurrent_policy.set("mixed")
+            self.assertFalse(self.app.sensitivity.get())
+            self.assertFalse(self.app.sensitivity_check.winfo_manager())
+            self.app.recurrent_policy.set("dynamic")
+            self.app.sensitivity.set(True)
+            self.app.profile_candidates.set(True)
             self.app.ptq_data.set(str(data))
             self.assertTrue(self.app._estimate_changed())
             with patch("model_studio.gui.filedialog.askdirectory", return_value=temp):
@@ -556,7 +803,15 @@ app.close()
             path = Path(self.app.export_location.get()) / "manifest.json"
             saved = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(saved["weight_matching"]["samples"], 16)
-            self.assertEqual(saved["fixed_gates"]["table_bytes"], 1028)
+            self.assertTrue((path.parent / "benchmark.zip").is_file())
+            self.assertIn("benchmark.zip", self.app.export_summary.get())
+            sites = saved["weight_matching"]["sensitivity"]
+            self.assertEqual(len(sites["matrices"]), 2)
+            self.assertEqual(saved["workspace_bytes_lower_bound"], sites["selected_workspace_bytes"])
+            self.assertEqual(saved["studio_analysis"]["workspace_bytes_lower_bound"],
+                             sites["selected_workspace_bytes"])
+            self.assertIn("实际工作区", self.app.export_summary.get())
+            self.assertEqual(saved["fixed_gates"]["table_bytes"], 516)
             self.assertEqual(saved["parameter_bytes"], self.app.analysis["summary"]["deployed_parameter_bytes"])
             self.assertIn("复核集 RMSE", self.app.export_summary.get())
             self.assertFalse(self.app._estimate_changed())
@@ -564,10 +819,10 @@ app.close()
             self.assertFalse(self.app.match_weights.get())
             self.assertFalse(self.app.match_fields.winfo_manager())
             self.assertNotIn("calibration_method", self.app._report_options())
-            self.assertTrue(self.app.fixed_gates.get())
+            self.assertEqual(self.app.gate_mode.get(), "q20")
             self.app.precision.set("fp32")
-            self.assertFalse(self.app.fixed_gates.get())
-            self.assertFalse(self.app.gate_check.winfo_manager())
+            self.assertEqual(self.app.gate_mode.get(), "auto")
+            self.assertFalse(self.app.gate_fields.winfo_manager())
 
     def test_q28_controls_follow_real_graph_and_export(self):
         from model_converter import save_graph_checkpoint
@@ -595,7 +850,7 @@ app.close()
             manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["q28"]["mode"], "dynamic")
             self.assertEqual(len(manifest["q28"]["paths"]), 1)
-            self.assertIn("Q28", self.app.export_summary.get())
+            self.assertIn("整数重定标", self.app.export_summary.get())
             self.app.precision.set("int16")
             self.assertEqual(self.app.deployment_goal.get(), "balanced")
             self.assertFalse(self.app.goal_host.winfo_manager())
@@ -611,6 +866,120 @@ app.close()
             self.app.precision.set("fp32")
             self.assertEqual(self.app.deployment_goal.get(), "balanced")
             self.assertFalse(self.app.goal_host.winfo_manager())
+
+    def test_language_menu_and_preference(self):
+        from model_studio import i18n
+
+        app = self.app
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "prefs" / "language"
+            app._preferences = path
+            self.assertEqual(i18n.read_language(path), "zh")
+            self.assertEqual(app.language.get(), "zh")
+            self.assertEqual(app.language_menu.entrycget(1, "label"), "English")
+            app.language_menu.invoke(1)
+            self.wait_idle()
+            self.assertEqual(i18n.read_language(path), "en")
+            self.assertIn("Model analysis", self.root.title())
+            self.assertIn("Open model", app.welcome_open.cget("text"))
+            self.assertIn("Fractional bits", HELP["adaptive"])
+            app.busy = True
+            try:
+                app.change_language("zh")
+                self.assertEqual(app.language.get(), "en")
+            finally:
+                app.busy = False
+            app.language_menu.invoke(0)
+            self.wait_idle()
+            self.assertEqual(i18n.read_language(path), "zh")
+            self.assertIn("选择模型", app.welcome_open.cget("text"))
+            path.write_bytes(b"\xff\x00")
+            self.assertEqual(i18n.read_language(path), "zh")
+            with self.assertRaises(ValueError):
+                app.change_language("xx")
+
+    def test_language_switch_preserves_weight_names_and_wizard(self):
+        app = self.app
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "模型参数.pth"
+            torch.save({"文件.weight": torch.ones(2, 2), "模型参数": torch.zeros(2)}, path)
+            app.model_path.set(str(path))
+            app.import_model()
+            self.wait_idle()
+            self.assertFalse(self.errors)
+            title = app.check_view.report["title"]
+            app.tensor_query.set("文件")
+            app.change_language("en")
+            self.wait_idle()
+            self.assertEqual(app.workspace_heading.get(), path.name)
+            self.assertEqual([row["name"] for row in app.tensor_rows], ["文件.weight"])
+            self.assertNotEqual(app.check_view.report["title"], title)
+            self.assertNotRegex(app.check_view.report["title"], r"[一-龥]")
+            dialog = app.open_preparation()
+            self.assertNotRegex(dialog.window.title(), r"[一-龥]")
+            self.assertEqual(Path(dialog.source.get()), path)
+            dialog.window.destroy()
+            app.change_language("zh")
+            self.wait_idle()
+            self.assertEqual(app.check_view.report["title"], title)
+
+    def test_language_switch_preserves_graph_and_c_export(self):
+        from model_converter import save_graph_checkpoint
+
+        app = self.app
+        nn = torch.nn
+        net = nn.Sequential(nn.Conv2d(1, 3, 3), nn.ReLU(), nn.Flatten(),
+                            nn.Linear(27, 2)).eval()
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source = base / "模型分析.pth"
+            save_graph_checkpoint(net, torch.zeros(1, 1, 5, 5), source)
+            app.model_path.set(str(source))
+            app.import_model()
+            self.wait_idle()
+            self.assertFalse(self.errors)
+            app._select_step("export")
+            app.affine_bits.set("manual")
+            app.manual_bits.set("23")
+            app.scaling.set("mse")
+            app.layer_query.set("conv")
+            app.runtime_target.set("cortex-m4-project")
+            app.advanced_sections["kernels"][0].invoke()
+            previous = app._report_options()
+            original = app.current
+            counts = [len(v.trace_info()) for v in (app.scaling, app.layer_query, app.runtime_target)]
+            results = []
+            for lang in ("zh", "en"):
+                app.change_language(lang)
+                self.wait_idle()
+                self.assertIs(original, app.current)
+                self.assertEqual(previous, app._report_options())
+                self.assertEqual(app.workspace_heading.get(), source.name)
+                self.assertEqual(app.current_step, "export")
+                self.assertEqual(app.manual_bits.get(), "23")
+                self.assertEqual(app.layer_query.get(), "conv")
+                if lang == "en":
+                    self.assertIn("Manual", app.fraction_policy.get())
+                    self.assertIn("Export", app.side_primary.cget("text"))
+                    self.assertIn("fractional bits", app.export_summary.get())
+                    self.assertIn("Graph", app.check_view.report["title"])
+                dest = base / lang
+                dest.mkdir()
+                with patch("model_studio.gui.filedialog.askdirectory", return_value=str(dest)):
+                    app.export_c()
+                    self.wait_idle(timeout=30)
+                self.assertFalse(self.errors)
+                output = Path(app.export_location.get())
+                results.append([(output / f).read_bytes() for f in ("model.c", "model.h")])
+            self.assertEqual(results[0], results[1])
+            for lang in ("zh", "en", "zh"):
+                app.change_language(lang)
+                self.wait_idle()
+                self.assertEqual(previous, app._report_options())
+                self.assertEqual(counts, [len(v.trace_info()) for v in
+                                         (app.scaling, app.layer_query, app.runtime_target)])
+            self.assertIn("小数位数", app.export_summary.get())
+            self.assertIn("手动", app.fraction_policy.get())
 
     def test_real_image_graph_import_options_and_export(self):
         from model_converter import save_graph_checkpoint
@@ -640,7 +1009,7 @@ app.close()
             tabs = self.app.tabs
             def visible_tabs():
                 return [tabs.tab(tab, "text") for tab in tabs.tabs() if tabs.tab(tab, "state") == "normal"]
-            self.assertEqual(visible_tabs(), ["模型结构", "逐层分析", "张量参数"])
+            self.assertEqual(visible_tabs(), ["模型结构", "逐层分析", "张量参数", "兼容性报告"])
             self.assertFalse(self.app.import_dimensions.winfo_manager())
             self.assertEqual(self.app.analysis["dimensions"]["input_shape"], list(sample.shape))
             self.assertEqual(self.app.analysis["summary"]["macs"], 4 * 3 * 5 * 27 + 8)
@@ -653,13 +1022,23 @@ app.close()
             self.app._select_step("export")
             self.assertEqual(visible_tabs(), ["部署预览"])
             self.assertEqual(self.app.cnn_options.winfo_manager(), "pack")
-            self.assertFalse(self.app.kernel_options_host.winfo_manager())
+            self.assertEqual(self.app.kernel_options_host.winfo_manager(), "pack")
+            self.assertEqual(self.app.coefficient_fields.winfo_manager(), "pack")
+            self.assertNotIn("adaptive_q28", self.app._report_options())
+            self.app.affine_bits.set("manual")
+            self.assertEqual(self.app.fraction_field.winfo_manager(), "pack")
+            self.app.manual_bits.set("23")
+            self.assertEqual(self.app._report_options()["fraction_bits"], 23)
+            self.app.affine_bits.set("adaptive")
+            self.assertFalse(self.app.fraction_field.winfo_manager())
+            self.assertNotIn("fraction_bits", self.app._report_options())
+            self.assertTrue(self.app._report_options()["adaptive_q28"])
             self.assertFalse(self.app.depthwise_host.winfo_manager())
             self.assertTrue(self.app.side_primary.instate(["!disabled"]))
             self.assertTrue(self.app.side_secondary.instate(["disabled"]))
             self.assertTrue(self.app.ptq_anchor.instate(["!disabled"]))
             self.assertEqual(tuple(self.app.method_box.cget("values")),
-                             ("范围定标 · MinMax", "输出重建 · 免标签", "范围搜索 · LP3"))
+                             ("最小值与最大值 · MinMax", "输出重建 · 无需标签", "L3 误差最小化"))
             self.app.method_box.current(1)
             self.app.method_box.event_generate("<<ComboboxSelected>>")
             self.assertEqual(self.app.calibration_method.get(), "reconstruct")
@@ -667,8 +1046,11 @@ app.close()
             self.app.method_box.event_generate("<<ComboboxSelected>>")
             self.assertEqual(self.app.calibration_method.get(), "lp3")
             self.app.precision.set("int16")
+            self.assertFalse(self.app.kernel_options_host.winfo_manager())
+            self.assertEqual(self.app.affine_bits.get(), "standard")
+            self.assertNotIn("adaptive_q28", self.app._report_options())
             self.assertEqual(self.app.calibration_method.get(), "minmax")
-            self.assertEqual(tuple(self.app.method_box.cget("values")), ("范围定标 · MinMax",))
+            self.assertEqual(tuple(self.app.method_box.cget("values")), ("最小值与最大值 · MinMax",))
             self.app.precision.set("int8")
             # Global average pooling can now join the dynamic integer path.
             self.assertEqual(self.app.goal_host.winfo_manager(), "pack")
@@ -805,7 +1187,7 @@ app.close()
             self.assertTrue(self.app.depthwise_host.winfo_manager())
             values = self.app.depthwise_box.cget("values")
             self.assertEqual(len(values), 2)
-            self.assertEqual(tuple(values), ("整张量定标", "逐通道定标"))
+            self.assertEqual(tuple(values), ("逐张量量化", "逐通道量化"))
             self.app.depthwise_mode.set("channel")
             self.assertTrue(self.app._report_options()["depthwise_per_channel"])
             self.app.import_model()
@@ -876,13 +1258,67 @@ app.close()
         self.app._show_overview()
         self.assertIsNone(self.app.selected_layer)
 
+    def test_inventory_drill_down_and_report_save_preserve_source(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path, target = Path(folder) / "groups.pth", Path(folder) / "checks.json"
+            torch.save({"some.head.b": torch.zeros(1), "head.w": torch.ones(8),
+                        "head.bias": torch.ones(2), "count": torch.tensor(0)}, path)
+            self.app.model_path.set(str(path))
+            self.app.import_model()
+            self.wait_idle()
+            app = self.app
+            app.groups.selection_set("0")
+            app._open_group()
+            self.assertEqual([row["name"] for row in app.tensor_rows], ["head.w", "head.bias"])
+            app.tensor_query.set("BIAS")
+            app.tensors.selection_set("0")
+            app.select_tensor()
+            self.assertIn("head.bias", app.tensor_details.get("1.0", "end"))
+            app.tensor_query.set("")
+            self.assertEqual(len(app.tensors.get_children()), 4)
+            with patch("tkinter.filedialog.asksaveasfilename", return_value=str(target)):
+                app.check_view.save()
+                original = target.read_bytes()
+                app.check_view.save()
+                self.assertTrue(self.errors)
+                self.errors.clear()
+                self.assertEqual(target.read_bytes(), original)
+            self.assertIn(path.name, target.read_text(encoding="utf-8"))
+            dialog = app.open_preparation()
+            for variable in (dialog.source, dialog.output):
+                entry = dialog.paths[str(variable)]
+                self.assertEqual(entry.index("insert"), entry.index("end"))
+            code = Path(folder) / "untrusted.py"
+            code.write_text("raise RuntimeError('do not import')\n"
+                            "def first(): pass\ndef second(): pass\n", encoding="utf-8")
+            dialog.select_source(code)
+            self.assertEqual(dialog.factory.get(), "")
+            view = dialog._show_hints()
+            self.assertEqual(view.report["checks"][-1]["status"], "not_run")
+            self.assertIn("untrusted:second", view.body.get("1.0", "end"))
+            view.winfo_toplevel().destroy()
+            dialog.source.set(str(path.with_name("other.pth")))
+            self.assertEqual(Path(dialog.output.get()).name, "other_graph.pth")
+            dialog.source.set(str(path))
+            dialog.output.set(str(path))
+            with self.assertRaisesRegex(ValueError, "新图文件名"):
+                dialog.request()
+            dialog.window.destroy()
+
     def test_prepare_inventory_with_explicit_factory_in_child_process(self):
         import numpy as np
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temporary:
             project = Path(temporary).absolute()
             source, target = project / "weights.pth", project / "deployment.pth"
             factory = project / "studio_fixture_model.py"
-            factory.write_text("from torch import nn\ndef build():\n    return nn.Linear(3, 4)\n", encoding="utf-8")
+            factory.write_text(
+                "from torch import nn\n"
+                "class _Head(nn.Linear):\n"
+                "    def forward(self, x):\n"
+                "        if x.dim() == 2:\n"
+                "            return super().forward(x)\n"
+                "        return x.max(dim=-1).indices\n"
+                "def build(): return _Head(3, 4)\n", encoding="utf-8")
             torch.save(torch.nn.Linear(3, 4).state_dict(), source)
             example = project / "sample.npy"
             np.save(example, np.asarray([[.3, -.2, 1.1]], dtype=np.float32))
@@ -890,6 +1326,11 @@ app.close()
             self.app.import_model()
             self.wait_idle()
             self.assertEqual(self.app.prepare_button.winfo_manager(), "pack")
+            self.assertEqual(self.app.tabs.select(), str(self.app.inventory_tab))
+            self.assertEqual(self.app.card_values["total_parameters"].get(), "2")
+            self.assertEqual(self.app.card_values["macs"].get(), "16")
+            self.assertEqual(len(self.app.groups.get_children()), 1)
+            self.assertEqual(self.app.check_view.report["checks"][1]["status"], "needs_input")
             inventory, identity = self.app.current, self.app.import_identity
             for name in ("missing", "build"):
                 dialog = self.app.open_preparation()
@@ -897,6 +1338,12 @@ app.close()
                 if name == "build":
                     self.assertEqual(dialog.factory.get(), "studio_fixture_model:missing")
                     self.assertEqual(dialog.project.get(), str(project))
+                dialog.select_source(factory)
+                self.assertEqual(dialog.factory.get(), "studio_fixture_model:build")
+                self.assertEqual(dialog.project.get(), str(project))
+                dialog.shape.set("2, 3")
+                with self.assertRaisesRegex(ValueError, "一个样本"):
+                    dialog.request()
                 dialog.factory.set("studio_fixture_model:" + name)
                 dialog.project.set(str(project))
                 dialog.output.set(str(target))
@@ -912,6 +1359,9 @@ app.close()
                     self.assertIn("missing", str(self.errors[-1]))
                     self.assertIs(self.app.current, inventory)
                     self.assertEqual(self.app.import_identity, identity)
+                    self.assertEqual(self.app.tabs.select(), str(self.app.check_view))
+                    self.assertEqual(self.app.check_view.report["checks"][2]["status"], "failed")
+                    self.assertIn("missing", self.app.check_view.body.get("1.0", "end"))
                     self.assertFalse(target.exists())
                     self.errors.clear()
             self.assertFalse(self.errors)
@@ -919,6 +1369,16 @@ app.close()
             self.assertEqual(self.app.current.spec.architecture, "graph")
             self.assertEqual(self.app.current.source, target)
             self.assertEqual(self.app.analysis["source"]["path"], str(target))
+            report = self.app.check_view.report
+            self.assertEqual(report["file"], target.name)
+            self.assertEqual(report["factory"], "studio_fixture_model:build")
+            self.assertEqual([row["status"] for row in report["path_checks"]],
+                             ["info", "inactive"])
+            self.assertIn("本次前向未执行", self.app.check_view.body.get("1.0", "end"))
+            self.assertEqual(report["checks"][-1]["status"], "not_run")
+            self.assertTrue(all(row["status"] == "passed" for row in report["checks"][:-1]))
+            self.assertFalse(self.app.groups.get_children())
+            self.assertEqual(self.app.card_titles["macs"][0].get(), "乘加运算量 (MAC)")
             self.assertEqual(self.app.analysis["dimensions"]["output_shape"], [1, 4])
             self.assertEqual(self.app.import_identity, self.app._identity())
             self.assertFalse(self.app.prepare_button.winfo_manager())
@@ -935,7 +1395,9 @@ app.close()
         self.assertFalse(self.app.layers.get_children())
         self.assertTrue(self.errors)
         self.assertEqual(self.app.card_values["macs"].get(), "—")
+        self.assertEqual(self.app.check_view.report["checks"][0]["status"], "failed")
         self.load_fixture()
+        self.assertIsNone(self.app.check_view.report)
         self.assertIsNotNone(self.app.current)
 
     def test_import_configuration_changes_require_reload(self):
@@ -1002,7 +1464,7 @@ app.close()
         self.app.precision.set("fp32")
         self.app.show_layer(0)
         self.app._render()
-        self.assertIn("报告 int8", self.app.subtitle.cget("text"))
+        self.assertIn("INT8 资源估算", self.app.subtitle.cget("text"))
         self.assertIn("请更新估算", self.app.subtitle.cget("text"))
         self.assertEqual(self.app.layer_details.get("1.0", "end").strip(), "")
 
@@ -1080,6 +1542,11 @@ app.close()
         self.assertEqual(self.app.validation_values["candidate"].get(), "70.00%")
         self.assertEqual(self.app.validation_values["delta"].get(), "-20.00 个百分点")
         self.assertIn("下降", self.app.verdict.get())
+        self.app.change_language("en")
+        self.assertIs(self.app.validation, result)
+        self.assertEqual(self.app.validation_values["delta"].get(), "-20.00 pp")
+        self.assertIn("Accuracy fell", self.app.verdict.get())
+        self.app.change_language("zh")
         result["reference_accuracy"] = result["candidate_accuracy"] = None
         self.app._render_validation()
         self.assertEqual(self.app.validation_values["candidate"].get(), "未提供标签")
@@ -1095,12 +1562,21 @@ app.close()
         self.app.show_diagnostics.set(True)
         self.app._toggle_diagnostics()
         self.assertEqual(self.app.diagnostics.winfo_manager(), "pack")
+        self.app.change_language("en")
+        self.assertEqual(self.app.activity_panel.winfo_manager(), "pack")
+        self.assertEqual(self.app.diagnostics.winfo_manager(), "pack")
+        self.assertIn("操作 24", self.app.log.get("1.0", "end"))
+        self.assertIn("raw_detail", self.app.diagnostics.get("1.0", "end"))
+        self.app.change_language("zh")
 
     def test_hover_and_keyboard_help_uses_current_quantization(self):
-        tip = next(item for item in self.app.help_tips if callable(item.text))
+        tip = self.app.scaling_box.help_tip
         tip.show()
         self.assertIsNotNone(tip.window)
-        self.assertIn("maxabs", tip.window.winfo_children()[0].cget("text"))
+        previous = tip.window
+        tip.show()
+        self.assertIs(tip.window, previous)
+        self.assertIn("MaxAbs", tip.window.winfo_children()[0].cget("text"))
         self.app.scaling.set("mse")
         tip.show()
         self.assertIn("不保证分类准确率", tip.window.winfo_children()[0].cget("text"))
@@ -1108,6 +1584,90 @@ app.close()
         tip.hide()
         self.assertIsNone(tip.timer)
         self.assertIsNone(tip.window)
+
+    def test_option_help_tracks_choices_and_language_without_stale_popups(self):
+        self.load_fixture()
+        app = self.app
+        app.precision.set("both")
+        self.assertIn("两套参数", app.precision_box.help_tip.text())
+        app.cache_policy.set("copy")
+        self.assertIn("初始化", app.cache_box.help_tip.text())
+        tip = app.cache_box.help_tip
+        tip.schedule()
+        first = tip.timer
+        tip.schedule()
+        self.assertEqual(tip.timer, first)
+        app.change_language("en")
+        self.assertIsNone(tip.timer)
+        self.assertIn("initialization", app.cache_box.help_tip.text())
+        self.assertIn("both parameter sets", app.precision_box.help_tip.text())
+        app.change_language("zh")
+
+    def test_paint_reuses_visible_items_and_invalidates_changed_labels(self):
+        self.load_fixture()
+        app = self.app
+        app.analysis["layers"] *= 100
+        app._filter_layers()
+        first = app._row_items[0]
+        retained = app._row_items[1]
+        app.show_layer(1)
+        self.assertIs(app._row_items[1], retained)
+        self.assertEqual(app.graph.itemcget(retained[0], "fill"), "#eaf2ff")
+        # Move past the first boundary even when Tk snaps to 24-pixel increments.
+        app.graph.yview_moveto(0.015)
+        app._paint_rows()
+        self.assertFalse(set(first).intersection(app.graph.find_all()))
+        self.assertIs(app._row_items[1], retained)
+        app.analysis["layers"][0] = dict(app.analysis["layers"][0], name="changed")
+        app._filter_layers()
+        self.assertNotEqual(app._row_items[1], retained)
+        app.layer_query.set("no results")
+        self.assertFalse(app._row_items)
+
+    def test_worker_submission_failure_restores_ui_and_allows_retry(self):
+        with patch.object(self.app.executor, "submit", side_effect=RuntimeError("pool closed")):
+            self.app._start("test", lambda: 1, self.fail)
+        self.assertFalse(self.app.busy)
+        self.assertIsNone(self.app.poll_id)
+        self.assertIn("pool closed", self.errors[-1][-1])
+        results = []
+        self.app._start("retry", lambda: 42, results.append)
+        self.wait_idle()
+        self.assertEqual(results, [42])
+
+    def test_dialog_traces_end_with_their_owner_only(self):
+        from model_studio.bindings import WriteTraces
+
+        window = tk.Toplevel(self.root)
+        child = tk.Frame(window)
+        variable = tk.StringVar(window)
+        changes = []
+        WriteTraces(window).add(variable, lambda *_: changes.append(variable.get()))
+        child.destroy()
+        variable.set("active")
+        window.destroy()
+        self.assertFalse(variable.trace_info())
+        variable.set("closed")
+        self.assertEqual(changes, ["active"])
+
+    def test_large_layer_report_yields_and_cancels_on_close(self):
+        from tkinter import ttk
+        from model_studio import workflow
+        from model_studio.tables import ReportTables
+
+        rows = [dict(index=i, end=i, name="conv", op="Conv", median_us=2)
+                for i in range(ReportTables.BATCH_SIZE + 1)]
+        for close_early in (True, False):
+            tree = ttk.Treeview(self.root)
+            workflow._show_layers(tree, rows)
+            self.assertEqual(len(tree.get_children()), ReportTables.BATCH_SIZE)
+            if close_early:
+                tree.destroy()
+                continue
+            self.root.after(5)
+            self.wait_idle()
+            self.assertEqual(len(tree.get_children()), len(rows))
+            tree.destroy()
 
     def test_dataset_edit_invalidates_old_quality(self):
         self.load_fixture()
@@ -1118,7 +1678,7 @@ app.close()
 
     def test_taylor_requires_separate_calibration_before_worker(self):
         self.load_fixture()
-        self.app.pruning.set("Taylor + 重建（需校准）")
+        self.app.pruning.set("Taylor 剪枝与重建")
         self.app.prune()
         self.assertFalse(self.app.busy)
         self.assertIn("校准", str(self.errors[-1]))
@@ -1183,7 +1743,7 @@ app.close()
         scaling = next(widget for widget, state in self.app.controls
                        if hasattr(widget, "display_variable") and "最大绝对值" in widget.get())
         self.app.scaling.set("mse")
-        self.assertIn("最小重建误差", scaling.get())
+        self.assertIn("最小均方误差", scaling.get())
         scaling.display_variable.set("最大绝对值 · MaxAbs")
         scaling.event_generate("<<ComboboxSelected>>")
         self.wait_idle()
@@ -1191,10 +1751,10 @@ app.close()
 
     def test_data_driven_methods_reveal_calibration_only_when_needed(self):
         self.assertFalse(self.app.calibration_panel.winfo_manager())
-        self.app.pruning.set("重建引导通道剪枝（CNN，需校准）")
+        self.app.pruning.set("基于重建的通道剪枝")
         self.assertEqual(self.app.calibration_panel.winfo_manager(), "pack")
         self.assertIn("仅支持", self.app.method_hint.get())
-        self.app.pruning.set("FPGM 冗余通道")
+        self.app.pruning.set("几何中位数剪枝 · FPGM")
         self.assertFalse(self.app.calibration_panel.winfo_manager())
 
     def test_zero_percent_data_driven_methods_skip_calibration(self):
@@ -1226,13 +1786,13 @@ app.close()
                             patch("model_studio.analysis.analyze_session", side_effect=report_fixture):
                         self.app.import_model()
                         self.wait_idle()
-                    self.assertEqual(self.app.pruning.get(), "FPGM 冗余通道")
+                    self.assertEqual(self.app.pruning.get(), "几何中位数剪枝 · FPGM")
                     self.assertFalse(self.app.calibration_panel.winfo_manager())
                     self.assertFalse(self.errors)
 
     def test_reconstruction_rejects_wrong_graph_and_calibration_limits(self):
         self.load_fixture()
-        self.app.pruning.set("重建引导通道剪枝（CNN，需校准）")
+        self.app.pruning.set("基于重建的通道剪枝")
         self.app.current.spec.architecture = "lstm"
         self.app.prune()
         self.assertFalse(self.app.busy)

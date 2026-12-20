@@ -1,0 +1,4 @@
+# Optional source front end. ONNX Runtime is only used for independent tests.
+onnx==1.19.1
+protobuf==5.29.6
+ml_dtypes==0.5.4

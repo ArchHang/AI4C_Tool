@@ -5,7 +5,16 @@ from __future__ import annotations
 from .model_types import ModelSpec, RECURRENT_CELLS, RECURRENT_GATES
 from .schema import ConversionError
 
-GATE_TABLE_BYTES = 257 * 4
+GATE_TABLE_BYTES = 129 * 4
+# A signed byte may reach -128. 512 * 128 * 32767 still fits in INT32.
+MIXED_MAX_WIDTH = 512
+FIXED_GATE_PREAMBLE = """#ifndef NN_GRAPH_FIXED_GATES
+#define NN_GRAPH_FIXED_GATES 1
+#elif NN_GRAPH_FIXED_GATES != 1
+#error "This export requires NN_GRAPH_FIXED_GATES=1"
+#endif
+
+"""
 
 
 def layers(spec: ModelSpec | None) -> list[dict]:
@@ -36,9 +45,27 @@ def validate(spec: ModelSpec | None, precision: str, block: int,
         raise ConversionError("Recurrent graph options require an INT8 RNN, GRU or LSTM")
     if block == 2 and not can_pair(spec):
         raise ConversionError("recurrent_block=2 requires at least two input steps")
-    if policy.startswith("bounded") and any(
+    if policy == "mixed" and any(
+            n["attrs"]["hidden_size"] > MIXED_MAX_WIDTH for n in nodes):
+        raise ConversionError(f"Mixed feedback requires hidden_size <= {MIXED_MAX_WIDTH}")
+    if policy == "bounded" and any(
             n["attrs"].get("nonlinearity") == "relu" for n in nodes):
         raise ConversionError("Bounded hidden codes require tanh RNN, GRU or LSTM, not ReLU")
+
+
+def _compact_directions(cells: list[dict], block: int) -> bool:
+    """Limit constant propagation to small, aligned, unidirectional stacks."""
+    if len(cells) != 1:
+        return False
+    attrs = cells[0]["attrs"]
+    width = attrs["hidden_size"]
+    inputs = attrs["input_size"]
+    depth = attrs["num_layers"]
+    if (attrs["bidirectional"] or width % 4 or inputs % 4
+            or not 4 <= inputs <= 32 or not 8 <= width <= 32):
+        return False
+    # A third copy of the paired projection costs substantially more code.
+    return depth == 2 or (depth == 3 and block == 1 and width <= 16)
 
 
 def describe(spec: ModelSpec, block: int, policy: str) -> dict:
@@ -50,7 +77,8 @@ def describe(spec: ModelSpec, block: int, policy: str) -> dict:
     """
     groups = saved = staging = calls = 0
     shapes = set()
-    for node in layers(spec):
+    cells = layers(spec)
+    for node in cells:
         attrs = node["attrs"]
         directions = 2 if attrs["bidirectional"] else 1
         depth = attrs["num_layers"]
@@ -71,13 +99,18 @@ def describe(spec: ModelSpec, block: int, policy: str) -> dict:
         "block": block,
         "policy": policy,
         "state_storage": "fp32",
-        "hidden_scale": 1 / 127 if policy.startswith("bounded") else "dynamic",
-        "merge": "q28_with_fp32_fallback" if policy.endswith("q28") else "fp32",
+        "hidden_scale": 1 / 127 if policy == "bounded" else "dynamic",
+        "merge": "fp32",
         "input_projection_groups": groups,
         "weight_reads_saved_bytes": saved,
         "projection_io_bytes": staging,
         "experimental": policy != "dynamic",
     }
+    if policy == "mixed":
+        schedule["int16_activations"] = sorted({key for node in layers(spec)
+                                              for role, key in node["params"].items()
+                                              if role.startswith("weight_hh")})
+        schedule["matrix_weight_bits"] = 8
     # Several call sites can prevent the compiler from propagating the
     # common dimensions into the shared dot product and state update loops.
     if any(gates == 3 for _, gates, _ in shapes):
@@ -85,6 +118,10 @@ def describe(spec: ModelSpec, block: int, policy: str) -> dict:
     if calls > 1 and len(shapes) == 1:
         width, gates, relu = shapes.pop()
         schedule["uniform_cell"] = {"hidden": width, "gates": gates, "relu": relu}
+        # The first input and the previous layer's output can have
+        # different widths even when all recurrent cells are identical.
+        if _compact_directions(cells, block):
+            schedule["compact_directions"] = True
     elif calls == 2 and block == 2:
         # Keep the code size bound explicit. Two different cells cannot
         # share constants, but each direction still has a fixed descriptor.

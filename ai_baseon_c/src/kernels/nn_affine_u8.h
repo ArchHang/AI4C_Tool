@@ -38,8 +38,8 @@ static inline int32_t nn_affine_u8_run(const nn_vector_u8_t *input, const nn_aff
         return CNN_POINTER_NULL;
     }
 
-    if (!nn_quant_metadata_is_valid(input->scale, input->zero_point)
-        || head->width == 0u || head->width > NN_MAX_MACS || head->rows == 0u
+    if (!nn_quant_metadata_is_valid(input->scale, input->zero_point) || head->width == 0u
+        || head->width > NN_MAX_MACS || head->rows == 0u
         || head->rows > (uint32_t)INT32_MAX / sizeof(float)
         || head->rows > (uint32_t)INT32_MAX / head->width) {
         return CNN_DATA_EXCEPTION;
@@ -65,8 +65,7 @@ static inline int32_t nn_affine_u8_run(const nn_vector_u8_t *input, const nn_aff
 
 #if NN_HAS_VECTOR_DOT
         if (head->width >= 64u) {
-            nn_dot4_u8_s8_centered(input->data, weight_rows, head->width,
-                                   input->zero_point, sums);
+            nn_dot4_u8_s8_centered(input->data, weight_rows, head->width, input->zero_point, sums);
         } else
 #endif
         {

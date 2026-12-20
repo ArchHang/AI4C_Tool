@@ -107,10 +107,10 @@ class WeightCacheTests(unittest.TestCase):
                             ("portable_o3", ["-O3", "-DNN_BACKEND=1"]),
                             ("avx2_o3", ["-O3", "-DNN_BACKEND=4", "-mavx2"])):
             executable = self.directory / (name + ".exe")
-            command = ["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+            command = ["gcc", "-std=c99", "-Wall", "-Wextra", "-Werror",
                        "-ffp-contract=off", "-fno-fast-math", "-I" + str(LIBRARY / "include"),
                        str(LIBRARY / "src/cnn.c"), str(LIBRARY / "src/platform.c"),
-                       str(LIBRARY / "tests/test_weight_cache.c"), "-lm", *flags,
+                       str(LIBRARY / "tests/c/test_weight_cache.c"), "-lm", *flags,
                        "-o", str(executable)]
             subprocess.run(command, check=True, capture_output=True, text=True)
             output = subprocess.run([str(executable)], check=True, capture_output=True,

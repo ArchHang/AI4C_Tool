@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from math import prod
 
-from . import graph_q28, recurrent_schedule
+from . import graph_integer, graph_q28, recurrent_schedule
 from .graph_ops import AFFINE
 from .model_types import ModelSpec
 from .planning import DEFAULT_GOAL, DeploymentOptions, DeploymentPlan
@@ -113,13 +113,21 @@ def _cuts(plan: DeploymentPlan):
     Replan from scratch so a cut propagates through forks and residuals.
     """
     graph = plan.layout.plan
+    nodes = plan.spec.metadata["nodes"]
+    # A byte copy itself needs no coefficients. Its producer may need extra
+    # INT64 rows or a shared gate table. Keep the old boundary available when
+    # ROM is tight, without turning off unrelated integer segments.
+    if plan.options.optimize == "flash" or not plan.fits_budget:
+        transports = frozenset(i for i in (graph.integer_units or graph.dynamic_units)
+                               if nodes[i]["op"] in graph_integer.TRANSPORT)
+        if transports:
+            yield "without_transport", transports
     tables = set(graph_q28.gate_nodes(graph))
     tables.update(i for i, unit in graph.integer_units.items()
                   if unit.lookup is not None)
     if tables and len(tables) < len(graph.q28):
         yield "without_tables", frozenset(tables)
     if len(tables) > 1 and graph.scales and not plan.fits_budget:
-        nodes = plan.spec.metadata["nodes"]
         ordered = sorted(tables, key=lambda i: (prod(nodes[i]["shape"]), i))
         yield "fewer_tables", frozenset(ordered[:len(ordered) // 2])
     replay = frozenset(i for i, count in graph.recompute.items() if count)

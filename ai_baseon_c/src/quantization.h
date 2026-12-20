@@ -44,7 +44,7 @@ static inline uint8_t nn_quantize_u8_scalar(float value, float scale, int32_t ze
 
 /* 公开入口已验证参数，循环网络的步长和零点由当前隐藏状态计算得到。 */
 static inline void nn_quantize_u8_row(const float *input, uint32_t size, float scale,
-                                       int32_t zero_point, uint8_t *output)
+                                      int32_t zero_point, uint8_t *output)
 {
     for (uint32_t index = 0; index < size; index++) {
         output[index] = nn_quantize_u8_scalar(input[index], scale, zero_point);

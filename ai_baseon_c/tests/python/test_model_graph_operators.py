@@ -54,7 +54,7 @@ class OperatorTests(unittest.TestCase):
                                   **options)
         native.CLayoutTests().check_layout(folder / "model.c")
         binary = native.ExportedModel(folder, session.spec, precision,
-                                      ("-std=c11", *flags))
+                                      tuple(flags))
         self.addCleanup(binary.close)
         return binary, info, session
 
@@ -99,6 +99,58 @@ class OperatorTests(unittest.TestCase):
         self.compare(Statistics(), x)
         self.compare(All(), x)
 
+    def test_indexed_pools_and_extrema_match_pytorch_and_canonical_q28(self):
+        class Features(nn.Module):
+            def __init__(self, indexed):
+                super().__init__()
+                self.conv = nn.Sequential(nn.Conv2d(2, 4, 1), nn.ReLU(),
+                                          nn.Conv2d(4, 3, 1))
+                self.pool = nn.MaxPool2d(2, return_indices=indexed)
+                self.head = nn.Linear(6, 3)
+                self.indexed = indexed
+
+            def forward(self, x):
+                y = self.conv(x)
+                if self.indexed and y.dim() == 4:
+                    y, _ = self.pool(y)
+                    y = F.adaptive_max_pool2d(y, (2, 2), return_indices=True)[0]
+                    n, c, h, w = y.shape
+                    y = y.reshape(n, c, h * w).swapaxes(1, 2)
+                    hi = torch.max(y, dim=1).values
+                    lo, _ = y.min(-2)
+                else:
+                    y = F.adaptive_max_pool2d(self.pool(y), (2, 2))
+                    y = y.flatten(2).transpose(1, 2)
+                    hi, lo = y.amax(1), torch.amin(y, -2)
+                return self.head(torch.cat((hi, lo), dim=1))
+
+        a, b = Features(True), Features(False)
+        b.load_state_dict(a.state_dict())
+        x = torch.randn(1, 2, 8, 12)
+        floating, _, _ = self.export(a, x)
+        indexed, _, _ = self.export(a, x, "int8", q28=True)
+        plain, _, _ = self.export(b, x, "int8", q28=True)
+        for frame in (x, -x.abs(), x.flip(-1), torch.zeros_like(x),
+                      torch.ones_like(x), *[torch.randn_like(x) for _ in range(27)]):
+            reference = a(frame).detach().flatten().numpy()
+            actual = floating.run(frame.numpy(), "run_fp32")
+            np.testing.assert_allclose(actual, reference, atol=3e-6, rtol=3e-6)
+            np.testing.assert_array_equal(
+                indexed.run(frame.numpy(), "run_quantized"),
+                plain.run(frame.numpy(), "run_quantized"))
+
+    def test_indexed_1d_pool_and_keepdim(self):
+        class Windows(nn.Module):
+            def forward(self, x):
+                y, _ = F.max_pool1d(x, 3, 2, return_indices=True)
+                y = F.adaptive_max_pool1d(y, 3, return_indices=True)[0]
+                y = torch.swapdims(y, -1, 1)
+                a = y.max(dim=-1, keepdim=True)[0]
+                b = torch.min(y, dim=-1, keepdim=True).values
+                return a - b
+
+        self.compare(Windows(), -torch.rand(1, 3, 13))
+
     def test_padding_and_adaptive_max_exact_even_for_negative_values(self):
         class Border(nn.Module):
             def forward(self, x):
@@ -117,6 +169,92 @@ class OperatorTests(unittest.TestCase):
         self.compare(nn.Sequential(nn.CircularPad1d((4, 1)), nn.ZeroPad1d(1),
                                    nn.ReflectionPad1d(2), nn.ReplicationPad1d(1),
                                    nn.AdaptiveMaxPool1d(7)), x[:, 0].contiguous())
+
+    @torch.no_grad()
+    def test_byte_transport_preserves_signed_codes_and_float_entry(self):
+        class Rearrange(nn.Module):
+            def __init__(self, mode):
+                super().__init__()
+                self.mode = mode
+                self.first = nn.Conv2d(2, 2, 1, bias=False)
+                self.last = nn.Conv2d(5, 5, 1, bias=False)
+                for layer in (self.first, self.last):
+                    nn.init.dirac_(layer.weight)
+
+            def forward(self, x):
+                y = F.pad(self.first(x), (2, 1, 1, 1), mode=self.mode)
+                return self.last(-y.transpose(1, 2))
+
+        # Identity projections expose every transported value, including both
+        # endpoints. Transposing the middle axes copies a seven-byte suffix.
+        x = torch.linspace(-127, 127, 24).round().reshape(1, 2, 3, 4)
+        data = self.root / "cal.npy"
+        np.save(data, x.numpy())
+        for mode in ("constant", "reflect", "replicate", "circular"):
+            net = Rearrange(mode)
+            for static in (False, True):
+                opts = dict(activation_policy="static", calibration_data=data) if static else {}
+                binary, info, _ = self.export(net, x, "both" if static else "int8",
+                                              q28=True, **opts)
+                self.assertEqual(len(info["q28"]["scale_preserving_nodes"]), 3)
+                for frame in (x, -x, torch.zeros_like(x)):
+                    reference = net(frame).flatten().numpy()
+                    actual = binary.run(frame.numpy(), "run_quantized")
+                    np.testing.assert_allclose(actual, reference, rtol=1e-6, atol=1e-6)
+                    if static:
+                        np.testing.assert_array_equal(binary.run(frame.numpy(), "run_fp32"),
+                                                      reference)
+
+    @torch.no_grad()
+    def test_transport_scale_fork_and_unsafe_boundaries(self):
+        class Fork(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.first = nn.Conv1d(1, 2, 1)
+                self.left = nn.Conv1d(2, 2, 1)
+                self.right = nn.Conv1d(2, 2, 1)
+
+            def forward(self, x):
+                y = self.first(x)
+                return self.left(-(-y)) + self.right(y)
+
+        x = torch.randn(1, 1, 17)
+        model = Fork()
+        binary, info, _ = self.export(model, x, "int8", q28=True)
+        self.assertEqual(len(info["q28"]["scale_preserving_nodes"]), 2)
+        for frame in (x, x * 20, x * .001, -x):
+            ref = model(frame).flatten().numpy()
+            np.testing.assert_allclose(binary.run(frame.numpy(), "run_quantized"), ref,
+                                       rtol=.02, atol=.015 * max(1, np.abs(ref).max()))
+
+        # A nonzero fill can exceed the producer's range. A final pad has to
+        # remain float because the application receives a float tensor.
+        net = nn.Sequential(nn.Conv1d(1, 2, 1), nn.ConstantPad1d(2, 8.5),
+                            nn.Conv1d(2, 2, 1), nn.Conv1d(2, 1, 1), nn.ZeroPad1d(1))
+        binary, info, _ = self.export(net, x, "int8", q28=True)
+        self.assertFalse(info["q28"]["scale_preserving_nodes"])
+        np.testing.assert_allclose(binary.run(x.numpy(), "run_quantized"),
+                                   net(x).flatten().numpy(), atol=.04)
+
+    @torch.no_grad()
+    def test_gate_transport_and_channel_scale_boundary(self):
+        x = torch.randn(1, 2, 13)
+        for gate in (nn.Sigmoid(), nn.Tanh()):
+            model = nn.Sequential(nn.Conv1d(2, 3, 1), gate, nn.ReplicationPad1d(1),
+                                  nn.Conv1d(3, 2, 3))
+            binary, info, _ = self.export(model, x, "int8", q28=True)
+            self.assertEqual(len(info["q28"]["scale_preserving_nodes"]), 1)
+            np.testing.assert_allclose(binary.run(x.numpy(), "run_quantized"),
+                                       model(x).flatten().numpy(), atol=.025)
+
+        # A single step is insufficient when the next convolution asks for a
+        # vector of independent activation scales. Keep the other edge integer.
+        net = nn.Sequential(nn.Conv1d(2, 3, 1), nn.ReflectionPad1d(1),
+                            nn.Conv1d(3, 3, 3, groups=3), nn.Conv1d(3, 2, 1))
+        binary, info, _ = self.export(net, x, "int8", q28=True, depthwise_per_channel=True)
+        self.assertFalse(info["q28"]["scale_preserving_nodes"])
+        np.testing.assert_allclose(binary.run(x.numpy(), "run_quantized"),
+                                   net(x).flatten().numpy(), atol=.03)
 
     def test_aligned_adaptive_pool_reuses_q28_without_changing_codes(self):
         x = torch.randn(1, 2, 6, 8)

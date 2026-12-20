@@ -1,7 +1,6 @@
 """Capture a trusted PyTorch model into a portable, weights-only deployment graph."""
 
 from math import prod
-import operator
 import os
 from pathlib import Path
 import re
@@ -9,7 +8,7 @@ from tempfile import NamedTemporaryFile
 
 import torch
 from torch import nn
-from torch.fx import GraphModule, Node, Proxy, Tracer
+from torch.fx import GraphModule, Node
 
 from .graph_ir_ops import checked_shape, infer_shape
 from .model_types import ConversionError, ModelSpec, tensor_array
@@ -126,6 +125,7 @@ class _CaptureContext:
     def __init__(self, input_shape):
         self.input_shape = input_shape
         self.nodes, self.refs, self.constants = [], {}, {}
+        self.shared_values = set()
         self.conditions = {}
         self.weights, self.weight_ids, self.names = {}, {}, set()
 
@@ -178,22 +178,6 @@ class _CaptureContext:
         return weights, dict(schema=SCHEMA, input_shape=self.input_shape, nodes=result, output=remap[output])
 
 
-class _MutationProxy(Proxy):
-    def __iadd__(self, other):
-        return self.tracer.create_proxy("call_function", operator.iadd, (self, other), {})
-
-    def __isub__(self, other):
-        return self.tracer.create_proxy("call_function", operator.isub, (self, other), {})
-
-    def __imul__(self, other):
-        return self.tracer.create_proxy("call_function", operator.imul, (self, other), {})
-
-
-class _Tracer(Tracer):
-    def proxy(self, node):
-        return _MutationProxy(node, self)
-
-
 class _Root(nn.Module):
     """Wrap built-in root modules so FX applies its normal leaf-module policy."""
 
@@ -238,10 +222,11 @@ def _check_model(model):
         raise ConversionError("Forward hooks may change graph semantics; remove them before capturing")
 
 
-def capture_graph(model, example_input):
+def capture_graph(model, example_input, *, forward_path=None):
     """Trace forward connectivity in the trusted training process, for one fixed input shape."""
-    from .graph_ir_capture import capture_call
+    from contextlib import nullcontext
     from .graph_ir_state import frozen_model
+    from .graph_trace import ShapeTracer, lower_node
 
     _check_model(model)
     shape = _input_shape(_tensor_shape(example_input, "example input"))
@@ -249,7 +234,11 @@ def capture_graph(model, example_input):
     try:
         with torch.inference_mode(False), torch.no_grad(), frozen_model(model) as isolated:
             root = _Root(isolated)
-            traced = GraphModule(root, _Tracer().trace(root))
+            tracer = ShapeTracer(_CaptureContext(shape), forward_path)
+            with forward_path.observe() if forward_path else nullcontext():
+                graph = tracer.trace(root)
+            del tracer
+            traced = GraphModule(root, graph)
             for node in traced.graph.nodes:
                 if node.op == "placeholder":
                     ctx.refs[node] = -1
@@ -260,10 +249,7 @@ def capture_graph(model, example_input):
                     _verify_example(isolated, traced, example_input, ctx.shape(output))
                     return ctx.finish(output)
                 else:
-                    try:
-                        capture_call(ctx, node, traced)
-                    except (ConversionError, ValueError, TypeError, IndexError, KeyError) as exc:
-                        raise ConversionError(f"{node.name} ({node.target}): {exc}") from exc
+                    lower_node(ctx, node, traced)
     except ConversionError:
         raise
     except Exception as exc:
@@ -271,9 +257,9 @@ def capture_graph(model, example_input):
     raise ConversionError("No tensor output was captured")
 
 
-def save_graph_checkpoint(model, example_input, path):
+def save_graph_checkpoint(model, example_input, path, *, forward_path=None):
     """Save one inference graph as tensors and primitive metadata, replacing the destination atomically."""
-    weights, metadata = capture_graph(model, example_input)
+    weights, metadata = capture_graph(model, example_input, forward_path=forward_path)
     return _save_graph(weights, metadata, path)
 
 

@@ -44,10 +44,11 @@ class SequenceHead(nn.Module):
 
 
 @contextmanager
-def compiled(model, example, directory, precision="both", extra_flags=()):
+def compiled(model, example, directory, precision="both", extra_flags=(), *, fixed_gates=None):
     checkpoint = save_graph_checkpoint(model.eval(), example, directory / "deployment.pth")
     package = directory / "package"
-    convert_checkpoint(checkpoint, package, precision=precision, input_zero_point=128, input_scale=1/64)
+    convert_checkpoint(checkpoint, package, precision=precision, input_zero_point=128,
+                       input_scale=1/64, fixed_gates=fixed_gates)
     state, metadata, _ = load_checkpoint(checkpoint)
     spec = parse_spec(state, metadata)
     binary = ExportedModel(package, spec, precision, extra_flags=extra_flags)
@@ -202,9 +203,15 @@ class GeneralGraphTests(unittest.TestCase):
                 model.cell.weight_ih_l0.fill_(1e38)
                 model.cell.weight_hh_l0.zero_()
                 sample = torch.full((1, 1, 1), 2e-5)
-                with compiled(model, sample, Path(tmp)) as binary:
+                with compiled(model, sample, Path(tmp) / "float", fixed_gates=False) as binary:
                     actual = binary.run(sample.numpy(), "run_quantized")
                     np.testing.assert_allclose(actual, model(sample).numpy().ravel(), atol=2e-7)
+                # All gates saturate to one. LSTM's final tanh(1) is exactly
+                # a table knot, so its nearest Q20 code is known independently.
+                expected = 1.0 if kind is nn.RNN else round(np.tanh(1.0) * (1 << 20)) / (1 << 20)
+                with compiled(model, sample, Path(tmp) / "auto") as binary:
+                    actual = binary.run(sample.numpy(), "run_quantized")
+                    np.testing.assert_array_equal(actual, [expected])
 
     def test_padded_empty_max_window_and_signed_average_divisors(self):
         empty = nn.Sequential(nn.MaxPool1d(2, 1, padding=1, dilation=2), nn.ReLU()).eval()
@@ -280,6 +287,107 @@ class GeneralGraphTests(unittest.TestCase):
                 with compiled(model, x, Path(tmp), precision) as binary:
                     expected = model(x).detach().numpy().ravel() if precision == "fp32" else reference(model, x.numpy())
                     np.testing.assert_allclose(binary.run(x.numpy(), "run"), expected, atol=3e-6)
+
+    def test_prepare_lists_all_mismatch_categories_and_reports_forward_location(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, output = root / "weights.pth", root / "result.pth"
+            module = "ai4c_test_import_checks"
+            code = root / (module + ".py")
+            code.write_text(
+                "from torch import nn\n"
+                "class Classifier(nn.Linear):\n"
+                "    def forward(self, x):\n"
+                "        if x.sum() > 0: return x\n"
+                "def build(): return Classifier(3, 4)\n"
+                "def helper(x): return x.max(dim=1).indices\n"
+                "def stack(): return nn.Sequential(nn.Linear(3,4), nn.Linear(4,2))\n",
+                encoding="utf-8")
+            sys.path.insert(0, folder)
+            self.addCleanup(sys.path.remove, folder)
+            self.addCleanup(sys.modules.pop, module, None)
+            torch.save({"0.weight": torch.ones(2, 3), "0.bias": torch.ones(4, dtype=torch.float64),
+                        "extra": torch.ones(1)}, source)
+            report = {}
+            with self.assertRaisesRegex(ConversionError, "does not match"):
+                prepare_graph.prepare(source, module + ":stack", [1, 3], output, report=report)
+            self.assertEqual([row["status"] for row in report["checks"]],
+                             ["passed", "passed", "passed", "failed", "not_run"])
+            self.assertEqual([item["count"] for item in report["checks"][3]["issues"]], [2, 1, 1, 1])
+            torch.save(nn.Linear(3, 4).state_dict(), source)
+            with self.assertRaisesRegex(ConversionError, "control flow"):
+                prepare_graph.prepare(source, module + ":build", [1, 3], output, report=report)
+            self.assertEqual(report["checks"][4]["location"], code.name + ":4")
+            self.assertIn("FX", report["action"])
+            self.assertEqual([row["status"] for row in report["path_checks"]],
+                             ["blocked", "potential"])
+            np.save(root / "bad.npy", np.array([[np.nan]], dtype=np.float32))
+            with self.assertRaisesRegex(ConversionError, "finite"):
+                prepare_graph.prepare(source, module + ":build", None, output,
+                                      example_input=root / "bad.npy", report=report)
+            self.assertEqual(report["checks"][0]["status"], "failed")
+            self.assertNotIn("path_checks", report)
+            self.assertFalse(output.exists())
+
+    def test_compatibility_reports_only_confirmed_forward_blockers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, output = root / "weights.pth", root / "graph.pth"
+            module = "ai4c_path_example"
+            code = root / (module + ".py")
+            code.write_text(
+                "from torch import nn\n"
+                "class Classifier(nn.Linear):\n"
+                "    def forward(self, x):\n"
+                "        if x.dim() == 2:\n"
+                "            return x.max(dim=1, keepdim=True).values\n"
+                "        return x.min(dim=1).indices\n"
+                "def unused(x): return x.max(dim=0).indices\n"
+                "def build(): return Classifier(3, 4)\n", encoding="utf-8")
+            sys.path.insert(0, folder)
+            self.addCleanup(sys.path.remove, folder)
+            self.addCleanup(sys.modules.pop, module, None)
+            torch.save(nn.Linear(3, 4).state_dict(), source)
+            report = {}
+            before = sys.gettrace()
+            prepare_graph.prepare(source, module + ":build", [1, 3], output,
+                                  report=report)
+            self.assertIs(sys.gettrace(), before)
+            statuses = {row["location"]: row["status"]
+                        for row in report["path_checks"]}
+            if before is None:
+                for line, status in ((4, "info"), (5, "info"),
+                                     (6, "inactive"), (7, "inactive")):
+                    self.assertEqual(statuses[f"{code.name}:{line}"], status)
+            else:
+                self.assertEqual(set(statuses.values()), {"potential"})
+            original = output.read_bytes()
+            with self.assertRaisesRegex(ConversionError, "indices"):
+                prepare_graph.prepare(source, module + ":build", [1, 3, 4],
+                                      output, report=report)
+            self.assertEqual(original, output.read_bytes())
+            self.assertIs(sys.gettrace(), before)
+            rows = [row for row in report["path_checks"]
+                    if row["status"] == "blocked"]
+            self.assertEqual(len(rows), 1)
+            if before is None:
+                self.assertEqual(rows[0]["location"], f"{code.name}:6")
+            # A debugger owns the current trace callback. Conversion still
+            # works, but the report must not claim which lines were skipped.
+            def debugger(frame, event, arg):
+                return None
+
+            if before is None:
+                try:
+                    sys.settrace(debugger)
+                    prepare_graph.prepare(source, module + ":build", [1, 3],
+                                          output, report=report)
+                    self.assertIs(sys.gettrace(), debugger)
+                finally:
+                    sys.settrace(before)
+                self.assertFalse(report["path_observed"])
+                self.assertEqual({row["status"] for row in report["path_checks"]},
+                                 {"potential"})
 
     def test_factory_roundtrip_and_strict_state_matching(self):
         torch.manual_seed(494)

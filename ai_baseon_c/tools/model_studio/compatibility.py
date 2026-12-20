@@ -5,6 +5,8 @@ import torch
 from model_converter.loaders import load_checkpoint
 from model_converter.schema import ConversionError
 
+from .i18n import message as tr
+
 
 _CNN_IDENTITY = "__main__.CNNVoiceClassifier"
 _CNN_GLOBALS = frozenset({
@@ -35,7 +37,7 @@ def load_studio_checkpoint(path, *, trusted_module=False, auto_legacy=True):
         state, metadata, digest = load_checkpoint(path, trusted_module=False)
         return state, metadata, digest, []
     except ConversionError as initial_error:
-        if not auto_legacy:
+        if not auto_legacy or str(path).lower().endswith(".onnx"):
             raise
         try:
             globals_found = set(torch.serialization.get_unsafe_globals_in_checkpoint(path))
@@ -48,5 +50,5 @@ def load_studio_checkpoint(path, *, trusted_module=False, auto_legacy=True):
     # Report layer validation failures separately from deserialization errors.
     state, metadata, digest = load_checkpoint(path, trusted_module=True)
     return state, metadata, digest, [
-        "已检查 CNNVoiceClassifier 的层类型、连接布局和卷积参数。"
+        tr("已检查 CNNVoiceClassifier 的层类型、连接布局和卷积参数。")
     ]

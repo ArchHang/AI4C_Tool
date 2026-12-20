@@ -91,7 +91,7 @@ def _quantized_reference(net, image):
     return F.linear(xq, wq).float() * ws.flatten() * xs + net.head.bias
 
 
-def check(work, model_kind, vitis, compiler, host_cc):
+def check(work, model_kind, vitis, compiler, host_cc, profile="cortex-m4-no-dsp"):
     torch.manual_seed(20261124)
     if model_kind == "cnn":
         net, sample_shape = ResidualImageFixture(), (2, 5, 7)
@@ -107,7 +107,7 @@ def check(work, model_kind, vitis, compiler, host_cc):
     samples = torch.from_numpy(frames).reshape(-1, *sample_shape).float() * np.float32(1 / 255)
     package = work / "model"
     checkpoint = save_graph_checkpoint(net, samples[:1], work / "model.pth")
-    manifest = convert_checkpoint(checkpoint, package, precision="both", runtime_target="stm32f407-no-dsp")
+    manifest = convert_checkpoint(checkpoint, package, precision="both", runtime_target=profile)
     write_inputs(package, frames)
     host = host_reference(package, host_cc)
     with torch.no_grad():
@@ -139,6 +139,7 @@ def check(work, model_kind, vitis, compiler, host_cc):
         if mode == "int8":
             errors["quantization_vs_pytorch_fp32"] = float(np.max(abs(outputs - torch_fp32)))
     return {"seed": 20261124, "machine": guest["machine"], "input_shape": list(samples[:1].shape),
+            "target": profile, "multilib": guest["multilib"],
             "torch": torch.__version__, "qemu": guest["qemu_version"], "gcc": guest["compiler_version"],
             "nodes": len(manifest["nodes"]), "parameter_bytes": manifest["parameter_bytes"], "frames": 4,
             "workspace_bytes": target["workspace_bytes"], "workspace_alignment": target["workspace_alignment"],
@@ -149,7 +150,10 @@ def check(work, model_kind, vitis, compiler, host_cc):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vitis", type=Path, default=os.environ.get("XILINX_VITIS"))
-    parser.add_argument("--m-compiler", type=Path, help="Cortex-M GCC with Thumb soft-float libraries")
+    parser.add_argument("--m-compiler", type=Path, help="Cortex-M GCC with matching Thumb libraries")
+    parser.add_argument("--profile", default="cortex-m4-no-dsp",
+                        choices=("cortex-m4-no-dsp", "cortex-m4-no-dsp-softfp",
+                                 "cortex-m4-no-dsp-soft"))
     parser.add_argument("--host-cc", default="gcc")
     parser.add_argument("--work-parent", type=Path, help="existing parent for temporary firmware and weights")
     parser.add_argument("--output", type=Path, help="optional new JSON file for the evidence")
@@ -158,7 +162,7 @@ def main():
         parser.error("supply the Vitis installation via --vitis or XILINX_VITIS")
     torch.set_num_threads(1)
     with tempfile.TemporaryDirectory(prefix="graph-qemu-", dir=args.work_parent) as temp:
-        result = {kind: check(Path(temp) / kind, kind, args.vitis, args.m_compiler, args.host_cc)
+        result = {kind: check(Path(temp) / kind, kind, args.vitis, args.m_compiler, args.host_cc, args.profile)
                   for kind in ("cnn", "rnn", "lstm", "statistics")}
     text = json.dumps(result, indent=2)
     if args.output:

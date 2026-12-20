@@ -79,7 +79,7 @@ class PortableWorkspaceTests(unittest.TestCase):
                                       cache_budget_bytes=40, bundle_runtime=True)
         self.assertEqual(manifest["weight_cache"]["bytes"], 40)
         runtime = directory / "runtime"
-        build = ["gcc", "-std=c11", "-O3", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",
+        build = ["gcc", "-std=c99", "-O3", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",
                  "-I" + str(runtime), str(directory / "model.c"), str(directory / "example.c")]
         build.extend(str(runtime / source) for source in manifest["bundled_runtime"]["sources"])
         example = directory / "example.exe"

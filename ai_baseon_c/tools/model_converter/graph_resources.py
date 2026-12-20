@@ -55,6 +55,7 @@ def _workspace(spec, precision, plan, *, projections=None, split_pool=None,
     roots, ends, counts = {-1: -1}, {-1: -1}, {-1: source_count}
     quant_scratch = recurrent_scratch_size = 0
     quant_scratch_node = None
+    promoted = frozenset(plan.recurrent.get("int16_activations", ()))
     requests = []
     last_reader = {producer: i for i, producer in plan.reused.items()}
     # In a dual package FP32 still needs the full tensors and pool outputs.
@@ -93,6 +94,8 @@ def _workspace(spec, precision, plan, *, projections=None, split_pool=None,
         if (precision != "fp32" and op in AFFINE and index not in plan.floating
                 and index not in plan.encoded_inputs):
             needed = counts[sources[0]]
+            if op == "linear" and node["params"]["weight"] in promoted:
+                needed *= 2
             if index in plan.dense_rows:
                 needed = plan.dense_rows[index][1]
             if index in plan.per_channel and index not in plan.q28:
@@ -121,7 +124,7 @@ def _workspace(spec, precision, plan, *, projections=None, split_pool=None,
                     quant_scratch = needed
                     quant_scratch_node = node["name"]
             required = recurrent_scratch(node, input_shape, quantized=precision in ("int8", "both"),
-                                         block=plan.recurrent.get("block", 1))
+                                         block=plan.recurrent.get("block", 1), promoted=promoted)
             recurrent_scratch_size = max(recurrent_scratch_size, required)
             if required:
                 requests.append(Scratch("recurrent", index, index, required * 4))
@@ -242,7 +245,8 @@ def _finish_layout(spec, kinds, counts, placement):
     if plan.recurrent:
         locations["recurrent"] = plan.recurrent
     if plan.gate_owner is not None:
-        locations["fixed_gates"] = {"fraction_bits": 20, "table_bytes": recurrent_schedule.GATE_TABLE_BYTES,
+        locations["fixed_gates"] = {"fraction_bits": 20, "method": "quadratic_q20_v1",
+                                    "intervals": 128, "table_bytes": recurrent_schedule.GATE_TABLE_BYTES,
                                     "first_layer": spec.metadata["nodes"][plan.gate_owner]["name"]}
     if plan.resizes:
         locations["resize"] = graph_resize.describe(spec, plan)
@@ -413,6 +417,13 @@ def plan_layout(spec, precision, fp32_depthwise=False, depthwise_per_channel=Non
     return result
 
 
+def with_mixed_activations(spec, precision, layout: GraphLayout, keys) -> GraphLayout:
+    """Reallocate a dynamic graph with the same operators and a wider byte scratch."""
+    recurrent = dict(layout.plan.recurrent, int16_activations=sorted(keys), matrix_weight_bits=8)
+    plan = replace(layout.plan, recurrent=recurrent, scratch={}, packed={})
+    return _finish_layout(spec, layout.kinds, {}, _workspace(spec, precision, plan))
+
+
 def _aligned_bytes(placement):
     return aligned_workspace([{"type": t, "elements": n} for t, _, n in placement[1]])
 
@@ -515,7 +526,7 @@ def joint_layouts(spec: ModelSpec, ordinary: GraphLayout,
     """
     plan = replace(ordinary.plan, scratch={}, packed={})
     if plan.scales or not plan.q28 or plan.recompute or plan.direct_pool is not None:
-        raise ConversionError("Expected an unbudgeted dynamic Q28 layout")
+        raise ConversionError("Expected an unbudgeted dynamic INT8 layout")
     kinds = ordinary.kinds
     layers = {i: graph_q28.projection(spec, plan, i) for i in plan.q28}
     original = _workspace(spec, "int8", plan, projections=layers)

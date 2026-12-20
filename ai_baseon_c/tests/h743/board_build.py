@@ -38,7 +38,7 @@ def build(gcc: Path, project: Path, work: Path, *, external_workspace: bool = Fa
 
     flags = [
         "-mcpu=cortex-m7", "-mthumb", "-mfpu=fpv5-d16", "-mfloat-abi=hard",
-        "-std=c11", "-Os", "-ffunction-sections", "-fdata-sections",
+        "-std=c99", "-Os", "-ffunction-sections", "-fdata-sections",
         "-DSTM32H743xx", "-DUSE_HAL_DRIVER",
     ]
     flags.extend(f"-I{folder}" for folder in includes)

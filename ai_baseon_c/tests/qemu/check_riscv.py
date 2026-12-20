@@ -81,7 +81,7 @@ def _build(tc: Path, package: Path, target: str, case: str, scalar: bool) -> tup
     dump = _executable(bin_dir / "riscv64-unknown-elf-objdump")
     elf = package / ("scalar.elf" if scalar else "guest.elf")
     # Disable compiler auto-vectorization so the audit checks explicit intrinsic paths.
-    args = [cc, *profile.flags, "-O3", "-std=c11", "-ffp-contract=off", "-fno-fast-math",
+    args = [cc, *profile.flags, "-O3", "-std=c99", "-ffp-contract=off", "-fno-fast-math",
             "-fno-tree-vectorize", "-mstrict-align", "-mcmodel=medany",
             "-ffunction-sections", "-fdata-sections", "-Wall", "-Wextra", "-Werror",
             *flags, "-I", package, "-I", runtime, "-nostartfiles", "-Wl,--gc-sections",
@@ -91,7 +91,8 @@ def _build(tc: Path, package: Path, target: str, case: str, scalar: bool) -> tup
     asm = run_command([dump, "-d", elf], cwd=package, timeout=60)
     ops = re.findall(r"^\s*[0-9a-f]+:\s+[0-9a-f]+\s+([\w.]+)", asm, re.M)
     counts = {name: ops.count(name) for name in ("smaqa", "smaqa.su", "vwmul.vv",
-                                                "vwmulsu.vv", "vwmacc.vx", "vwredsum.vs")}
+                                                "vwmulsu.vv", "vwmacc.vx", "vwredsum.vs",
+                                                "vslide1up.vx", "vslide1down.vx")}
     return elf, counts
 
 
@@ -111,11 +112,11 @@ def _backend(tc: Path, work: Path, target: str) -> dict:
     profile = RISCV_TARGETS[target]
     cc = _executable(tc / "gcc/bin/riscv64-unknown-elf-gcc")
     elf = work / (target + "-dot.elf")
-    args = [cc, *profile.flags, "-O3", "-std=c11", "-mcmodel=medany", "-mstrict-align",
+    args = [cc, *profile.flags, "-O3", "-std=c99", "-mcmodel=medany", "-mstrict-align",
             "-fno-tree-vectorize", "-ffp-contract=off", "-fno-fast-math", "-nostartfiles",
             "-Wl,--gc-sections", "-I", LIBRARY / "include", "-I", LIBRARY / "src",
             "-T", HERE / "riscv_virt.ld", HERE / "riscv_start.S", HERE / "riscv_backend.c",
-            LIBRARY / "src/platform.c", LIBRARY / "tests/test_backend.c",
+            LIBRARY / "src/platform.c", LIBRARY / "tests/c/test_backend.c",
             "-lm", "-lc", "-lgcc", "-lnosys", "-o", elf]
     run_command(args, cwd=work, timeout=120)
     console = _console(tc, target, elf, CPUS[target]).strip()
@@ -142,6 +143,9 @@ def _check(tc: Path, package: Path, target: str, case: str, host: dict) -> dict:
         raise ValueError("Unexpected vector instruction")
     if profile.backend != "nuclei_dsp" and (counts["smaqa"] or counts["smaqa.su"]):
         raise ValueError("Unexpected Xxldsp instruction")
+    if case == "narrow" and profile.backend == "rvv":
+        if not counts["vslide1up.vx"] or not counts["vslide1down.vx"]:
+            raise ValueError("Both horizontal vector shifts must be linked")
     if case in (*BUILTINS, *RECURRENT, "dynamic", "adaptive", "auto-ram"):
         if profile.backend == "rvv" and not counts["vwredsum.vs"]:
             raise ValueError("Expected vector reduction was not linked")

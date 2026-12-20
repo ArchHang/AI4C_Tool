@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>AI4C Tool · 离线入门 / Offline start</title>
+<style>
+body{margin:0 auto;padding:2em 6vw 5em;max-width:54em;background:#f4f7fa;color:#142e42;font:17px/1.75 system-ui,sans-serif}
+header{color:#176359;font-weight:650}a{color:#13559b}h1{font-size:1.85em;line-height:1.3}
+section{background:white;padding:1em 1.6em;margin:1.5em 0;border-radius:12px}code,pre{overflow-wrap:anywhere;white-space:pre-wrap;color:#144282}li+li{margin-top:1em}small{color:#485f70}
+</style>
+<header>AI4C Tool　·　Local candidate　·　<a href="#english">English</a></header>
+<h1>第一次使用，从 4 条已知答案的样本开始</h1>
+<p>本地候选版，供离线评估。无需下载模型、登录或连接开发板。<br>
+<a href="RELEASE.json">版本与源码清单</a>　<a href="SHA256SUMS.txt">文件校验值</a>　<a href="CHANGELOG.md">变更记录</a>　<a href="NOTICE.md">现有声明</a></p>
+<section>
+<h2>用 Windows x64 桌面版试一次</h2>
+<p>用源码包时，解压后先读 <code>README.md</code>。使用步骤见 <code>docs/guide.md</code>，模型支持范围见 <code>docs/operators.md</code>。</p>
+<ol>
+<li>双击同目录的 <code>AI4C-Model-Studio.exe</code>。自带 CPU 计算环境，无需单独安装 Python 或显卡驱动。建议为临时解压和示例保留 1 GiB 可用磁盘。先选「图像分类」或「传感器趋势」。</li>
+<li>阅读示例输入并选择保存位置。首张图的横条和竖条得分应为 1、0.25。传感器的首段是上升沿，得分应为 1、0。</li>
+<li>没有 GCC 时只显示预期结果。要验证 C，请安装能在本机运行的 GCC，添加其 bin 目录到 PATH，重新启动应用。再次生成示例时程序会运行两个入口，分别核对 4 条样本。查看 <code>demo.json</code> 中的 preview 或 host_verified。</li>
+<li>打开示例模型，在「量化与导出」中展开「导出前验证 C 代码」。启用 GCC，选择 <code>wrong_order.npz</code>，最低准确率填 0.9。预期导出被拦截。改回 <code>samples.npz</code> 再试。核对正确的布局、单位和预处理后再导入自己的模型。</li>
+</ol>
+</section>
+<h2>复现和比较</h2>
+<p>选择「文件 → 另存为部署项目」，换电脑请复制整个项目目录并用相同版本打开。项目可能包含完整的样本文件。「工具 → 比较部署方案」无需训练集即可估算资源。配好 GCC 后可以加入验证输入，再用「逐层误差与耗时」检查量化差异。主机计时不代表芯片速度。</p>
+<p>可直接打开部分固定尺寸的单输入单输出 FP32 ONNX 模型。支持范围见源码包 docs/operators.md。</p>
+<h2>集成和自动化</h2>
+<p>在示例的 <code>c99</code> 目录按 README.txt 编译，<code>example.c</code> 分别调用 FP32 和 INT8。模型工作区预算仅限制推理上下文。要计入输入输出，请选「从设备总量估算」。看链接映射和栈水位才能确认整机是否放得下。</p>
+<p>源码 ZIP 内含中英文手册和自动化接口。CLI 和 MCP 需要另备 Python 3.10+、PyTorch 2.6+、NumPy 1.23+，桌面源码还需 Tk。离线机器请预先准备匹配平台的依赖包。只打开可信来源的文件。</p>
+<section lang="en" id="english">
+<h2>Run your first offline check</h2>
+<p>For the source distribution, extract the archive, open <code>docs/guide.en.md</code> and follow the quick start. The operator checklist covers PyTorch. ONNX has its own import requirements.</p>
+<p>Open a supported fixed-shape ONNX model or a PyTorch checkpoint. Use File to save or reopen a deployment project. Copy its entire folder and check for private data before sharing it. Tools offers resource comparisons without data and layer diagnostics with host GCC and samples.</p>
+<p>Local evaluation only. Open <code>AI4C-Model-Studio.exe</code> on Windows x64 and choose English from Language. The CPU runtime is included. Allow 1 GiB of free space for extraction and examples. No GPU, account or board is needed.</p>
+<ol>
+<li>Choose Image classification or Sensor trend and select a destination. The first sample scores are [1, 0.25] or [1, 0].</li>
+<li>Without a host GCC, <code>demo.json</code> says preview. Put the native compiler on PATH and restart to test FP32 and INT8 on all four samples.</li>
+<li>Try <code>wrong_order.npz</code> with minimum accuracy 0.9. This should block export. Restore <code>samples.npz</code> and inspect the checks in <code>c99/manifest.json</code>.</li>
+</ol>
+<p>Unpack the source ZIP for <code>docs/guide.en.md</code>. For CLI and MCP, provision Python 3.10+, PyTorch 2.6+ and NumPy 1.23+ separately. The source GUI also needs Tk. Check the linked firmware and peak stack usage before deployment.</p>
+</section>
+<small>保留现有授权声明。请勿公开分发此候选版。See <a href="LICENSE">LICENSE</a> and <a href="NOTICE.md">NOTICE</a> for scope.</small>
+</html>

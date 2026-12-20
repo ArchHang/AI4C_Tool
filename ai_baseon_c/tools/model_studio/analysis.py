@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from library_sources import target_metadata
 from model_converter.deployment import (
     DeploymentOptions, DeploymentPlan, plan_deployment, resolve_options,
 )
@@ -21,7 +22,9 @@ from model_converter.model_types import RECURRENT_CELLS
 from model_converter.schema import (CNN_FEATURE_SCHEMAS, CNN_REP_SCHEMAS, ConversionError, ModelSpec,
                                     parse_spec, positive_dimension)
 
+from .i18n import message as tr
 from .compatibility import load_studio_checkpoint
+from .inspection import import_report, inventory_summary
 
 
 @dataclass
@@ -33,13 +36,15 @@ class ModelSession:
     spec: ModelSpec | None
     warnings: list = field(default_factory=list)
     changes: list = field(default_factory=list)
+    preparation: dict | None = None
 
 
-def _validate_state(state, *, allow_empty=False):
-    """Validate inventories too: a failed graph parse must not hide unsafe values."""
+def _validate_state(state, *, allow_empty=False) -> dict[str, tuple[float, float]]:
+    """Return finite ranges for this pass only. Session tensors can change between calls."""
     if not isinstance(state, Mapping) or (not state and not allow_empty):
         raise ConversionError("state_dict must be a nonempty mapping")
     integer_dtypes = (torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
+    ranges = {}
     for name, value in state.items():
         if not isinstance(name, str) or not isinstance(value, torch.Tensor):
             raise ConversionError("state_dict must map string keys to tensors only")
@@ -55,11 +60,13 @@ def _validate_state(state, *, allow_empty=False):
             if not value.is_floating_point():
                 continue
             low, high = torch.aminmax(value.detach())
-            finite = math.isfinite(low.item()) and math.isfinite(high.item())
+            bounds = low.item(), high.item()
         except (RuntimeError, TypeError, ValueError, NotImplementedError) as error:
             raise ConversionError(f"Tensor {name} cannot be inspected: {error}") from error
-        if not finite:
+        if not all(map(math.isfinite, bounds)):
             raise ConversionError(f"Tensor {name} contains NaN/Inf")
+        ranges[name] = bounds
+    return ranges
 
 
 def load_session(path, architecture="auto", input_length=None, seq_length=None,
@@ -80,11 +87,12 @@ def load_session(path, architecture="auto", input_length=None, seq_length=None,
     _validate_state(state, allow_empty=metadata.get("schema") == "torch_graph_v1")
     warnings = list(notices)
     if metadata.get("schema") == "torch_graph_v1" and (input_length is not None or seq_length is not None):
-        warnings.append("已使用图中记录的输入形状。更改形状时，请用新的样例输入重新捕获计算图。")
+        warnings.append(tr("已使用图中记录的输入形状。更改形状时，请用新的样例输入重新捕获计算图。"))
         input_length = seq_length = None
     if metadata.get("source_schema") in CNN_REP_SCHEMAS:
-        warnings.append(f"训练图含 {metadata.get('source_training_parameters', '未知数量的')} 个参数，"
-                        "5 点和 1 点卷积分支已合并。下面显示转换后的图及常量占用。")
+        warnings.append(tr(
+            "训练图含 {0} 个参数，5 点和 1 点卷积分支已合并。下面显示转换后的图及常量占用。",
+            metadata.get('source_training_parameters', tr('未知数量的'))))
     try:
         spec = parse_spec(state, metadata, architecture, input_length, seq_length)
     except ConversionError as error:
@@ -94,41 +102,60 @@ def load_session(path, architecture="auto", input_length=None, seq_length=None,
         warnings.append(str(error))
     if spec is not None and metadata.get("source_schema") in CNN_FEATURE_SCHEMAS:
         if any(metadata["folded_residual_blocks"]):
-            warnings.append("源图的恒等捷径已在导入时折入卷积核。")
+            warnings.append(tr("源图的恒等捷径已在导入时折入卷积核。"))
         if metadata["eca_kernel_size"]:
-            warnings.append("ECA 根据当前样本计算通道权重。INT8 模式的门值使用 FP32 计算。")
+            warnings.append(tr("ECA 根据当前样本计算通道权重。INT8 模式的门值使用 FP32 计算。"))
     return ModelSession(Path(path).resolve(), digest, state, metadata, spec, warnings)
 
 
-def _tensor_inventory(name, value):
-    """Merge bounded blocks of population moments, scaled to handle float64 extrema."""
-    detached = value.detach().cpu().resolve_neg()
+def _moments(array: np.ndarray, magnitude: float) -> tuple[float, float, int]:
+    """Merge population moments in bounded blocks without modifying a NumPy view."""
+    # A float32 deviation squared fits comfortably in float64. Only doubles
+    # need normalization to handle extreme magnitudes or subnormal values.
+    normalized = array.dtype == np.float64
+    count = zeros = 0
+    mean = squared_deviations = 0.0
+    scratch = np.empty(min(array.size, 65536), dtype=np.float64)
+    for values in np.nditer(array, flags=["external_loop", "buffered"], buffersize=scratch.size):
+        block = scratch[:values.size]
+        zeros += np.count_nonzero(values == 0)
+        if normalized:
+            np.divide(values, magnitude, out=block)
+            values = block
+        local_mean = float(values.mean(dtype=np.float64))
+        np.subtract(values, local_mean, dtype=np.float64, out=block)
+        np.square(block, out=block)
+
+        # Include the distance between block means as well as within-block variance.
+        total = count + block.size
+        delta = local_mean - mean
+        squared_deviations += float(block.sum()) + delta * delta * count * block.size / total
+        mean += delta * (block.size / total)
+        count = total
+    std = math.sqrt(max(0.0, squared_deviations / count))
+    if normalized:
+        mean = max(-1.0, min(1.0, mean)) * magnitude
+        std = min(1.0, std) * magnitude
+    return mean, std, zeros
+
+
+def _tensor_inventory(name: str, value: torch.Tensor, bounds: tuple[float, float] | None) -> dict:
+    """Reuse validation extrema and skip all remaining scans for constant tensors."""
     try:
-        # NumPy has no native bfloat16 view. NumPy can view regular dtypes and strides directly.
-        array = (detached.float() if detached.dtype == torch.bfloat16 else detached).numpy()
-        minimum, maximum = array.min().item(), array.max().item()
-        magnitude = max(abs(float(minimum)), abs(float(maximum)))
-        if magnitude:
-            count = nonzero = 0
-            mean_normalized = squared_deviations = 0.0
-            for values in np.nditer(array, flags=["external_loop", "buffered"], buffersize=65536):
-                block = np.divide(values, magnitude, dtype=np.float64)
-                block_mean = float(block.mean())
-                nonzero += np.count_nonzero(values)
-                block -= block_mean
-                np.square(block, out=block)
-                total = count + block.size
-                delta = block_mean - mean_normalized
-                squared_deviations += float(block.sum()) + delta * delta * count * block.size / total
-                mean_normalized += delta * (block.size / total)
-                count = total
-            variance = squared_deviations / count
-            mean = max(-1.0, min(1.0, mean_normalized)) * magnitude
-            std = min(1.0, math.sqrt(max(0.0, variance))) * magnitude
-            zeros = count - nonzero
+        array = None
+        if bounds is None or bounds[0] != bounds[1]:
+            detached = value.detach().cpu().resolve_neg()
+            # NumPy cannot view a bfloat16 tensor directly.
+            array = (detached.float() if detached.dtype == torch.bfloat16 else detached).numpy()
+        if bounds is None:
+            bounds = array.min().item(), array.max().item()
+        minimum, maximum = bounds
+        if minimum == maximum:
+            mean, std = float(minimum), 0.0
+            zeros = value.numel() if minimum == 0 else 0
         else:
-            mean = std = 0.0
-            zeros = array.size
+            magnitude = max(abs(float(minimum)), abs(float(maximum)))
+            mean, std, zeros = _moments(array, magnitude)
     except (RuntimeError, TypeError, ValueError, NotImplementedError) as error:
         raise ConversionError(f"Tensor {name} cannot be summarized: {error}") from error
     return {"name": name, "shape": [int(size) for size in value.shape],
@@ -281,23 +308,23 @@ def _operator_layers(spec, payload):
         new_arrays = [name for name in arrays if name not in assigned_payload]
         shared = len(new_arrays) != len(arrays)
         assigned_payload.update(new_arrays)
-        notes = ["共享参数的 Flash 负载已计入首次使用它的节点。"] if shared else []
+        notes = [tr("共享参数的 Flash 负载已计入首次使用它的节点。")] if shared else []
         if op == "permute":
-            notes.append("按新的轴顺序重排数据。MAC 为零，仍需读取、写入张量。")
+            notes.append(tr("按新的轴顺序重排数据。MAC 为零，仍需读取、写入张量。"))
         elif op == "concat":
-            notes.append("沿指定轴依次复制各输入到输出。MAC 为零，输出占用工作区。")
+            notes.append(tr("沿指定轴依次复制各输入到输出。MAC 为零，输出占用工作区。"))
         elif op in ("layernorm", "groupnorm"):
-            notes.append("按当前输入求均值和方差，每组使用一次平方根。统计与仿射变换使用 FP32。")
+            notes.append(tr("按当前输入求均值和方差，每组使用一次平方根。统计与仿射变换使用 FP32。"))
         elif op in ("softmax", "log_softmax"):
-            notes.append("沿指定轴减去最大值后计算指数。输出保持 FP32，指数运算不计入 MAC。")
+            notes.append(tr("沿指定轴减去最大值后计算指数。输出保持 FP32，指数运算不计入 MAC。"))
         elif op in ("mean", "sum", "amax", "amin"):
-            notes.append("按指定轴直接读原张量，使用 FP32 归约，无需转置副本。")
+            notes.append(tr("按指定轴直接读原张量，使用 FP32 归约，无需转置副本。"))
         elif op in ("adaptivemaxpool1d", "adaptivemaxpool2d"):
-            notes.append("按目标尺寸划分窗口并取最大值。相邻窗口可以重叠。")
+            notes.append(tr("按目标尺寸划分窗口并取最大值。相邻窗口可以重叠。"))
         elif op == "pad":
-            notes.append("在工作区生成完整填充结果。请核对边界模式和填充后的张量大小。")
+            notes.append(tr("在工作区生成完整填充结果。请核对边界模式和填充后的张量大小。"))
         elif op == "where":
-            notes.append("逐元素比较并选择，两个分支都会计算。")
+            notes.append(tr("逐元素比较并选择，两个分支都会计算。"))
         layer = _layer(node["name"], op, input_shapes[0] if len(sources) == 1 else input_shapes,
                        shape, sum(spec.arrays[key].size for key in arrays),
                        sum(payload[key] for key in new_arrays) + payload.get(f"activation_step:{len(layers)}", 0)
@@ -317,19 +344,19 @@ def _describe_resize(layers, resizes):
     by_name = {layer["name"]: layer for layer in layers}
     for name, item in resizes.items():
         notes = by_name[name]["notes"]
-        notes.append(f"插值模式 {item['mode']}，坐标表占用 {item['table_bytes']:,} B。")
+        notes.append(tr("插值模式 {0}，坐标表占用 {1:,} B。", item['mode'], item['table_bytes']))
         if item["strategy"] == "pointwise_first":
             consumer = by_name[item["consumer"]]
             saved = item["saved_macs"]
             consumer["macs"] -= saved
-            consumer["notes"].append(f"在原分辨率执行 1×1 卷积，少算 {saved:,} MAC。")
-            notes.append("卷积后原地扩展结果，省去放大后的输入副本。")
+            consumer["notes"].append(tr("在原分辨率执行 1×1 卷积，少算 {0:,} MAC。", saved))
+            notes.append(tr("卷积后原地扩展结果，省去放大后的输入副本。"))
         elif item["strategy"] == "fused_window":
-            notes.append("卷积直接读取原图，省去放大后的输入副本。")
+            notes.append(tr("卷积直接读取原图，省去放大后的输入副本。"))
         else:
-            notes.append("在工作区生成完整输出。插值和数据搬运未计入卷积 MAC。")
+            notes.append(tr("在工作区生成完整输出。插值和数据搬运未计入卷积 MAC。"))
         if item["integer_edge"]:
-            notes.append("量化分支沿用上游的 INT8 步长。")
+            notes.append(tr("量化分支沿用上游的 INT8 步长。"))
 
 
 def _json_safe(value):
@@ -352,7 +379,7 @@ def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_po
                     q28: bool = False, ram_budget_bytes: int | None = None, resize_policy="auto",
                     optimize=DEFAULT_GOAL, adaptive_q28=False, flash_budget_bytes=None,
                     usage="once", instances=1, ram_regions=(), recurrent_policy="dynamic",
-                    fixed_gates=False):
+                    fixed_gates=None, runtime_target="auto", fraction_bits=None, device=None):
     """Return JSON-safe graph/inventory data without exporting or running inference.
 
     ``weight_bytes`` is deployed constant-array payload assigned to a logical
@@ -368,8 +395,10 @@ def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_po
         activation_policy=activation_policy, calibration_method=calibration_method,
         fp32_depthwise=fp32_depthwise, depthwise_per_channel=depthwise_per_channel,
         q28=q28, ram_budget_bytes=ram_budget_bytes, resize_policy=resize_policy,
-        optimize=optimize, adaptive_q28=adaptive_q28, flash_budget_bytes=flash_budget_bytes,
-        usage=usage, instances=instances, ram_regions=ram_regions,
+        optimize=optimize, adaptive_q28=adaptive_q28, fraction_bits=fraction_bits,
+        flash_budget_bytes=flash_budget_bytes,
+        usage=usage, instances=instances, ram_regions=ram_regions, runtime_target=runtime_target,
+        device=device,
     )
     if session.spec is None:
         return _analysis(session, resolve_options(None, options), None)
@@ -391,8 +420,8 @@ def _analysis(session, options, plan):
     fp32_depthwise, depthwise_per_channel = options.fp32_depthwise, options.depthwise_per_channel
     q28, ram_budget_bytes = options.q28, options.ram_budget_bytes
     graph = plan is not None and plan.layout is not None
-    _validate_state(session.state, allow_empty=session.metadata.get("schema") == "torch_graph_v1")
-    tensors = [_tensor_inventory(name, value) for name, value in session.state.items()]
+    ranges = _validate_state(session.state, allow_empty=session.metadata.get("schema") == "torch_graph_v1")
+    tensors = [_tensor_inventory(name, value, ranges.get(name)) for name, value in session.state.items()]
     summary = {"total_parameters": None, "state_elements": sum(item["elements"] for item in tensors),
                "state_bytes": sum(item["bytes"] for item in tensors),
                "deployed_parameter_bytes": None, "workspace_bytes_lower_bound": None,
@@ -400,18 +429,21 @@ def _analysis(session, options, plan):
                "weight_sparsity": None}
     warnings = [str(warning) for warning in session.warnings]
     if session.spec is not None and not session.metadata.get("schema"):
-        warnings.append(f"权重与 {session.spec.schema} 的参数布局匹配。请确认训练模型的 forward "
-                        "与报告中的连接关系一致，或用 save_graph_checkpoint 保存实际计算图。")
+        warnings.append(tr(
+            "权重与 {0} 的参数布局匹配。请确认训练模型的 forward 与报告中的连接关系一致，或用 save_graph_checkpoint 保存实际计算图。",
+            session.spec.schema))
     layers, deployment = [], {"precision": precision, "weight_scaling": weight_scaling,
                               "cache_policy": cache_policy, "cache_budget_bytes": cache_budget_bytes,
                               "recurrent_block": recurrent_block, "activation_policy": activation_policy,
                               "calibration_method": calibration_method if (
-                                  activation_policy == "static" or calibration_method == "match") else None}
+                                  activation_policy == "static" or calibration_method in (
+                                      "match", "sensitivity", "dynamic_fit", "joint")) else None}
     if plan is not None:
+        deployment["runtime_target"] = options.runtime_target
+        deployment.update(target_metadata(options.runtime_target))
         payload, memory = plan.payload, plan.memory
         if options.recurrent_policy != "dynamic":
-            warnings.append("已启用实验性循环量化。请复核分类和数值误差，"
-                            "连续流需按最长运行时间检查状态漂移。")
+            warnings.append(tr("已启用实验性循环量化。请复核分类和数值误差，连续流需按最长运行时间检查状态漂移。"))
         if graph:
             if "ports" in session.spec.metadata:
                 deployment["ports"] = session.spec.metadata["ports"]
@@ -430,40 +462,42 @@ def _analysis(session, options, plan):
                 by_name = {}
                 for path in paths:
                     by_name.setdefault(path[0], []).append(path[-1])
-                tables = memory["q28"]["lookup_entries"]
+                tables = memory["q28"]["lookup_storage_bytes"]
                 gates = memory["q28"].get("dynamic_gates", {})
                 merged = memory["q28"]["fused_residuals"]
                 for layer in layers:
                     name = layer["name"]
                     if name in by_name:
                         targets = "、".join(dict.fromkeys(by_name[name]))
-                        layer["notes"].append(f"从这里到 {targets} 使用 Q28 整数路径。")
+                        layer["notes"].append(tr("从这里到 {0} 使用 INT8 整数重定标。", targets))
                     if name in buffers:
                         item = buffers[name]
                         if item["dot_passes"] == 1:
-                            detail = f"保留 {item['accumulator_bytes']:,} B 累加值，原地压缩"
+                            detail = tr("保留 {0:,} B 累加值，原地压缩", item['accumulator_bytes'])
                         elif item["mode"] == "partial":
-                            detail = (f"保留前 {item['retained_channels']} 个通道，"
-                                      f"仅重算末尾 {item['recomputed_channels']} 个通道")
+                            detail = (tr(
+                                "保留前 {0} 个通道，仅重算末尾 {1} 个通道",
+                                item['retained_channels'], item['recomputed_channels']))
                         else:
-                            detail = "首遍求范围，第二遍重算全部点积"
-                        layer["notes"].append(f"{detail}，输出 {item['output_bytes']:,} B。")
+                            detail = tr("首遍求范围，第二遍重算全部点积")
+                        layer["notes"].append(tr("{0}，输出 {1:,} B。", detail, item['output_bytes']))
                     if name in tables:
-                        layer["notes"].append(f"离线生成 {tables[name]} 字节激活表。")
+                        layer["notes"].append(tr("离线生成 {0} 字节激活表。", tables[name]))
                     if name in gates.get("nodes", {}):
                         gate = gates["nodes"][name]
                         layer["notes"].append(
-                            f"{gate} 直接输出 INT8。全图共用 {gates['table_bytes']} B 表，"
-                            "输出峰值过小或定点系数越界时用浮点求值。")
+                            tr(
+                                "{0} 直接输出 INT8。全图共用 {1} B 查找表。小信号采用线性近似或相对峰值计算，极端量程仍保留浮点保护。",
+                                gate, gates['table_bytes']))
                     if name in merged:
-                        layer["notes"].append("跳连在定点域相加后只舍入一次。")
+                        layer["notes"].append(tr("跳连在定点域相加后只舍入一次。"))
             if fp32_depthwise or depthwise_per_channel:
                 from model_converter.schema import depthwise_indices
                 selected = [layers[i] for i in sorted(depthwise_indices(session.spec))]
                 key = "fp32_depthwise_nodes" if fp32_depthwise else "depthwise_per_channel_nodes"
                 deployment[key] = [layer["name"] for layer in selected]
-                note = ("此深度卷积的输入和权重保留 FP32。" if fp32_depthwise else
-                        "此深度卷积的每个输入通道独立计算量化步长。")
+                note = (tr("此深度卷积的输入和权重保留 FP32。") if fp32_depthwise else
+                        tr("此深度卷积的每个输入通道独立计算量化步长。"))
                 for layer in selected:
                     layer["notes"].append(note)
         else:
@@ -484,6 +518,7 @@ def _analysis(session, options, plan):
         summary["mac_flops"] = 2 * summary["macs"]
         deployment.update(memory)
         deployment["context_budget"] = plan.budget
+        deployment["resources"] = plan.resources
         if "optimization" in memory:
             deployment["ram_budget_bytes"] = options.ram_budget_bytes
             deployment["flash_budget_bytes"] = options.flash_budget_bytes
@@ -507,4 +542,7 @@ def _analysis(session, options, plan):
               "source": {"path": str(session.source) if session.source is not None else None,
                          "sha256": session.sha256}, "changes": session.changes,
               "deployment": deployment}
+    result["compatibility"] = import_report(session, precision)
+    if session.spec is None:
+        result["inventory"] = inventory_summary(tensors)
     return _json_safe(result)

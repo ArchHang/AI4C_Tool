@@ -32,7 +32,7 @@ def _run_variants(
         )
         variants = []
         for flag in flags_pair:
-            flags = ("-std=c11", "-fno-fast-math", flag)
+            flags = ("-fno-fast-math", flag)
             binary = ExportedModel(package, spec, extra_flags=flags)
             try:
                 outputs = [binary.run(x.numpy(), entry) for entry in ("run_fp32", "run_quantized")]
@@ -159,7 +159,7 @@ int main(void)
             for width in (8, 16):
                 binary = Path(tmp) / f"encode{width}.exe"
                 subprocess.run([
-                    "gcc", "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror",
+                    "gcc", "-std=c99", "-O3", "-Wall", "-Wextra", "-Werror",
                     "-fno-fast-math", "-ffp-contract=off", "-DGRAPH_QUANTIZE=1",
                     f"-DGRAPH_INT16={int(width == 16)}",
                     "-I", str(LIBRARY / "tools/model_converter"),
@@ -181,7 +181,7 @@ class PoolingBackendTests(unittest.TestCase):
             convert_checkpoint(checkpoint, package, precision="fp32")
             binary = ExportedModel(
                 package, spec, precision="fp32",
-                extra_flags=("-std=c11", "-fno-fast-math"),
+                extra_flags=("-fno-fast-math",),
             )
             try:
                 actual = binary.run(x.numpy(), "run_fp32")
@@ -241,6 +241,137 @@ class DepthwiseBackendTests(unittest.TestCase):
 
 class ArmDispatchTests(unittest.TestCase):
     """Compare portable outputs with the host mirror of Cortex-M kernels."""
+
+    @torch.no_grad()
+    def test_clipped_rows_preserve_borders_and_accumulation_order(self):
+        """Exercise four lanes on the host without emitting Arm instructions."""
+        torch.manual_seed(436)
+        core = ("-D__ARM_ARCH_7M__=1", "-DNN_GRAPH_M_CORE=4", "-D__ARM_FP=4")
+        for width, early in ((4, False), (8, True), (8, False)):
+            pool = nn.MaxPool2d(2)
+            layers = [nn.Conv2d(2, 5, 3, padding=1), nn.ReLU()]
+            if early:
+                layers.append(pool)
+            layers.extend((nn.Conv2d(5, 7, 3, padding=1), nn.ReLU()))
+            if not early:
+                layers.append(pool)
+            model = nn.Sequential(
+                *layers, nn.Flatten(), nn.Linear(7 * 4 * (width // 2), 3)
+            ).eval()
+            x = torch.randn(1, 2, 9, width)
+            corners = torch.zeros_like(x)
+            corners[:, :, (0, -1), 0] = 12.0
+            corners[:, :, (0, -1), -1] = -11.0
+            frames = (x, corners, -corners, torch.zeros_like(x))
+            with self.subTest(width=width, early=early), tempfile.TemporaryDirectory(
+                dir=TEST_BUILD_DIR
+            ) as tmp:
+                root = Path(tmp)
+                source = root / "edges.pth"
+                save_graph_checkpoint(model, x, source)
+                spec = parse_graph(*load_checkpoint(source)[:2])
+                for precision in ("int8", "fp32"):
+                    package = root / precision
+                    convert_checkpoint(source, package, precision=precision)
+                    outputs = []
+                    for mode in (0, 2):
+                        flags = (*core, f"-DNN_GRAPH_USE_WINDOW={mode}")
+                        lib = ExportedModel(package, spec, precision, flags)
+                        try:
+                            values = [lib.run(f.numpy(), "run") for f in frames]
+                            outputs.append(np.stack(values).view(np.uint32))
+                        finally:
+                            lib.close()
+                    np.testing.assert_array_equal(*outputs)
+
+    def test_row_proof_requires_all_windows_to_fit(self):
+        """Ignore an incompatible chain even when the final layer fits."""
+        with tempfile.TemporaryDirectory(dir=TEST_BUILD_DIR) as tmp:
+            for index, (width, stride, kernel, groups) in enumerate((
+                (7, 1, 3, 1), (8, 2, 3, 1), (8, 1, 5, 1), (8, 1, 3, 2)
+            )):
+                net = nn.Sequential(
+                    nn.Conv2d(2, 4, kernel, stride, kernel // 2, groups=groups),
+                    nn.ReLU(), nn.Conv2d(4, 6, 3, padding=1), nn.ReLU(),
+                    nn.MaxPool2d(2), nn.Flatten(),
+                ).eval()
+                x = torch.zeros(1, 2, 8, width)
+                net.append(nn.Linear(net(x).shape[1], 3))
+                folder = Path(tmp) / str(index)
+                source = folder.with_suffix(".pth")
+                save_graph_checkpoint(net.eval(), x, source)
+                for precision in ("int8", "fp32"):
+                    bundle = folder / precision
+                    convert_checkpoint(source, bundle, precision=precision)
+                    code = (bundle / "model.c").read_text(encoding="utf-8")
+                    for flag in ("COMPACT_POOL_ROWS", "FP32_ROWS",
+                                 "VECTOR_ROWS", "SEPARABLE_ROWS"):
+                        self.assertNotIn(f"#define GRAPH_{flag} 1", code)
+
+    def test_pooled_row_dispatch_obeys_platform_and_build_mode(self):
+        """A scalar M4 can reuse four outputs without enabling integer DSP."""
+        model = nn.Sequential(
+            nn.Conv2d(1, 8, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(8, 12, 3, padding=1), nn.ReLU(),
+            nn.MaxPool2d(2), nn.Flatten(), nn.Linear(192, 10),
+        ).eval()
+        with tempfile.TemporaryDirectory(dir=TEST_BUILD_DIR) as tmp:
+            root = Path(tmp)
+            source = root / "cnn.pth"
+            save_graph_checkpoint(model, torch.zeros(1, 1, 8, 8), source)
+            for target in ("auto", "portable", "cortex-m3", "cortex-m4-no-dsp"):
+                path = root / target
+                convert_checkpoint(source, path, precision="int8", runtime_target=target)
+                code = (path / "model.c").read_text(encoding="utf-8")
+                self.assertEqual("#define GRAPH_COMPACT_POOL_ROWS 1" in code,
+                                 target in ("auto", "cortex-m4-no-dsp"))
+            base = ["gcc", "-std=c99", "-E", "-dM", "-O3", "-D__arm__=1",
+                    "-D__ARM_ARCH_7M__=1", "-D__ARM_FP=4", "-D__ARM_PCS_VFP=1"]
+            for flags in ([], ["-Os"], ["-O0"], ["-DNN_GRAPH_USE_WINDOW=0"],
+                          ["-DNN_FORCE_PORTABLE=1"], ["-DNN_GRAPH_INLINE_Q28=0"]):
+                macros = subprocess.check_output(
+                    [*base, *flags, "model.c"], cwd=root / "cortex-m4-no-dsp",
+                )
+                self.assertIn(b"#define GRAPH_USE_ARM_DSP 0", macros)
+                # A host GCC checks the optional GNU inlining policy.
+                if b"#define __clang__" not in macros:
+                    self.assertEqual(b"#define GRAPH_INLINE_POOL_ROWS 1" in macros, not flags)
+            tiny = nn.Sequential(
+                nn.Conv2d(1, 3, 3, padding=1), nn.ReLU(),
+                nn.MaxPool2d(2), nn.Flatten(), nn.Linear(48, 10),
+            ).eval()
+            source = root / "single.pth"
+            save_graph_checkpoint(tiny, torch.zeros(1, 1, 8, 8), source)
+            convert_checkpoint(source, root / "single", runtime_target="cortex-m4")
+            text = (root / "single/model.c").read_text(encoding="utf-8")
+            self.assertNotIn("#define GRAPH_COMPACT_POOL_ROWS 1", text)
+
+    @torch.no_grad()
+    def test_compact_q28_respects_geometry_and_portable_target(self):
+        """The compiler hint is bounded by shape and cannot grant DSP support."""
+        torch.manual_seed(389)
+        with tempfile.TemporaryDirectory(dir=TEST_BUILD_DIR) as tmp:
+            root = Path(tmp)
+            for width, count, target, expected in (
+                (4, 2, "auto", True),
+                (9, 3, "auto", True),
+                (10, 2, "auto", False),
+                (8, 4, "auto", False),
+                (8, 2, "portable", False),
+            ):
+                with self.subTest(width=width, count=count, target=target):
+                    layers = []
+                    for _ in range(count):
+                        layers.extend((nn.Conv2d(3, 3, 3, padding=1), nn.ReLU()))
+                    layers.extend((nn.Flatten(), nn.Linear(3 * width * width, 2)))
+                    x = torch.randn(1, 3, width, width)
+                    path = root / f"{target}_{width}_{count}"
+                    source = path.with_suffix(".pth")
+                    save_graph_checkpoint(nn.Sequential(*layers).eval(), x, source)
+                    convert_checkpoint(source, path, precision="int8", q28=True,
+                                       runtime_target=target)
+                    text = (path / "model.c").read_text(encoding="utf-8")
+                    self.assertEqual("#define GRAPH_COMPACT_Q28 1" in text, expected)
 
     @torch.no_grad()
     def test_four_columns_keep_padding_tails_and_wide_sums(self):
@@ -311,7 +442,7 @@ int main(void)
             convert_checkpoint(source, package, precision="int8", q28=True)
             binary = Path(tmp) / "rounding.exe"
             subprocess.run([
-                "gcc", "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror",
+                "gcc", "-std=c99", "-O3", "-Wall", "-Wextra", "-Werror",
                 "-fno-fast-math", "-I", str(package), "-x", "c", "-",
                 "-lm", "-o", str(binary),
             ], input=probe, text=True, check=True)
@@ -451,7 +582,7 @@ int main(void)
 """
         with tempfile.TemporaryDirectory(dir=TEST_BUILD_DIR) as tmp:
             app = Path(tmp) / "dot.exe"
-            subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O3",
+            subprocess.run(["gcc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-O3",
                             "-DGRAPH_ALLOW_SIMD=1", "-I", str(LIBRARY / "tools/model_converter"),
                             "-x", "c", "-", "-o", str(app)], input=source, text=True, check=True)
             subprocess.run([str(app)], check=True)

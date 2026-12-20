@@ -1,0 +1,4 @@
+interface:
+  display_name: "AI4C Tool"
+  short_description: "规划嵌入式模型的内存与量化方案，导出并验证可移植 C99 推理包"
+  default_prompt: "Use $ai4c-deploy to plan a PyTorch model for my MCU, export C99 and report what was verified."

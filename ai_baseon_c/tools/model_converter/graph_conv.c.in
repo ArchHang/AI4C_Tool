@@ -330,12 +330,82 @@ static inline void graph_rvv_window(const graph_conv_t *cfg, const int8_t *group
 }
 #endif
 
+/* 导出器已检查所有调用者的 3×3 核、单位步幅、四边补一和整组列宽。
+ * 调用处另行判断可用硬件。两条路径都不读取边界外的地址。 */
+#if !@QUANT@ && defined(GRAPH_FP32_ROWS) && GRAPH_ARM_M_FPU \
+    && defined(__GNUC__) && !defined(__clang__) && defined(__OPTIMIZE__) \
+    && !defined(__OPTIMIZE_SIZE__) && (!defined(NN_GRAPH_USE_WINDOW) || NN_GRAPH_USE_WINDOW == 2)
+#define GRAPH_FLOAT_FOUR 1
+#endif
+
+#if (@QUANT@ && defined(GRAPH_INLINE_POOL_ROWS)) || (!@QUANT@ && defined(GRAPH_FLOAT_FOUR))
+static inline void graph_four_columns_@KIND@(const graph_conv_t *cfg, const @TYPE@ *group,
+                                             const @TYPE@ *filter, graph_window_t window,
+                                             @ACC@ sums[4])
+{
+    const graph_spatial_t *s = &cfg->spatial;
+    const int32_t channels = cfg->inputs / cfg->groups;
+    const int32_t plane = s->height * s->width;
+    const int32_t begin = window.y < 0 ? 1 : 0;
+    const int32_t end = window.y + 3 > s->height ? 2 : 3;
+
+    /* 上下边界只裁剪一次。每行共用三项权重，四个累加器没有相互依赖。 */
+#if @QUANT@ && defined(GRAPH_COMPACT_POOL_ROWS) && GRAPH_Q28_STATIC && __GNUC__ >= 8
+    /* 静态池化只需要最终的整数和。固定核行后成对处理输入通道，
+     * 奇数尾通道由编译器保留。导出器已证明所有部分和均在 INT32 范围内。 */
+    for (int32_t y = begin; y < end; y++) {
+#pragma GCC unroll 2
+        for (int32_t ic = 0; ic < channels; ic++) {
+#else
+    for (int32_t ic = 0; ic < channels; ic++) {
+        for (int32_t y = begin; y < end; y++) {
+#endif
+            const @TYPE@ *row = group + ic * plane + (window.y + y) * s->width;
+            const @TYPE@ *weights = filter + ic * 9 + y * 3;
+
+#if @QUANT@
+            graph_row3_mac(row, weights, window.x + 1, s->width, sums);
+#else
+            /* 先算合法列再形成指针。每个输出仍按 PyTorch 权重顺序逐项累加。 */
+            const float *mid = row + (window.x + 1);
+            const float a = mid[0], b = mid[1], c = mid[2], d = mid[3];
+
+            if (window.x >= 0) {
+                sums[0] += mid[-1] * weights[0];
+            }
+            sums[1] += a * weights[0];
+            sums[2] += b * weights[0];
+            sums[3] += c * weights[0];
+
+            sums[0] += a * weights[1];
+            sums[1] += b * weights[1];
+            sums[2] += c * weights[1];
+            sums[3] += d * weights[1];
+
+            sums[0] += b * weights[2];
+            sums[1] += c * weights[2];
+            sums[2] += d * weights[2];
+            if (s->width - window.x > 5) {
+                sums[3] += mid[4] * weights[2];
+            }
+#endif
+        }
+    }
+}
+#endif
+
 /* 步幅为 1 时，相邻窗口共用卷积核。每个输出仍按通道、行、列的顺序累加。
  * Q28 可在首尾各补一列零。其他边界或行尾不足一组时逐点处理。 */
+#if @QUANT@ && defined(GRAPH_INLINE_POOL_ROWS)
+__attribute__((always_inline))
+#endif
 static inline void graph_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *group,
                                        const @TYPE@ *filter, graph_window_t window,
                                        @ACC@ sums[GRAPH_TILE_WIDTH])
 {
+#if !@QUANT@ && defined(GRAPH_FLOAT_FOUR)
+    graph_four_columns_fp32(cfg, group, filter, window, sums);
+#else
     const graph_spatial_t *s = &cfg->spatial;
     const int32_t channels = cfg->inputs / cfg->groups;
     const int32_t plane = graph_input_plane(cfg);
@@ -362,6 +432,10 @@ static inline void graph_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *gr
         return;
     }
 
+#endif
+#if @QUANT@ && defined(GRAPH_INLINE_Q28) && GRAPH_INLINE_Q28
+    /* 四列窗口已有并行累加器，保留通道循环以免复制整段卷积体。 */
+    #pragma clang loop unroll(disable)
 #endif
     for (int32_t ic = 0; ic < channels; ic++) {
         for (int32_t y = 0; y < s->kernel_height; y++) {
@@ -438,6 +512,7 @@ static inline void graph_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *gr
             }
         }
     }
+#endif
 }
 
 #if @NORMAL_CONV@
@@ -477,6 +552,8 @@ static void graph_conv_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
                     const int32_t border = cfg->source_width != 0;
 #elif @QUANT@ && defined(GRAPH_ROW3_WINDOW)
                     const int32_t border = graph_row3_allowed(s);
+#elif !@QUANT@ && defined(GRAPH_FLOAT_FOUR)
+                    const int32_t border = 1;
 #else
                     const int32_t border = 0;
 #endif
@@ -509,7 +586,56 @@ static void graph_conv_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
 
 #endif
 
+#if @QUANT@ && defined(GRAPH_MIXED_LINEAR)
+/* 保留原始 INT8 权重。输入在本层临时编码为半字，每个输出只缩放一次。 */
+static void graph_linear_mixed(const graph_dense_t *cfg, const int8_t *input,
+                               const graph_filter_int8_t *params, float scale, float *output)
+{
+    const size_t width = (size_t)cfg->inputs;
+
+    for (int32_t row = 0; row < cfg->rows; ++row) {
+        const int8_t *source = input + (size_t)row * width * sizeof(int16_t);
+
+        for (int32_t oc = 0; oc < cfg->outputs; ++oc) {
+            const int8_t *weights = params->weights + (size_t)oc * width;
+            const int32_t sum = graph_dot_mixed(source, weights, width);
+            const float bias = params->bias == NULL ? 0.0f : params->bias[oc];
+
+            *output++ = graph_rescale(sum, params->scales[oc], scale) + bias;
+        }
+    }
+}
+#endif
+
 #if GRAPH_LINEAR && @NORMAL_LINEAR@
+#if @QUANT@ && defined(GRAPH_U8_HEAD)
+/* 上游只供这个全连接层读取。平移后按无符号字节扩展，权重仍为有符号数。
+ * 导出器已按 255 × 127 检查整行的 INT32 累加上界。 */
+static inline int32_t graph_head_dot(const int8_t *input, const int8_t *weights, size_t count)
+{
+    int32_t sum = 0;
+    size_t i = 0u;
+
+#if GRAPH_USE_ARM_DSP
+    for (; count - i >= 4u; i += 4u) {
+        const uint32_t x = graph_load_four(input + i) ^ UINT32_C(0x80808080);
+        const uint32_t w = graph_load_four(weights + i);
+        const int16x2_t even = (int16x2_t)(x & UINT32_C(0x00ff00ff));
+        const int16x2_t odd = (int16x2_t)((x >> 8) & UINT32_C(0x00ff00ff));
+
+        sum = __smlad(even, __sxtb16((int8x4_t)w), sum);
+        sum = __smlad(odd, graph_extend_odd(w), sum);
+    }
+
+#endif
+    for (; i < count; ++i) {
+        sum += ((int32_t)input[i] + 128) * weights[i];
+    }
+
+    return sum;
+}
+#endif
+
 /* 全连接沿最后一维做点积。输入和权重在行内连续存放，无需判断补零或步幅。 */
 static void graph_linear_@KIND@(const graph_dense_t *cfg, const @TYPE@ *input,
                                 const graph_filter_@KIND@_t *params, @SCALE_ARG@float *output)
@@ -518,10 +644,7 @@ static void graph_linear_@KIND@(const graph_dense_t *cfg, const @TYPE@ *input,
         const @TYPE@ *source = input + row * cfg->inputs;
         int32_t oc = 0;
 
-#if !@QUANT@ && GRAPH_ALLOW_SIMD && defined(__ARM_ARCH_7EM__) && !defined(__OPTIMIZE_SIZE__) \
-    && defined(__ARM_FP) && (__ARM_FP & 4) \
-    && (!defined(NN_FORCE_SCALAR) || !NN_FORCE_SCALAR) \
-    && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE)
+#if !@QUANT@ && GRAPH_ARM_M_FPU && !defined(__OPTIMIZE_SIZE__)
         /* 两个输出共享一次输入读取。每行仍按原有次序累加。 */
         for (; oc + 1 < cfg->outputs; oc += 2) {
             const float *a = params->weights + oc * cfg->inputs;
@@ -538,7 +661,8 @@ static void graph_linear_@KIND@(const graph_dense_t *cfg, const @TYPE@ *input,
             *output++ = right + (params->bias == NULL ? 0.0f : params->bias[oc + 1]);
         }
 
-#elif @QUANT@ && ((!GRAPH_INT16 && GRAPH_USE_DUAL_ROW) || defined(GRAPH_S16_PAIR))
+#elif @QUANT@ && !defined(GRAPH_U8_HEAD) \
+    && ((!GRAPH_INT16 && GRAPH_USE_DUAL_ROW) || defined(GRAPH_S16_PAIR))
         /* 短分类头继续用单行，避免 DSP 内核展开后挤占指令空间。
          * 两行各自缩放并加偏置，奇数尾行沿用单行点积。 */
 #if GRAPH_INT16
@@ -564,7 +688,9 @@ static void graph_linear_@KIND@(const graph_dense_t *cfg, const @TYPE@ *input,
 #endif
         for (; oc < cfg->outputs; oc++) {
             const @TYPE@ *filter = params->weights + oc * cfg->inputs;
-#if @QUANT@
+#if @QUANT@ && defined(GRAPH_U8_HEAD)
+            const int32_t sum = graph_head_dot(source, filter, (size_t)cfg->inputs);
+#elif @QUANT@
             const @ACC@ sum = graph_dot_codes(source, filter, (size_t)cfg->inputs);
 #else
             @ACC@ sum = 0;

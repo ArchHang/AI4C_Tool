@@ -1,10 +1,35 @@
-# PyTorch 算子速查
+# PyTorch 与 ONNX 算子速查
 
-[返回使用手册](guide.md) · [卷积与全连接](#layers) · [填充](#padding) · [池化](#pooling) · [统计](#reduce) · [上采样](#resize) · [激活与概率](#activations) · [分支与广播](#branches) · [形状与索引](#shapes) · [循环网络](#recurrent) · [不支持的写法](#unsupported)
+[使用手册](guide.md) · [英文速查](guide.en.md#operators) · [ONNX 节点](#onnx) · [PyTorch 整图条件](#pytorch)
+
+**查找顺序**　先选文件格式，再核对具体调用的参数和形状。PyTorch 与 ONNX 的可用算子范围不同。支持导入的操作也可能以 FP32 执行。[确认哪些连接可传递整数](guide.md#q28)。
+
+[卷积与全连接](#layers) · [填充](#padding) · [池化](#pooling) · [统计](#reduce) · [上采样](#resize) · [激活与概率](#activations) · [分支与广播](#branches) · [形状与索引](#shapes) · [循环网络](#recurrent) · [不支持的写法](#unsupported)
+
+<a id="onnx"></a>
+## ONNX 直接导入范围
+
+使用 **文件 → 打开模型** 选择 `.onnx`。源码环境另装 `python -m pip install -r ai_baseon_c/requirements-onnx.txt`。离线使用时预先备好相应 wheel。桌面候选版自带解析器。也可先运行 `python ai_baseon_c/tools/convert_model.py model.onnx --plan --precision fp32`。模型会在电脑上转为同一个计算图，设备端不链接 ONNX 或 ONNX Runtime。
+
+只读取单文件，标准域 opset 13–21，1–4096 个节点，单输入单输出，FP32，固定形状，张量 1–4 维，首维批量为 1。文件和展开后的参数分别限制为 64 MiB。除形状和轴使用的 INT64 常量外，参数采用 FP32。外置权重、自定义域、控制流、动态形状、训练图、ONNX 循环节点和预量化图不在本入口范围内。
+
+| ONNX 节点 | 检查要点 |
+|---|---|
+| `Conv`、`BatchNormalization` | 一维或二维卷积，通道在空间轴之前，权重固定，支持兼容的分组与深度卷积。归一化使用推理统计量 |
+| `MaxPool`、`AveragePool`、`GlobalAveragePool`、`GlobalMaxPool` | 一维或二维，显式对称填充或无填充。最大池化仅取数值，平均池化不支持扩张 |
+| `Gemm`、`MatMul` | 右侧为固定二维矩阵。Gemm 要求 `transA=0`，支持 `transB`、`alpha`、`beta` 和标量或逐输出偏置 |
+| `Relu`、`LeakyRelu`、`Tanh`、`Sigmoid`、`HardSwish`、`Gelu`、`Abs`、`Neg`、`Clip` | 参数常量，按节点所在的 opset 校验。Clip 至少提供一个固定边界 |
+| `Softmax`、`LogSoftmax` | 按给定轴归一化，默认末轴 |
+| `Add`、`Sub`、`Mul`、`Concat` | 两个张量或兼容的标量、常量广播。Concat 只拼接运行时张量 |
+| `ReduceMean`、`ReduceSum`、`ReduceMax`、`ReduceMin` | 固定轴，输出至少保留一维 |
+| `Identity`、`Constant`、`Flatten`、`Reshape`、`Transpose` | Constant 限张量形式。Reshape 要求固定的 INT64 形状，`allowzero=0` |
+
+同名算子存在版本和参数差异。导入会进一步核对每个节点的参数与输出形状。请用原框架或 ONNX Runtime 生成 `reference` 验证原模型语义。参考 [Gemm](https://onnx.ai/onnx/operators/onnx__Gemm.html)、[AveragePool](https://onnx.ai/onnx/operators/onnx__AveragePool.html)、[Softmax](https://onnx.ai/onnx/operators/onnx__Softmax.html) 和 [外置权重定义](https://onnx.ai/onnx/repo-docs/ExternalData.html)。
+
+<a id="pytorch"></a>
+## 先检查整个 PyTorch 模型
 
 本页适用于 `save_graph_checkpoint` 和“从训练权重准备计算图”生成的 `torch_graph_v1`。查找时可以直接搜索 `Conv2d`、`F.silu` 或 `x.permute`。下文用 `nn` 表示 `torch.nn`，`F` 表示 `torch.nn.functional`，`x` 和 `y` 表示张量。表中省略了构造参数和部分函数实参，**—** 表示该列没有对应写法。
-
-## 先检查整个模型
 
 - **接口**　`save_graph_checkpoint` 捕获单个 FP32 张量输入和输出。[命名端口接口](guide.md#named-ports)支持固定关键字输入、字典输出，打包成两个连续数组。批量固定为 1，形状在导出时确定。每个张量有 1～4 个维度，各维长度均为正数。
 - **推理模式**　调用 `model.float().eval()`。权重和统计量固定，输入及结果须为有限值。模型要能深拷贝，移除前向钩子和推理时的随机操作。
@@ -16,7 +41,7 @@
 
 **INT16 包**　`nn.Conv1d`、`nn.Conv2d`、`nn.Linear` 及各自的函数写法采用 INT16 点积。`nn.RNN`、`nn.GRU`、`nn.LSTM` 的输入投影和隐藏状态投影也支持 INT16。累加器为 INT64，Abs、SiLU 和循环状态保留 FP32。循环门函数可选定点插值。图中须至少保留一个量化投影。输入形状和算子参数限制与下表相同。[查看精度选择和动态定标](guide.md#int16)。
 
-**INT8 的层间连接**　[自动规划](guide.md#auto-plan)会根据输入形状、分支和内存预算决定哪些连接采用 [Q28 定点重定标](guide.md#q28)。表中按独立执行列为 FP32 的操作也可能并入整数路径。请在导出清单的 `q28.paths` 和 `q28.lookup_entries` 中核对。静态模式下，`q28.fused_max_pools` 还会列出由卷积直接计算的最大池化节点。
+**INT8 的层间连接**　[自动规划](guide.md#auto-plan)会根据输入形状、分支和内存预算决定哪些连接采用 [整数重定标](guide.md#q28)。表中按独立执行列为 FP32 的操作也可能并入整数路径。请在导出清单的 `q28.paths` 和 `q28.lookup_entries` 中核对。静态模式下，`q28.fused_max_pools` 还会列出由卷积直接计算的最大池化节点。
 
 | 可选模式 | 能并入整数路径的 PyTorch 操作 |
 |---|---|
@@ -26,6 +51,7 @@
 | 动态自适应最大池化 | `AdaptiveMaxPool1d/2d` 可在已融合的非负激活与下一个卷积或全连接之间比较 INT8 编码。支持重叠窗口和保持顺序的视图 |
 | 动态、静态均支持 | `ReLU6`、`Hardsigmoid`、符合条件的非重叠 `AvgPool1d/2d`、输出空间为 1 的 `AdaptiveAvgPool1d/2d`、等形状或逐通道广播的张量加乘 |
 | 动态、静态均支持 | [最近邻及符合条件的线性、双线性插值](#resize)，沿用上游的 INT8 步长 |
+| 动态、静态均支持 | [零值或复制边界的填充](#padding)、[交换或重排轴](#shapes)、[取负](#branches)。要求整个张量共用对称步长，变换链末端由兼容的卷积或全连接读取 |
 | 静态查表 | 紧接投影的 `SiLU`、`GELU`、`Sigmoid`、`Tanh`、`Hardswish`、`Softplus`、`LeakyReLU`、`abs`。也支持下文列出的等价函数写法 |
 
 <a id="layers"></a>
@@ -48,7 +74,7 @@
 
 - **权重**　卷积和全连接的权重、可选偏置必须是固定张量。允许 `bias=False`，函数式写法可传 `bias=None`。
 - **卷积**　支持 `stride`、`dilation`、`groups`。组数必须整除输入和输出通道数。`padding="valid"` 表示不填充，`padding="same"` 要求步长为 1。偶数核需要不对称填充时，工具会在右侧或下侧多补一个元素。详见[边界填充](#padding)。
-- **深度卷积**　`groups=C` 且 `C>1`，允许 `O` 是 `C` 的正整数倍。输入默认[逐通道定标](guide.md#depthwise-quantization)，也可显式使用整张量或保留 FP32。动态 Q28 可在相邻深度卷积间直接传递各通道的步长。实际连接见 `q28.channel_links`。
+- **深度卷积**　`groups=C` 且 `C>1`，允许 `O` 是 `C` 的正整数倍。输入默认[逐通道量化](guide.md#depthwise-quantization)，也可显式选择逐张量量化或保留 FP32。动态整数重定标可在相邻深度卷积间直接传递各通道的步长。实际连接见 `q28.channel_links`。
 - **深度可分离卷积**　例如 `nn.Conv2d(16, 16, 3, padding=1, groups=16)` 后接 `nn.Conv2d(16, 32, 1)`。前者在各输入通道内提取空间特征，后者在同一位置混合通道。一维输入可用对应的 `nn.Conv1d`。转换时保留这两个操作，允许在它们之间使用支持的激活。内核的分块条件不会限制其他合法卷积的导入。
 - **BatchNorm**　推理时必须提供固定的 `running_mean` 和 `running_var`，模块使用 `track_running_stats=True`，函数使用 `training=False`。可省略缩放和偏置。
 - **InstanceNorm**　默认用当前输入统计量。每个通道至少有两个空间元素，`eps` 为正。导出图中显示为每通道一组的 `groupnorm`。若使用固定运行统计量，工具预先计算逐通道的缩放与偏置，图中显示为 `batchnorm`。函数使用输入统计量时，请省略运行统计量。
@@ -68,25 +94,27 @@ LayerNorm 和 GroupNorm 用当前输入计算总体方差，`eps` 必须为有�
 
 `pad` 按末轴优先给出固定非负整数，一维为 `(左, 右)`，二维为 `(左, 右, 上, 下)`。例如 `F.pad(x, (2, 1, 0, 3))` 在宽度轴左补 2、右补 1，在高度轴下补 3。非常量模式要求被填充的轴之前还有一到两个维度。裁剪可用[切片](#shapes)。
 
-`nn.Conv1d` 和 `nn.Conv2d` 支持 `padding_mode="zeros"`、`"reflect"`、`"replicate"`、`"circular"`。卷积自带的对称零填充直接在内核处理。独立的填充层、非零边界或不对称的卷积填充会生成完整的 FP32 中间张量，请核对工作区预算。
+`nn.Conv1d` 和 `nn.Conv2d` 支持 `padding_mode="zeros"`、`"reflect"`、`"replicate"`、`"circular"`。卷积自带的对称零填充直接在内核处理。独立填充层仍需存放扩展后的张量。用零填充、反射、边缘复制或循环复制时，可在兼容的 INT8 连接中直接复制字节。非零常量、直接填充模型输入或结果需要浮点的分支使用 FP32。可在 `q28.scale_preserving_nodes` 中核对具体节点。
 
 <a id="pooling"></a>
 ## 池化
 
 | 模块 | 函数 | INT8 包中 | 可用参数与限制 |
 |---|---|---|---|
-| `nn.MaxPool1d` | `F.max_pool1d`、`torch.max_pool1d` | FP32 | `dilation`、`ceil_mode`，要求 `return_indices=False` |
+| `nn.MaxPool1d` | `F.max_pool1d`、`torch.max_pool1d` | FP32 | 支持 `dilation`、`ceil_mode`，只保留数值 |
 | `nn.MaxPool2d` | `F.max_pool2d`、`torch.max_pool2d` | FP32 | 同上，每个窗口至少命中一个有效输入 |
 | `nn.AvgPool1d` | `F.avg_pool1d`、`torch.avg_pool1d` | FP32 | `ceil_mode`、`count_include_pad` |
 | `nn.AvgPool2d` | `F.avg_pool2d` | FP32 | 同上，还可设非零整数 `divisor_override` |
-| `nn.AdaptiveMaxPool1d` | `F.adaptive_max_pool1d` | FP32 | 指定输出长度，只返回值，`return_indices=False` |
+| `nn.AdaptiveMaxPool1d` | `F.adaptive_max_pool1d` | FP32 | 指定输出长度，只保留数值 |
 | `nn.AdaptiveMaxPool2d` | `F.adaptive_max_pool2d` | FP32 | 两轴可分别指定，`None` 保持该轴，不能返回索引 |
 | `nn.AdaptiveAvgPool1d` | `F.adaptive_avg_pool1d`、`torch.adaptive_avg_pool1d` | FP32 | 指定输出长度，`1` 表示全局平均 |
 | `nn.AdaptiveAvgPool2d` | `F.adaptive_avg_pool2d` | FP32 | 例如 `(1,1)`、`(None,4)`，`None` 保持该轴尺寸 |
 
 一维和二维池化分别使用 `[1,C,L]`、`[1,C,H,W]`。固定窗口支持 `kernel_size`、`stride` 和 `padding`。省略步长时使用窗口大小，每侧填充不超过该轴核尺寸的一半。自适应池化直接指定输出尺寸。
 
-**窗口能否合并取决于尺寸。** 每条空间轴的输入长度都恰好为输出长度的两倍时，自适应最大池化等价于核宽和步长均为 2 的普通最大池化，有机会并入 Q28 卷积。其他尺寸按实际窗口计算。非负激活的全局峰值在池化后仍存在，因此动态 Q28 可以复用原步长。带负值的输入可能丢失绝对值最大的负数，此时保留浮点交接。
+**训练模型开启了索引输出时**，最大池化模块和对应的 `F` 函数仍可使用 `return_indices=True`。例如 `values, _ = F.max_pool2d(x, 2, return_indices=True)`。转换器还识别 `F.max_pool1d_with_indices`、`F.max_pool2d_with_indices`、`F.adaptive_max_pool1d_with_indices` 和 `F.adaptive_max_pool2d_with_indices`。只使用返回值的第 0 项时，生成的 C 无需存储索引。若要用索引做反池化或其他计算，转换会停止。
+
+**窗口能否合并取决于尺寸。** 每条空间轴的输入长度都恰好为输出长度的两倍时，自适应最大池化等价于核宽和步长均为 2 的普通最大池化，有机会并入采用整数重定标的卷积。其他尺寸按实际窗口计算。非负激活的全局峰值在池化后仍存在，因此动态整数重定标可以复用原步长。带负值的输入可能丢失绝对值最大的负数，此时保留浮点交接。
 
 **只压缩高度**　用 `nn.AdaptiveMaxPool2d((3, None))` 可把 `[1,C,H,W]` 变为 `[1,C,3,W]`。每列独立取最大值，导出的 C 代码会跳过横向窗口计算。自适应平均池化由转换器检查窗口坐标的乘积，必要时会使用 64 位索引，输入输出仍按原精度存储。
 
@@ -99,9 +127,12 @@ LayerNorm 和 GroupNorm 用当前输入计算总体方差，`eps` 必须为有�
 | 求和 | `torch.sum`、`x.sum(dim)` | 所选轴的和 |
 | 取最大值 | `torch.amax`、`x.amax(dim)` | 只返回数值 |
 | 取最小值 | `torch.amin`、`x.amin(dim)` | 只返回数值 |
+| 最大值和索引中仅取数值 | `torch.max`、`x.max(dim)` | 单个固定轴。取 `.values`、`[0]` 或解包后只用第一项 |
+| 最小值和索引中仅取数值 | `torch.min`、`x.min(dim)` | 同上。支持负轴和 `keepdim=True` |
 
-- `dim` 可用固定整数或不重复的轴列表、元组，允许负轴和不相邻的轴。`keepdim=True` 保留长度为 1 的轴。对所有轴统计时须保留维度，模型不接受零维标量。指定 `dtype` 时只允许 `torch.float32`。
-- 对 `[1,C,H,W]` 使用 `x.mean((2,3))` 得到 `[1,C]`。导出图显示为全局平均池化和形状视图，符合连接条件时可复用 Q28 整数平均。对应的一维写法为 `x.mean(-1)`。
+- `mean`、`sum`、`amax`、`amin` 的 `dim` 可用固定整数或不重复的轴列表、元组，允许负轴和不相邻的轴。`keepdim=True` 保留长度为 1 的轴。对所有轴统计时须保留维度，模型不接受零维标量。指定 `dtype` 时只允许 `torch.float32`。
+- `x.max(dim=1).values` 与 `x.amax(dim=1)` 复用同一条计算路径。转换器检查所有使用位置。只要另一个分支读取了索引，即使主分支只取数值，仍会停止转换。直接返回整个结果、没有指定轴的 `x.max()` 和比较两个张量的 `torch.max(x, y)` 均超出此规则。`min` 的限制相同。
+- 对 `[1,C,H,W]` 使用 `x.mean((2,3))` 得到 `[1,C]`。导出图显示为全局平均池化和形状视图，符合连接条件时可在整数域计算平均值。对应的一维写法为 `x.mean(-1)`。
 - 一般按轴统计采用 FP32。可直接计算 `x - x.mean(dim=-1, keepdim=True)` 对每条序列的末轴做中心化。
 
 <a id="resize"></a>
@@ -116,9 +147,9 @@ LayerNorm 和 GroupNorm 用当前输入计算总体方差，`eps` 必须为有�
 | `nn.UpsamplingNearest2d` | 等价于 `mode="nearest"` | `[1,C,H,W]` | 使用原模块的尺寸或倍率 |
 | `nn.UpsamplingBilinear2d` | 等价于 `mode="bilinear", align_corners=True` | `[1,C,H,W]` | 保持角点对齐 |
 
-- `size` 和 `scale_factor` 二选一。可以传单值或按空间轴传元组。二维顺序为 **高、宽**。支持固定的 `size=skip.shape[-2:]`，也支持非整数倍率和 `recompute_scale_factor`。每个空间轴的输入、输出长度均须为 1～1,048,576，并受整张量的字节上限约束。
+- `size` 和 `scale_factor` 二选一。可以传单值或按空间轴传元组。二维顺序为 **高、宽**。支持固定的 `size=skip.shape[-2:]`，也支持非整数倍率和 `recompute_scale_factor`。每个空间轴的输入、输出长度均须为 1～1,048,576，并受整个张量的字节上限约束。
 - 保留训练时的插值参数。将非整数倍率改为目标尺寸，或交换两种最近邻模式，即使形状相同也可能改变像素。仅支持 `antialias=False`，不支持 `area`、`bicubic`、`trilinear` 和运行时变化的尺寸。
-- 单独执行用 FP32 插值。选中 Q28 且上下游共用兼容的 INT8 编码时，最近邻直接复制编码。线性和双线性要求 `align_corners=False`，每轴的实际放大倍数为 1、2、4、…、512 中的二次幂，才能全程使用整数。其余已支持的插值按 FP32 执行。仅含插值的模型请选择 `fp32`。
+- 单独执行用 FP32 插值。采用整数重定标且上下游共用兼容的 INT8 编码时，最近邻直接复制编码。线性和双线性要求 `align_corners=False`，每轴的实际放大倍数为 1、2、4、…、512 中的二次幂，才能全程使用整数。其余已支持的插值按 FP32 执行。仅含插值的模型请选择 `fp32`。
 
 具体用法和内存策略见[上采样与卷积部署](guide.md#resize)。
 
@@ -189,13 +220,27 @@ LayerNorm 和 GroupNorm 用当前输入计算总体方差，`eps` 必须为有�
 | 重排形状 | `torch.reshape`、`x.reshape(...)`、`x.view(...)` | 元素数不变，最多一个 `-1`。`view` 只接受形状，需满足原张量布局要求 |
 | 删除单例轴 | `torch.squeeze`、`x.squeeze(...)` | 可省略轴或指定不重复的轴。至少保留一维 |
 | 增加单例轴 | `torch.unsqueeze`、`x.unsqueeze(dim)` | 结果最多四维 |
-| 交换两轴 | `torch.transpose`、`x.transpose(i,j)` | 例如 `[1,C,T]` 到 `[1,T,C]` 使用 `x.transpose(1,2)` |
+| 交换两轴 | `torch.transpose`、`x.transpose(i,j)`、`torch.swapaxes`、`x.swapaxes(i,j)`、`torch.swapdims`、`x.swapdims(i,j)` | 例如 `[1,C,T]` 到 `[1,T,C]` 使用 `x.transpose(1,2)` |
 | 重排所有轴 | `torch.permute`、`x.permute(...)` | 每个轴恰好出现一次，支持负轴 |
 | 连续布局 | `x.contiguous()` | 默认 `torch.contiguous_format` |
 | 读取静态尺寸 | `x.size()`、`x.size(dim)`、`x.shape`、`x.shape[i]`、`x.shape[-2:]` | 可用于固定形状，例如 `x.reshape(x.size(0), -1)` |
+| 维数和首轴长度 | `x.dim()`、`x.ndim`、`x.ndimension()`、`len(x)` | 前三者返回轴数，最后一个返回首轴长度 |
+| 元素总数 | `torch.numel`、`x.numel()`、`x.nelement()` | 固定尺寸各轴长度的乘积 |
 | 取张量片段 | `x[:, -1, :]`、`x[..., ::2]` | 固定整数、正步长切片和至多一个省略号。结果不能是标量或空张量 |
 
 用 `x.unsqueeze(dim)` 插入新轴。`x[:, None]`、布尔掩码和索引张量不在支持范围内。
+
+**按尺寸选择分支**时，转换器从输入尺寸和已支持的算子推导中间尺寸，在电脑上完成整数运算和条件判断。以下示例把四维特征图整理成序列，再沿最后一轴取峰值。对 `[1,8,3,5]` 输入，C 接口固定接收该尺寸，输出为 `[1,8]`。
+
+```python
+def forward(self, x):
+    if x.ndim == 4:
+        n, c, h, w = x.shape
+        x = x.reshape(n, c, h * w)
+    return x.max(dim=-1).values
+```
+
+更换输入形状后需重新转换。条件若依赖运行时数值，例如 `if x.mean() > 0`，即使提供了真实样例也无法据此固定分支。
 
 <a id="recurrent"></a>
 ## 循环网络
@@ -207,6 +252,8 @@ LayerNorm 和 GroupNorm 用当前输入计算总体方差，`eps` 必须为有�
 | `nn.LSTM` | 同上 | **INT8** 矩阵投影 | 标准四门结构，`proj_size=0` |
 
 支持多层、双向和可选偏置。原 PyTorch 图不传外部初态。常规 C 入口按固定的特征数 `F` 和序列长度 `T` 从零状态计算。可以把卷积输出调整为序列，接 RNN、GRU、LSTM 和全连接。INT8 输入投影可选[自动、单步或两步](guide.md#recurrent-projection)。两步要求图中至少有一个循环层的 `T >= 2`。固定隐藏步长只适用于整张图中所有循环层均为 tanh RNN、GRU 或标准 LSTM 的情况。
+
+循环投影默认[逐时间步动态量化](guide.md#recurrent-projection)，可选混合精度反馈或有界状态固定步长。适用的 INT8 通用图按预算选择[整数查表或浮点门函数](guide.md#fixed-gates)。使用[自动混合精度](guide.md#matrix-sensitivity)时，权重仍为 INT8，满足条件的循环输入、反馈和全连接输入可分别采用 INT16 临时编码。单次混合点积最多读 512 个元素。
 
 输入直接进入唯一的单向循环模块时，可用[流式入口](guide.md#streaming)跨块延续状态。只读取末步或最终状态的分类头可以接收短块。隐藏状态与 LSTM 单元状态使用 FP32。量化分支默认用浮点门函数，可在编译时选用[定点插值](guide.md#fixed-gates)。
 
@@ -226,7 +273,7 @@ def forward(self, x):
 | 模型中的写法 | 处理建议 |
 |---|---|
 | 普通捕获接口收到多路输入、列表或元组输出 | 把返回结果整理成扁平的张量字典，用 [`save_named_graph_checkpoint`](guide.md#named-ports) 捕获。需要保留的所有分支都要能转换 |
-| `torch.argmax`、带索引的最大池化 | 保留分数或最大值。需要整数索引时，请在应用层处理 |
+| `torch.argmax`、读取归约或最大池化的索引 | 只有数值会保留到 C 端。如果后续推理必须用到索引，不能直接丢弃 |
 | `x.mean()`、`x.sum()` 返回标量 | 明确统计轴，并设置 `keepdim=True`，检查后续广播形状 |
 | `nn.RNNCell`、`nn.GRUCell`、`nn.LSTMCell`、投影 LSTM、显式传入初始状态 | 使用上表的完整循环模块并从零状态开始，连续输入可查阅流式接口约束 |
 | `nn.Conv3d`、`nn.ConvTranspose2d`、负数填充 | 无直接转换入口。调整结构后需要重新核对模型效果 |

@@ -25,6 +25,62 @@ def entry_signature(prefix, suffix, input_type="float", *, private=False):
             f"float *logits, size_t logits_capacity, {prefix}_workspace_t *workspace)")
 
 
+def default_entry(precision):
+    """The public run() delegate and its documentation must always agree."""
+    return "run_quantized" if precision in ("int8", "int16") else "run_fp32"
+
+
+def source_intro(prefix, precision, *, graph):
+    """Point readers past the constants to the actual public entry and its callee."""
+    route = ("按节点编号对照 manifest.json 的 nodes 与下方执行代码。"
+             if graph else "模型在本文件中连接各层，算子实现见对应的运行库源码。")
+    return f"""/**
+ * @file model.c
+ * @brief 模型推理。工作区由调用方分配，参数只读。
+ *
+ * 首次使用先调用 {prefix}_init。
+ * 推理流程从文件末尾的 {prefix}_run 读起。
+ * 默认入口调用 {prefix}_{default_entry(precision)}。
+ * {route}
+ */
+"""
+
+
+_FIELD_NOTES = {
+    "arena": "共享中间张量。数组下标以 float 计，转为字节指针后偏移以字节计。",
+    "q28_step": "动态量化步长。最后一个消费者读完后，该槽位可用于后续节点。",
+    "channel_steps": "逐通道激活步长，通道顺序与对应特征图一致。",
+    "code_scale": "暂存当前张量的量化步长，供后续编码使用。",
+    "codes": "量化输入临时区，由不同算子分时复用。",
+    "recurrent": "循环算子处理当前序列所需的临时数据。",
+    "silu_table": "按当前量化尺度准备的 SiLU 查找表。",
+    "input_q": "浮点入口转换得到的输入码。",
+    "q_a": "量化卷积与池化结果，逐层在 q_a 和 q_b 之间交替写入。",
+    "f_a": "浮点卷积与池化结果，逐层在 f_a 和 f_b 之间交替写入。",
+    "accumulators": "缓存池化后的整数点积，确定输出步长后直接重定标。",
+    "fc_hidden": "全连接隐藏层的浮点输出，用于确定下一层量化范围。",
+    "fc_hidden_q": "送入分类层的隐藏层输出码。",
+    "float_hidden": "浮点分类路径的隐藏层输出。",
+    "hidden_q": "供下一时间步反馈使用的隐藏状态码。",
+    "int8_work": "量化循环推理中的浮点状态临时区。",
+    "input_projection": "缓存两个时间步的输入投影。反馈投影仍按时间顺序计算。",
+    "hidden": "浮点隐藏状态，长序列只保留相邻两步。",
+    "cell": "LSTM 的记忆状态，按时间步原地更新。",
+    "eca_means": "通道注意力使用的各通道均值。",
+    "weight_cache_ready": "初始化完成标记，后续数组存放复制或预打包的权重。",
+}
+
+
+def _workspace_fields(members):
+    """Keep declarations and their units next to one another without changing layout."""
+    lines = []
+    for ctype, name, count in members:
+        if name in _FIELD_NOTES:
+            lines.append(f"    /* {_FIELD_NOTES[name]} */")
+        lines.append(f"    {ctype} {name}[{count}];")
+    return "\n".join(lines)
+
+
 def _write_c_array(stream, name, array):
     """Write bounded chunks so a large weight matrix never becomes a list of Python strings."""
     array = np.asarray(array)
@@ -86,7 +142,7 @@ def emit_header(spec, prefix, precision, members, *, stream_api=""):
                 " * @return 成功返回 CNN_NORMAL，失败返回 CNN_POINTER_NULL 或 CNN_DATA_EXCEPTION。\n */\n"
                 + entry_signature(prefix, suffix, input_type) + ";")
 
-    declarations.append(entry("run", "对固定形状的输入执行推理，浮点输入和输出均须为有限值。"))
+    declarations.append(entry("run", f"默认调用 {prefix}_{default_entry(precision)}。"))
     if precision in ("fp32", "both"):
         declarations.append(entry("run_fp32", "执行 FP32 推理，输入和输出均须为有限值。"))
     if precision in ("int8", "int16", "both"):
@@ -94,7 +150,7 @@ def emit_header(spec, prefix, precision, members, *, stream_api=""):
         declarations.append(entry("run_quantized", "使用有限的浮点输入执行量化推理。"))
     if stream_api:
         declarations.append(stream_api)
-    fields = "\n".join(f"    {ctype} {name}[{count}];" for ctype, name, count in members)
+    fields = _workspace_fields(members)
     declarations_text = "\n\n".join(declarations)
     return render_c(f'''/**
  * @file model.h
@@ -167,6 +223,19 @@ def emit_common(prefix, cache=()):
     }}''')
         initialization = "\n\n".join(calls) + "\n\n    workspace->weight_cache_ready[0] = 1;"
     return f'''
+/* 由目标编译器计算自然对齐，探测结构只用于 offsetof，不创建工作区副本。 */
+struct model_float_probe {{
+    unsigned char prefix;
+    float value;
+}};
+
+struct model_workspace_probe {{
+    unsigned char prefix;
+    {prefix}_workspace_t value;
+}};
+
+#define MODEL_FLOAT_ALIGNMENT offsetof(struct model_float_probe, value)
+
 size_t {prefix}_workspace_size(void)
 {{
     return sizeof({prefix}_workspace_t);
@@ -174,7 +243,7 @@ size_t {prefix}_workspace_size(void)
 
 size_t {prefix}_workspace_alignment(void)
 {{
-    return _Alignof({prefix}_workspace_t);
+    return offsetof(struct model_workspace_probe, value);
 }}
 
 int32_t {prefix}_init({prefix}_workspace_t *workspace, size_t workspace_bytes)
@@ -215,7 +284,7 @@ static int32_t {prefix}_check(const void *input, size_t input_bytes, float *logi
     }}
 
     if (capacity < {prefix.upper()}_OUTPUT_ELEMENTS
-        || (uintptr_t)logits % _Alignof(float) != 0u
+        || (uintptr_t)logits % MODEL_FLOAT_ALIGNMENT != 0u
         || (uintptr_t)workspace % {prefix}_workspace_alignment() != 0u
         || {prefix}_overlaps(input, input_bytes, workspace, sizeof(*workspace))
         || {prefix}_overlaps(logits, {prefix.upper()}_OUTPUT_ELEMENTS * sizeof(float), workspace, sizeof(*workspace))
@@ -228,7 +297,7 @@ static int32_t {prefix}_check(const void *input, size_t input_bytes, float *logi
 
 static int32_t {prefix}_finite(const float *values, size_t elements)
 {{
-    if ((uintptr_t)values % _Alignof(float) != 0u) {{
+    if ((uintptr_t)values % MODEL_FLOAT_ALIGNMENT != 0u) {{
         return CNN_DATA_EXCEPTION;
     }}
 
@@ -264,6 +333,12 @@ def _emit_eca_call(prefix, scratch, quantized):
     if (status != CNN_NORMAL) {{
         return status;
     }}'''
+
+
+def _conv_note(dimensions, index, target):
+    channels, _, _, _, width = dimensions["conv_shapes"][index]
+    return (f"    /* 卷积块 {index}。卷积、ReLU 和最大池化将 "
+            f"[{channels} x {width}] 写入 {target}。 */")
 
 
 def emit_cnn(spec, prefix, precision, scale, zero_point, cache=(), calibration=None):
@@ -338,9 +413,8 @@ def emit_cnn(spec, prefix, precision, scale, zero_point, cache=(), calibration=N
                                 f"    config.filter = &ram_conv{i};")
             else:
                 filter_setup = f"    config.filter = &{p}_conv{i};"
-            if i == 0:
-                filter_setup = "    /* 各层交替写入 q_a 和 q_b，下一层读取上一层的池化结果。 */\n" + filter_setup
-            code.append(f'''{filter_setup}
+            code.append(f'''{_conv_note(d, i, target)}
+{filter_setup}
     config.in_act = activation;
     output.data = workspace->{target};
 
@@ -457,7 +531,8 @@ def emit_cnn(spec, prefix, precision, scale, zero_point, cache=(), calibration=N
 ''')
         for i in range(3):
             target = "f_a" if i % 2 == 0 else "f_b"
-            code.append(f'''    output.data = workspace->{target};
+            code.append(f'''{_conv_note(d, i, target)}
+    output.data = workspace->{target};
 
     status = conv1d_fp32_relu_maxpool2(&feature, &{p}_float_conv{i}, &output, sizeof(workspace->{target}) / sizeof(float));
     if (status != CNN_NORMAL) {{
@@ -520,6 +595,7 @@ static const {kind}_out_fp32_t {p}_float_head =
         return status != CNN_NORMAL ? status : CNN_DATA_EXCEPTION;
     }}
 
+    /* 逐步更新状态，分类头只读取末步。相邻时间步交替使用隐藏状态缓冲区。 */
     const nn_recurrent_fp32_io_t io = {{
         .input = input,
         .input_count = input_elements,
@@ -555,6 +631,7 @@ static const {kind}_out_int8_t {p}_int8_head =
         return CNN_DATA_EXCEPTION;
     }}
 
+    /* 输入投影只依赖当前输入，反馈投影依赖前一步的隐藏状态和量化步长。 */
     const nn_recurrent_int8_io_t io = {{
         .input = input,
         .input_count = input_elements,
@@ -614,7 +691,7 @@ def emit_entry_points(prefix, precision, scale, zero_point):
         return status;
     }}
 
-    if ((uintptr_t)input % _Alignof(float) != 0u) {{
+    if ((uintptr_t)input % MODEL_FLOAT_ALIGNMENT != 0u) {{
         return CNN_DATA_EXCEPTION;
     }}
 
@@ -644,7 +721,7 @@ def emit_entry_points(prefix, precision, scale, zero_point):
     return {p}_infer_int8(quantized_input, input_elements, logits, logits_capacity, workspace);
 }}
 ''')
-    delegate = "run_quantized" if precision == "int8" else "run_fp32"
+    delegate = default_entry(precision)
     code.append(f'''
 {entry_signature(p, "run")}
 {{

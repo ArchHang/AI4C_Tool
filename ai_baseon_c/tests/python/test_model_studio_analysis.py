@@ -194,6 +194,26 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(summary["zero_elements"], np.count_nonzero(reference == 0))
         np.testing.assert_array_equal(values.numpy(), reference)
 
+    def test_moments_use_current_tensor_values_and_preserve_extreme_ranges(self):
+        largest = torch.finfo(torch.float32).max
+        state = {"w": torch.full((65537,), largest), "zeros": torch.zeros(17),
+                 "flags": torch.tensor([False, True, True]), "steps": torch.arange(-20, 21)}
+        model = ModelSession(None, "", state, {}, None)
+        first = analyze_session(model)["tensors"]
+        self.assertEqual(first[0]["mean"], largest)
+        self.assertEqual(first[0]["std"], 0)
+        self.assertEqual(first[1]["zero_elements"], 17)
+        self.assertAlmostEqual(first[2]["mean"], 2 / 3)
+        self.assertEqual(first[3]["zero_elements"], 1)
+
+        state["w"][0] = -largest
+        second = analyze_session(model)["tensors"][0]
+        self.assertEqual(second["min"], -largest)
+        self.assertAlmostEqual(second["std"] / largest, 2 * 256 / 65537)
+        state["w"][-1] = float("nan")
+        with self.assertRaisesRegex(ConversionError, "NaN/Inf"):
+            analyze_session(model)
+
     def test_invalid_tensors_rejected_before_inventory_statistics(self):
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="Sparse invariant checks are implicitly disabled.*",

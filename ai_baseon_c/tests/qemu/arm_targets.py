@@ -48,7 +48,7 @@ def run_target(target, work, package, harness, *, vitis, timeout=120, extra_cfla
     runtime = manifest["bundled_runtime"]
     sources = [package / "runtime" / file for file in runtime["sources"]]
     arch_flag = "-march=armv8.2-a+dotprod" if dotprod else "-mcpu=" + cpu
-    flags = [arch_flag, "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror",
+    flags = [arch_flag, "-O3", "-std=c99", "-Wall", "-Wextra", "-Werror",
              "-fno-fast-math", "-ffp-contract=off", "-ffunction-sections", "-fdata-sections", *extra_cflags]
     if bits == 32:
         flags.extend(["-marm", "-mfpu=neon", "-mfloat-abi=hard"])

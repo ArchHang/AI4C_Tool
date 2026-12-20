@@ -35,6 +35,9 @@
  * 第 j 个单元使用第 j、H+j、2H+j、3H+j 行。
  * 两条路径都用 FP32 更新细胞状态 c。INT8 路径只将隐藏状态 h 逐帧
  * 量化为 uint8 供下一步点积使用，量化范围由 nn_recurrent_quant_params 确定。
+ *
+ * 从 lstm_classify_int8_run 进入分类路径。lstm_run_int8 管理时间循环，
+ * lstm_step_int8 只更新一帧。行号和步长的对应关系见 recurrent_internal.h。
  */
 
 #include "../include/ai_baseon_c/lstm.h"
@@ -405,6 +408,7 @@ static int lstm_run_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out,
     const uint32_t width = p->input_size;
     const uint32_t size = p->hidden_size;
 
+    /* 地址范围和点积范围分别检查。输入投影和反馈投影均需在 int32 内完成累加。 */
     if (!nn_recurrent_shape_is_valid(width, size, seq->frames, out ? out->num_classes : 0u, true)
         || width > NN_MAX_MACS || size > NN_MAX_MACS
         || !nn_quant_metadata_is_valid(seq->input_scale, seq->input_zero_point)
@@ -489,9 +493,19 @@ int lstm_forward_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out,
                       float *restrict work, uint8_t *restrict h_q_seq, float *restrict h_scale_seq,
                       int *restrict h_zp_seq, float *restrict logits)
 {
-    const nn_sequence_int8_t sequence = {x_q,     seq_len,     x_scale,  x_zp, NN_HISTORY_ALL,
-                                         h_q_seq, h_scale_seq, h_zp_seq, work, NULL,
-                                         logits};
+    const nn_sequence_int8_t sequence = {
+        .input = x_q,
+        .frames = seq_len,
+        .input_scale = x_scale,
+        .input_zero_point = x_zp,
+        .row_mask = NN_HISTORY_ALL,
+        .hidden = h_q_seq,
+        .scales = h_scale_seq,
+        .zero_points = h_zp_seq,
+        .work = work,
+        .projection = NULL,
+        .logits = logits,
+    };
 
     return lstm_run_int8(p, out, &sequence);
 }
@@ -516,9 +530,19 @@ int lstm_classify_int8(const lstm_int8_param_t *p, const lstm_out_int8_t *out, c
         return CNN_DATA_EXCEPTION;
     }
 
-    const nn_sequence_int8_t sequence = {x_q,    seq_len, x_scale,     x_zp, NN_HISTORY_ONE,
-                                         hidden, &scale,  &zero_point, work, projection,
-                                         logits};
+    const nn_sequence_int8_t sequence = {
+        .input = x_q,
+        .frames = seq_len,
+        .input_scale = x_scale,
+        .input_zero_point = x_zp,
+        .row_mask = NN_HISTORY_ONE,
+        .hidden = hidden,
+        .scales = &scale,
+        .zero_points = &zero_point,
+        .work = work,
+        .projection = projection,
+        .logits = logits,
+    };
 
     return lstm_run_int8(p, out, &sequence);
 }
