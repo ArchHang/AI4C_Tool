@@ -243,7 +243,7 @@ The image example divides 4×4 grayscale pixels by 255. A bright second row scor
 
 ### Try an untrained image model
 
-Use a fresh `build/examples` directory. The following commands create untrained example checkpoints, export an image model and compile the example.
+The quick start saves a model with known answers in `build/first-image/model.pth`. The planning and automation examples below use a separate, untrained image model in `build/examples/image.pth`. Run the generator once in a fresh directory, then export and compile the model.
 
 ```sh
 python ai_baseon_c/tools/generate_example_models.py --image-graph --output-dir build/examples
@@ -498,13 +498,18 @@ Begin with the package's `README.txt`. The required files depend on the exported
 
 Enable C99 in Keil or use `-std=c99` in GCC. Start with strict floating-point behavior and disable contraction where required by the package. Avoid fast math for reference comparisons. Check the target's math library, linker map, startup code, FPU enablement and task context handling. To link several models, use unique `--prefix` values and separate include paths for the generated headers.
 
+`auto` selects kernels **at compile time**. Build for the processor that will run the binary. For host verification of an INT8 operator graph, enable `-mavx2` only on a compatible host. Use `-DNN_GRAPH_USE_AVX2=0` to turn off the graph's explicit AVX2 dot products for comparison. To support older x86 processors, also remove compiler options that enable AVX2, such as `-march=native` on an AVX2 build host. For Arm and RISC-V, use the cross-compiler options listed in the package.
+
 <a id="arm-targets"></a>
 ### Arm CPU, integer backend and floating-point ABI
 
 Use automatic selection if the target project supplies suitable architecture flags. Select portable scalar C for a common baseline. Select an explicit core and features only after checking the actual processor. A CPU family name alone may leave optional units unspecified.
 
 - On Cortex-M4, M7 and M33, DSP and the FPU are separate settings. A scalar integer backend can still use hardware floating point. Check single versus double precision on M7.
+  To benchmark [dynamic INT8 convolution and requantization on M4](algorithms.md#m4-dynamic), export an INT8 graph for Cortex-M4 with DSP. Build `model.c` with Arm GCC 8 or later and the project's floating-point ABI. Rebuild with `-DNN_GRAPH_M4_DYNAMIC=0` for a baseline that keeps other DSP kernels. Use identical inputs, clock, memory placement and optimization level. Both `--optimize flash` and `-Os` already disable this optimization.
 - On Cortex-A7 and A9, check NEON and floating-point support. Cortex-A35 and A53 profiles target AArch64.
+  For INT8 graphs, the converter selects [NEON kernels](algorithms.md#neon-kernels) from the layer shapes and the compiler checks the target instruction set. To compare on the same device, rebuild `model.c` with `-DNN_GRAPH_NEON_TUNE=0`. This keeps basic NEON while disabling the extra scheduling for requantization, convolution and dense layers. `--optimize flash` and `-Os` already disable this scheduling.
+  Only build with `+dotprod` if every target CPU supports that extension. `-DNN_GRAPH_USE_DOTPROD=0` disables explicit dot products in the graph. Apply `-DNN_USE_DOTPROD=0` to all sources to cover the bundled runtime as well. Compiler auto-vectorization still follows the target flags.
 - `hard` and `softfp` can both use hardware floating-point instructions. The calling conventions differ. `soft` uses software floating point. Match all linked objects and libraries to the project ABI.
 
 For example, request scalar integer kernels and a single-precision FPU using the hard-float ABI:

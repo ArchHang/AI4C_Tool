@@ -322,7 +322,7 @@ Linux 或 macOS 运行 `./build/image_example`，Windows 运行 `.\build\image_e
 python ai_baseon_c/tools/convert_model.py build/examples/image.pth --plan --precision int8 --ram-budget-bytes 65536
 ```
 
-使用 Windows 单文件版时，把命令开头的 `python ai_baseon_c/tools/convert_model.py` 换成 `AI4C-Model-Studio.exe --convert`。自动化程序应捕获标准输出，按 UTF-8 解析 JSON，并先检查 `format` 是否为 `ai4c_plan_v1`。
+Windows 单文件版也支持 `.\AI4C-Model-Studio.exe --convert`。如果终端没有显示窗口程序的输出，请使用上面的 Python 命令。自动化程序应先检查退出码，再按 UTF-8 解析标准输出中的 JSON，确认 `format` 为 `ai4c_plan_v1`。使用 [AI 助手接口](#ai-agent)时按该接口的返回字段处理。
 
 | 退出码 | 含义 | 下一步 |
 |---|---|---|
@@ -900,6 +900,8 @@ $$
 
 将 `.c` 文件按 **C99** 编译。C++ 项目可以包含公开头文件，模型和运行库仍按 C 编译。已有部署包需要用新版转换器重新导出，替换模型及其配套的 `runtime/`，然后清理工程中的旧目标文件并重新构建。
 
+`auto` 在**编译时**按目标指令集选择内核。请按最终运行的处理器配置编译器。用电脑验证通用图 INT8 时，确认主机支持 AVX2 后可使用 `-mavx2`。用 `-DNN_GRAPH_USE_AVX2=0` 可单独关闭图内的 AVX2 点积。要让二进制兼容没有 AVX2 的主机，还要去掉 `-mavx2` 和其他会启用该扩展的编译选项。Arm 和 RISC-V 交叉编译请采用导出包的目标参数。
+
 | 工具链 | 推荐设置 |
 |---|---|
 | Keil Arm Compiler 5（armcc） | 在 [µVision 的 C/C++ 选项](https://www.keil.com/support/man/docs/uv4/uv4_dg_adscc.asp)中勾选 **C99 Mode**，或加入 `--c99`。首次接入建议选择 `portable`，先确认标准库和基础推理可用。 |
@@ -1072,6 +1074,8 @@ python ai_baseon_c/tools/convert_model.py model.pth --runtime-target cortex-m4-n
 
 **如何区分 M4 与 M7**　显式选择核心可以确定卷积和点积调度。使用 `auto` 时，优先采用工程定义的 `NN_GRAPH_M_CORE`，其次读取编译时可见的 CMSIS `__CORTEX_M`。无法确定核心时使用通用调度，仍按编译器声明的指令集启用加速。单精度 M7 和 M4 可能报告相同的浮点精度，工具不会据此推断核心。
 
+**在 M4 上比较动态 INT8 的速度**　导出 INT8 卷积图，选择 Cortex-M4 和 DSP，用 Arm GCC 8 或更新版本按固件的浮点配置编译。转换器会按形状自动选择内核。要单独对比这项[卷积与重定标优化](algorithms.md#m4-dynamic)，给同一份 `model.c` 加 `-DNN_GRAPH_M4_DYNAMIC=0` 再编译一次。两次保持输入、时钟、存储位置和编译优化等级一致。这个开关保留其他 DSP 加速。`--optimize flash` 和 `-Os` 已经关闭这项优化。
+
 **怎样兼顾速度和程序大小**　先选实际芯片及可用的 DSP、FPU 或向量扩展，保留默认优化即可。转换器会按层尺寸筛选内核，编译器再根据目标指令集决定能使用哪些实现。模型的输入、权重布局和调用接口不变。小型堆叠循环层展开后可能增加 Flash，占用接近上限时，重新导出并选择 `--optimize flash`，或用 `-Os` 编译，再查看链接结果和栈水位。工作区大小不包含函数调用栈。
 
 **核对实际使用的内核**　`q28.kernel_candidates` 表示形状满足哪些条件。最终实现取决于目标指令集、编译宏和编译器。`temporary_stack_arrays_bytes` 只统计局部数组，完整栈占用请查编译器的栈报告或设备实测。需要了解打包、窗口复用或回退条件时，请查[硬件调度](algorithms.md#compiler-dispatch)。
@@ -1090,7 +1094,8 @@ python ai_baseon_c/tools/convert_model.py model.pth --runtime-target cortex-m4-n
 | `-DNN_GRAPH_DSP_PANEL=0` | 关闭静态整数重定标的 1×1 输入复用。默认 `2` 在识别为 M4 或 M7 且启用 DSP 时自动选择。设为 `1` 允许在其他满足条件的 M 系列 DSP 上试用。 |
 | `-DNN_GRAPH_STATIC_PACK=0` | 关闭静态整数重定标的一维卷积打包，省去打包数组。M4 仍可直接用 DSP 计算符合条件的卷积与最大池化。默认 `2` 在 M4 启用 DSP 时自动选择打包。`1` 允许在其他具备 DSP 的 M 系列上试用。此开关不影响动态整数重定标。 |
 | `-DNN_GRAPH_DUAL_ROW=0` | 关闭量化全连接及循环投影中可选的双行输入复用。INT8 下 M4 与 NEON 默认允许双行，M7 通常用单行，小型循环层启用专用内联时也允许双行。INT16 下 M4、M7 的 DSP 路径默认从 32、96 项起尝试双行，输入宽度需为 4 的倍数且输出至少 4 项。`=1` 可让 M7 从 32 项起尝试。以体积为优先的 `-Os` 关闭 INT16 双行展开。 |
-| `-DNN_GRAPH_USE_DOTPROD=0` | 停用显式 `SDOT`，保留基础 NEON。 |
+| `-DNN_GRAPH_NEON_TUNE=0` | 在同一导出图中关闭[NEON 的新调度](algorithms.md#neon-kernels)，保留基础向量运算。适合检查动态 INT8 重定标、无池化整行卷积、1×1 卷积和全连接的实际收益。`--optimize flash` 或 `-Os` 已关闭这组调度。 |
+| `-DNN_GRAPH_USE_DOTPROD=0` | 仅关闭图内显式 `SDOT`，保留基础 NEON。要同时关闭随包运行库的显式点积扩展，给所有相关源文件加 `-DNN_USE_DOTPROD=0`。只有实际处理器支持点积扩展时才能使用 `+dotprod` 编译。 |
 | `-DNN_GRAPH_USE_ARM_DSP=0` 或 `-DNN_GRAPH_USE_NEON=0` | 禁用相应的显式图内核。只要目标指令集允许，编译器仍可能将普通 C 表达式编译成 DSP 或向量指令，例如将两个半字的乘加编译为 `SMLABB`。严格禁用时还要约束目标指令集，检查最终反汇编并核对链接库。硬件浮点可独立配置。 |
 
 <a id="arm-schedule"></a>
@@ -1102,7 +1107,7 @@ python ai_baseon_c/tools/convert_model.py model.pth --runtime-target cortex-m4-n
 
 **在桌面版中**打开**工具 → Arm 编译与调度**，选择可信的部署包目录、编译器和处理器。选择目标并指定尚不存在的新目录。首次测速选**保留默认方案，生成测速文件**。如只想缩小装载段或单函数栈帧，直接选择相应目标即可。编译在电脑上完成，软件不会连接或改写开发板。
 
-**命令行示例**沿用 README 中的图像模型。若编译器未加入 PATH，在调度命令中增加 `--compiler "编译器的完整路径"`。Windows 桌面版也可将下面命令中的 `python ai_baseon_c/tools/convert_model.py --schedule` 换成 `AI4C-Model-Studio.exe --schedule`。
+**命令行示例**　先按[第 5 节](#conversion)生成 `build/examples/image.pth`。若编译器未加入 PATH，在调度命令中增加 `--compiler "编译器的完整路径"`。Windows 桌面版也可将下面命令中的 `python ai_baseon_c/tools/convert_model.py --schedule` 换成 `.\AI4C-Model-Studio.exe --schedule`。
 
 ```sh
 python ai_baseon_c/tools/convert_model.py build/examples/image.pth --precision int8 --integer-rescale --runtime-target auto --output-dir build/image-int8

@@ -33,7 +33,7 @@
 | [动态整数重定标联合规划](docs/guide.md#joint-plan) | 由同一张已校验图生成一组连续工作区布局，按布局重新编译，核对总 RAM、Flash 和可选栈上限 | `graph_resources.joint_layouts` 调用现有生命周期校验和重算规划，`joint_schedule.py` 管理候选和发布，`arm_object.py` 核算段与帧，`measurements.select_joint` 只对可比较的设备计时排序 |
 | [可选的 Arm 编译与调度](docs/guide.md#arm-schedule) | 保持已发布的图、量化和工作区不变，编译若干内核实现并选择一份 `model.o` | `graph_q28.py` 判断层的适用条件，`arm_layers.py` 组合逐层候选，`compiler_schedule.py` 编译、去重和发布。`arm_object.py` 分析目标文件，`measurements.py` 核对实测数据并排序 |
 
-**供脚本和 AI 助手使用。** 先用 [`--plan`](docs/guide.md#plan) 或下方的 Python 接口检查部署方案。修改的是模型定义、导出选项或生成器时，重新生成整包。应用层仅通过生成的 `model.h` 调用，避免把手工改动留在可重建的文件中。
+**供脚本和 AI 助手使用。** 先按[示例模型生成步骤](docs/guide.md#conversion)创建 `build/examples/image.pth`，再用 [`--plan`](docs/guide.md#plan) 或下方的 Python 接口检查部署方案。修改模型定义、导出选项或生成器后，重新生成整包。应用层仅通过生成的 `model.h` 调用，避免把手工改动留在可重建的文件中。
 
 ```python
 # 将 ai_baseon_c/tools 加入 PYTHONPATH 后运行
@@ -141,7 +141,20 @@ python ai_baseon_c/tools/check_repository.py --build-system cmake
 
 有桌面显示时加 `--require-gui`。独立 Make 入口使用 `--build-system make`。需要保存检查结果时，传入 `--output build/check.json` 并使用新文件名。默认检查在临时目录内编译 C 测试、生成示例模型、执行转换、编译并运行部署包，再检查 Python 回归。专用工具链和真实数据的验证需单独安排。
 
-验证 Cortex-M 无 DSP 的算子图时，设置 `XILINX_VITIS` 为 Vitis 安装目录、`ARM_NONE_EABI_GCC` 为支持 Thumb 软浮点的 GCC 路径，然后运行 `python ai_baseon_c/tests/qemu/check_operator_graph.py`。该检查编译 CNN、RNN、LSTM 和统计分类图，对比模拟器、主机 C 与 PyTorch 的输出。
+### 验证 Arm 内核
+
+将下面的两个路径替换为本机 Vitis 安装目录和 Arm 交叉编译器路径。主机还需要能编译并运行本机程序的 GCC。第一条命令也可以从 `XILINX_VITIS` 和 `ARM_NONE_EABI_GCC` 读取这两个路径。第二条命令要求显式传入两个参数。
+
+```sh
+python ai_baseon_c/tests/qemu/check_operator_graph.py --vitis "Vitis/2022.2" --m-compiler "bin/arm-none-eabi-gcc" --profile cortex-m4-no-dsp
+python ai_baseon_c/tests/qemu/check_arm_kernels.py --vitis "Vitis/2022.2" --m-compiler "bin/arm-none-eabi-gcc" --targets m4 m4-soft m7 virt-a7 zynqmp-a53 a64-dot a64-no-dot --cases signed unpooled projection narrow rnn-fixed lstm-fixed
+```
+
+第一条命令对比 CNN、RNN、LSTM 和统计分类图的模拟器、主机 C 与 PyTorch 结果。三种 M4 配置都禁用 DSP。`cortex-m4-no-dsp` 使用单精度 FPU 和硬浮点 ABI，`cortex-m4-no-dsp-softfp` 使用单精度 FPU 和软浮点调用约定，`cortex-m4-no-dsp-soft` 使用软件浮点。编译器需要提供对应的 Thumb 运行库。
+
+第二条命令检查动态重定标、卷积和循环投影。它比较同目标标量输出和主机参考值，检查实际链接的指令，并在符合条件的 `signed` 用例中运行 NEON 边界测试。`m4-soft` 仍启用 DSP。两条命令都只使用模拟器，无法测得目标芯片延迟。
+
+### 验证 RISC-V 内核
 
 修改 RISC-V 后端或导出策略时，可用包含 `gcc/bin` 和 `qemu/bin` 的 NucleiStudio 工具链复测。将下面的目录替换为本机路径。
 
@@ -237,10 +250,12 @@ $py = (Resolve-Path -LiteralPath 'ai_baseon_c/build/studio-venv/Scripts/python.e
 
 ### 组装本地候选包
 
-版本由 `ai_baseon_c/tools/ai4c_version.py` 提供。先核对 `git ls-files --cached --others --exclude-standard`，本地快照会包含当前受管文件及未忽略的新文件。使用同一份源码构建和验收 EXE。候选目录必须尚不存在，先前版本单独保留。
+版本由 [ai4c_version.py](ai_baseon_c/tools/ai4c_version.py) 提供。先核对 `git ls-files --cached --others --exclude-standard`，本地快照会包含当前受管文件及未忽略的新文件。使用同一份源码构建和验收 EXE。候选目录必须尚不存在，先前版本单独保留。下例沿用打包环境的 `$py`，需要先完成上面的 ONNX 验收。未运行该项验收时省略 `--onnx-check` 及其文件路径。
 
 ```powershell
-& $py -B ai_baseon_c/packaging/local_release.py ai_baseon_c/build/windows-x64/AI4C-Model-Studio.exe ai_baseon_c/build/releases/AI4C-Tool-1.0.0-rc.3 --onnx-check ai_baseon_c/build/onnx.json
+$version = & $py -B -c "import runpy; print(runpy.run_path('ai_baseon_c/tools/ai4c_version.py')['VERSION'])"
+if ($LASTEXITCODE -ne 0 -or !$version) { throw "无法读取工具版本" }
+& $py -B ai_baseon_c/packaging/local_release.py ai_baseon_c/build/windows-x64/AI4C-Model-Studio.exe "ai_baseon_c/build/releases/AI4C-Tool-$version" --onnx-check ai_baseon_c/build/onnx.json
 ```
 
 脚本复查 EXE 的版本和两个离线示例，保存源码 ZIP、SHA-256 校验值、离线入门页、变更记录及原有授权声明。可以在运行 `verify_windows_exe.py` 时用 `--report` 保存验收 JSON，再将同一文件用 `--windows-check` 传给组装脚本。脚本会先比对 EXE 摘要。可另用 `--suite-check` 传入同一工作区的 `check_repository.py` 结果，记录 Python 回归统计。核对 `RELEASE.json` 的基线、未提交改动标志和逐文件摘要。该流程仅在本机组装，未自动签名、打标签或上传。授权范围确认前保留本地评估用途。

@@ -2,6 +2,12 @@
 
 ## 未发布 / Unreleased
 
+- 统一使用 Bytecoin 项目署名。源码、CMake 安装文件、独立运行库和 Windows 应用共用根目录的 [BSD 3-Clause 许可文本](LICENSE)，适用范围见 [NOTICE](NOTICE.md)。
+- 优化 Arm NEON 的 INT8 卷积、动态重定标、全连接和循环投影。支持点积扩展时，运行库可对 UINT8 输入和 INT8 权重使用两组有符号点积。保留基础 NEON 和标量路径。[算法与限制](docs/algorithms.md#neon-kernels) · [数值与指令对照](results/README.md#neon-kernels)。
+- 优化 Cortex-M4 上的动态 INT8 重定标、3×3 卷积与 1×1 投影。转换器按图形状筛选路径，保留对称限幅和中点取偶规则。可用 `NN_GRAPH_M4_DYNAMIC=0` 单独关闭。[算法与使用限制](docs/algorithms.md#m4-dynamic) · [速度、内存与一致性验证](results/README.md#m4-dynamic)。
+- 调整[处理器内核选择](docs/algorithms.md#compiler-dispatch)。Armv7-M 和 Armv7E-M 的动态量化可在扫描峰值时检查非有限值。具备 DSP 的 Cortex-M7 在适用的 GCC 循环网络构建中合并旋转和符号扩展。工作区、模型接口和量化参数保持不变。
+- 优化 NEON、RVV、芯来 DSP 与自动目标的 AVX2 整数点积。增加对非对齐输入、行尾、非有限值以及强制通用路径的检查。[实测记录](results/README.md#cpu-kernels)分别列出硬件计时和仿真验证范围。
+- 区分[快速示例](docs/guide.md#offline-demo)与[未训练的示例模型](docs/guide.md#conversion)，更新 Arm 验证和候选包组装命令。公开报告图片的生成软件字段统一为 AI4C Tool。
 - 修复从目录别名导入模型时的兼容性报告。工具同时识别导入路径和解析后的完整路径，避免把已执行的 `forward` 分支标为待确认。其他目录的同名文件不会被计入。
 - C 单元测试和后端编译探针集中在 `ai_baseon_c/tests/c/`，需要单独运行的模型、性能及打包验证入口集中在 `ai_baseon_c/tests/validation/`。Make、CMake、跨平台检查和 QEMU 脚本已同步调整。
 - 源码安装统一使用 `ai_baseon_c/requirements.txt`。开发测试和可选 ONNX 依赖仍可分别安装。文档检查覆盖变更记录、授权说明和部署技能中的内部链接。
