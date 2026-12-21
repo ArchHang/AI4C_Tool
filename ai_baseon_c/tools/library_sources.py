@@ -241,6 +241,13 @@ def export_runtime(destination, components=COMPONENTS, library=LIBRARY, *, recur
         output_path.parent.mkdir(parents=True, exist_ok=True)
         if relative.name == "nn_platform.h":
             text = (preamble + "\n" if preamble else "") + text
+        elif relative.name == "nn_status.h":
+            # This header travels with every standalone runtime. Keep the
+            # complete BSD notices once, inside a file covered by the manifest.
+            terms = (library.parent / "LICENSE").read_text(encoding="utf-8")
+            if "*/" in terms or not terms.strip():
+                raise ValueError("Invalid runtime license text")
+            text = "/*\n" + terms.rstrip() + "\n */\n\n" + text
         exported = text.encode("utf-8")
         output_path.write_bytes(exported)
         hashes[relative.as_posix()] = {

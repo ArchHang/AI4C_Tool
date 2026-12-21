@@ -29,6 +29,7 @@ TEST_BUILD_DIR = Path(os.environ.get("AI4C_TEST_BUILD_DIR") or tempfile.gettempd
 REPOSITORY = LIBRARY.parent
 sys.path.insert(0, str(LIBRARY / "tools"))
 
+from ai4c_version import COPYRIGHT
 from library_sources import runtime_sources
 from model_converter import ConversionError, convert_checkpoint, save_graph_checkpoint
 from model_converter.emitter import c_array, quantize_parameters, workspace_members
@@ -173,6 +174,9 @@ class CLayoutTests(unittest.TestCase):
                     with self.subTest(model=name, filename=filename):
                         self.check_layout(dest / filename)
                 source = (dest / "model.c").read_text(encoding="utf-8")
+                header = (dest / "model.h").read_text(encoding="utf-8")
+                for text in (source, header):
+                    self.assertEqual(text.count(f"生成工具 AI4C Tool，{COPYRIGHT}"), 1)
                 self.assertEqual(source.count("@file "), 1)
                 self.assertIn("默认入口调用 acoustic_event_recognition_microcontroller_model_run_fp32", source)
                 if name == "cnn":
@@ -968,6 +972,13 @@ class ConverterTests(unittest.TestCase):
         torch.save({"state_dict": state, "metadata": {"schema": "lstm_ifgo_v1", "seq_length": 7}}, checkpoint)
         destination = self.directory / "bundle"
         manifest = convert_checkpoint(checkpoint, destination, bundle_runtime=True)
+        terms = (REPOSITORY / "LICENSE").read_text(encoding="utf-8")
+        self.assertEqual(
+            terms.split("Redistribution and use", 1)[0].strip(),
+            f"BSD 3-Clause License\n\n{COPYRIGHT}. All rights reserved.",
+        )
+        status = (destination / "runtime/nn_status.h").read_text(encoding="utf-8")
+        self.assertEqual(status.count(terms.rstrip()), 1)
         executable = destination / ("example.exe" if os.name == "nt" else "example")
         runtime = manifest["bundled_runtime"]["sources"]
         subprocess.run(["gcc", "-std=c99", "-O3", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",

@@ -5,6 +5,7 @@ import hashlib
 import os
 import platform
 from pathlib import Path
+import runpy
 import sys
 import zipfile
 import zstandard
@@ -70,6 +71,8 @@ for directory in ("include", "src"):
 
 for name in ("LICENSE", "NOTICE.md"):
     add_file(library.parent / name, "licenses/AI4C")
+# Both the packaged converter and an external interpreter use this source tree.
+add_file(library.parent / "LICENSE", source_tree.parent)
 # The official Windows Python license also contains the Tcl and Tk notices.
 add_file(Path(sys.base_prefix) / "LICENSE.txt", "licenses/Python")
 for name in ("tcl8.6", "tk8.6"):
@@ -162,8 +165,34 @@ with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslev
 regular_data.append((archive.name, str(archive), "DATA"))
 a.datas = regular_data
 pyz = PYZ(a.pure)
+
+# Keep Windows Explorer's Details tab consistent with the command-line tool.
+from PyInstaller.utils.win32 import versioninfo as vi
+
+product = runpy.run_path(str(tools_dir / "ai4c_version.py"))
+version = product["VERSION"]
+numbers = tuple(map(int, version.partition("-")[0].split("."))) + (0,)
+fields = {
+    "CompanyName": product["COPYRIGHT_HOLDER"],
+    "FileDescription": "AI4C Model Studio",
+    "LegalCopyright": product["COPYRIGHT"],
+    "OriginalFilename": "AI4C-Model-Studio.exe",
+    "ProductName": "AI4C Tool",
+    "ProductVersion": version,
+    "FileVersion": version,
+}
+resource = vi.VSVersionInfo(
+    ffi=vi.FixedFileInfo(filevers=numbers, prodvers=numbers),
+    kids=[
+        vi.StringFileInfo([vi.StringTable("040904B0", [
+            vi.StringStruct(key, value) for key, value in fields.items()
+        ])]),
+        vi.VarFileInfo([vi.VarStruct("Translation", [0x0409, 1200])]),
+    ],
+)
 exe = EXE(
     pyz, a.scripts, a.binaries, a.datas, [],
     name="AI4C-Model-Studio",
+    version=resource,
     console=False, debug=False, strip=False, upx=False,
 )

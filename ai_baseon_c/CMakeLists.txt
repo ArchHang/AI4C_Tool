@@ -125,5 +125,7 @@ endif()
 install(TARGETS ai_baseon_c EXPORT ai_baseon_c_targets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 install(DIRECTORY include/ai_baseon_c DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../LICENSE" "${CMAKE_CURRENT_SOURCE_DIR}/../NOTICE.md"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/ai_baseon_c")
 install(EXPORT ai_baseon_c_targets FILE ai_baseon_c-config.cmake
     NAMESPACE ai_baseon_c:: DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/ai_baseon_c")

@@ -22,6 +22,8 @@ python ai_baseon_c/tools/convert_model.py --demo image --output-dir build/first-
 | `preview` | 已生成示例输入和参考答案，尚未运行 C | 安装主机 GCC，换一个新目录再试 |
 | `host_verified` | FP32 和 INT8 的 C 代码均通过四条示例输入的分类和误差检查 | 按 `c99/README.txt` 编译示例，再用真实数据验证自己的模型 |
 
+快速示例把模型保存在 `build/first-image/model.pth`，并附带可核对的答案。手册中的工作区规划和 Arm 编译示例使用另一份未训练模型 `build/examples/image.pth`，请先用[示例模型生成器](docs/guide.md#conversion)创建它。
+
 **使用图形界面**　已安装 Tk 时运行 `python ai_baseon_c/tools/model_studio_gui.py`。已有 Windows 本地候选包时，直接启动 `AI4C-Model-Studio.exe`。在欢迎页试用示例或按 `Ctrl+O` 打开模型，进入[导入与分析](docs/guide.md#gui)。界面默认中文，可在 [Language](docs/guide.md#language) 切换为英文。
 
 ![在 Model Studio 中查看模型、逐层尺寸和资源估算](docs/assets/model-studio.png)
@@ -49,4 +51,6 @@ python ai_baseon_c/tools/convert_model.py --demo image --output-dir build/first-
 
 ## 许可与反馈
 
-现有 C 文件的 BSD 3-Clause 条款见 [LICENSE](LICENSE)。其他组件请核对 [NOTICE](NOTICE.md) 和各文件声明。反馈问题时请附版本、输入形状、复现命令和可公开的最小示例，移除私有权重、数据与本机路径。
+AI4C Tool © 2026 Bytecoin。部分 C99 运行库文件采用 [BSD 3-Clause](LICENSE)，适用范围见 [NOTICE](NOTICE.md)。用户提供的模型、权重与数据归各自权利人所有。
+
+反馈问题时请附版本、输入形状、复现命令和可公开的最小示例，移除私有权重、数据与本机路径。

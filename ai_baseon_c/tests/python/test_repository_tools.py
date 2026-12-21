@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
 sys.path.insert(0, str(TOOLS))
+import ai4c_version
 from check_repository import CORE_TEST_MODULES, EXTERNAL_TESTS, REQUIRED_FIXTURES, core_suite, _flatten
 from check_repository import _parallel_suite, _print_failed_process, _python_tests
 import configure_make
@@ -86,6 +87,35 @@ class LayeringTests(unittest.TestCase):
 
 class DocumentationTests(unittest.TestCase):
     """Check navigation and operator names against this checkout."""
+
+    def test_product_notices_match_the_exporter(self) -> None:
+        """Keep project notices consistent without rewriting vendor notices."""
+        root = TOOLS.parents[1]
+        copyright_line = ai4c_version.COPYRIGHT
+        display = copyright_line.replace("Copyright (c)", "AI4C Tool ©")
+        for name in (
+            "README.md",
+            "ai_baseon_c/README.md",
+            "ai_baseon_c/packaging/start.html",
+        ):
+            with self.subTest(page=name):
+                self.assertIn(display, (root / name).read_text(encoding="utf-8"))
+
+        notice = (root / "NOTICE.md").read_text(encoding="utf-8")
+        self.assertIn(copyright_line, notice)
+        documented = set(re.findall(r"`(\w+\.[ch])`", notice))
+        self.assertTrue(documented)
+        covered = set()
+        for folder in ("src", "include"):
+            for path in (TOOLS.parent / folder).rglob("*.[ch]"):
+                header = path.read_text(encoding="utf-8").partition("*/")[0]
+                if "SPDX-License-Identifier: BSD-3-Clause" not in header:
+                    continue
+                covered.add(path.name)
+                with self.subTest(file=path.relative_to(root)):
+                    names = re.findall(r"Copyright [^\n]+", header)
+                    self.assertIn(copyright_line, names)
+        self.assertSetEqual(covered, documented)
 
     def test_local_document_links(self) -> None:
         root = TOOLS.parents[1]

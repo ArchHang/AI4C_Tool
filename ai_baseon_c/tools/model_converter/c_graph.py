@@ -4,6 +4,8 @@ import math
 
 import numpy as np
 
+from ai4c_version import COPYRIGHT
+
 from .c_layout import render_c
 from .template_resources import eca_workspace_member
 
@@ -37,6 +39,7 @@ def source_intro(prefix, precision, *, graph):
     return f"""/**
  * @file model.c
  * @brief 模型推理。工作区由调用方分配，参数只读。
+ * @note 生成工具 AI4C Tool，{COPYRIGHT}。
  *
  * 首次使用先调用 {prefix}_init。
  * 推理流程从文件末尾的 {prefix}_run 读起。
@@ -155,6 +158,7 @@ def emit_header(spec, prefix, precision, members, *, stream_api=""):
     return render_c(f'''/**
  * @file model.h
  * @brief {spec.schema} 模型的推理接口。模型参数只读，工作区由调用方提供。
+ * @note 生成工具 AI4C Tool，{COPYRIGHT}。
  */
 
 #ifndef AI_GENERATED_{upper}_MODEL_H_

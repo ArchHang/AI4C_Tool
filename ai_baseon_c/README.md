@@ -8,12 +8,14 @@
 
 ## 加到已有工程
 
-将 `ai_baseon_c/` 放到应用的源码目录，使用 C99 和 CMake 3.21 及以上版本。在创建应用目标 `my_app` 后加入以下两行。
+使用 C99 和 CMake 3.21 及以上版本。以下示例假设 `ai_baseon_c/` 与应用的 `CMakeLists.txt` 同级。在创建应用目标 `my_app` 后加入以下两行。
 
 ```cmake
 add_subdirectory(ai_baseon_c)
 target_link_libraries(my_app PRIVATE ai_baseon_c::ai_baseon_c)
 ```
+
+需要安装静态库或使用 Python 导出独立运行库时，请保留仓库结构。`LICENSE` 和 `NOTICE.md` 与 `ai_baseon_c/` 同级。如果应用有自己的许可文件，可将完整仓库放到 `third_party/ai4c/` 下，改用 `add_subdirectory(third_party/ai4c/ai_baseon_c)`，链接目标保持不变。
 
 手动集成时，把 `include/` 加入头文件搜索路径，保留 `src/` 下的私有头文件和目录结构。编译 `src/platform.c` 和实际调用的组件。只使用 RNN 时加 `src/rnn.c`，只使用 LSTM 时加 `src/lstm.c`。两者均可独立完成隐藏状态量化、序列更新和分类。直接调用 `cnn.h` 的公开函数时加 `src/cnn.c`。使用 GCC 时链接数学库并保留 `-ffp-contract=off -fno-fast-math`。
 
@@ -60,3 +62,6 @@ ctest --test-dir build/c-tests -C Release --output-on-failure
 ```
 
 [完整回归与可选验证](../CONTRIBUTING.md#checks) · [工程目录](../CONTRIBUTING.md#layout) · [许可范围](../NOTICE.md)
+
+AI4C Tool © 2026 Bytecoin。单独分发运行库时，请一并保留 [LICENSE](../LICENSE) 和 [NOTICE.md](../NOTICE.md)。
+通过 CMake 安装可在 `share/licenses/ai_baseon_c` 找到声明。导出包含独立运行库的部署包时，完整许可文本随 `runtime/nn_status.h` 一同交付。

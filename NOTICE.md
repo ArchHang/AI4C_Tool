@@ -1,35 +1,26 @@
-# Copyright and licensing notices
+# AI4C Tool
 
-The existing C implementation carries the BSD 3-Clause notice reproduced in
-[LICENSE](LICENSE). Its original copyright notices remain in these files:
+Copyright (c) 2026 Bytecoin. All rights reserved.
 
-- `ai_baseon_c/src/cnn.c`
-- `ai_baseon_c/src/rnn.c`
-- `ai_baseon_c/src/lstm.c`
-- `ai_baseon_c/include/ai_baseon_c/cnn.h`
-- `ai_baseon_c/include/ai_baseon_c/nn_status.h` (status codes extracted from `cnn.h`)
-- `ai_baseon_c/include/ai_baseon_c/rnn.h`
-- `ai_baseon_c/include/ai_baseon_c/lstm.h`
+AI4C Tool 的项目版权归 Bytecoin 所有。模型、权重和输入数据的权利归各自权利人。部署包中的生成工具署名仅标明工具来源。
 
-The original notices identify VeriSilicon Holdings Co., Ltd., with 2025 or 2026
-dates as stated in each file. Publishing this repository does not remove those
-notices or transfer ownership.
+## C99 runtime
 
-The Python tools, other source additions, documentation, and generated examples
-do not yet have a separately confirmed, repository-wide license grant. The
-reproduced C license must not be interpreted as silently relicensing every
-unannotated file. Check the applicable file notices and obtain permission for
-uses that require an additional grant. A future license decision should be an
-explicit, reviewed change.
+The following AI4C Tool runtime files are covered by the
+[BSD 3-Clause License](LICENSE). Include the full license text with source
+distributions and in the accompanying materials for binary distributions.
 
-PyTorch, NumPy, Tk, compilers, and build tools are external dependencies and are
-not vendored here. Their own licenses apply to their distributions. The
-repository does not include STM32 HAL/CMSIS, an RTOS SDK, CMSIS-NN, or NMSIS-NN
-source trees. Documentation references to these projects describe background or
-implementation ideas; they do not indicate an included dependency or endorsement.
+- `ai_baseon_c/include/ai_baseon_c/` — `cnn.h`, `rnn.h`, `lstm.h`, `nn_status.h`
+- `ai_baseon_c/src/` — `cnn.c`, `rnn.c`, `lstm.c`, `cnn_validation.h`
+- `ai_baseon_c/src/kernels/` — `nn_conv_patch.h`, `nn_conv_requant.h`,
+  `nn_conv_window.h`, `nn_fir_f32.h`
 
-The small RNN/LSTM parameter fixtures and the example checkpoint generator serve
-synthetic correctness demonstrations. The generator's random, untrained models
-have no speaker-recognition accuracy claim. Real recordings, speaker-model
-checkpoints, firmware images, and machine-environment snapshots are excluded
-from the source publication.
+## Other components
+
+The BSD terms apply to the files identified above. Other AI4C Tool code,
+documentation and generated examples have no separate repository-wide license
+grant. Copyright in user-provided models, parameters and datasets stays with
+their respective owners.
+
+Third-party dependencies retain their own licenses. The Windows application
+bundles notices for the dependencies it includes.

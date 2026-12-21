@@ -128,6 +128,7 @@ class PublicReportTests(unittest.TestCase):
             self.assertEqual(len(report["figures"]), 2)
             for item in report["figures"]:
                 metadata = plot.png_metadata(output / item["file"])
+                self.assertEqual(metadata["Software"], "AI4C Tool")
                 self.assertEqual(metadata["SummaryFile"], "public.json")
                 self.assertEqual(metadata["SummarySHA256"], report["summary_sha256"])
                 self.assertNotIn("SourceFile", metadata)

@@ -271,9 +271,17 @@ def render_report(summary=DEFAULT_SUMMARY, output_directory=None, *, overwrite=F
             if not overwrite:raise FileExistsError("Choose fresh outputs or explicitly pass --overwrite")
     directory.mkdir(parents=True, exist_ok=True)
     prior = os.environ.get("MPLCONFIGDIR")
-    metadata = {"Software": "AI4C_Tool public benchmark renderer", "SummaryFile": summary.name,
-                "SummarySHA256": summary_sha, "GeneratorSHA256": digest(__file__), "Schema": report["schema"],
-                "Scope": "Public aggregate snapshot; no host latency; private recordings/checkpoints not included"}
+    metadata = {
+        "Software": "AI4C Tool",
+        "SummaryFile": summary.name,
+        "SummarySHA256": summary_sha,
+        "GeneratorSHA256": digest(__file__),
+        "Schema": report["schema"],
+        "Scope": (
+            "Public aggregate snapshot. Excludes host latency, private "
+            "recordings and checkpoints."
+        ),
+    }
     result = {"summary_file": summary.name, "summary_sha256": summary_sha, "generator_sha256": metadata["GeneratorSHA256"], "figures": []}
     with tempfile.TemporaryDirectory(prefix=".public-report-", dir=directory) as temporary:
         try:
