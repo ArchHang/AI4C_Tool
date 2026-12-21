@@ -28,8 +28,9 @@ typedef struct nn_fir_param {
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
-static void nn_fir_sums(const float *restrict input, const float *restrict weights,
-                        float *restrict output, const nn_fir_param_t *param)
+static void
+nn_fir_sums(const float *restrict input, const float *restrict weights, float *restrict output,
+            const nn_fir_param_t *param)
 {
     const uint32_t output_size = param->output_size;
 

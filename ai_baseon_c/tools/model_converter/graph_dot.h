@@ -19,11 +19,11 @@
 #endif
 
 /* 只有自动目标的 INT8 包会携带 AVX2 实现。编译器未开启扩展时仍为普通 C。 */
-#if defined(GRAPH_AVX2_AVAILABLE) && defined(__AVX2__) && __AVX2__ \
-    && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE) \
-    && (!defined(NN_FORCE_SCALAR) || !NN_FORCE_SCALAR) \
-    && (!defined(NN_BACKEND) || NN_BACKEND == 0 || NN_BACKEND == 4) \
-    && (!defined(NN_HAS_AVX2) || NN_HAS_AVX2) && (!defined(NN_USE_AVX2) || NN_USE_AVX2) \
+#if defined(GRAPH_AVX2_AVAILABLE) && defined(__AVX2__) && __AVX2__                                 \
+    && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE)                                         \
+    && (!defined(NN_FORCE_SCALAR) || !NN_FORCE_SCALAR)                                             \
+    && (!defined(NN_BACKEND) || NN_BACKEND == 0 || NN_BACKEND == 4)                                \
+    && (!defined(NN_HAS_AVX2) || NN_HAS_AVX2) && (!defined(NN_USE_AVX2) || NN_USE_AVX2)            \
     && (!defined(NN_GRAPH_USE_AVX2) || NN_GRAPH_USE_AVX2)
 #define GRAPH_USE_AVX2 1
 #else
@@ -64,8 +64,8 @@
 #endif
 
 #if GRAPH_ARM_ALLOWED && defined(__ARM_ARCH_PROFILE) && (__ARM_ARCH_PROFILE == 'M')                \
-    && defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP                                             \
-    && defined(__ARM_FEATURE_SIMD32) && __ARM_FEATURE_SIMD32 && defined(__BYTE_ORDER__)            \
+    && defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP && defined(__ARM_FEATURE_SIMD32)            \
+    && __ARM_FEATURE_SIMD32 && defined(__BYTE_ORDER__)                                             \
     && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && (!defined(NN_BACKEND) || NN_BACKEND != 3)      \
     && (!defined(NN_HAS_ARM_DSP) || NN_HAS_ARM_DSP)                                                \
     && (!defined(NN_USE_ARM_DSP) || NN_USE_ARM_DSP)                                                \
@@ -79,9 +79,9 @@
 
 /* 让 Arm Compiler 在短图上同时看到卷积参数和窗口边界。只在已启用 DSP 的
  * 速度优化构建中使用。其他工具链、尺寸优化和手动关闭窗口时保留原有调度。 */
-#if defined(GRAPH_COMPACT_Q28) && GRAPH_USE_ARM_DSP && defined(__ARM_ARCH_7EM__) \
-    && defined(__ARMCOMPILER_VERSION) && defined(__clang__) && defined(__OPTIMIZE__) \
-    && !defined(__OPTIMIZE_SIZE__) && (!defined(NN_GRAPH_USE_WINDOW) || NN_GRAPH_USE_WINDOW) \
+#if defined(GRAPH_COMPACT_Q28) && GRAPH_USE_ARM_DSP && defined(__ARM_ARCH_7EM__)                   \
+    && defined(__ARMCOMPILER_VERSION) && defined(__clang__) && defined(__OPTIMIZE__)               \
+    && !defined(__OPTIMIZE_SIZE__) && (!defined(NN_GRAPH_USE_WINDOW) || NN_GRAPH_USE_WINDOW)       \
     && (!defined(NN_GRAPH_INLINE_Q28) || NN_GRAPH_INLINE_Q28)
 #define GRAPH_INLINE_Q28 1
 #define GRAPH_Q28_INLINE inline __attribute__((always_inline))
@@ -91,8 +91,8 @@
 #endif
 
 /* 目标自身声明点积扩展后才允许生成 SDOT。普通 NEON 内核不依赖此指令。 */
-#if GRAPH_USE_NEON && defined(__ARM_FEATURE_DOTPROD) && __ARM_FEATURE_DOTPROD                    \
-    && (!defined(NN_USE_DOTPROD) || NN_USE_DOTPROD)                                              \
+#if GRAPH_USE_NEON && defined(__ARM_FEATURE_DOTPROD) && __ARM_FEATURE_DOTPROD                      \
+    && (!defined(NN_USE_DOTPROD) || NN_USE_DOTPROD)                                                \
     && (!defined(NN_GRAPH_USE_DOTPROD) || NN_GRAPH_USE_DOTPROD)
 #define GRAPH_USE_DOTPROD 1
 #else
@@ -124,11 +124,10 @@
 
 /* 小型堆叠循环层的输入宽度在调用点已知。只在 GCC 速度构建中展开调用，
  * 让两行权重共用一次输入扩展，避免在每个门内重新判断点积尾部。 */
-#if defined(GRAPH_COMPACT_DIRECTIONS) && NN_GRAPH_M_CORE != 0 \
-    && (GRAPH_USE_ARM_DSP || GRAPH_ARM_M_FPU) \
-    && defined(__GNUC__) && !defined(__clang__) && defined(__OPTIMIZE__) \
-    && !defined(__OPTIMIZE_SIZE__) && (!defined(NN_GRAPH_INLINE_RECURRENT) \
-    || NN_GRAPH_INLINE_RECURRENT)
+#if defined(GRAPH_COMPACT_DIRECTIONS) && NN_GRAPH_M_CORE != 0                                      \
+    && (GRAPH_USE_ARM_DSP || GRAPH_ARM_M_FPU) && defined(__GNUC__) && !defined(__clang__)          \
+    && defined(__OPTIMIZE__) && !defined(__OPTIMIZE_SIZE__)                                        \
+    && (!defined(NN_GRAPH_INLINE_RECURRENT) || NN_GRAPH_INLINE_RECURRENT)
 #define GRAPH_INLINE_DIRECTIONS 1
 #else
 #define GRAPH_INLINE_DIRECTIONS 0
@@ -141,17 +140,17 @@
 #define GRAPH_S16_PAIR_MIN 32
 #endif
 #ifndef NN_GRAPH_DUAL_ROW
-#define NN_GRAPH_DUAL_ROW \
-    (GRAPH_USE_NEON || GRAPH_PACK_REFERENCE || NN_GRAPH_M_CORE == 4 || GRAPH_USE_NUCLEI \
-     || GRAPH_USE_RVV || GRAPH_USE_AVX2 || GRAPH_INLINE_DIRECTIONS \
+#define NN_GRAPH_DUAL_ROW                                                                          \
+    (GRAPH_USE_NEON || GRAPH_PACK_REFERENCE || NN_GRAPH_M_CORE == 4 || GRAPH_USE_NUCLEI            \
+     || GRAPH_USE_RVV || GRAPH_USE_AVX2 || GRAPH_INLINE_DIRECTIONS                                 \
      || (GRAPH_INT16 && NN_GRAPH_M_CORE == 7))
 #endif
 #if NN_GRAPH_DUAL_ROW != 0 && NN_GRAPH_DUAL_ROW != 1
 #error "NN_GRAPH_DUAL_ROW must be 0 or 1"
 #endif
 
-#define GRAPH_USE_DUAL_ROW \
-    ((GRAPH_PACK_WINDOW || GRAPH_USE_NEON || GRAPH_USE_RVV || GRAPH_USE_NUCLEI || GRAPH_USE_AVX2) \
+#define GRAPH_USE_DUAL_ROW                                                                         \
+    ((GRAPH_PACK_WINDOW || GRAPH_USE_NEON || GRAPH_USE_RVV || GRAPH_USE_NUCLEI || GRAPH_USE_AVX2)  \
      && NN_GRAPH_DUAL_ROW)
 
 #ifndef NN_GRAPH_DSP_POINTWISE
@@ -160,7 +159,7 @@
 #if NN_GRAPH_DSP_POINTWISE != 0 && NN_GRAPH_DSP_POINTWISE != 1
 #error "NN_GRAPH_DSP_POINTWISE must be 0 or 1"
 #endif
-#define GRAPH_DSP_POINTWISE \
+#define GRAPH_DSP_POINTWISE                                                                        \
     (GRAPH_USE_ARM_DSP && !GRAPH_INT16 && NN_GRAPH_DSP_POINTWISE && GRAPH_HAS_POINTWISE)
 
 #if GRAPH_INT16
@@ -251,7 +250,7 @@ static inline int64_t graph_dot_s16(const int16_t *input, const int16_t *weights
 
 #define graph_dot_codes graph_dot_s16
 
-#if GRAPH_USE_ARM_DSP && GRAPH_LINEAR && !defined(__OPTIMIZE_SIZE__) && NN_GRAPH_DUAL_ROW \
+#if GRAPH_USE_ARM_DSP && GRAPH_LINEAR && !defined(__OPTIMIZE_SIZE__) && NN_GRAPH_DUAL_ROW          \
     && GRAPH_S16_PAIR_WIDTH >= GRAPH_S16_PAIR_MIN
 #define GRAPH_S16_PAIR 1
 
@@ -307,15 +306,13 @@ static inline uint32_t graph_load_four(const int8_t *source)
  * M7 仅对 GCC 的 INT8 循环网络约束指令生成。卷积和混合精度保留 ACLE 调度自由度。 */
 static inline int16x2_t graph_extend_odd(uint32_t word)
 {
-#if defined(__ARM_ARCH_7EM__) && !defined(__OPTIMIZE_SIZE__) \
-    && (NN_GRAPH_M_CORE == 4 || (NN_GRAPH_M_CORE == 7 && GRAPH_RECURRENT_S8 && !GRAPH_CONV \
-        && !defined(GRAPH_MIXED) && defined(__GNUC__) && !defined(__clang__) \
-        && defined(__OPTIMIZE__)))
+#if defined(__ARM_ARCH_7EM__) && !defined(__OPTIMIZE_SIZE__)                                       \
+    && (NN_GRAPH_M_CORE == 4                                                                       \
+        || (NN_GRAPH_M_CORE == 7 && GRAPH_RECURRENT_S8 && !GRAPH_CONV && !defined(GRAPH_MIXED)     \
+            && defined(__GNUC__) && !defined(__clang__) && defined(__OPTIMIZE__)))
     int16x2_t pair;
 
-    __asm__ __volatile__("sxtb16 %[pair], %[word], ror #8"
-                         : [pair] "=r"(pair)
-                         : [word] "r"(word));
+    __asm__ __volatile__("sxtb16 %[pair], %[word], ror #8" : [pair] "=r"(pair) : [word] "r"(word));
 
     return pair;
 #else
@@ -373,7 +370,7 @@ static inline int32_t graph_dot_s8(const int8_t *input, const int8_t *weights, s
     for (; count - i >= 8u; i += 8u) {
         sum = __rv__smaqa(sum, graph_nuclei_word(input + i), graph_nuclei_word(weights + i));
         odd = __rv__smaqa(odd, graph_nuclei_word(input + i + 4u),
-                         graph_nuclei_word(weights + i + 4u));
+                          graph_nuclei_word(weights + i + 4u));
     }
 
     sum += odd;
@@ -435,8 +432,8 @@ static inline int32_t graph_dot_s8(const int8_t *input, const int8_t *weights, s
 #elif GRAPH_USE_ARM_DSP
     /* SXTB16 提取第 0、2 字节。右移一字节后再提取第 1、3 字节。 */
 #if GRAPH_INLINE_Q28
-    /* 点积长度在内联后成为常数，限制展开倍数以控制指令和栈占用。 */
-    #pragma clang loop unroll_count(4)
+/* 点积长度在内联后成为常数，限制展开倍数以控制指令和栈占用。 */
+#pragma clang loop unroll_count(4)
 #endif
     for (; count - i >= 4u; i += 4u) {
         const uint32_t x = graph_load_four(input + i);

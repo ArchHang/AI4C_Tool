@@ -34,8 +34,8 @@ static inline float graph_encode_step(const graph_recurrent_input_t *src, int8_t
             return graph_encode_mixed(src->values + offset, src->width, codes);
         }
 
-        return graph_mixed_bytes(src->chunk->bytes + offset, src->width, codes,
-                                 src->chunk->scale, src->chunk->zero_point);
+        return graph_mixed_bytes(src->chunk->bytes + offset, src->width, codes, src->chunk->scale,
+                                 src->chunk->zero_point);
     }
 
 #else
@@ -45,8 +45,8 @@ static inline float graph_encode_step(const graph_recurrent_input_t *src, int8_t
         return graph_quantize(src->values + offset, src->width, codes);
     }
 
-    return graph_encode_bytes(src->chunk->bytes + offset, src->width, codes,
-                              src->chunk->scale, src->chunk->zero_point);
+    return graph_encode_bytes(src->chunk->bytes + offset, src->width, codes, src->chunk->scale,
+                              src->chunk->zero_point);
 }
 
 /* 输入与反馈的权重逐行定标。分别恢复量纲再相加，保留两个偏置的原始加法顺序。 */
@@ -80,8 +80,8 @@ static inline float graph_merge_feedback(const graph_feedback_t *frame, size_t r
 #if GRAPH_RECURRENT_PAIR
 /* 点积交换两个操作数后，连续的两个时间步就成为双行内核的两行。
  * 暂存区按 float 槽计数，使用 memcpy 传递位模式，避免类型别名冲突。 */
-static GRAPH_PROJECT_INLINE void graph_project_steps(
-    const graph_direction_t *cfg, const int8_t *codes, float *gates, size_t rows)
+static GRAPH_PROJECT_INLINE void graph_project_steps(const graph_direction_t *cfg,
+                                                     const int8_t *codes, float *gates, size_t rows)
 {
     size_t row = 0u;
 
@@ -125,8 +125,8 @@ static GRAPH_PROJECT_INLINE void graph_project_steps(
 #endif
 
 /* 编码宽度由导出时的矩阵描述符决定。普通路径仍使用目标平台的 INT8 内核。 */
-static inline int32_t graph_projection_dot(const int8_t *codes, const int8_t *weights,
-                                           size_t width, int32_t wide)
+static inline int32_t graph_projection_dot(const int8_t *codes, const int8_t *weights, size_t width,
+                                           int32_t wide)
 {
 #if defined(GRAPH_MIXED)
     if (wide) {
@@ -140,8 +140,8 @@ static inline int32_t graph_projection_dot(const int8_t *codes, const int8_t *we
 }
 
 #if GRAPH_USE_DUAL_ROW
-static inline void graph_projection_pair(const int8_t *codes, const int8_t *weights,
-                                         size_t width, int32_t wide, int32_t sums[2])
+static inline void graph_projection_pair(const int8_t *codes, const int8_t *weights, size_t width,
+                                         int32_t wide, int32_t sums[2])
 {
 #if defined(GRAPH_MIXED)
     if (wide) {
@@ -151,7 +151,7 @@ static inline void graph_projection_pair(const int8_t *codes, const int8_t *weig
         int32_t a = 0, b = 0;
         size_t i = 0u;
 
-#if NN_GRAPH_M_CORE == 7 && !defined(GRAPH_HAS_GRU) && !defined(__OPTIMIZE_SIZE__) \
+#if NN_GRAPH_M_CORE == 7 && !defined(GRAPH_HAS_GRU) && !defined(__OPTIMIZE_SIZE__)                 \
     && defined(__GNUC__) && __GNUC__ >= 8 && !defined(__clang__)
         /* M7 上连续处理两组权重，交错发射加载与双乘加。保留标量尾部。 */
 #pragma GCC unroll 2
@@ -210,8 +210,8 @@ static inline int32_t graph_gate_pair_finite(const float *pair)
 #endif
 
 /* 所有门都必须读完同一份旧状态，才能原地写入下一步状态。 */
-static GRAPH_PROJECT_INLINE int32_t graph_project_feedback(
-    const graph_feedback_t *frame, float *gates, const float *saved)
+static GRAPH_PROJECT_INLINE int32_t graph_project_feedback(const graph_feedback_t *frame,
+                                                           float *gates, const float *saved)
 {
     const graph_direction_t *cfg = frame->cfg;
     const size_t width = graph_hidden_width(cfg);
@@ -236,13 +236,13 @@ static GRAPH_PROJECT_INLINE int32_t graph_project_feedback(
         if (saved != NULL) {
             memcpy(input, saved + row, sizeof(input));
         } else {
-            graph_projection_pair(frame->input, cfg->input.codes + row * cfg->inputs,
-                                  cfg->inputs, wide_x, input);
+            graph_projection_pair(frame->input, cfg->input.codes + row * cfg->inputs, cfg->inputs,
+                                  wide_x, input);
         }
 
         if (frame->hidden != NULL) {
-            graph_projection_pair(frame->hidden, cfg->recurrent.codes + row * width,
-                                  width, wide_h, hidden);
+            graph_projection_pair(frame->hidden, cfg->recurrent.codes + row * width, width, wide_h,
+                                  hidden);
         }
 
         gates[row] = graph_merge_feedback(frame, row, input[0], hidden[0]);
@@ -255,8 +255,8 @@ static GRAPH_PROJECT_INLINE int32_t graph_project_feedback(
 #endif
     for (; row < rows; ++row) {
         const int8_t *weights = cfg->recurrent.codes + row * width;
-        const int32_t hidden = frame->hidden == NULL ? 0
-            : graph_projection_dot(frame->hidden, weights, width, wide_h);
+        const int32_t hidden =
+            frame->hidden == NULL ? 0 : graph_projection_dot(frame->hidden, weights, width, wide_h);
         int32_t input;
 
         if (saved != NULL) {
@@ -293,9 +293,10 @@ static inline float graph_encode_hidden(const graph_direction_t *cfg, const floa
 #endif
 
 /* 同一个流分块内配对。奇数末步不预读下一帧，反向层按执行次序编码。 */
-static GRAPH_DIRECTION_INLINE int32_t graph_recurrent_step(
-    const graph_direction_t *cfg, graph_state_t state, graph_recurrent_input_t src,
-    size_t step, float *next_scale)
+static GRAPH_DIRECTION_INLINE int32_t graph_recurrent_step(const graph_direction_t *cfg,
+                                                           graph_state_t state,
+                                                           graph_recurrent_input_t src, size_t step,
+                                                           float *next_scale)
 {
     const size_t rows = graph_gate_rows(cfg);
     const size_t first = src.chunk == NULL ? 0u : src.chunk->first;
@@ -309,7 +310,10 @@ static GRAPH_DIRECTION_INLINE int32_t graph_recurrent_step(
 #endif
     int8_t *hidden = codes + input_bytes * (1u + GRAPH_RECURRENT_PAIR);
     graph_feedback_t frame = {
-        .cfg = cfg, .input = codes, .input_scale = 1.0f, .hidden_scale = 1.0f,
+        .cfg = cfg,
+        .input = codes,
+        .input_scale = 1.0f,
+        .hidden_scale = 1.0f,
 #if defined(GRAPH_HAS_GRU)
         .gates = state.gates,
 #endif

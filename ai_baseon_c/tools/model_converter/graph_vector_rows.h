@@ -6,11 +6,10 @@
 #ifndef AI4C_GRAPH_VECTOR_ROWS_H_
 #define AI4C_GRAPH_VECTOR_ROWS_H_
 
-#if ((GRAPH_USE_NEON && (defined(GRAPH_VECTOR_ROWS) || defined(GRAPH_NEON_FAST))) \
-     || (GRAPH_USE_RVV && defined(GRAPH_VECTOR_ROWS))) \
-    && !defined(__OPTIMIZE_SIZE__) \
-    && (!defined(NN_GRAPH_USE_WINDOW) || NN_GRAPH_USE_WINDOW == 2) \
-    && !defined(NN_GRAPH_POOL3_LAYER) && !defined(NN_GRAPH_PLAIN_LAYER) \
+#if ((GRAPH_USE_NEON && (defined(GRAPH_VECTOR_ROWS) || defined(GRAPH_NEON_FAST)))                  \
+     || (GRAPH_USE_RVV && defined(GRAPH_VECTOR_ROWS)))                                             \
+    && !defined(__OPTIMIZE_SIZE__) && (!defined(NN_GRAPH_USE_WINDOW) || NN_GRAPH_USE_WINDOW == 2)  \
+    && !defined(NN_GRAPH_POOL3_LAYER) && !defined(NN_GRAPH_PLAIN_LAYER)                            \
     && !defined(NN_GRAPH_DSP_LAYER)
 #define GRAPH_USE_VECTOR_ROWS 1
 
@@ -67,12 +66,11 @@ static inline void graph_eight_columns(const graph_conv_t *cfg, const int8_t *in
                 const vint8m1_t left = __riscv_vslide1up_vx_i8m1(mid, first, vl);
                 const vint8m1_t right = __riscv_vslide1down_vx_i8m1(mid, last, vl);
 
-                sum = __riscv_vwmacc_vx_i32m4(
-                    sum, kernel[0], __riscv_vsext_vf2_i16m2(left, vl), vl);
-                sum = __riscv_vwmacc_vx_i32m4(
-                    sum, kernel[1], __riscv_vsext_vf2_i16m2(mid, vl), vl);
-                sum = __riscv_vwmacc_vx_i32m4(
-                    sum, kernel[2], __riscv_vsext_vf2_i16m2(right, vl), vl);
+                sum =
+                    __riscv_vwmacc_vx_i32m4(sum, kernel[0], __riscv_vsext_vf2_i16m2(left, vl), vl);
+                sum = __riscv_vwmacc_vx_i32m4(sum, kernel[1], __riscv_vsext_vf2_i16m2(mid, vl), vl);
+                sum =
+                    __riscv_vwmacc_vx_i32m4(sum, kernel[2], __riscv_vsext_vf2_i16m2(right, vl), vl);
             }
         }
 

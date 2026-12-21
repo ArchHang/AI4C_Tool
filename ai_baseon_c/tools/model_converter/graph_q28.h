@@ -46,8 +46,8 @@ typedef struct graph_q28_mean {
 #endif
 
 /* 只约束仿射投影。池化、独立残差与门函数各自使用约定的内部单位。 */
-typedef char graph_valid_projection_shift_t[
-    GRAPH_AFFINE_BITS >= 16u && GRAPH_AFFINE_BITS <= 48u ? 1 : -1];
+typedef char
+    graph_valid_projection_shift_t[GRAPH_AFFINE_BITS >= 16u && GRAPH_AFFINE_BITS <= 48u ? 1 : -1];
 
 /* 先限幅，再对绝对值取最近偶数。避免对负数右移或对 INT64_MIN 取反。 */
 static inline int8_t graph_fixed_code(int64_t value, int32_t relu, uint32_t bits)
@@ -98,17 +98,16 @@ typedef char graph_padding_requires_four_columns_t[GRAPH_TILE_WIDTH == 4 ? 1 : -
 #endif
 
 /* 必须保证每个卷积核列对应的四个输入中，中间两列都在行内。 */
-static inline int32_t graph_q28_columns(const graph_spatial_t *s, int32_t left,
-                                         int32_t remaining)
+static inline int32_t graph_q28_columns(const graph_spatial_t *s, int32_t left, int32_t remaining)
 {
 #if defined(GRAPH_Q28_PAD4) && !defined(__OPTIMIZE_SIZE__) && !GRAPH_USE_NEON && !GRAPH_USE_RVV
     /* 最右核位置为 left + kernel_width - 1，第三列再加 2。移项避免下标溢出。 */
     const int32_t full = s->stride_x == 1 && s->dilation_x == 1 && left >= -1
-        && remaining >= GRAPH_TILE_WIDTH && s->width - s->kernel_width - 2 >= left;
+                         && remaining >= GRAPH_TILE_WIDTH && s->width - s->kernel_width - 2 >= left;
 #else
     const int32_t full = s->stride_x == 1 && s->dilation_x == 1 && left >= 0
-        && remaining >= GRAPH_TILE_WIDTH
-        && s->width - left - s->kernel_width >= GRAPH_TILE_WIDTH - 1;
+                         && remaining >= GRAPH_TILE_WIDTH
+                         && s->width - left - s->kernel_width >= GRAPH_TILE_WIDTH - 1;
 #endif
 
     return full ? GRAPH_TILE_WIDTH : 1;
@@ -145,8 +144,8 @@ static GRAPH_SCAN_INLINE int32_t graph_q28_scan(const graph_conv_t *cfg, const i
 
 #if defined(GRAPH_M4_DYNAMIC) && GRAPH_DSP_POINTWISE && NN_GRAPH_USE_POINTWISE
     /* 投影步幅为一且行宽是四的倍数。即使融合池化，也能直接取四列。 */
-    graph_dsp_pointwise(input + win.y * s->width + win.x, weights,
-                        (size_t)s->height * s->width, cfg->inputs, sums);
+    graph_dsp_pointwise(input + win.y * s->width + win.x, weights, (size_t)s->height * s->width,
+                        cfg->inputs, sums);
 
     return 4;
 #endif
@@ -156,11 +155,11 @@ static GRAPH_SCAN_INLINE int32_t graph_q28_scan(const graph_conv_t *cfg, const i
 
     if ((depthwise || s->stride_x == 2) && s->dilation_x == 1
 #if GRAPH_RESIZE_WINDOW
-            && cfg->source_width == 0
+        && cfg->source_width == 0
 #endif
-            && (s->kernel_width == 3 || s->kernel_width == 5) && s->stride_x <= 2
-            && win.outputs >= GRAPH_TILE_WIDTH && win.x >= 0
-            && s->width - win.x - s->kernel_width >= (GRAPH_TILE_WIDTH - 1) * s->stride_x) {
+        && (s->kernel_width == 3 || s->kernel_width == 5) && s->stride_x <= 2
+        && win.outputs >= GRAPH_TILE_WIDTH && win.x >= 0
+        && s->width - win.x - s->kernel_width >= (GRAPH_TILE_WIDTH - 1) * s->stride_x) {
         graph_int8_tile(cfg, input, weights, win, sums);
         return GRAPH_TILE_WIDTH;
     }
@@ -280,8 +279,8 @@ static inline int8_t graph_q28_store(const graph_q28_filter_t *filter, int64_t v
 }
 
 /* 将跳连输入换算到投影输出的 Q28 单位。两路相加后再统一舍入和限幅。 */
-static inline void graph_q28_write(const graph_q28_filter_t *filter,
-                                   graph_q28_target_t *target, int64_t value)
+static inline void graph_q28_write(const graph_q28_filter_t *filter, graph_q28_target_t *target,
+                                   int64_t value)
 {
 #if GRAPH_Q28_RESIDUAL
     if (target->skip != NULL) {
@@ -303,8 +302,8 @@ static inline int32_t graph_q28_pick(int32_t a, int32_t b, int32_t is_reversed)
 #endif
 
 #if GRAPH_Q28_FUSED_MAX
-#if GRAPH_DIRECT_MAX && GRAPH_USE_ARM_DSP && NN_GRAPH_M_CORE == 4 \
-    && defined(GRAPH_DSP_WINDOW) && GRAPH_DSP_WINDOW
+#if GRAPH_DIRECT_MAX && GRAPH_USE_ARM_DSP && NN_GRAPH_M_CORE == 4 && defined(GRAPH_DSP_WINDOW)     \
+    && GRAPH_DSP_WINDOW
 #define GRAPH_DIRECT_MAX_ACTIVE 1
 
 /* 单批次、无填充、步幅与膨胀为一。直接从各输入平面读取相邻的四个窗口，
@@ -435,7 +434,7 @@ static inline void graph_q28_conv_max(const graph_conv_t *cfg, const int8_t *inp
 
 /* 1×1 卷积按空间平面扫描。相邻位置共用权重，省去逐元素窗口和边界检查。 */
 static void graph_q28_pointwise(const graph_conv_t *cfg, const int8_t *input,
-                                 const graph_q28_filter_t *filter, graph_q28_target_t output)
+                                const graph_q28_filter_t *filter, graph_q28_target_t output)
 {
     enum { lanes = GRAPH_Q28_LANES };
     const int32_t inputs = cfg->inputs / cfg->groups;
@@ -546,7 +545,7 @@ static inline void graph_q28_conv(const graph_conv_t *cfg, const int8_t *input,
 #if GRAPH_Q28_LINEAR
 /* 静态全连接按输出通道选择固定系数，多行输入重复使用同一组系数。 */
 static void graph_q28_linear(const graph_dense_t *cfg, const int8_t *input,
-                              const graph_q28_filter_t *filter, graph_q28_target_t output)
+                             const graph_q28_filter_t *filter, graph_q28_target_t output)
 {
     for (int32_t row = 0; row < cfg->rows; row++) {
         const int8_t *src = input + row * cfg->inputs;
@@ -585,8 +584,8 @@ static void graph_q28_linear(const graph_dense_t *cfg, const int8_t *input,
 
 #if GRAPH_Q28_MEAN
 /* 不重叠平均池化。除数已折入离线系数，先按窗口求和，最后只舍入一次。 */
-static void graph_q28_mean(const graph_q28_mean_t *cfg, const int8_t *input,
-                            int64_t multiplier, int8_t *output)
+static void graph_q28_mean(const graph_q28_mean_t *cfg, const int8_t *input, int64_t multiplier,
+                           int8_t *output)
 {
     const int32_t rows = cfg->height / cfg->kernel_height;
     const int32_t cols = cfg->width / cfg->kernel_width;

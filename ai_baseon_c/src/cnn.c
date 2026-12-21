@@ -1331,7 +1331,7 @@ static void nn_q28_packed_output(const conv2d_data_i8_t *input, const conv2d_con
             const int16_t *weights[2] = {first, row + 1 < rows ? first + row_size : first};
             int32_t sums[4];
 
-            nn_packed_patch_pair((const int16_t (*)[64])patches.values, weights, row_size, sums);
+            nn_packed_patch_pair((const int16_t(*)[64])patches.values, weights, row_size, sums);
 
             for (uint32_t lane = 0; lane < 2 && row + lane < rows; lane++) {
                 const cnn_requant_q28_t quant = params->coefficients[row + lane];
@@ -1367,7 +1367,7 @@ static int32_t nn_packed_patch_collect(const nn_packed_conv_t *conv, float *maxi
             const int16_t *weights[2] = {first, has_second ? first + packed_size : first};
             int32_t sums[4];
 
-            nn_packed_patch_pair((const int16_t (*)[64])patches.values, weights, packed_size, sums);
+            nn_packed_patch_pair((const int16_t(*)[64])patches.values, weights, packed_size, sums);
 
             const int32_t first_maximum = sums[0] > sums[1] ? sums[0] : sums[1];
             const int32_t second_maximum = sums[2] > sums[3] ? sums[2] : sums[3];

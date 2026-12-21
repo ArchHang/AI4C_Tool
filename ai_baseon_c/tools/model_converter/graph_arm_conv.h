@@ -23,41 +23,40 @@
 #if NN_GRAPH_M4_DYNAMIC != 0 && NN_GRAPH_M4_DYNAMIC != 1
 #error "NN_GRAPH_M4_DYNAMIC must be 0 or 1"
 #endif
-#if defined(GRAPH_M4_CANDIDATE) && NN_GRAPH_M4_DYNAMIC && GRAPH_USE_ARM_DSP \
-    && NN_GRAPH_M_CORE == 4 && defined(__ARM_ARCH_7EM__) && defined(__GNUC__) \
-    && __GNUC__ >= 8 && !defined(__clang__) && defined(__OPTIMIZE__)
+#if defined(GRAPH_M4_CANDIDATE) && NN_GRAPH_M4_DYNAMIC && GRAPH_USE_ARM_DSP                        \
+    && NN_GRAPH_M_CORE == 4 && defined(__ARM_ARCH_7EM__) && defined(__GNUC__) && __GNUC__ >= 8     \
+    && !defined(__clang__) && defined(__OPTIMIZE__)
 #define GRAPH_M4_DYNAMIC 1
 #endif
-#if defined(GRAPH_COMPACT_POOL_ROWS) \
-    || (defined(GRAPH_M4_DYNAMIC) && defined(GRAPH_M4_INLINE_ROWS))
+#if defined(GRAPH_COMPACT_POOL_ROWS) || (defined(GRAPH_M4_DYNAMIC) && defined(GRAPH_M4_INLINE_ROWS))
 #define GRAPH_REGULAR_ROWS 1
 #endif
 
 /* GCC 需要把窗口循环内联到扫描处，才可消去窄平面合并池化时的中间读写。
  * 标量内核也可复用此调度。显式选层、选窗口时遵循工程配置。 */
-#if (defined(GRAPH_REGULAR_ROWS) || (defined(GRAPH_SEPARABLE_ROWS) && GRAPH_USE_ARM_DSP)) \
-    && (!defined(GRAPH_SEPARABLE_ROWS) || !defined(GRAPH_Q28_STATIC) \
-        || !GRAPH_Q28_STATIC || NN_GRAPH_M_CORE == 4) \
-    && NN_GRAPH_USE_WINDOW == 2 && !GRAPH_LAYER_MIX \
-    && (defined(__ARM_ARCH_7EM__) || (defined(__ARM_ARCH_7M__) && NN_GRAPH_M_CORE != 0)) \
-    && defined(__GNUC__) && !defined(__clang__) && defined(__OPTIMIZE__) \
-    && !defined(NN_GRAPH_POOL3_LAYER) && (!defined(NN_GRAPH_INLINE_Q28) || NN_GRAPH_INLINE_Q28) \
-    && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE) \
+#if (defined(GRAPH_REGULAR_ROWS) || (defined(GRAPH_SEPARABLE_ROWS) && GRAPH_USE_ARM_DSP))          \
+    && (!defined(GRAPH_SEPARABLE_ROWS) || !defined(GRAPH_Q28_STATIC) || !GRAPH_Q28_STATIC          \
+        || NN_GRAPH_M_CORE == 4)                                                                   \
+    && NN_GRAPH_USE_WINDOW == 2 && !GRAPH_LAYER_MIX                                                \
+    && (defined(__ARM_ARCH_7EM__) || (defined(__ARM_ARCH_7M__) && NN_GRAPH_M_CORE != 0))           \
+    && defined(__GNUC__) && !defined(__clang__) && defined(__OPTIMIZE__)                           \
+    && !defined(NN_GRAPH_POOL3_LAYER) && (!defined(NN_GRAPH_INLINE_Q28) || NN_GRAPH_INLINE_Q28)    \
+    && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE)                                         \
     && (!defined(NN_FORCE_SCALAR) || !NN_FORCE_SCALAR)
 #define GRAPH_INLINE_POOL_ROWS 1
 #endif
 
-#if defined(GRAPH_INLINE_POOL_ROWS) || (GRAPH_PADDED_THREE && NN_GRAPH_USE_WINDOW \
-    && GRAPH_ARM_ALLOWED && (GRAPH_PACK_REFERENCE \
-    || (defined(__ARM_ARCH_PROFILE) && __ARM_ARCH_PROFILE == 'M')))
+#if defined(GRAPH_INLINE_POOL_ROWS)                                                                \
+    || (GRAPH_PADDED_THREE && NN_GRAPH_USE_WINDOW && GRAPH_ARM_ALLOWED                             \
+        && (GRAPH_PACK_REFERENCE || (defined(__ARM_ARCH_PROFILE) && __ARM_ARCH_PROFILE == 'M')))
 #define GRAPH_ROW3_WINDOW 1
 typedef char graph_row_requires_four_columns_t[GRAPH_TILE_WIDTH == 4 ? 1 : -1];
 
 /* 同一张图可以含有不同核宽。只有窄平面的 3×3 卷积允许跨过左右边缘。 */
 static inline int32_t graph_row3_allowed(const graph_spatial_t *s)
 {
-    return s->kernel_height == 3 && s->kernel_width == 3 && s->pad_x == 1
-        && s->width >= 4 && s->width <= 9;
+    return s->kernel_height == 3 && s->kernel_width == 3 && s->pad_x == 1 && s->width >= 4
+           && s->width <= 9;
 }
 
 /* 四个输出共享六个输入。调用方保证中间四项在行内，仅两端可能需要补零。
@@ -80,7 +79,7 @@ static inline void graph_row3_mac(const graph_code_t *row, const graph_code_t *w
     sums[1] = __smlald(first, a, sums[1]) + (int32_t)mid[2] * weights[2];
     sums[2] = __smlald(last, b, sums[2]) + (int32_t)mid[1] * weights[0];
     sums[3] = __smlald(last, a, sums[3]) + right * weights[2];
-#elif defined(GRAPH_M4_DYNAMIC) && defined(GRAPH_M4_ROW_MAC) && NN_GRAPH_USE_WINDOW == 2 \
+#elif defined(GRAPH_M4_DYNAMIC) && defined(GRAPH_M4_ROW_MAC) && NN_GRAPH_USE_WINDOW == 2           \
     && !GRAPH_LAYER_MIX && !defined(GRAPH_SEPARABLE_ROWS)
     /* 四个输入只扩展一次。中间两列将核的首尾系数配成双乘加，边列直接
      * 使用已有半字和补零值，避免为左右邻点再拼两对半字。 */
@@ -223,8 +222,7 @@ static inline void graph_neon_pointwise(const graph_code_t *input, const graph_c
 #if GRAPH_INT16
 /* 3×3 每行只组一对半字，还要处理一个尾项。多窗口连续时，直接乘长累加
  * 避免了重复拼接和寄存器搬运。窄平面和一维核仍使用双半字乘加。 */
-#define GRAPH_PREFER_TAPS(h, w, out) \
-    ((w) >= 2 && !((h) == 3 && (w) == 3 && (out) >= 10))
+#define GRAPH_PREFER_TAPS(h, w, out) ((w) >= 2 && !((h) == 3 && (w) == 3 && (out) >= 10))
 #else
 /* 字节需要先扩展。小平面的长卷积核容易把收益消耗在寄存器搬运上。 */
 #define GRAPH_PREFER_TAPS(h, w, out) ((w) == 3 || ((h) == 1 && (w) == 5 && (out) >= 16))
@@ -243,22 +241,21 @@ static inline void graph_neon_pointwise(const graph_code_t *input, const graph_c
 #define GRAPH_DSP_DIRECT 0
 #define GRAPH_WINDOW_TAPS(cfg) ((cfg)->use_dsp_taps)
 #else
-#define GRAPH_DSP_WINDOW \
+#define GRAPH_DSP_WINDOW                                                                           \
     (NN_GRAPH_USE_WINDOW == 1 || (NN_GRAPH_USE_WINDOW == 2 && GRAPH_HAS_DSP_TAPS))
 
 /* 同一图内的所有完整窗口都适用时，直接编译单一路径。 */
-#define GRAPH_DSP_DIRECT \
-    (GRAPH_DSP_WINDOW && (NN_GRAPH_USE_WINDOW == 1 || !GRAPH_HAS_SCALAR_TAPS))
-#define GRAPH_WINDOW_TAPS(cfg) \
-    GRAPH_PREFER_TAPS((cfg)->spatial.kernel_height, (cfg)->spatial.kernel_width, \
+#define GRAPH_DSP_DIRECT (GRAPH_DSP_WINDOW && (NN_GRAPH_USE_WINDOW == 1 || !GRAPH_HAS_SCALAR_TAPS))
+#define GRAPH_WINDOW_TAPS(cfg)                                                                     \
+    GRAPH_PREFER_TAPS((cfg)->spatial.kernel_height, (cfg)->spatial.kernel_width,                   \
                       (cfg)->spatial.output_width)
 #endif
 
 #if GRAPH_INT16
 #if GRAPH_DSP_WINDOW
 /* 四个输出共享一对系数，奇数核末项单独处理。 */
-static inline void graph_dsp_taps(const int16_t *row, const int16_t *weights,
-                                  int32_t width, int64_t sums[4])
+static inline void graph_dsp_taps(const int16_t *row, const int16_t *weights, int32_t width,
+                                  int64_t sums[4])
 {
     int32_t x = 0;
 
@@ -280,8 +277,8 @@ static inline void graph_dsp_taps(const int16_t *row, const int16_t *weights,
 #else
 #if GRAPH_DSP_POINTWISE
 /* 每个累加器对应一个空间位置。调用方已检查平面剩余长度至少为四。 */
-static inline void graph_dsp_pointwise(const int8_t *input, const int8_t *weights,
-                                       size_t plane, int32_t channels, int32_t sums[4])
+static inline void graph_dsp_pointwise(const int8_t *input, const int8_t *weights, size_t plane,
+                                       int32_t channels, int32_t sums[4])
 {
 #if defined(GRAPH_M4_DYNAMIC)
     /* M4 逐通道广播权重，直接取偶、奇半字。四条累加链互不依赖，
@@ -341,8 +338,8 @@ static inline void graph_dsp_pointwise(const int8_t *input, const int8_t *weight
 #if GRAPH_DSP_WINDOW || (GRAPH_Q28_TILES && NN_GRAPH_USE_WINDOW)
 /* 连续四个窗口需要 width + 3 个字节。每次只在至少还剩五个系数时
  * 读取八个输入字节。相邻输出复用已经符号扩展的通道内数据。 */
-static inline void graph_dsp_taps(const int8_t *row, const int8_t *weights,
-                                  int32_t width, int32_t sums[4])
+static inline void graph_dsp_taps(const int8_t *row, const int8_t *weights, int32_t width,
+                                  int32_t sums[4])
 {
     int32_t x = 0;
 

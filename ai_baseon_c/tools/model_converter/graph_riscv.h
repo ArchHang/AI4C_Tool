@@ -9,15 +9,15 @@
 #include <stdint.h>
 #include <string.h>
 
-#if defined(__riscv) && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE) \
+#if defined(__riscv) && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE)                        \
     && (!defined(NN_FORCE_SCALAR) || !NN_FORCE_SCALAR)
-#if GRAPH_ALLOW_RVV && NN_TARGET_HAS_RVV \
-    && (!defined(NN_BACKEND) || (defined(NN_BACKEND_AUTO) && NN_BACKEND == NN_BACKEND_AUTO) \
+#if GRAPH_ALLOW_RVV && NN_TARGET_HAS_RVV                                                           \
+    && (!defined(NN_BACKEND) || (defined(NN_BACKEND_AUTO) && NN_BACKEND == NN_BACKEND_AUTO)        \
         || NN_BACKEND == 5)
 #include <riscv_vector.h>
 #define GRAPH_USE_RVV 1
-#elif GRAPH_ALLOW_NUCLEI && NN_TARGET_HAS_NUCLEI_DSP \
-    && (!defined(NN_BACKEND) || (defined(NN_BACKEND_AUTO) && NN_BACKEND == NN_BACKEND_AUTO) \
+#elif GRAPH_ALLOW_NUCLEI && NN_TARGET_HAS_NUCLEI_DSP                                               \
+    && (!defined(NN_BACKEND) || (defined(NN_BACKEND_AUTO) && NN_BACKEND == NN_BACKEND_AUTO)        \
         || NN_BACKEND == 6)
 #include <rvp_intrinsic.h>
 #define GRAPH_USE_NUCLEI 1
@@ -53,8 +53,8 @@ static inline int32_t graph_rvv_sum(vint32m4_t lanes, size_t width)
 
 /* 长行保留向量部分和，到行末才做一次水平归约。second 为空时仅计算第一行。
  * 末块缩短 VL，_tu 使未激活的通道保留前面各块的部分和。 */
-static inline int32_t graph_rvv_long_rows(const int8_t *input, const int8_t *weights,
-                                          size_t count, size_t width, int32_t *second)
+static inline int32_t graph_rvv_long_rows(const int8_t *input, const int8_t *weights, size_t count,
+                                          size_t width, int32_t *second)
 {
     vint32m4_t a = __riscv_vmv_v_x_i32m4(0, width);
     vint32m4_t b = a;
@@ -85,9 +85,8 @@ static inline int32_t graph_rvv_long_rows(const int8_t *input, const int8_t *wei
 
 #if GRAPH_CONV
 /* 向量中的每项对应一个连续空间位置。通道循环复用标量权重并累加到 INT32。 */
-static inline void graph_rvv_pointwise(const int8_t *input, const int8_t *weights,
-                                        size_t plane, int32_t channels, int32_t *sums,
-                                        size_t count)
+static inline void graph_rvv_pointwise(const int8_t *input, const int8_t *weights, size_t plane,
+                                       int32_t channels, int32_t *sums, size_t count)
 {
     size_t pos = 0;
 

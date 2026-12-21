@@ -7,8 +7,8 @@
 #define AI4C_GRAPH_QUANTIZATION_H_
 
 /* 是否可按位比较、是否能执行浮点指令和是否有整数 DSP 是三个独立条件。 */
-#if GRAPH_ALLOW_M_CORE && (defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_7M__)) \
-    && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE) \
+#if GRAPH_ALLOW_M_CORE && (defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_7M__))                  \
+    && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE)                                         \
     && (!defined(NN_FORCE_SCALAR) || !NN_FORCE_SCALAR)
 #define GRAPH_ARM_M_TARGET 1
 #else
@@ -35,10 +35,10 @@ typedef int32_t graph_acc_t;
 /* 无 FPU 的 M 核也可以用整数扫描，避免逐元素调用软件浮点比较函数。
  * 显式开启时要求 binary32 和整数的存储顺序相同，舍入模式为就近取偶。 */
 #ifndef NN_GRAPH_FAST_DYNAMIC
-#if GRAPH_ARM_M_TARGET && defined(__SIZEOF_FLOAT__) && __SIZEOF_FLOAT__ == 4 \
-    && defined(__FLT_MANT_DIG__) && __FLT_MANT_DIG__ == 24 && defined(__FLT_MAX_EXP__) \
-    && __FLT_MAX_EXP__ == 128 && defined(__BYTE_ORDER__) \
-    && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ \
+#if GRAPH_ARM_M_TARGET && defined(__SIZEOF_FLOAT__) && __SIZEOF_FLOAT__ == 4                       \
+    && defined(__FLT_MANT_DIG__) && __FLT_MANT_DIG__ == 24 && defined(__FLT_MAX_EXP__)             \
+    && __FLT_MAX_EXP__ == 128 && defined(__BYTE_ORDER__)                                           \
+    && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__                                                   \
     && (!defined(__FLOAT_WORD_ORDER__) || __FLOAT_WORD_ORDER__ == __BYTE_ORDER__)
 #define NN_GRAPH_FAST_DYNAMIC 1
 #else
@@ -201,8 +201,8 @@ static inline void graph_encode(const float *input, size_t count, graph_code_t *
     }
 }
 
-static inline float graph_quantize_limit(const float *input, size_t count,
-                                         graph_code_t *codes, float limit)
+static inline float graph_quantize_limit(const float *input, size_t count, graph_code_t *codes,
+                                         float limit)
 {
     const float scale = graph_scale_for_limit(input, count, limit);
 
@@ -295,7 +295,7 @@ typedef struct graph_byte_ratio {
  * 至多 d/131072。偶数 d 的非中点间隔至少为 1/d，可再留 128 个低位
  * 调节中点方向。除 d=254 外，偶数 d 只有 d/2 这一个正中点。 */
 static inline void graph_encode_ratio(const uint8_t *input, size_t count, int8_t *codes,
-                                       const graph_byte_ratio_t *ratio)
+                                      const graph_byte_ratio_t *ratio)
 {
     const uint32_t peak = ratio->peak;
     const uint32_t gain = ((127u << 16) + peak / 2u) / peak;

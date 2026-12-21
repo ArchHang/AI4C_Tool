@@ -109,8 +109,9 @@ static inline void nn_patch_fill(const nn_conv_patch_context_t *context, uint32_
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
-static void nn_patch_dot_two(const nn_patch_windows_t *patches, const int8_t *first_weights,
-                             uint32_t kernel_size, nn_patch_dot_t result[2])
+static void
+nn_patch_dot_two(const nn_patch_windows_t *patches, const int8_t *first_weights,
+                 uint32_t kernel_size, nn_patch_dot_t result[2])
 {
     const int8_t *second_weights = first_weights + kernel_size;
     const uint32_t packed_size = kernel_size & ~3u;

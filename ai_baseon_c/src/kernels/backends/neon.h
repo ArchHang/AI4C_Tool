@@ -13,7 +13,7 @@
 
 #include <arm_neon.h>
 
-#if defined(__ARM_FEATURE_DOTPROD) && __ARM_FEATURE_DOTPROD && !defined(__OPTIMIZE_SIZE__) \
+#if defined(__ARM_FEATURE_DOTPROD) && __ARM_FEATURE_DOTPROD && !defined(__OPTIMIZE_SIZE__)         \
     && (!defined(NN_USE_DOTPROD) || NN_USE_DOTPROD)
 #define NN_NEON_DOTPROD 1
 

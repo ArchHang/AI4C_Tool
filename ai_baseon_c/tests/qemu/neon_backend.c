@@ -53,8 +53,8 @@ static int check_dots(void)
             }
 
             if (projection[row] != a || projection[row + 2] != b || pair[row] != c
-                    || nn_dot_u8_s8(x, kernel, (uint32_t)n) != a
-                    || graph_dot_s8(values + 1, kernel, (size_t)n) != c) {
+                || nn_dot_u8_s8(x, kernel, (uint32_t)n) != a
+                || graph_dot_s8(values + 1, kernel, (size_t)n) != c) {
                 return 1;
             }
         }
@@ -81,8 +81,8 @@ static int check_rounding(void)
                     sums[j] = (base + j) * 16 + 8;
                 }
 
-                vst1q_s32(result, graph_neon_round4((const int8_t *)sums, 1 << 28,
-                                                     vdupq_n_s64(bias)));
+                vst1q_s32(result,
+                          graph_neon_round4((const int8_t *)sums, 1 << 28, vdupq_n_s64(bias)));
 
                 for (int j = 0; j < 4; j++) {
                     const int whole = base + j;
@@ -102,13 +102,11 @@ static int check_rounding(void)
 /* 原位压缩不应覆盖下一个累加值或改写输出末端以外的字节。 */
 static int check_pack(int relu, float gain)
 {
-    const graph_q28_filter_t filter = {
-        .scales = &gain, .activation = relu ? GRAPH_DYN_RELU : GRAPH_DYN_IDENTITY,
-        .relu = (uint8_t)relu
-    };
+    const graph_q28_filter_t filter = {.scales = &gain,
+                                       .activation = relu ? GRAPH_DYN_RELU : GRAPH_DYN_IDENTITY,
+                                       .relu = (uint8_t)relu};
     const graph_q28_scale_t scale = {
-        .input = 1.0f, .output = 1.0f, .unit = 0x1p28f, .terms = 1, .sum_limit = 4096
-    };
+        .input = 1.0f, .output = 1.0f, .unit = 0x1p28f, .terms = 1, .sum_limit = 4096};
     int8_t actual[4 * 33 + 2], expected[sizeof(actual)];
 
     for (int n = 1; n <= 33; n++) {
