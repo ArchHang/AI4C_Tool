@@ -226,7 +226,10 @@ static GRAPH_PROJECT_INLINE int32_t graph_project_feedback(
     size_t row = 0u;
 
 #if GRAPH_USE_DUAL_ROW
-    for (; rows - row >= 2u; row += 2u) {
+    /* 用最后一个完整行对的边界约束循环。门数为偶数时没有单行尾部。 */
+    const size_t paired_rows = rows - rows % 2u;
+
+    for (; row < paired_rows; row += 2u) {
         int32_t input[2];
         int32_t hidden[2] = {0};
 

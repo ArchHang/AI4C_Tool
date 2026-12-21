@@ -146,15 +146,28 @@ static inline void nn_project_input_pair(const uint8_t *input, const nn_input_pr
         int32x4_t a = vdupq_n_s32(0);
         int32x4_t b = a;
 
+#if NN_NEON_DOTPROD
+        /* 两帧共享一次权重读取，先分开累加正、负部分，再合并并处理尾部。 */
+        nn_neon_u8_dot_t left = {a, a};
+        nn_neon_u8_dot_t right = {b, b};
+
+        for (; width - index >= 16u; index += 16u) {
+            const int8x16_t w = vld1q_s8(weight + index);
+
+            nn_neon_dot16(input + index, w, &left);
+            nn_neon_dot16(next + index, w, &right);
+        }
+
+        a = vsubq_s32(left.low, left.sign);
+        b = vsubq_s32(right.low, right.sign);
+#endif
         for (; width - index >= 8; index += 8) {
             const int16x8_t w = vmovl_s8(vld1_s8(weight + index));
             const int16x8_t x0 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(input + index)));
             const int16x8_t x1 = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(next + index)));
 
-            a = vmlal_s16(a, vget_low_s16(x0), vget_low_s16(w));
-            a = vmlal_s16(a, vget_high_s16(x0), vget_high_s16(w));
-            b = vmlal_s16(b, vget_low_s16(x1), vget_low_s16(w));
-            b = vmlal_s16(b, vget_high_s16(x1), vget_high_s16(w));
+            a = nn_neon_mac8_centered(a, x0, w);
+            b = nn_neon_mac8_centered(b, x1, w);
         }
 
         first = nn_neon_sum_i32x4(a);

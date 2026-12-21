@@ -800,6 +800,17 @@ int main(void)
     float x[259] = {0};
     graph_code_t codes[259];
     uint32_t seed = 1;
+    const float invalid[] = {NAN, -NAN, INFINITY, -INFINITY};
+
+    for (size_t i = 0; i < 4u; ++i) {
+        float step = -1.0f;
+        float values[] = {-0.0f, 3.4e38f, -1.0f, 0.0f};
+
+        values[i] = invalid[i];
+        if (graph_check_scale(values, 4u, &step) != CNN_DATA_EXCEPTION || step != -1.0f) {
+            return 3;
+        }
+    }
 
     for (unsigned pass = 0; pass < 2048; ++pass) {
         const size_t count = 1u + pass % 259u;
@@ -822,7 +833,10 @@ int main(void)
         const float scale = graph_quantize(x, count, codes);
         const float expected = fmaxf(peak / GRAPH_CODE_LIMIT, 1e-12f);
 
-        if (scale != expected) {
+        float checked = -1.0f;
+
+        if (scale != expected || graph_check_scale(x, count, &checked) != CNN_NORMAL
+            || checked != expected) {
             return 1;
         }
 

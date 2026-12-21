@@ -2,8 +2,8 @@
  * @file neon.h
  * @brief 在 Armv7-A 和 Armv8-A 上用基础 NEON 指令计算精确点积。
  *
- * 操作数扩展到 16 位后相乘，以 32 位整数累加，避免相邻乘积相加时发生饱和。
- * 无需 Armv8.2-A 点积扩展，输入和权重也无需补齐或额外对齐。
+ * 基础 NEON 在配对前扩宽乘积。支持点积扩展时可直接处理字节，
+ * 两条路径都使用 32 位累加，输入和权重无需补齐或额外对齐。
  */
 
 #ifndef AI_BASEON_C_SRC_KERNELS_BACKENDS_NEON_H_
@@ -12,6 +12,31 @@
 #include <stdint.h>
 
 #include <arm_neon.h>
+
+#if defined(__ARM_FEATURE_DOTPROD) && __ARM_FEATURE_DOTPROD && !defined(__OPTIMIZE_SIZE__) \
+    && (!defined(NN_USE_DOTPROD) || NN_USE_DOTPROD)
+#define NN_NEON_DOTPROD 1
+
+typedef struct nn_neon_u8_dot {
+    int32x4_t low;
+    int32x4_t sign;
+} nn_neon_u8_dot_t;
+
+/* 将 UINT8 拆成两个有符号字节的差，最高位单独解释为 0 或 -128。
+ * 两部分绝对值之和等于原输入，沿用原始点积的累加上界，无需权重行和。 */
+static inline void nn_neon_dot16(const uint8_t *input, int8x16_t weights, nn_neon_u8_dot_t *acc)
+{
+    const uint8x16_t bytes = vld1q_u8(input);
+    const uint8x16_t mask = vdupq_n_u8(128);
+    const int8x16_t low = vreinterpretq_s8_u8(vbicq_u8(bytes, mask));
+    const int8x16_t sign = vreinterpretq_s8_u8(vandq_u8(bytes, mask));
+
+    acc->low = vdotq_s32(acc->low, low, weights);
+    acc->sign = vdotq_s32(acc->sign, sign, weights);
+}
+#else
+#define NN_NEON_DOTPROD 0
+#endif
 
 static inline int32_t nn_neon_sum_i32x4(int32x4_t value)
 {
@@ -27,13 +52,18 @@ static inline int32_t nn_neon_sum_i32x4(int32x4_t value)
 #endif
 }
 
+/* 输入为 UINT8 减去 UINT8 零点，单项绝对值不超过 255 × 128 = 32640。
+ * 半字只存单个乘积，配对求和前扩展到 32 位，每八项只依赖一次旧累加值。 */
+static inline int32x4_t nn_neon_mac8_centered(int32x4_t sum, int16x8_t input, int16x8_t weights)
+{
+    const int16x8_t products = vmulq_s16(input, weights);
+
+    return vpadalq_s16(sum, products);
+}
+
 static inline int32x4_t nn_neon_mac8_i16(int32x4_t sum, int16x8_t input, const int8_t *weights)
 {
-    const int16x8_t values = vmovl_s8(vld1_s8(weights));
-
-    sum = vmlal_s16(sum, vget_low_s16(input), vget_low_s16(values));
-
-    return vmlal_s16(sum, vget_high_s16(input), vget_high_s16(values));
+    return nn_neon_mac8_centered(sum, input, vmovl_s8(vld1_s8(weights)));
 }
 
 static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights, uint32_t size)
@@ -41,6 +71,15 @@ static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights, 
     uint32_t index = 0;
     int32x4_t accum = vdupq_n_s32(0);
 
+#if NN_NEON_DOTPROD
+    nn_neon_u8_dot_t parts = {accum, accum};
+
+    for (; size - index >= 16u; index += 16u) {
+        nn_neon_dot16(input + index, vld1q_s8(weights + index), &parts);
+    }
+
+    accum = vsubq_s32(parts.low, parts.sign);
+#endif
     for (; size - index >= 8; index += 8) {
         const int16x8_t values = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(input + index)));
 

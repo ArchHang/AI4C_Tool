@@ -6,7 +6,9 @@
 #ifndef AI4C_GRAPH_VECTOR_ROWS_H_
 #define AI4C_GRAPH_VECTOR_ROWS_H_
 
-#if (GRAPH_USE_NEON || GRAPH_USE_RVV) && !defined(__OPTIMIZE_SIZE__) \
+#if ((GRAPH_USE_NEON && (defined(GRAPH_VECTOR_ROWS) || defined(GRAPH_NEON_FAST))) \
+     || (GRAPH_USE_RVV && defined(GRAPH_VECTOR_ROWS))) \
+    && !defined(__OPTIMIZE_SIZE__) \
     && (!defined(NN_GRAPH_USE_WINDOW) || NN_GRAPH_USE_WINDOW == 2) \
     && !defined(NN_GRAPH_POOL3_LAYER) && !defined(NN_GRAPH_PLAIN_LAYER) \
     && !defined(NN_GRAPH_DSP_LAYER)

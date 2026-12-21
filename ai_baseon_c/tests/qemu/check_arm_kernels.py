@@ -25,7 +25,8 @@ from model_converter import convert_checkpoint, save_graph_checkpoint
 # both use the same quantized model. Dual exports execute the actual FP32 graph.
 ENTRY = ("-Dai_model_run_fp32=ai_model_run_quantized",)
 DUAL = ("both", "resize-tables")
-RECURRENT = ("rnn", "lstm", "rnn-fixed", "lstm-fixed")
+RECURRENT = ("rnn", "lstm", "rnn-fixed", "lstm-fixed", "rnn-short")
+M4_DYNAMIC = ("unpooled", "projection", "signed")
 TARGETS = ("m3", "m4", "m4-soft", "m7", "f407-no-dsp", "virt-a7", "zynq-a9",
            "zynqmp-a53", "versal-a72", "a35-on-a53", "a64-dot", "m4-forced",
            "m4-size", "a53-size", "a53-scalar", "a64-no-dot")
@@ -33,8 +34,9 @@ CASES = ("spatial", "dynamic", "static", "wide", *RECURRENT, "tails", "both", "p
          "separable", "partial", "chain", "resize", "resize-static", "resize-tables",
          "adaptive", "reconstruct", "auto-ram", "planes-static", "tile-static", "norm-select",
          "panel-static", "strip-static", "pool-dynamic", "pool-mixed", "narrow",
-         "narrow-static")
+         "narrow-static", *M4_DYNAMIC)
 M_VARIANTS = {
+    "m4": ("-DNN_GRAPH_M_CORE=4",),
     "m4-soft": ("-DNN_GRAPH_M_CORE=4", "-mno-unaligned-access"),
     "m4-forced": ("-DNN_GRAPH_USE_WINDOW=1", "-DNN_GRAPH_DUAL_ROW=0"),
     "m4-size": ("-Os",),
@@ -58,12 +60,12 @@ def entry_flags(case):
 
 
 class Sequence(nn.Module):
-    """Odd projection sizes exercise both vector blocks and scalar tails."""
+    """Exercise both long rows with tails and short stacked projections."""
 
-    def __init__(self, kind):
+    def __init__(self, kind, inputs=35, hidden=17, layers=1):
         super().__init__()
-        self.core = kind(35, 17, batch_first=True)
-        self.head = nn.Linear(17, 5)
+        self.core = kind(inputs, hidden, num_layers=layers, batch_first=True)
+        self.head = nn.Linear(hidden, 5)
 
     def forward(self, values):
         out, _ = self.core(values)
@@ -103,6 +105,25 @@ class PointwiseResidual(nn.Module):
 
 def fixture(case):
     """Build one graph covering spatial windows or a recurrent projection."""
+    if case == "unpooled":
+        return nn.Sequential(
+            nn.Conv2d(2, 5, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(5, 7, 3, padding=1), nn.ReLU(),
+            nn.Flatten(), nn.Linear(7 * 4 * 8, 5),
+        ), (1, 2, 4, 8)
+    if case == "projection":
+        return nn.Sequential(
+            nn.Conv2d(1, 7, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(7, 7, 3, padding=1, groups=7), nn.ReLU(),
+            nn.Conv2d(7, 9, 1), nn.ReLU(),
+            nn.MaxPool2d(2), nn.Flatten(), nn.Linear(9 * 4 * 4, 5),
+        ), (1, 1, 8, 8)
+    if case == "signed":
+        # Negative accumulators are valid. A ReLU shortcut would lose them.
+        return nn.Sequential(
+            nn.Conv2d(1, 7, 3, padding=1), nn.Conv2d(7, 3, 1),
+            nn.Flatten(), nn.Linear(3 * 8 * 8, 5),
+        ), (1, 1, 8, 8)
     if case in ("narrow", "narrow-static"):
         # Both horizontal borders are in the same tile. Odd height leaves
         # one unpooled row. The classifier still exercises the dot backend.
@@ -191,6 +212,8 @@ def fixture(case):
             nn.Conv2d(9, 9, 5, stride=2, padding=2, groups=9),
             nn.Conv2d(9, 5, 1), nn.Flatten(), nn.Linear(165, 5),
         ), (1, 3, 9, 41)
+    if case == "rnn-short":
+        return Sequence(nn.RNN, inputs=8, hidden=16, layers=2), (1, 8, 8)
     if case in RECURRENT:
         return Sequence(nn.RNN if case.startswith("rnn") else nn.LSTM), (1, 4, 35)
     if case == "packed":
@@ -265,7 +288,8 @@ def prepare(work, case, profile):
                                              "partial", "chain", "resize", "resize-static",
                                              "resize-tables", "planes-static", "tile-static",
                                              "panel-static", "strip-static", "pool-dynamic",
-                                             "pool-mixed", "narrow", "narrow-static"), **opts)
+                                             "pool-mixed", "narrow", "narrow-static",
+                                             *M4_DYNAMIC), **opts)
     if case == "pool-mixed" and profile == "auto":
         switches = report["q28"]["kernel_candidates"]["layer_windows"]
         if not (switches[0]["pool3"] and switches[2]["packed"]):
@@ -329,6 +353,29 @@ def prepare(work, case, profile):
 
 def check_static_dispatch(case, name, compiler, flags, folder, directory):
     """Check selected calls before inlining can remove their symbols from the ELF."""
+    if case in RECURRENT:
+        source = (folder / "model.c").read_text(encoding="utf8")
+        short = "#define GRAPH_NEON_SHORT_ROWS 1" in source.splitlines()
+        if short != (case == "rnn-short" and name != "f407-no-dsp"):
+            raise ValueError(f"{name}/{case}: incorrect projection width selection")
+        return {"short_neon_candidate": short}
+    if case in M4_DYNAMIC:
+        feature = {"unpooled": "GRAPH_DYNAMIC_COLUMNS", "projection": "GRAPH_M4_DYNAMIC",
+                   "signed": "GRAPH_M4_SIGNED_PACK"}[case]
+        macros = run_command([compiler, *flags, "-I", folder, "-I", folder / "runtime",
+                              "-E", "-dM", folder / "model.c"], cwd=directory, timeout=60)
+        selected = f"#define {feature} 1" in macros.splitlines()
+        if selected != (name in ("m4", "m4-soft")):
+            raise ValueError(f"{name}: unexpected {feature} selection")
+        dispatch = {feature: selected}
+        check_neon = name in arm_targets.TARGETS or name in A_VARIANTS
+        expected = check_neon and name not in ("a53-size", "a53-scalar")
+        for flag in ("GRAPH_NEON_PACK", "GRAPH_USE_VECTOR_ROWS"):
+            active = f"#define {flag} 1" in macros.splitlines()
+            if active != (expected and (flag == "GRAPH_NEON_PACK" or case == "unpooled")):
+                raise ValueError(f"{name}/{case}: unexpected {flag} selection")
+            dispatch[flag] = active
+        return dispatch
     m4 = name in ("m4", "m4-soft", "m4-forced")
     if case == "panel-static":
         kernel, expected = "graph_panel_conv", m4 or name == "m7"
@@ -377,17 +424,35 @@ def run(name, directory, folder, reference, vitis, compiler, case):
     build = runner.run_target(target, directory, folder, harness, vitis=vitis,
                               extra_cflags=flags, **options)
     dispatch = check_static_dispatch(case, name, cc, build["flags"], folder, directory)
+    if case == "signed" and dispatch["GRAPH_NEON_PACK"]:
+        # Include the actual generated code so the test can call internal helpers directly.
+        kernels = HERE.parents[1] / "src" / "kernels"
+        probe = runner.run_target(target, directory / "edges", folder, HERE / "neon_backend.c",
+                                  vitis=vitis, harness_includes_model=True, **options,
+                                  extra_cflags=[*flags, "-I" + str(kernels)])
+        if "NEON_OK" not in probe["stdout"].splitlines():
+            raise ValueError(f"{name}: incomplete NEON boundary test")
+        dispatch["neon_edges_verified"] = True
     result = _read_transcript(folder, build["stdout"])
     # Newlib and the host CRT can round tanhf/expf differently. Isolate the
     # kernel change by also executing scalar C with the identical target libm.
     exact = reference
     paired = ("panel-static", "strip-static", "pool-dynamic", "pool-mixed")
-    if (case in (*RECURRENT, "narrow", "narrow-static")
+    if (case in (*RECURRENT, *M4_DYNAMIC, "narrow", "narrow-static")
             or (case in paired and name in ("m4", "m7", "m4-soft"))):
         scalar_flags = [*flags, "-DNN_FORCE_PORTABLE=1", "-fno-tree-vectorize"]
         scalar = runner.run_target(target, directory / "scalar", folder, harness, vitis=vitis,
                                    extra_cflags=scalar_flags, **options)
         exact = _read_transcript(folder, scalar["stdout"])
+    if case in M4_DYNAMIC and name in ("m4", "m4-soft"):
+        switches = ["-DNN_GRAPH_M4_DYNAMIC=0"]
+        alternate = runner.run_target(target, directory / "baseline", folder, harness,
+                                      vitis=vitis, extra_cflags=[*flags, *switches], **options)
+        original = _read_transcript(folder, alternate["stdout"])
+        for key in ("workspace_bytes", "fp32", "int8"):
+            if original[key] != exact[key]:
+                raise ValueError(f"{name} baseline differs from scalar C in {key}")
+        dispatch["baseline_verified"] = True
     if case == "pool-dynamic" and name in ("m4", "m4-soft", "m7"):
         switches = ["-DNN_GRAPH_USE_WINDOW=0", "-DNN_GRAPH_KEEP_REPLAY=1"]
         alternate = runner.run_target(target, directory / "alternate", folder, harness,
@@ -439,7 +504,8 @@ def run(name, directory, folder, reference, vitis, compiler, case):
                       cwd=directory, timeout=60)
     instructions = re.findall(r"^\s*[\da-f]+:\s+([\w.]+)", asm, re.M)
     counts = {op: instructions.count(op) for op in sorted(set(instructions))
-              if op.startswith(("smlad", "smlald", "smlal.", "smull.", "vmlal.", "vmull.",
+              if op.startswith(("smlad", "smlald", "smlabb", "smlatb", "smlabt",
+                                "smlal.", "smull.", "vmlal.", "vmull.",
                                 "vld2.", "ld2", "saddw", "vaddw.",
                                 "sadalp", "vpadal.", "sdot")) or op in ("smlal", "smlal2")}
     if name == "a64-dot" and case != "wide" and not counts.get("sdot"):
@@ -451,6 +517,9 @@ def run(name, directory, folder, reference, vitis, compiler, case):
         raise ValueError("No dual halfword operation in DSP image")
     if name in ("m3", "f407-no-dsp") and dsp:
         raise ValueError("Dual halfword operation on a scalar target")
+    if (name in ("m4", "m4-soft") and case in M4_DYNAMIC
+            and not any(op.startswith("smlatb") for op in counts)):
+        raise ValueError("Missing M4 halfword multiply-accumulate")
     neon = any(op.startswith(("vmull.", "vpadal.", "vmlal.", "sadalp", "smlal2", "sdot"))
                for op in counts)
     if runner is arm_targets and neon != (name != "a53-scalar"):

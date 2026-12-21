@@ -92,7 +92,7 @@ def _build(tc: Path, package: Path, target: str, case: str, scalar: bool) -> tup
     ops = re.findall(r"^\s*[0-9a-f]+:\s+[0-9a-f]+\s+([\w.]+)", asm, re.M)
     counts = {name: ops.count(name) for name in ("smaqa", "smaqa.su", "vwmul.vv",
                                                 "vwmulsu.vv", "vwmacc.vx", "vwredsum.vs",
-                                                "vslide1up.vx", "vslide1down.vx")}
+                                                "vwadd.wv", "vredsum.vs", "vslide1up.vx", "vslide1down.vx")}
     return elf, counts
 
 
@@ -147,7 +147,8 @@ def _check(tc: Path, package: Path, target: str, case: str, host: dict) -> dict:
         if not counts["vslide1up.vx"] or not counts["vslide1down.vx"]:
             raise ValueError("Both horizontal vector shifts must be linked")
     if case in (*BUILTINS, *RECURRENT, "dynamic", "adaptive", "auto-ram"):
-        if profile.backend == "rvv" and not counts["vwredsum.vs"]:
+        long_rows = counts["vwadd.wv"] and counts["vredsum.vs"]
+        if profile.backend == "rvv" and not (counts["vwredsum.vs"] or long_rows):
             raise ValueError("Expected vector reduction was not linked")
         if profile.backend == "nuclei_dsp" and not counts["smaqa.su" if case in BUILTINS else "smaqa"]:
             raise ValueError("Expected Nuclei multiply-accumulate was not linked")

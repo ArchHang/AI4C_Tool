@@ -30,7 +30,7 @@ def compiler_path(vitis, target):
 
 
 def run_target(target, work, package, harness, *, vitis, timeout=120, extra_cflags=(),
-               dotprod=False):
+               dotprod=False, harness_includes_model=False):
     """Return the guest's full output and the build identity for one exported model."""
     machine, cpu, bits, base = TARGETS[target]
     if dotprod:
@@ -47,6 +47,8 @@ def run_target(target, work, package, harness, *, vitis, timeout=120, extra_cfla
     manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
     runtime = manifest["bundled_runtime"]
     sources = [package / "runtime" / file for file in runtime["sources"]]
+    if not harness_includes_model:
+        sources.insert(0, package / "model.c")
     arch_flag = "-march=armv8.2-a+dotprod" if dotprod else "-mcpu=" + cpu
     flags = [arch_flag, "-O3", "-std=c99", "-Wall", "-Wextra", "-Werror",
              "-fno-fast-math", "-ffp-contract=off", "-ffunction-sections", "-fdata-sections", *extra_cflags]
@@ -57,7 +59,7 @@ def run_target(target, work, package, harness, *, vitis, timeout=120, extra_cfla
             "-T", HERE / "arm_layout.ld", "-Wl,--start-group", "-lm", "-lc",
             "-lgcc", "-lnosys", "-Wl,--end-group"]
     run_command([compiler, *flags, "-I", package, "-I", package / "runtime", HERE / "arm_start.S",
-                 Path(harness).resolve(), package / "model.c", *sources, *link, "-o", elf],
+                 Path(harness).resolve(), *sources, *link, "-o", elf],
                 cwd=work, timeout=timeout)
     image = elf.read_bytes()
     elf_class, elf_machine = (2, 183) if bits == 64 else (1, 40)

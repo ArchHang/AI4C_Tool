@@ -18,6 +18,18 @@
 #define GRAPH_USE_NUCLEI 0
 #endif
 
+/* 只有自动目标的 INT8 包会携带 AVX2 实现。编译器未开启扩展时仍为普通 C。 */
+#if defined(GRAPH_AVX2_AVAILABLE) && defined(__AVX2__) && __AVX2__ \
+    && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE) \
+    && (!defined(NN_FORCE_SCALAR) || !NN_FORCE_SCALAR) \
+    && (!defined(NN_BACKEND) || NN_BACKEND == 0 || NN_BACKEND == 4) \
+    && (!defined(NN_HAS_AVX2) || NN_HAS_AVX2) && (!defined(NN_USE_AVX2) || NN_USE_AVX2) \
+    && (!defined(NN_GRAPH_USE_AVX2) || NN_GRAPH_USE_AVX2)
+#define GRAPH_USE_AVX2 1
+#else
+#define GRAPH_USE_AVX2 0
+#endif
+
 /* 外部开关只能关闭已具备的能力，不能让便携包或不匹配的编译目标使用扩展。 */
 #if defined(GRAPH_ALLOW_SIMD) && GRAPH_ALLOW_SIMD                                                  \
     && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE)                                         \
@@ -39,6 +51,16 @@
 #define GRAPH_USE_NEON 1
 #else
 #define GRAPH_USE_NEON 0
+#endif
+
+/* 不从核心名称推断指令集。允许用同一导出包比较基础和优化调度。 */
+#if defined(NN_GRAPH_NEON_TUNE) && NN_GRAPH_NEON_TUNE != 0 && NN_GRAPH_NEON_TUNE != 1
+#error "NN_GRAPH_NEON_TUNE must be 0 or 1"
+#endif
+
+#if GRAPH_USE_NEON && defined(GRAPH_NEON_CANDIDATE) && !GRAPH_INT16 && !defined(__OPTIMIZE_SIZE__) \
+    && (!defined(NN_GRAPH_NEON_TUNE) || NN_GRAPH_NEON_TUNE)
+#define GRAPH_NEON_FAST 1
 #endif
 
 #if GRAPH_ARM_ALLOWED && defined(__ARM_ARCH_PROFILE) && (__ARM_ARCH_PROFILE == 'M')                \
@@ -70,6 +92,7 @@
 
 /* 目标自身声明点积扩展后才允许生成 SDOT。普通 NEON 内核不依赖此指令。 */
 #if GRAPH_USE_NEON && defined(__ARM_FEATURE_DOTPROD) && __ARM_FEATURE_DOTPROD                    \
+    && (!defined(NN_USE_DOTPROD) || NN_USE_DOTPROD)                                              \
     && (!defined(NN_GRAPH_USE_DOTPROD) || NN_GRAPH_USE_DOTPROD)
 #define GRAPH_USE_DOTPROD 1
 #else
@@ -120,14 +143,15 @@
 #ifndef NN_GRAPH_DUAL_ROW
 #define NN_GRAPH_DUAL_ROW \
     (GRAPH_USE_NEON || GRAPH_PACK_REFERENCE || NN_GRAPH_M_CORE == 4 || GRAPH_USE_NUCLEI \
-     || GRAPH_USE_RVV || GRAPH_INLINE_DIRECTIONS || (GRAPH_INT16 && NN_GRAPH_M_CORE == 7))
+     || GRAPH_USE_RVV || GRAPH_USE_AVX2 || GRAPH_INLINE_DIRECTIONS \
+     || (GRAPH_INT16 && NN_GRAPH_M_CORE == 7))
 #endif
 #if NN_GRAPH_DUAL_ROW != 0 && NN_GRAPH_DUAL_ROW != 1
 #error "NN_GRAPH_DUAL_ROW must be 0 or 1"
 #endif
 
 #define GRAPH_USE_DUAL_ROW \
-    ((GRAPH_PACK_WINDOW || GRAPH_USE_NEON || GRAPH_USE_RVV || GRAPH_USE_NUCLEI) \
+    ((GRAPH_PACK_WINDOW || GRAPH_USE_NEON || GRAPH_USE_RVV || GRAPH_USE_NUCLEI || GRAPH_USE_AVX2) \
      && NN_GRAPH_DUAL_ROW)
 
 #ifndef NN_GRAPH_DSP_POINTWISE
@@ -181,6 +205,20 @@ static inline int64_t graph_dot_s16(const int16_t *input, const int16_t *weights
 #elif GRAPH_USE_NEON
     int64x2_t lanes = vdupq_n_s64(0);
 
+#if !defined(__OPTIMIZE_SIZE__)
+    /* 高低半向量各自累加，INT16 的两个满幅乘积不能先在 INT32 中相加。 */
+    int64x2_t high = lanes;
+
+    for (; count - i >= 8u; i += 8u) {
+        const int16x8_t x = vld1q_s16(input + i);
+        const int16x8_t w = vld1q_s16(weights + i);
+
+        lanes = vpadalq_s32(lanes, vmull_s16(vget_low_s16(x), vget_low_s16(w)));
+        high = vpadalq_s32(high, vmull_s16(vget_high_s16(x), vget_high_s16(w)));
+    }
+
+    lanes = vaddq_s64(lanes, high);
+#endif
     for (; count - i >= 4u; i += 4u) {
         const int32x4_t product = vmull_s16(vld1_s16(input + i), vld1_s16(weights + i));
 
@@ -265,11 +303,14 @@ static inline uint32_t graph_load_four(const int8_t *source)
 #endif
 }
 
-/* M4 的奇数字节与符号扩展可合为一条指令。只访问寄存器，不修改标志位。
- * 其他内核沿用 ACLE 路径，让编译器按流水线调度移位和扩展。 */
+/* 旋转和奇数字节符号扩展合为一条指令。只读写寄存器，不修改标志位。
+ * M7 仅对 GCC 的 INT8 循环网络约束指令生成。卷积和混合精度保留 ACLE 调度自由度。 */
 static inline int16x2_t graph_extend_odd(uint32_t word)
 {
-#if NN_GRAPH_M_CORE == 4 && defined(__ARM_ARCH_7EM__) && !defined(__OPTIMIZE_SIZE__)
+#if defined(__ARM_ARCH_7EM__) && !defined(__OPTIMIZE_SIZE__) \
+    && (NN_GRAPH_M_CORE == 4 || (NN_GRAPH_M_CORE == 7 && GRAPH_RECURRENT_S8 && !GRAPH_CONV \
+        && !defined(GRAPH_MIXED) && defined(__GNUC__) && !defined(__clang__) \
+        && defined(__OPTIMIZE__)))
     int16x2_t pair;
 
     __asm__ __volatile__("sxtb16 %[pair], %[word], ror #8"
@@ -289,7 +330,34 @@ static inline int32_t graph_dot_s8(const int8_t *input, const int8_t *weights, s
     size_t i = 0u;
     int32_t sum = 0;
 
-#if GRAPH_USE_RVV
+#if GRAPH_USE_AVX2
+    /* 短分类行留给编译器展开，避免向量归约与长尾同时出现。 */
+    if (count >= 32u || GRAPH_RECURRENT_S8) {
+        __m256i lanes = _mm256_setzero_si256();
+
+        for (; count - i >= 16u; i += 16u) {
+            lanes = nn_avx2_mac16(lanes, nn_avx2_load_s8x16(input + i), weights + i);
+        }
+
+#if GRAPH_RECURRENT_S8
+        if (count - i >= 8u) {
+            lanes = nn_avx2_mac8(lanes, nn_avx2_load_s8x8(input + i), weights + i);
+            i += 8u;
+        }
+
+#endif
+        sum = nn_sum_i32x8(lanes);
+    }
+
+#elif GRAPH_USE_RVV
+#if !defined(__OPTIMIZE_SIZE__)
+    const size_t width = __riscv_vsetvlmax_e8m1();
+
+    if (count > width) {
+        return graph_rvv_long_rows(input, weights, count, width, NULL);
+    }
+
+#endif
     while (i < count) {
         const size_t vl = __riscv_vsetvl_e8m1(count - i);
         const vint8m1_t x = __riscv_vle8_v_i8m1(input + i, vl);
@@ -298,6 +366,18 @@ static inline int32_t graph_dot_s8(const int8_t *input, const int8_t *weights, s
         i += vl;
     }
 #elif GRAPH_USE_NUCLEI
+#if !defined(__OPTIMIZE_SIZE__)
+    /* SMAQA 每次合并四项。相邻字拆成两条独立的累加链。 */
+    int32_t odd = 0;
+
+    for (; count - i >= 8u; i += 8u) {
+        sum = __rv__smaqa(sum, graph_nuclei_word(input + i), graph_nuclei_word(weights + i));
+        odd = __rv__smaqa(odd, graph_nuclei_word(input + i + 4u),
+                         graph_nuclei_word(weights + i + 4u));
+    }
+
+    sum += odd;
+#endif
     for (; count - i >= 4u; i += 4u) {
         const uint32_t x = graph_nuclei_word(input + i);
         const uint32_t w = graph_nuclei_word(weights + i);
@@ -305,9 +385,34 @@ static inline int32_t graph_dot_s8(const int8_t *input, const int8_t *weights, s
         sum = __rv__smaqa(sum, x, w);
     }
 #elif GRAPH_USE_NEON
-    /* 每次读八项，先将乘积扩展为半字，再配对累加到四个独立的 32 位和。 */
+    /* 长行交错更新两组累加器，行尾和尺寸优先构建复用短循环。 */
     int32x4_t partial = vdupq_n_s32(0);
 
+#if !defined(__OPTIMIZE_SIZE__)
+    int32x4_t high = partial;
+
+#if GRAPH_USE_DOTPROD
+    for (; count - i >= 32u; i += 32u) {
+        partial = vdotq_s32(partial, vld1q_s8(input + i), vld1q_s8(weights + i));
+        high = vdotq_s32(high, vld1q_s8(input + i + 16u), vld1q_s8(weights + i + 16u));
+    }
+
+#else
+    for (; count - i >= 16u; i += 16u) {
+        const int8x16_t x = vld1q_s8(input + i);
+        const int8x16_t w = vld1q_s8(weights + i);
+
+        partial = vpadalq_s16(partial, vmull_s8(vget_low_s8(x), vget_low_s8(w)));
+#if defined(__aarch64__) && defined(GRAPH_NEON_FAST)
+        high = vpadalq_s16(high, vmull_high_s8(x, w));
+#else
+        high = vpadalq_s16(high, vmull_s8(vget_high_s8(x), vget_high_s8(w)));
+#endif
+    }
+
+#endif
+    partial = vaddq_s32(partial, high);
+#endif
 #if GRAPH_USE_DOTPROD
     for (; count - i >= 16u; i += 16u) {
         partial = vdotq_s32(partial, vld1q_s8(input + i), vld1q_s8(weights + i));
@@ -359,7 +464,39 @@ static inline void graph_dense_pair(const int8_t *input, const int8_t *weights, 
     int32_t i = 0;
     int32_t a = 0, b = 0;
 
-#if GRAPH_USE_RVV
+#if GRAPH_USE_AVX2
+    __m256i first = _mm256_setzero_si256();
+    __m256i second = first;
+
+    /* 输入只扩展一次，两个输出行的累加链相互独立。 */
+    for (; size - i >= 16; i += 16) {
+        const __m256i values = nn_avx2_load_s8x16(input + i);
+
+        first = nn_avx2_mac16(first, values, weights + i);
+        second = nn_avx2_mac16(second, values, next + i);
+    }
+
+    if (size - i >= 8) {
+        const __m256i values = nn_avx2_load_s8x8(input + i);
+
+        first = nn_avx2_mac8(first, values, weights + i);
+        second = nn_avx2_mac8(second, values, next + i);
+        i += 8;
+    }
+
+    a = nn_sum_i32x8(first);
+    b = nn_sum_i32x8(second);
+#elif GRAPH_USE_RVV
+#if !defined(__OPTIMIZE_SIZE__)
+    const size_t width = __riscv_vsetvlmax_e8m1();
+
+    if ((size_t)size > width) {
+        sums[0] = graph_rvv_long_rows(input, weights, (size_t)size, width, sums + 1);
+
+        return;
+    }
+
+#endif
     while (i < size) {
         const size_t vl = __riscv_vsetvl_e8m1((size_t)(size - i));
         const vint8m1_t x = __riscv_vle8_v_i8m1(input + i, vl);
@@ -387,6 +524,60 @@ static inline void graph_dense_pair(const int8_t *input, const int8_t *weights, 
         second = vdotq_s32(second, x, vld1q_s8(next + i));
     }
 
+#elif defined(GRAPH_NEON_FAST) && NN_GRAPH_DUAL_ROW && defined(GRAPH_NEON_SHORT_ROWS)
+    /* 短投影直接用第一组乘积初始化，省去四条累加链的清零与合并。
+     * AArch64 复用下方的八项循环，AArch32 从一个 Q 寄存器取两半。 */
+#if defined(__aarch64__)
+    if (size >= 8) {
+        const int8x8_t x = vld1_s8(input);
+
+        first = vpaddlq_s16(vmull_s8(x, vld1_s8(weights)));
+        second = vpaddlq_s16(vmull_s8(x, vld1_s8(next)));
+        i = 8;
+    }
+
+#else
+    if (size >= 16) {
+        const int8x16_t x = vld1q_s8(input);
+        const int8x16_t u = vld1q_s8(weights);
+        const int8x16_t v = vld1q_s8(next);
+
+        first = vpaddlq_s16(vmull_s8(vget_low_s8(x), vget_low_s8(u)));
+        second = vpaddlq_s16(vmull_s8(vget_low_s8(x), vget_low_s8(v)));
+        first = vpadalq_s16(first, vmull_s8(vget_high_s8(x), vget_high_s8(u)));
+        second = vpadalq_s16(second, vmull_s8(vget_high_s8(x), vget_high_s8(v)));
+        i = 16;
+    }
+
+#endif
+#elif defined(GRAPH_NEON_FAST) && NN_GRAPH_DUAL_ROW
+    /* 两行共享输入，高低半向量分别累加。每个乘积在相加前扩展到 INT32。 */
+    int32x4_t high_first = first;
+    int32x4_t high_second = second;
+
+    /* 长全连接层避免整行复制循环体。循环网络的固定宽投影保留自动展开。 */
+#if !GRAPH_RECURRENT_S8 && defined(__GNUC__) && __GNUC__ >= 8 && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+    for (; size - i >= 16; i += 16) {
+        const int8x16_t x = vld1q_s8(input + i);
+        const int8x16_t u = vld1q_s8(weights + i);
+        const int8x16_t v = vld1q_s8(next + i);
+
+        first = vpadalq_s16(first, vmull_s8(vget_low_s8(x), vget_low_s8(u)));
+        second = vpadalq_s16(second, vmull_s8(vget_low_s8(x), vget_low_s8(v)));
+#if defined(__aarch64__)
+        high_first = vpadalq_s16(high_first, vmull_high_s8(x, u));
+        high_second = vpadalq_s16(high_second, vmull_high_s8(x, v));
+#else
+        high_first = vpadalq_s16(high_first, vmull_s8(vget_high_s8(x), vget_high_s8(u)));
+        high_second = vpadalq_s16(high_second, vmull_s8(vget_high_s8(x), vget_high_s8(v)));
+#endif
+    }
+
+    first = vaddq_s32(first, high_first);
+    second = vaddq_s32(second, high_second);
+
 #endif
     for (; size - i >= 8; i += 8) {
         const int8x8_t x = vld1_s8(input + i);
@@ -395,9 +586,14 @@ static inline void graph_dense_pair(const int8_t *input, const int8_t *weights, 
         second = vpadalq_s16(second, vmull_s8(x, vld1_s8(next + i)));
     }
 
+#if defined(__aarch64__) && defined(GRAPH_NEON_FAST)
+    const int32x4_t partial = vpaddq_s32(first, second);
+    const int32x2_t reduced = vpadd_s32(vget_low_s32(partial), vget_high_s32(partial));
+#else
     const int32x2_t left = vadd_s32(vget_low_s32(first), vget_high_s32(first));
     const int32x2_t right = vadd_s32(vget_low_s32(second), vget_high_s32(second));
     const int32x2_t reduced = vpadd_s32(left, right);
+#endif
 
     a = vget_lane_s32(reduced, 0);
     b = vget_lane_s32(reduced, 1);

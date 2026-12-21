@@ -25,16 +25,63 @@
 #endif
 
 #if defined(GRAPH_USE_RVV) && !GRAPH_INT16
-/* 逐块扩大乘积并归约，最后一次加载由实际向量长度限制，不读取行尾之外的字节。 */
-static inline int32_t graph_rvv_dot(vint8m1_t input, const int8_t *weights, size_t vl)
+/* 单个有符号字节乘积放入 INT16，跨项累加始终使用 INT32。 */
+static inline vint16m2_t graph_rvv_products(vint8m1_t input, const int8_t *weights, size_t vl)
 {
     const vint8m1_t row = __riscv_vle8_v_i8m1(weights, vl);
-    const vint16m2_t product = __riscv_vwmul_vv_i16m2(input, row, vl);
+
+    return __riscv_vwmul_vv_i16m2(input, row, vl);
+}
+
+static inline int32_t graph_rvv_dot(vint8m1_t input, const int8_t *weights, size_t vl)
+{
+    const vint16m2_t product = graph_rvv_products(input, weights, vl);
     const vint32m1_t zero = __riscv_vmv_v_x_i32m1(0, 1);
     const vint32m1_t sum = __riscv_vwredsum_vs_i16m2_i32m1(product, zero, vl);
 
     return __riscv_vmv_x_s_i32m1_i32(sum);
 }
+
+#if !defined(__OPTIMIZE_SIZE__)
+static inline int32_t graph_rvv_sum(vint32m4_t lanes, size_t width)
+{
+    const vint32m1_t zero = __riscv_vmv_v_x_i32m1(0, 1);
+    const vint32m1_t sum = __riscv_vredsum_vs_i32m4_i32m1(lanes, zero, width);
+
+    return __riscv_vmv_x_s_i32m1_i32(sum);
+}
+
+/* 长行保留向量部分和，到行末才做一次水平归约。second 为空时仅计算第一行。
+ * 末块缩短 VL，_tu 使未激活的通道保留前面各块的部分和。 */
+static inline int32_t graph_rvv_long_rows(const int8_t *input, const int8_t *weights,
+                                          size_t count, size_t width, int32_t *second)
+{
+    vint32m4_t a = __riscv_vmv_v_x_i32m4(0, width);
+    vint32m4_t b = a;
+    size_t i = 0u;
+
+    while (i < count) {
+        const size_t vl = count - i < width ? count - i : width;
+        const vint8m1_t x = __riscv_vle8_v_i8m1(input + i, vl);
+        const vint16m2_t left = graph_rvv_products(x, weights + i, vl);
+
+        a = __riscv_vwadd_wv_i32m4_tu(a, a, left, vl);
+        if (second != NULL) {
+            const vint16m2_t right = graph_rvv_products(x, weights + count + i, vl);
+
+            b = __riscv_vwadd_wv_i32m4_tu(b, b, right, vl);
+        }
+
+        i += vl;
+    }
+
+    if (second != NULL) {
+        *second = graph_rvv_sum(b, width);
+    }
+
+    return graph_rvv_sum(a, width);
+}
+#endif
 
 #if GRAPH_CONV
 /* 向量中的每项对应一个连续空间位置。通道循环复用标量权重并累加到 INT32。 */

@@ -1,5 +1,6 @@
 """Check standalone pooling, pointwise, grouped and signed dot-product paths."""
 
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -11,6 +12,7 @@ from torch import nn
 
 from test_model_converter import ExportedModel, LIBRARY, TEST_BUILD_DIR
 from test_model_general_graph import _q
+from test_platform_matrix import can_execute_avx2
 from model_converter import convert_checkpoint, save_graph_checkpoint
 from model_converter.graph_ir import parse_graph
 from model_converter.loaders import load_checkpoint
@@ -406,6 +408,108 @@ class ArmDispatchTests(unittest.TestCase):
                             lib.close()
                     np.testing.assert_array_equal(*variants)
 
+    def test_arm_row_proof_is_scoped_to_dynamic_full_tiles(self):
+        """An unpooled row is safe only when every layer ends on a tile boundary."""
+        with tempfile.TemporaryDirectory(dir=TEST_BUILD_DIR) as tmp:
+            root = Path(tmp)
+            for width, target, goal, m4, neon in (
+                (8, "auto", "balanced", True, True),
+                (7, "auto", "balanced", False, False),
+                (4, "auto", "balanced", False, False),
+                (8, "cortex-m4", "speed", True, False),
+                (8, "cortex-m7", "speed", False, False),
+                (8, "cortex-m4-no-dsp", "speed", False, False),
+                (8, "cortex-m4", "flash", False, False),
+                (8, "cortex-a7-softfp", "speed", False, True),
+                (8, "cortex-a9", "balanced", False, True),
+                (8, "cortex-a35", "flash", False, False),
+                (8, "cortex-a53", "balanced", False, True),
+                (8, "portable", "balanced", False, False),
+            ):
+                net = nn.Sequential(
+                    nn.Conv2d(2, 5, 3, padding=1), nn.ReLU(),
+                    nn.Conv2d(5, 7, 3, padding=1), nn.ReLU(),
+                    nn.Flatten(), nn.Linear(7 * 4 * width, 5),
+                ).eval()
+                key = f"{width}-{target}-{goal}"
+                path = save_graph_checkpoint(net, torch.zeros(1, 2, 4, width), root / (key + ".pth"))
+                with self.subTest(model=key):
+                    convert_checkpoint(path, root / key, precision="int8", q28=True,
+                                       optimize=goal, runtime_target=target)
+                    source = (root / key / "model.c").read_text(encoding="utf8")
+                    self.assertEqual("#define GRAPH_M4_INLINE_ROWS 1" in source, m4)
+                    self.assertEqual("#define GRAPH_NEON_ROWS 1" in source, neon)
+                    if target == "auto" and width == 8:
+                        self._check_neon_guards(root / key)
+
+    def _check_neon_guards(self, package):
+        """Check dispatch with the host preprocessor. Only QEMU executes the intrinsics."""
+        (package / "arm_neon.h").write_text("", encoding="ascii")
+        base = ["gcc", "-E", "-dM", "-I.", "-O3", "-D__ARM_NEON=1", "-std=c99"]
+        for flag in ("", "-Os", "-DNN_GRAPH_NEON_TUNE=0", "-DNN_GRAPH_USE_NEON=0",
+                     "-DNN_FORCE_PORTABLE=1", "-DNN_GRAPH_USE_WINDOW=0"):
+            with self.subTest(flag=flag):
+                flags = [flag] if flag else []
+                macros = subprocess.check_output([*base, *flags, "model.c"], cwd=package)
+                self.assertEqual(b"#define GRAPH_USE_VECTOR_ROWS 1" in macros, not flag)
+                if b"#define __BYTE_ORDER__ __ORDER_LITTLE_ENDIAN__" in macros:
+                    self.assertEqual(b"#define GRAPH_NEON_PACK 1" in macros,
+                                     flag in ("", "-DNN_GRAPH_USE_WINDOW=0"))
+        invalid = subprocess.run([*base, "-DNN_GRAPH_NEON_TUNE=2", "model.c"], cwd=package,
+                                 capture_output=True)
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn(b"NN_GRAPH_NEON_TUNE must be 0 or 1", invalid.stderr)
+
+    def test_high_word_rounding_matches_signed_fixed_point(self):
+        """Check exact ties and both adjacent codes with positive and negative inputs."""
+        probe = r"""
+#define NN_GRAPH_PACKED_REFERENCE 1
+#include "model.c"
+
+int main(void)
+{
+    for (int32_t bits = 16; bits <= 32; bits++) {
+        const int64_t unit = INT64_C(1) << bits;
+        const int64_t align = INT64_C(1) << (32 - bits);
+
+        for (int32_t i = -256; i <= 256; i++) {
+            for (int32_t d = -1; d <= 1; d++) {
+                const int64_t value = i * unit + unit / 2 + d;
+                const uint64_t raw = (uint64_t)(value * align + INT64_C(0x80000000));
+                const int32_t code = graph_nearest_high(raw);
+                const int32_t expected = i + (d > 0 || (d == 0 && i % 2 != 0));
+
+                if (code != expected) {
+                    return 1;
+                }
+
+                for (int32_t relu = 0; relu <= 1; relu++) {
+                    const int32_t low = relu ? 0 : -127;
+                    const int32_t clipped = code < low ? low : (code > 127 ? 127 : code);
+
+                    if (clipped != graph_fixed_code(value, relu, (uint32_t)bits)) {
+                        return 2;
+                    }
+                }
+            }
+        }
+    }
+
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory(dir=TEST_BUILD_DIR) as tmp:
+            root = Path(tmp)
+            net = nn.Sequential(nn.Conv2d(1, 5, 3, padding=1), nn.Conv2d(5, 3, 1))
+            save_graph_checkpoint(net.eval(), torch.zeros(1, 1, 8, 8), root / "graph.pth")
+            convert_checkpoint(root / "graph.pth", root / "int8", precision="int8", q28=True)
+            binary = root / "rounding.exe"
+            subprocess.run([
+                "gcc", "-std=c99", "-pedantic-errors", "-O3", "-Wall", "-Wextra", "-Werror",
+                "-fno-fast-math", "-I", str(root / "int8"), "-x", "c", "-", "-lm", "-o", str(binary),
+            ], input=probe, text=True, check=True)
+            subprocess.run([str(binary)], check=True)
+
     def test_gate_rounding_matches_wide_reference(self):
         """Cross the whole Q16 domain with tie, clipping and limit cases."""
         probe = r"""
@@ -544,6 +648,10 @@ class PointwiseBackendTests(unittest.TestCase):
         source = r"""
 #include "graph_dot.h"
 
+#if defined(EXPECT_AVX2) && GRAPH_USE_AVX2 != EXPECT_AVX2
+#error "Wrong AVX2 dispatch"
+#endif
+
 enum { MAX_TERMS = INT32_MAX / (127 * 127) };
 
 static int8_t input[MAX_TERMS + 1];
@@ -575,6 +683,21 @@ int main(void)
         if (graph_dot_s8(input + 1, weights + 3, i + 1u) != sum) {
             return 3;
         }
+
+#if GRAPH_USE_AVX2
+        int32_t pair[2];
+        int32_t second = 0;
+
+        for (size_t j = 0; j <= i; ++j) {
+            second += (int32_t)input[1u + j] * weights[4u + i + j];
+        }
+
+        graph_dense_pair(input + 1, weights + 3, (int32_t)i + 1, pair);
+        if (pair[0] != sum || pair[1] != second) {
+            return 4;
+        }
+
+#endif
     }
 
     return 0;
@@ -586,6 +709,24 @@ int main(void)
                             "-DGRAPH_ALLOW_SIMD=1", "-I", str(LIBRARY / "tools/model_converter"),
                             "-x", "c", "-", "-o", str(app)], input=source, text=True, check=True)
             subprocess.run([str(app)], check=True)
+
+            # Exercise the actual exported header order and the forced portable path.
+            root = Path(tmp).resolve()
+            if can_execute_avx2("gcc", root, os.environ.copy()):
+                path = root / "dense.pth"
+                net = nn.Sequential(nn.Linear(63, 5), nn.ReLU(), nn.Linear(5, 3))
+                save_graph_checkpoint(net.eval(), torch.zeros(1, 63), path)
+                convert_checkpoint(path, root / "auto", precision="int8", runtime_target="auto")
+                probe = source.replace('#include "graph_dot.h"', '#include "model.c"')
+                for enabled in (0, 1):
+                    subprocess.run(
+                        ["gcc", "-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-Werror",
+                         "-O3", "-mavx2", f"-DEXPECT_AVX2={enabled}",
+                         f"-DNN_FORCE_PORTABLE={1 - enabled}", "-I", str(root / "auto"),
+                         "-x", "c", "-", "-lm", "-o", str(app)],
+                        input=probe, text=True, check=True,
+                    )
+                    subprocess.run([str(app)], check=True)
 
 
 if __name__ == "__main__":

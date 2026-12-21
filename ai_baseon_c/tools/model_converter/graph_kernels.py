@@ -229,11 +229,20 @@ def _schedule_rows(spec, plan, flags, indices, target):
         return
     if dsp and _compact_q28_windows(spec, indices):
         flags["COMPACT_Q28"] = True
-    # A single convolution already specializes well under GCC. Do not
-    # increase register pressure by forcing it into the pooling loop.
+    width = _row_width(spec, indices)
+    # Inline two complete tiles only when the scanner is shared by at
+    # most two unpooled layers or used by just one fused pool on M4.
+    if flags.get("M4_CANDIDATE") and width == 8 and len(indices) <= 2:
+        if (all(plan.q28[i].pool is None for i in indices)
+                or (len(indices) == 1 and graph_q28.pool3_eligible(spec, plan, indices[0]))):
+            flags["M4_INLINE_ROWS"] = True
+    # A full Neon vector covers one row even when no layer fuses a pool.
+    # RVV retains its own dispatch for variable-length vectors.
+    if (flags.get("NEON_CANDIDATE") and width == 8
+            and all(plan.q28[i].pool is None for i in indices)):
+        flags["NEON_ROWS"] = True
     if len(indices) < 2:
         return
-    width = _row_width(spec, indices)
     if (dsp and not width and _row_width(spec, indices, separable=True)
             and plan.q28[indices[-1]].pool is not None):
         flags["SEPARABLE_ROWS"] = True
@@ -266,6 +275,11 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
              "POST": bool(plan.fused.keys() - plan.deferred),
              "HARDSWISH": "hardswish" in ops, "HARDSIGMOID": "hardsigmoid" in ops}
     flags["STATIC_PLANES"] = bool(plan.per_channel and plan.scales)
+    if (goal != "flash" and precision in ("int8", "both")
+            and (target == "auto" or (arm and arm.backend == "neon"))):
+        flags["NEON_CANDIDATE"] = True
+        if goal == "speed":
+            flags["NEON_SPEED"] = True
     if plan.unsigned_head is not None:
         flags["U8_HEAD"] = True
     if "gru" in ops:
@@ -278,6 +292,12 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
             flags["FP32_ROWS"] = True
     if plan.recurrent:
         flags["RECURRENT_S8"] = True
+        # One short row has no second 16-byte block to overlap. Include
+        # classifier and stacked-cell matrices because they share the dot kernel.
+        if flags.get("NEON_CANDIDATE"):
+            widths = (a.shape[1] for a in spec.arrays.values() if a.ndim == 2)
+            if 8 <= max(widths, default=0) <= 16:
+                flags["NEON_SHORT_ROWS"] = True
         flags["RECURRENT_INT8_ONLY"] = precision == "int8"
         flags["RECURRENT_PAIR"] = plan.recurrent["block"] == 2
         flags["RECURRENT_BOUNDED"] = plan.recurrent["policy"] == "bounded"
@@ -366,6 +386,13 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
             flags["Q28_MIXED_LUT"] = parity is None
             flags["Q28_LUT_PARITY"] = parity or 0
         if not plan.scales:
+            # Linear layers encode one value per channel. Only spatial
+            # outputs with a complete eight-element block need this code.
+            outputs = (i if plan.q28[i].pool is None else plan.q28[i].pool
+                       for i in regular_convs)
+            if (flags.get("NEON_CANDIDATE")
+                    and any(math.prod(nodes[i]["shape"][2:]) >= 8 for i in outputs)):
+                flags["NEON_SPATIAL_PACK"] = True
             flags["Q28_REPLAY"] = bool(plan.recompute)
             flags["Q28_GATES"] = bool(graph_q28.gate_nodes(plan))
             for op in ("silu", "hardswish", "hardsigmoid", "abs", "relu6", "tanh", "sigmoid"):
@@ -379,7 +406,18 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
                      Q28_CONV=bool(regular_convs),
                      Q28_LINEAR=bool(families["linear"]))
         if goal != "flash" and precision == "int8" and not ops & RECURRENT:
+            if (regular_convs and dsp and (target == "auto" or (arm and arm.schedule == 4))
+                    and not (plan.scales or plan.recompute or plan.has_resize_window)):
+                flags["M4_CANDIDATE"] = True
             _schedule_rows(spec, plan, flags, regular_convs, target)
+            if flags.get("M4_CANDIDATE") and not flags["Q28_CHANNELS"]:
+                # Three inlined convolutions or a single four-column tile
+                # incur higher code growth than the two-tile schedule.
+                if (not flags["Q28_RELU"] or flags["Q28_POINTWISE"]
+                        or flags.get("M4_INLINE_ROWS")
+                        or (flags.get("COMPACT_POOL_ROWS") and len(regular_convs) == 2)
+                        or (goal == "speed" and len(regular_convs) <= 2)):
+                    flags["M4_ROW_MAC"] = True
     if flags["ADAPTIVE"]:
         # The last exclusive endpoint has the largest numerator on each axis.
         flags["ADAPTIVE_32"] = all(
@@ -406,6 +444,14 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
             code.append(f"#define GRAPH_ALLOW_RVV {int(not rv or rv.backend == 'rvv')}")
             code.append(f"#define GRAPH_ALLOW_NUCLEI {int(not rv or rv.backend == 'nuclei_dsp')}")
             code.append(embedded_source(_TEMPLATES / "graph_riscv.h"))
+        if target == "auto" and goal != "flash" and not flags["INT16"]:
+            # A native test build may enable AVX2. MCU-only packages omit it.
+            code.extend((
+                "#if defined(__AVX2__) && __AVX2__ && !defined(__OPTIMIZE_SIZE__)",
+                "#define GRAPH_AVX2_AVAILABLE 1",
+                embedded_source(LIBRARY / "src/kernels/backends/avx2_ops.h"),
+                "#endif",
+            ))
         code.append(embedded_source(_TEMPLATES / "graph_dot.h"))
     if flags.get("MIXED"):
         code.append(embedded_source(_TEMPLATES / "graph_mixed.h"))
@@ -463,7 +509,7 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
     if plan.q28:
         if flags["Q28_TILES"]:
             code.append(embedded_source(_TEMPLATES / "graph_int8_tile.h"))
-        if flags.get("VECTOR_ROWS"):
+        if flags.get("VECTOR_ROWS") or flags.get("NEON_ROWS"):
             code.append(embedded_source(_TEMPLATES / "graph_vector_rows.h"))
         fixed = embedded_source(_TEMPLATES / "graph_q28.h")
         panel = "#define GRAPH_PANEL_ENABLED 0"

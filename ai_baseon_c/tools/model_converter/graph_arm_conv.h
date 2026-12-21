@@ -15,9 +15,27 @@
 #endif
 
 /* GRAPH_PADDED_THREE */
+/* 导出器验证动态 INT8 图，编译器确认处理器与指令集。M4 和 M7 都可能声明
+ * Armv7E-M，不能仅凭 DSP 或 FPU 判定内核。关闭此开关可在同一份代码上对照。 */
+#ifndef NN_GRAPH_M4_DYNAMIC
+#define NN_GRAPH_M4_DYNAMIC 1
+#endif
+#if NN_GRAPH_M4_DYNAMIC != 0 && NN_GRAPH_M4_DYNAMIC != 1
+#error "NN_GRAPH_M4_DYNAMIC must be 0 or 1"
+#endif
+#if defined(GRAPH_M4_CANDIDATE) && NN_GRAPH_M4_DYNAMIC && GRAPH_USE_ARM_DSP \
+    && NN_GRAPH_M_CORE == 4 && defined(__ARM_ARCH_7EM__) && defined(__GNUC__) \
+    && __GNUC__ >= 8 && !defined(__clang__) && defined(__OPTIMIZE__)
+#define GRAPH_M4_DYNAMIC 1
+#endif
+#if defined(GRAPH_COMPACT_POOL_ROWS) \
+    || (defined(GRAPH_M4_DYNAMIC) && defined(GRAPH_M4_INLINE_ROWS))
+#define GRAPH_REGULAR_ROWS 1
+#endif
+
 /* GCC 需要把窗口循环内联到扫描处，才可消去窄平面合并池化时的中间读写。
- * 此分支只使用标量乘加，与整数 DSP 独立。显式选层、选窗口时遵循工程配置。 */
-#if (defined(GRAPH_COMPACT_POOL_ROWS) || (defined(GRAPH_SEPARABLE_ROWS) && GRAPH_USE_ARM_DSP)) \
+ * 标量内核也可复用此调度。显式选层、选窗口时遵循工程配置。 */
+#if (defined(GRAPH_REGULAR_ROWS) || (defined(GRAPH_SEPARABLE_ROWS) && GRAPH_USE_ARM_DSP)) \
     && (!defined(GRAPH_SEPARABLE_ROWS) || !defined(GRAPH_Q28_STATIC) \
         || !GRAPH_Q28_STATIC || NN_GRAPH_M_CORE == 4) \
     && NN_GRAPH_USE_WINDOW == 2 && !GRAPH_LAYER_MIX \
@@ -62,6 +80,20 @@ static inline void graph_row3_mac(const graph_code_t *row, const graph_code_t *w
     sums[1] = __smlald(first, a, sums[1]) + (int32_t)mid[2] * weights[2];
     sums[2] = __smlald(last, b, sums[2]) + (int32_t)mid[1] * weights[0];
     sums[3] = __smlald(last, a, sums[3]) + right * weights[2];
+#elif defined(GRAPH_M4_DYNAMIC) && defined(GRAPH_M4_ROW_MAC) && NN_GRAPH_USE_WINDOW == 2 \
+    && !GRAPH_LAYER_MIX && !defined(GRAPH_SEPARABLE_ROWS)
+    /* 四个输入只扩展一次。中间两列将核的首尾系数配成双乘加，边列直接
+     * 使用已有半字和补零值，避免为左右邻点再拼两对半字。 */
+    const uint32_t x = graph_load_four(mid);
+    const int32_t even = __sxtb16((int8x4_t)x);
+    const int32_t odd = graph_extend_odd(x);
+    const int32_t k02 = (int32_t)((uint16_t)weights[0] | ((uint32_t)weights[2] << 16));
+    const int32_t k1 = weights[1];
+
+    sums[0] = __smlabt(odd, k02, __smlabb(even, k1, sums[0] + left * weights[0]));
+    sums[1] = __smlabb(odd, k1, __smlad(even, k02, sums[1]));
+    sums[2] = __smlatb(even, k1, __smlad(odd, k02, sums[2]));
+    sums[3] = __smlatb(even, k02, __smlatb(odd, k1, sums[3] + right * weights[2]));
 #else
     /* 每个乘积独立加入目标位宽的累加器，避免先在 32 位内合并三个乘积。 */
     const int32_t a = mid[0];
@@ -161,8 +193,28 @@ static inline void graph_neon_pointwise(const graph_code_t *input, const graph_c
 {
     graph_neon_tile_t tile = {0};
 
+    /* 每次只广播一个字节。适度展开让编译器交错安排加载、乘法和扩宽加法。 */
+#if defined(GRAPH_NEON_FAST) && defined(__GNUC__) && __GNUC__ >= 8 && !defined(__clang__)
+#if defined(GRAPH_NEON_SPEED)
+#pragma GCC unroll 4
+#else
+#pragma GCC unroll 2
+#endif
+#endif
     for (int32_t ic = 0; ic < channels; ic++) {
+#if defined(GRAPH_NEON_FAST)
+        const int8x8_t x = vld1_s8(input + (size_t)ic * plane);
+        const int16x8_t product = vmull_s8(x, vld1_dup_s8(weights + ic));
+
+        tile.low = vaddw_s16(tile.low, vget_low_s16(product));
+#if defined(__aarch64__)
+        tile.high = vaddw_high_s16(tile.high, product);
+#else
+        tile.high = vaddw_s16(tile.high, vget_high_s16(product));
+#endif
+#else
         graph_neon_mac(&tile, input + (size_t)ic * plane, weights[ic]);
+#endif
     }
 
     graph_neon_store(sums, &tile);
@@ -227,11 +279,29 @@ static inline void graph_dsp_taps(const int16_t *row, const int16_t *weights,
 #endif
 #else
 #if GRAPH_DSP_POINTWISE
-/* 相邻两条通道各取四列。先交织低、高两个半字，再扩展奇偶字节。
- * 这样每次 SMLAD 都更新同一空间位置，尾通道仍按单项处理。 */
+/* 每个累加器对应一个空间位置。调用方已检查平面剩余长度至少为四。 */
 static inline void graph_dsp_pointwise(const int8_t *input, const int8_t *weights,
                                        size_t plane, int32_t channels, int32_t sums[4])
 {
+#if defined(GRAPH_M4_DYNAMIC)
+    /* M4 逐通道广播权重，直接取偶、奇半字。四条累加链互不依赖，
+     * 省下跨通道交织、拆包和奇数尾通道的分支。 */
+    int32_t a = 0, b = 0, c = 0, d = 0;
+
+    for (int32_t ic = 0; ic < channels; ic++) {
+        const uint32_t x = graph_load_four(input + (size_t)ic * plane);
+        const int32_t weight = weights[ic];
+        const int32_t even = __sxtb16((int8x4_t)x);
+        const int32_t odd = graph_extend_odd(x);
+
+        a = __smlabb(even, weight, a);
+        b = __smlabb(odd, weight, b);
+        c = __smlatb(even, weight, c);
+        d = __smlatb(odd, weight, d);
+    }
+
+#else
+    /* 相邻通道交织后，SMLAD 每次更新同一位置的两个乘积。 */
     int32_t ic = 0;
     int32_t a = 0, b = 0, c = 0, d = 0;
 
@@ -260,6 +330,7 @@ static inline void graph_dsp_pointwise(const int8_t *input, const int8_t *weight
         d += x[3] * w;
     }
 
+#endif
     sums[0] = a;
     sums[1] = b;
     sums[2] = c;

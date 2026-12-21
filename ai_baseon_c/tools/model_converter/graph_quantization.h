@@ -6,11 +6,16 @@
 #ifndef AI4C_GRAPH_QUANTIZATION_H_
 #define AI4C_GRAPH_QUANTIZATION_H_
 
-/* M4/M7 的标量浮点内核也适用于禁用 DSP 的目标。仅由编译器授予 FPU 指令能力。 */
+/* 是否可按位比较、是否能执行浮点指令和是否有整数 DSP 是三个独立条件。 */
 #if GRAPH_ALLOW_M_CORE && (defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_7M__)) \
-    && defined(__ARM_FP) && (__ARM_FP & 4) \
     && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE) \
     && (!defined(NN_FORCE_SCALAR) || !NN_FORCE_SCALAR)
+#define GRAPH_ARM_M_TARGET 1
+#else
+#define GRAPH_ARM_M_TARGET 0
+#endif
+
+#if GRAPH_ARM_M_TARGET && defined(__ARM_FP) && (__ARM_FP & 4)
 #define GRAPH_ARM_M_FPU 1
 #else
 #define GRAPH_ARM_M_FPU 0
@@ -27,9 +32,60 @@ typedef int32_t graph_acc_t;
 #endif
 
 #if GRAPH_QUANTIZE
+/* 无 FPU 的 M 核也可以用整数扫描，避免逐元素调用软件浮点比较函数。
+ * 显式开启时要求 binary32 和整数的存储顺序相同，舍入模式为就近取偶。 */
+#ifndef NN_GRAPH_FAST_DYNAMIC
+#if GRAPH_ARM_M_TARGET && defined(__SIZEOF_FLOAT__) && __SIZEOF_FLOAT__ == 4 \
+    && defined(__FLT_MANT_DIG__) && __FLT_MANT_DIG__ == 24 && defined(__FLT_MAX_EXP__) \
+    && __FLT_MAX_EXP__ == 128 && defined(__BYTE_ORDER__) \
+    && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ \
+    && (!defined(__FLOAT_WORD_ORDER__) || __FLOAT_WORD_ORDER__ == __BYTE_ORDER__)
+#define NN_GRAPH_FAST_DYNAMIC 1
+#else
+#define NN_GRAPH_FAST_DYNAMIC 0
+#endif
+#endif
+
+#if NN_GRAPH_FAST_DYNAMIC != 0 && NN_GRAPH_FAST_DYNAMIC != 1
+#error "NN_GRAPH_FAST_DYNAMIC must be 0 or 1"
+#endif
+
+#if NN_GRAPH_FAST_DYNAMIC
+typedef char graph_binary32_required_t[(sizeof(float) == sizeof(uint32_t)) ? 1 : -1];
+
+/* binary32 清除符号位后按无符号整数排序。无穷和所有 NaN 都排在最大有限值之后。 */
+static inline uint32_t graph_abs_peak_bits(const float *values, size_t count)
+{
+    uint32_t peak = 0u;
+
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t bits;
+
+        memcpy(&bits, values + i, sizeof(bits));
+        bits &= UINT32_C(0x7fffffff);
+        if (bits > peak) {
+            peak = bits;
+        }
+    }
+
+    return peak;
+}
+#endif
+
 /* 生产者在检查结果时同时计算下一个算子的步长，只遍历一次浮点张量。 */
 static inline int32_t graph_check_scale(const float *values, size_t count, float *step)
 {
+#if NN_GRAPH_FAST_DYNAMIC
+    const uint32_t bits = graph_abs_peak_bits(values, count);
+    float peak;
+
+    /* 扫描结束后只检查一次，异常时保持调用者的步长不变。 */
+    if (bits >= UINT32_C(0x7f800000)) {
+        return CNN_DATA_EXCEPTION;
+    }
+
+    memcpy(&peak, &bits, sizeof(peak));
+#else
     float peak = 0.0f;
 
     for (size_t i = 0; i < count; i++) {
@@ -44,6 +100,7 @@ static inline int32_t graph_check_scale(const float *values, size_t count, float
         }
     }
 
+#endif
     const float scale = peak / GRAPH_CODE_LIMIT;
 
     *step = scale > 1e-12f ? scale : 1e-12f;
@@ -93,38 +150,12 @@ static inline float graph_rescale(graph_acc_t sum, float weight_scale, float inp
     return weighted * input_scale;
 }
 
-/* Cortex-M4/M7 浮点目标的 binary32 与整数字节序一致。便携包默认按浮点比较。
- * 显式开启时也要求相同的存储顺序，浮点舍入模式为就近取偶。 */
-#ifndef NN_GRAPH_FAST_DYNAMIC
-#if GRAPH_ARM_M_FPU && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ \
-    && (!defined(__FLOAT_WORD_ORDER__) || __FLOAT_WORD_ORDER__ == __BYTE_ORDER__)
-#define NN_GRAPH_FAST_DYNAMIC 1
-#else
-#define NN_GRAPH_FAST_DYNAMIC 0
-#endif
-#endif
-
-#if NN_GRAPH_FAST_DYNAMIC != 0 && NN_GRAPH_FAST_DYNAMIC != 1
-#error "NN_GRAPH_FAST_DYNAMIC must be 0 or 1"
-#endif
-
 /* limit 是导出时选定的峰值编码。改变反馈投影的量程不影响输入和其他算子。 */
 static inline float graph_scale_for_limit(const float *input, size_t count, float limit)
 {
 #if NN_GRAPH_FAST_DYNAMIC
-    uint32_t peak = 0u;
+    const uint32_t peak = graph_abs_peak_bits(input, count);
     float maximum;
-
-    /* 输入已通过有限值检查。去掉符号位后，非负 binary32 的位序就是数值序。 */
-    for (size_t i = 0; i < count; ++i) {
-        uint32_t bits;
-
-        memcpy(&bits, input + i, sizeof(bits));
-        bits &= UINT32_C(0x7fffffff);
-        if (bits > peak) {
-            peak = bits;
-        }
-    }
 
     memcpy(&maximum, &peak, sizeof(maximum));
 #else

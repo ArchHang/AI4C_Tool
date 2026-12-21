@@ -125,7 +125,7 @@ static GRAPH_SCAN_INLINE int32_t graph_q28_scan(const graph_conv_t *cfg, const i
                                                 const int8_t *weights, graph_window_t win,
                                                 int32_t *sums)
 {
-#if defined(GRAPH_INLINE_POOL_ROWS) && defined(GRAPH_COMPACT_POOL_ROWS)
+#if defined(GRAPH_INLINE_POOL_ROWS) && defined(GRAPH_REGULAR_ROWS)
     graph_four_columns_int8(cfg, input, weights, win, sums);
 
     return 4;
@@ -137,12 +137,19 @@ static GRAPH_SCAN_INLINE int32_t graph_q28_scan(const graph_conv_t *cfg, const i
     const graph_spatial_t *s = &cfg->spatial;
 
 #if defined(GRAPH_INLINE_POOL_ROWS) && defined(GRAPH_SEPARABLE_ROWS)
-    /* 逐点投影仍沿用原有路径，普通卷积与逐通道卷积都按有效核行扫描。 */
+    /* 已证明三层依次为普通卷积、逐通道卷积和无补零的逐点投影。 */
     if (s->kernel_width == 3) {
         graph_four_columns_int8(cfg, input, weights, win, sums);
         return 4;
     }
 
+#if defined(GRAPH_M4_DYNAMIC) && GRAPH_DSP_POINTWISE && NN_GRAPH_USE_POINTWISE
+    /* 投影步幅为一且行宽是四的倍数。即使融合池化，也能直接取四列。 */
+    graph_dsp_pointwise(input + win.y * s->width + win.x, weights,
+                        (size_t)s->height * s->width, cfg->inputs, sums);
+
+    return 4;
+#endif
 #endif
 #if defined(GRAPH_USE_Q28_TILES) && GRAPH_USE_Q28_TILES
     const int32_t depthwise = cfg->groups == cfg->inputs && cfg->groups > 1;

@@ -19,7 +19,8 @@
 
 /* 窄图已证明每次扫描四列。让 GCC 在调用处看到卷积尺寸，同时只保留
  * 一份通道重编码代码，避免每个卷积都展开宽位运算及异常回退。 */
-#if defined(GRAPH_U8_HEAD) && defined(GRAPH_INLINE_POOL_ROWS) && GRAPH_USE_ARM_DSP \
+#if (defined(GRAPH_U8_HEAD) || (defined(GRAPH_M4_DYNAMIC) && defined(GRAPH_M4_INLINE_ROWS))) \
+    && defined(GRAPH_INLINE_POOL_ROWS) && GRAPH_USE_ARM_DSP \
     && __GNUC__ >= 8 && !defined(__clang__) && !defined(__OPTIMIZE_SIZE__) \
     && (NN_GRAPH_M_CORE == 4 || NN_GRAPH_M_CORE == 7)
 #define GRAPH_DYNAMIC_COLUMNS 1
@@ -664,6 +665,98 @@ typedef struct graph_pack_span {
     int32_t count;
 } graph_pack_span_t;
 
+/* 逐通道步长的深度卷积已有独立调度。普通卷积只展开短循环，
+ * 无激活层也可直接取高字，但必须保留负数并按对称 INT8 限幅。 */
+#if defined(GRAPH_M4_DYNAMIC) && !GRAPH_Q28_CHANNELS
+#define GRAPH_M4_PACK 1
+#if !GRAPH_Q28_RELU && !defined(GRAPH_U8_HEAD)
+#define GRAPH_M4_SIGNED_PACK 1
+#endif
+#endif
+
+/* 低字在前的布局允许一次解交织分出四个整数和四个余数。尺寸优先、
+ * 非 NEON 或无法确认字节序时保留逐元素编码。 */
+#if defined(GRAPH_NEON_SPATIAL_PACK) && defined(GRAPH_NEON_FAST) \
+    && defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) \
+    && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define GRAPH_NEON_PACK 1
+#endif
+
+#if GRAPH_USE_ARM_DSP || GRAPH_PACK_REFERENCE
+/* 半步已经加进偏置。低字为零表示恰好在中点，只有高字为奇数
+ * 时才减一，正负值都舍入到偶数。通过无符号移位提取高字。 */
+static inline int32_t graph_nearest_high(uint64_t raw)
+{
+    const uint32_t bits = (uint32_t)(raw >> 32);
+    int32_t high;
+
+    memcpy(&high, &bits, sizeof(high));
+
+#if defined(GRAPH_M4_PACK) || GRAPH_PACK_REFERENCE
+    const int32_t midpoint = (uint32_t)raw == 0u;
+
+    return high - (high & midpoint);
+#else
+    return high - ((uint32_t)raw == 0u && (high & 1));
+#endif
+}
+#endif
+
+#if defined(GRAPH_NEON_PACK)
+/* 同一输出通道共用倍率和偏置。两条长乘加链各处理两个 INT32，
+ * 低字为零时清除高字的最低位，负数中点也向偶数舍入。 */
+static inline int32x4_t graph_neon_round4(const int8_t *source, int32_t gain, int64x2_t bias)
+{
+    /* 按字节加载，不要求输入按字对齐，避免 AArch32 通过栈转存。 */
+    const int32x4_t sums = vreinterpretq_s32_s8(vld1q_s8(source));
+#if defined(__aarch64__)
+    const int64x2_t a = vmlal_n_s32(bias, vget_low_s32(sums), gain);
+    const int64x2_t b = vmlal_high_n_s32(bias, sums, gain);
+#else
+    const int32x2_t gains = vdup_n_s32(gain);
+    const int64x2_t a = vmlal_s32(bias, vget_low_s32(sums), gains);
+    const int64x2_t b = vmlal_s32(bias, vget_high_s32(sums), gains);
+#endif
+    const int32x4x2_t words = vuzpq_s32(vreinterpretq_s32_s64(a), vreinterpretq_s32_s64(b));
+    const uint32x4_t tie = vceqq_s32(words.val[0], vdupq_n_s32(0));
+
+    return vbicq_s32(words.val[1], vreinterpretq_s32_u32(vshrq_n_u32(tie, 31)));
+}
+
+/* 允许在累加区原位压缩。读完八个点积再写八个字节，尾部交给通用编码。
+ * 在收窄前显式限幅，避免改变处理器的累积饱和标志。 */
+static __attribute__((noinline)) void graph_neon_pack(const graph_pack_span_t *span,
+                                                       const graph_q28_filter_t *filter,
+                                                       int32_t gain, int64_t bias)
+{
+#if defined(GRAPH_U8_HEAD)
+    const int32_t offset = filter->activation == GRAPH_DYN_RELU_U8 ? 128 : 0;
+#else
+    const int32_t offset = 0;
+#endif
+    const int32_t low = filter->relu || offset ? 0 : -127;
+    const int32_t high = 127 + offset;
+    const int64x2_t base = vdupq_n_s64(bias);
+    const int32x4_t lower = vdupq_n_s32(low);
+    const int32x4_t upper = vdupq_n_s32(high);
+    const int8_t *source = span->source;
+    int8_t *output = span->output;
+    int32_t length = span->count;
+
+    for (; length >= 8; length -= 8) {
+        const int32x4_t a = graph_neon_round4(source, gain, base);
+        const int32x4_t b = graph_neon_round4(source + 16, gain, base);
+        const int32x4_t first = vminq_s32(vmaxq_s32(a, lower), upper);
+        const int32x4_t second = vminq_s32(vmaxq_s32(b, lower), upper);
+        const int16x8_t codes = vcombine_s16(vmovn_s32(first), vmovn_s32(second));
+
+        vst1_s8(output, vmovn_s16(vsubq_s16(codes, vdupq_n_s16((int16_t)offset))));
+        source += 32;
+        output += 8;
+    }
+}
+#endif
+
 /* 每读一个 INT32 才写一个字节，允许原地压缩。通过只读指针传递区间，
  * 在 32 位 Arm 上四个参数可放入寄存器。循环只移动本地指针。 */
 static GRAPH_DYNAMIC_PACK void graph_q28_pack_channel(const graph_q28_filter_t *filter,
@@ -673,7 +766,7 @@ static GRAPH_DYNAMIC_PACK void graph_q28_pack_channel(const graph_q28_filter_t *
     const graph_q28_row_t row = graph_q28_prepare(filter, oc, scale);
     const int8_t *source = span->source;
     int8_t *buffer = span->output;
-    const int32_t area = span->count;
+    int32_t area = span->count;
 
 #if defined(GRAPH_GATE_NARROW)
     /* 每个通道只判一次增益范围。点积与增益做 32×32→64 乘加，偏置仍为
@@ -718,7 +811,7 @@ static GRAPH_DYNAMIC_PACK void graph_q28_pack_channel(const graph_q28_filter_t *
     }
 
 #endif
-#if GRAPH_USE_ARM_DSP
+#if GRAPH_USE_ARM_DSP || defined(GRAPH_NEON_PACK)
     /* 把不超过 32 位小数的常量系数无损对齐到高字，低字用于判断半码。
      * 对齐后乘数至多 2^30，偏置小于 2^62，长乘加及半步均可表示。 */
     const int32_t shift = GRAPH_AFFINE_BITS <= 32 ? 32 - GRAPH_AFFINE_BITS : 0;
@@ -727,9 +820,15 @@ static GRAPH_DYNAMIC_PACK void graph_q28_pack_channel(const graph_q28_filter_t *
     const int64_t bias_limit = INT64_C(1) << (62 - shift);
 
     if (GRAPH_AFFINE_BITS <= 32 && row.bits == GRAPH_AFFINE_BITS
+#if defined(GRAPH_NEON_PACK)
+            && area >= 8
+#endif
             && (filter->activation == GRAPH_DYN_RELU
 #if defined(GRAPH_U8_HEAD)
             || filter->activation == GRAPH_DYN_RELU_U8
+#endif
+#if defined(GRAPH_M4_SIGNED_PACK) || (defined(GRAPH_NEON_PACK) && !GRAPH_Q28_RELU)
+            || filter->activation == GRAPH_DYN_IDENTITY
 #endif
             )
             && row.multiplier >= -gain_limit && row.multiplier <= gain_limit
@@ -737,6 +836,17 @@ static GRAPH_DYNAMIC_PACK void graph_q28_pack_channel(const graph_q28_filter_t *
         const int32_t gain = (int32_t)row.multiplier * align;
         const int64_t bias = row.offset * align + INT64_C(0x80000000);
 
+#if defined(GRAPH_NEON_PACK)
+        const int32_t packed = area - area % 8;
+
+        graph_neon_pack(span, filter, gain, bias);
+        source += (size_t)packed * sizeof(int32_t);
+        buffer += packed;
+        area -= packed;
+#else
+#if defined(GRAPH_M4_PACK) && GRAPH_Q28_RELU
+#pragma GCC unroll 4
+#endif
         for (int32_t i = 0; i < area; i++) {
             int32_t sum;
 
@@ -744,24 +854,24 @@ static GRAPH_DYNAMIC_PACK void graph_q28_pack_channel(const graph_q28_filter_t *
             source += sizeof(sum);
 
             const uint64_t raw = (uint64_t)((int64_t)sum * gain + bias);
-            const uint32_t bits = (uint32_t)(raw >> 32);
-            int32_t high;
+            const int32_t code = graph_nearest_high(raw);
 
-            memcpy(&high, &bits, sizeof(high));
-
-            const int32_t code = high - ((uint32_t)raw == 0u && (high & 1));
 #if defined(GRAPH_U8_HEAD)
             *buffer++ = filter->activation == GRAPH_DYN_RELU_U8
                 ? (int8_t)((int32_t)__usat(code, 8) - 128) : (int8_t)__usat(code, 7);
+#elif defined(GRAPH_M4_SIGNED_PACK)
+            *buffer++ = filter->relu ? (int8_t)__usat(code, 7)
+                                     : (int8_t)__ssat(code < -127 ? -127 : code, 8);
 #else
             *buffer++ = (int8_t)__usat(code, 7);
 #endif
         }
 
         return;
+#endif
     }
 
-#if ((-3 >> 1) == -2)
+#if GRAPH_USE_ARM_DSP && ((-3 >> 1) == -2)
     if (row.bits >= 32 && row.offset < (INT64_C(1) << 61)
             && (filter->activation == GRAPH_DYN_RELU
                 || filter->activation == GRAPH_DYN_RELU_U8)) {
