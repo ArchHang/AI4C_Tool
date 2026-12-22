@@ -29,6 +29,12 @@
 #include "kernels/nn_affine_u8.h"
 #include "kernels/nn_dot.h"
 #include "kernels/nn_fir_f32.h"
+#if NN_HAS_NEON && defined(__aarch64__) && !defined(__OPTIMIZE_SIZE__)
+#define NN_F32_DOT_NEON 1
+#define NN_F32_WINDOW_NEON 1
+#endif
+#include "kernels/nn_f32_dot.h"
+#include "kernels/nn_f32_window.h"
 #include "kernels/nn_requant.h"
 #include "kernels/nn_silu_s8.h"
 #include "nn_math.h"
@@ -144,6 +150,9 @@ typedef struct nn_conv_f32_context {
     uint32_t input_plane;
     uint32_t kernel_plane;
     uint32_t weights_per_filter;
+#if !defined(__OPTIMIZE_SIZE__)
+    int blocked;
+#endif
 } nn_conv_f32_context_t;
 
 static int32_t nn_conv_f32_validate(const conv2d_data_t *input, const conv2d_config_t *config,
@@ -262,6 +271,80 @@ static inline void nn_conv_f32_add_tap(const float *restrict input, float weight
     }
 }
 
+#if !defined(__OPTIMIZE_SIZE__)
+/* 同尺寸卷积可直接把整组输出保留在寄存器中。只对有限权重显式补零，
+ * 避免改变越界位置跳过 NaN/Inf 乘积的语义。其他形状仍按有效区间计算。 */
+static int nn_conv_f32_blocks(const nn_conv_f32_context_t *geometry, const float *weights)
+{
+    const conv2d_config_t *config = geometry->config;
+    const uint32_t k = config->filter->col;
+
+    if (config->stride != 1u || (k != 3u && k != 5u) || config->pad != k / 2u
+        || config->filter->row != k || geometry->columns % 4u != 0) {
+        return 0;
+    }
+
+    for (uint32_t i = 0; i < geometry->weights_per_filter; i++) {
+        if (!isfinite(weights[i])) {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+/* 通道、核行、核列的求和顺序与通用路径一致。每次只写回四或八个最终和。 */
+static void nn_conv_f32_block_row(const nn_conv_f32_context_t *geometry, const float *weights,
+                                  int32_t y, float *output)
+{
+    const conv2d_data_t *input = geometry->input;
+    const int32_t width = (int32_t)input->col;
+    const int32_t k = (int32_t)geometry->config->filter->col;
+    const int32_t first = y < 0 ? -y : 0;
+    const int32_t available = (int32_t)input->row - y;
+    const int32_t end = available < k ? available : k;
+
+    for (int32_t x = 0; x < width;) {
+        const nn_f32_window_t win = {x, width, k};
+        float sums[4] = {0};
+#if defined(NN_F32_WINDOW_NEON) && NN_F32_WINDOW_NEON
+        float32x4x2_t pair = {0};
+#endif
+
+        for (uint32_t ic = 0; ic < input->channel; ic++) {
+            const float *plane = input->data + ic * geometry->input_plane;
+            const float *kernel = weights + ic * geometry->kernel_plane;
+
+            for (int32_t ky = first; ky < end; ky++) {
+                const float *row = plane + (y + ky) * width + x;
+                const float *tap = kernel + ky * k;
+
+#if defined(NN_F32_WINDOW_NEON) && NN_F32_WINDOW_NEON
+                if (width - x >= 8) {
+                    nn_f32_window8(&pair, row, tap, &win);
+                    continue;
+                }
+
+#endif
+                nn_f32_window4(sums, row, tap, &win);
+            }
+        }
+
+#if defined(NN_F32_WINDOW_NEON) && NN_F32_WINDOW_NEON
+        if (width - x >= 8) {
+            vst1q_f32(output + x, pair.val[0]);
+            vst1q_f32(output + x + 4, pair.val[1]);
+            x += 8;
+            continue;
+        }
+
+#endif
+        memcpy(output + x, sums, sizeof(sums));
+        x += 4;
+    }
+}
+#endif
+
 static void nn_conv_f32_row(const nn_conv_f32_context_t *geometry, const float *weights,
                             int32_t origin_row, float *output)
 {
@@ -269,6 +352,13 @@ static void nn_conv_f32_row(const nn_conv_f32_context_t *geometry, const float *
     const conv2d_config_t *config = geometry->config;
     const conv2d_filter_t *filter = config->filter;
     const nn_conv_f32_scan_t scan = {input->col, geometry->columns, config->stride, config->pad};
+
+#if !defined(__OPTIMIZE_SIZE__)
+    if (geometry->blocked) {
+        nn_conv_f32_block_row(geometry, weights, origin_row, output);
+        return;
+    }
+#endif
 
     for (uint32_t col = 0; col < geometry->columns; col++) {
         output[col] = 0.0f;
@@ -334,6 +424,10 @@ int conv2d_bn_no_bias(conv2d_data_t *input, conv2d_config_t *config, conv2d_data
 
             nn_fir_accumulate(input->data, weights, plane, &fir);
         } else {
+#if !defined(__OPTIMIZE_SIZE__)
+            geometry.blocked = nn_conv_f32_blocks(&geometry, weights);
+#endif
+
             for (uint32_t row = 0; row < geometry.rows; row++) {
                 float *result = plane + row * geometry.columns;
                 const int32_t origin = (int32_t)(row * config->stride) - pad_rows;
@@ -1909,41 +2003,21 @@ int linear_layer(float *inp, linear_param_t *linear_config, float *output)
 
     /* 每次读入一个特征，同时更新四行。各行仍从偏置开始按列累加，保留浮点求和顺序。 */
     for (; rows - row >= 4u; row += 4u) {
-        float a0 = linear_config->bias[row];
-        float a1 = linear_config->bias[row + 1];
-        float a2 = linear_config->bias[row + 2];
-        float a3 = linear_config->bias[row + 3];
-        const float *w0 = weights + row * columns;
-        const float *w1 = w0 + columns;
-        const float *w2 = w1 + columns;
-        const float *w3 = w2 + columns;
+        float sums[4];
 
-        for (uint32_t col = 0; col < columns; col++) {
-            const float xv = values[col];
+        memcpy(sums, linear_config->bias + row, sizeof(sums));
+        nn_f32_dot_four(values, weights + row * columns, columns, sums);
 
-            a0 += w0[col] * xv;
-            a1 += w1[col] * xv;
-            a2 += w2[col] * xv;
-            a3 += w3[col] * xv;
-        }
-
-        if (!isfinite(a0) || !isfinite(a1) || !isfinite(a2) || !isfinite(a3)) {
+        if (!isfinite(sums[0]) || !isfinite(sums[1]) || !isfinite(sums[2]) || !isfinite(sums[3])) {
             return CNN_DATA_EXCEPTION;
         }
 
-        result[row] = a0;
-        result[row + 1] = a1;
-        result[row + 2] = a2;
-        result[row + 3] = a3;
+        memcpy(result + row, sums, sizeof(sums));
     }
 
     for (; row < rows; row++) {
-        float acc = linear_config->bias[row];
-        const float *weight_row = weights + row * columns;
-
-        for (uint32_t col = 0; col < columns; col++) {
-            acc += values[col] * weight_row[col];
-        }
+        const float acc = nn_f32_dot(values, weights + row * columns, columns,
+                                     linear_config->bias[row]);
 
         if (!isfinite(acc)) {
             return CNN_DATA_EXCEPTION;

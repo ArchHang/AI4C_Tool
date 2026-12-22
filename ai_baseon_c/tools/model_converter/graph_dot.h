@@ -30,32 +30,18 @@
 #define GRAPH_USE_AVX2 0
 #endif
 
-/* 外部开关只能关闭已具备的能力，不能让便携包或不匹配的编译目标使用扩展。 */
-#if defined(GRAPH_ALLOW_SIMD) && GRAPH_ALLOW_SIMD                                                  \
-    && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE)                                         \
-    && (!defined(NN_FORCE_SCALAR) || !NN_FORCE_SCALAR)                                             \
-    && (!defined(NN_BACKEND) || (defined(NN_BACKEND_AUTO) && NN_BACKEND == NN_BACKEND_AUTO)        \
-        || NN_BACKEND == 2 || NN_BACKEND == 3)                                                     \
-    && (defined(__GNUC__) || defined(__clang__))
-#define GRAPH_ARM_ALLOWED 1
-#else
-#define GRAPH_ARM_ALLOWED 0
-#endif
+#include "graph_arm.h"
 
-#if GRAPH_ARM_ALLOWED && defined(__ARM_NEON) && __ARM_NEON                                         \
-    && (!defined(NN_BACKEND) || NN_BACKEND != 2) && (!defined(NN_HAS_NEON) || NN_HAS_NEON)         \
-    && (!defined(NN_USE_NEON) || NN_USE_NEON)                                                      \
-    && (!defined(NN_GRAPH_USE_NEON) || NN_GRAPH_USE_NEON)
-#include <arm_neon.h>
-
+/* 整数图按编码位宽确定窗口大小，纯浮点图不引入这些分块开关。 */
+#if GRAPH_ARM_NEON
 #define GRAPH_USE_NEON 1
 #else
 #define GRAPH_USE_NEON 0
 #endif
-
-/* 不从核心名称推断指令集。允许用同一导出包比较基础和优化调度。 */
-#if defined(NN_GRAPH_NEON_TUNE) && NN_GRAPH_NEON_TUNE != 0 && NN_GRAPH_NEON_TUNE != 1
-#error "NN_GRAPH_NEON_TUNE must be 0 or 1"
+#if GRAPH_ARM_DSP
+#define GRAPH_USE_ARM_DSP 1
+#else
+#define GRAPH_USE_ARM_DSP 0
 #endif
 
 #if GRAPH_USE_NEON && defined(GRAPH_NEON_CANDIDATE) && !GRAPH_INT16 && !defined(__OPTIMIZE_SIZE__) \
@@ -63,18 +49,13 @@
 #define GRAPH_NEON_FAST 1
 #endif
 
-#if GRAPH_ARM_ALLOWED && defined(__ARM_ARCH_PROFILE) && (__ARM_ARCH_PROFILE == 'M')                \
-    && defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP && defined(__ARM_FEATURE_SIMD32)            \
-    && __ARM_FEATURE_SIMD32 && defined(__BYTE_ORDER__)                                             \
-    && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && (!defined(NN_BACKEND) || NN_BACKEND != 3)      \
-    && (!defined(NN_HAS_ARM_DSP) || NN_HAS_ARM_DSP)                                                \
-    && (!defined(NN_USE_ARM_DSP) || NN_USE_ARM_DSP)                                                \
-    && (!defined(NN_GRAPH_USE_ARM_DSP) || NN_GRAPH_USE_ARM_DSP)
-#include <arm_acle.h>
-
-#define GRAPH_USE_ARM_DSP 1
-#else
-#define GRAPH_USE_ARM_DSP 0
+/* 按字节拼接的窗口仅限小端。AArch32 和 AArch64 共用基础 NEON 指令。 */
+#if defined(GRAPH_NEON_FAST) && defined(__BYTE_ORDER__)                                           \
+    && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define GRAPH_NEON_WINDOWS 1
+#if defined(__aarch64__)
+#define GRAPH_NEON_A64 1
+#endif
 #endif
 
 /* 让 Arm Compiler 在短图上同时看到卷积参数和窗口边界。只在已启用 DSP 的
@@ -139,11 +120,23 @@
 #else
 #define GRAPH_S16_PAIR_MIN 32
 #endif
+
+/* M7 的混合图在导出时为每层选用单行或双行。显式指定双行开关时，
+ * 省略逐层提示，让同一模型能对照测试固定策略和自动策略。 */
 #ifndef NN_GRAPH_DUAL_ROW
+#if (defined(GRAPH_M7_DENSE_PAIR) || defined(GRAPH_M7_MIXED_PAIR)) && NN_GRAPH_M_CORE == 7         \
+    && GRAPH_USE_ARM_DSP && defined(__GNUC__) && !defined(__clang__) && defined(__OPTIMIZE__)      \
+    && !defined(__OPTIMIZE_SIZE__)
+#if defined(GRAPH_M7_MIXED_PAIR)
+#define GRAPH_DENSE_DISPATCH 1
+#endif
+#define NN_GRAPH_DUAL_ROW 1
+#else
 #define NN_GRAPH_DUAL_ROW                                                                          \
     (GRAPH_USE_NEON || GRAPH_PACK_REFERENCE || NN_GRAPH_M_CORE == 4 || GRAPH_USE_NUCLEI            \
      || GRAPH_USE_RVV || GRAPH_USE_AVX2 || GRAPH_INLINE_DIRECTIONS                                 \
-     || (GRAPH_INT16 && NN_GRAPH_M_CORE == 7))
+     || (GRAPH_USE_ARM_DSP && NN_GRAPH_M_CORE == 0) || (GRAPH_INT16 && NN_GRAPH_M_CORE == 7))
+#endif
 #endif
 #if NN_GRAPH_DUAL_ROW != 0 && NN_GRAPH_DUAL_ROW != 1
 #error "NN_GRAPH_DUAL_ROW must be 0 or 1"
@@ -203,12 +196,15 @@ static inline int64_t graph_dot_s16(const int16_t *input, const int16_t *weights
     }
 #elif GRAPH_USE_NEON
     int64x2_t lanes = vdupq_n_s64(0);
+    /* 以完整向量的结束位置为界，避免优化器对无符号剩余长度作回绕推断。 */
+    const size_t end4 = count - count % 4u;
 
 #if !defined(__OPTIMIZE_SIZE__)
     /* 高低半向量各自累加，INT16 的两个满幅乘积不能先在 INT32 中相加。 */
     int64x2_t high = lanes;
+    const size_t end8 = count - count % 8u;
 
-    for (; count - i >= 8u; i += 8u) {
+    for (; i < end8; i += 8u) {
         const int16x8_t x = vld1q_s16(input + i);
         const int16x8_t w = vld1q_s16(weights + i);
 
@@ -218,7 +214,7 @@ static inline int64_t graph_dot_s16(const int16_t *input, const int16_t *weights
 
     lanes = vaddq_s64(lanes, high);
 #endif
-    for (; count - i >= 4u; i += 4u) {
+    for (; i < end4; i += 4u) {
         const int32x4_t product = vmull_s16(vld1_s16(input + i), vld1_s16(weights + i));
 
         lanes = vpadalq_s32(lanes, product);
@@ -250,7 +246,53 @@ static inline int64_t graph_dot_s16(const int16_t *input, const int16_t *weights
 
 #define graph_dot_codes graph_dot_s16
 
-#if GRAPH_USE_ARM_DSP && GRAPH_LINEAR && !defined(__OPTIMIZE_SIZE__) && NN_GRAPH_DUAL_ROW          \
+#if GRAPH_USE_NEON && GRAPH_LINEAR && !defined(__OPTIMIZE_SIZE__)                                  \
+    && NN_GRAPH_DUAL_ROW && GRAPH_S16_PAIR_WIDTH >= GRAPH_S16_PAIR_MIN
+#define GRAPH_S16_PAIR 1
+
+/* 两行权重共用连续八个输入。分别宽化低半与高半，避免满幅乘积相加溢出。 */
+static inline void graph_dense_pair(const int16_t *input, const int16_t *weights, int32_t size,
+                                    int64_t sums[2])
+{
+    const int16_t *next = weights + size;
+    int64x2_t a = vdupq_n_s64(0);
+    int64x2_t b = vdupq_n_s64(0);
+    int64x2_t c = vdupq_n_s64(0);
+    int64x2_t d = vdupq_n_s64(0);
+    const int32_t end8 = size - size % 8;
+    int32_t i = 0;
+
+    for (; i < end8; i += 8) {
+        const int16x8_t x = vld1q_s16(input + i);
+        const int16x8_t u = vld1q_s16(weights + i);
+        const int16x8_t v = vld1q_s16(next + i);
+
+        a = vpadalq_s32(a, vmull_s16(vget_low_s16(x), vget_low_s16(u)));
+        b = vpadalq_s32(b, graph_mull_hi_s16(x, u));
+        c = vpadalq_s32(c, vmull_s16(vget_low_s16(x), vget_low_s16(v)));
+        d = vpadalq_s32(d, graph_mull_hi_s16(x, v));
+    }
+
+    /* 导出器允许四的倍数。剩下的四项也先宽乘，再成对累加到 64 位。 */
+    if (size - i >= 4) {
+        const int16x4_t x = vld1_s16(input + i);
+
+        a = vpadalq_s32(a, vmull_s16(x, vld1_s16(weights + i)));
+        c = vpadalq_s32(c, vmull_s16(x, vld1_s16(next + i)));
+        i += 4;
+    }
+
+    a = vaddq_s64(a, b);
+    c = vaddq_s64(c, d);
+    sums[0] = vgetq_lane_s64(a, 0) + vgetq_lane_s64(a, 1);
+    sums[1] = vgetq_lane_s64(c, 0) + vgetq_lane_s64(c, 1);
+
+    for (; i < size; i++) {
+        sums[0] += (int32_t)input[i] * weights[i];
+        sums[1] += (int32_t)input[i] * next[i];
+    }
+}
+#elif GRAPH_USE_ARM_DSP && GRAPH_LINEAR && !defined(__OPTIMIZE_SIZE__) && NN_GRAPH_DUAL_ROW       \
     && GRAPH_S16_PAIR_WIDTH >= GRAPH_S16_PAIR_MIN
 #define GRAPH_S16_PAIR 1
 

@@ -153,8 +153,11 @@ def _compiled_runs(study: dict, timings: dict, allowed: list[dict]):
     return distinct, feasible, shared, metrics, series, samples
 
 
-def select_joint(study: dict, timings: dict, allowed: list[dict]) -> dict:
-    """Rank by actual median, then tail, RAM and Flash for exact ties."""
+def select_joint(study: dict, timings: dict, allowed: list[dict], *,
+                 slack_pct: int = 0) -> dict:
+    """Optionally trade bounded median and p95 latency for lower Flash and RAM."""
+    if type(slack_pct) is not int or not 0 <= slack_pct <= 5:
+        raise ConversionError("Latency slack must be an integer from 0 to 5")
     rows, eligible, context, metrics, _, samples = _compiled_runs(
         study, timings, allowed)
 
@@ -164,9 +167,18 @@ def select_joint(study: dict, timings: dict, allowed: list[dict]) -> dict:
                 rows[name]["ram_bytes"], rows[name]["flash_bytes"], name)
 
     order = sorted(eligible, key=rank)
-    return {"selected": order[0], "samples": samples, "context": context,
+    fastest = selected = order[0]
+    if slack_pct:
+        # Keep the same reference for both limits. A small median must not
+        # conceal an unrestricted slowdown on the longest frames.
+        near = [key for key in order if all(
+            metrics[key][field] * 100 <= metrics[fastest][field] * (100 + slack_pct)
+            for field in ("median_cycles", "p95_cycles_nearest_rank"))]
+        selected = min(near, key=lambda k: (rows[k]["flash_bytes"], rows[k]["ram_bytes"], rank(k)))
+    return {"selected": selected, "fastest": fastest, "latency_slack_pct": slack_pct,
+            "samples": samples, "context": context,
             "candidates": [metrics[key] for key in order],
-            "scope": "Measured median for these inputs and eligible objects only."}
+            "scope": "Measured median and p95 for these inputs and eligible objects only."}
 
 
 def select_compiled(study: dict, timings: dict, allowed: list[dict]) -> dict:

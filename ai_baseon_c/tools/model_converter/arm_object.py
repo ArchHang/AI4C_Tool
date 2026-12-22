@@ -36,18 +36,21 @@ class Toolchain:
     version: str
 
     @classmethod
-    def locate(cls, compiler: str, work: Path) -> "Toolchain":
+    def locate(cls, compiler: str, work: Path, *, aarch64: bool = False) -> "Toolchain":
         path = shutil.which(str(compiler))
         if not path:
             raise ConversionError("Arm GCC not found. Supply --compiler with its full path.")
         gcc = Path(path).absolute()
-        if gcc.name.lower() not in ("arm-none-eabi-gcc", "arm-none-eabi-gcc.exe"):
-            raise ConversionError("Select arm-none-eabi-gcc")
-        objdump = gcc.with_name("arm-none-eabi-objdump" + gcc.suffix)
+        machine = "aarch64-none-elf" if aarch64 else "arm-none-eabi"
+        if gcc.name.lower() not in (machine + "-gcc", machine + "-gcc.exe"):
+            raise ConversionError(f"Select {machine}-gcc for this core")
+        objdump = gcc.with_name(machine + "-objdump" + gcc.suffix)
         if not objdump.is_file():
             raise ConversionError(f"Missing {objdump.name} next to the compiler")
-        if _run([gcc, "-dumpmachine"], work).strip() != "arm-none-eabi":
-            raise ConversionError("Expected an arm-none-eabi compiler")
+        # Vitis ships the same bare-metal ABI with a vendor triplet.
+        vendor = "aarch64-xilinx-elf" if aarch64 else "arm-xilinx-eabi"
+        if _run([gcc, "-dumpmachine"], work).strip() not in (machine, vendor):
+            raise ConversionError(f"Compiler target must be {machine} or {vendor}")
         version = _run([gcc, "-dumpfullversion"], work).strip()
         if not re.fullmatch(r"\d+(?:\.\d+){1,2}", version):
             raise ConversionError("Unrecognized Arm GCC version")
@@ -138,10 +141,10 @@ def inspect_stack(text: str) -> dict:
 
 def inspect_sections(text: str) -> dict:
     """Count instructions in disassembled code, not dynamic executions or cycles."""
-    if "file format elf32-littlearm" not in text:
+    if not re.search(r"file format (?:elf32-littlearm|elf64-littleaarch64)\s", text):
         raise ConversionError("Expected a little-endian Arm ELF object")
     lines = text.splitlines()
-    load = code = instructions = stack = dsp = 0
+    load = code = instructions = stack = dsp = vector_mac = 0
     in_code = False
     for index, line in enumerate(lines):
         if line.startswith("Disassembly of section "):
@@ -165,7 +168,10 @@ def inspect_sections(text: str) -> dict:
         instructions += 1
         stack += int(bool(re.search(r"\[sp(?:\]|,)", operands)))
         dsp += int(mnemonic.startswith(("smlad", "smlald")))
+        vector_mac += int(mnemonic in ("vmull", "vmlal", "smull", "smull2", "smlal",
+                                      "smlal2", "sdot") and bool(re.search(r"\b[qv]\d+", operands)))
     if not instructions or not code or load < code:
         raise ConversionError("Missing Arm code or load sections in objdump output")
     return {"load_bytes": load, "code_bytes": code, "instructions": instructions,
-            "sp_relative_instructions": stack, "dual_mac_instructions": dsp}
+            "sp_relative_instructions": stack, "dual_mac_instructions": dsp,
+            "neon_widen_or_dot_instructions": vector_mac}

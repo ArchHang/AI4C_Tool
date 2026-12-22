@@ -58,11 +58,13 @@ def _spatial_config(spec, node):
     return kind, spatial, other
 
 
-def config_decl(spec, index, node, plan):
+def config_decl(spec, index, node, plan, pair=False):
     if node["op"] == "linear":
         shape = tensor_shape(spec, node["inputs"][0])
         rows = 1 if index in plan.dense_rows else math.prod(shape[:-1])
         dims = f"{rows}, {shape[-1]}, {node['shape'][-1]}"
+        if plan.q28 and not plan.scales:
+            dims += f" GRAPH_DENSE_HINT({index}, {int(pair)})"
         return f"static const graph_dense_t graph_cfg_{index} = {{{dims}}};"
     kind, spatial, other = _spatial_config(spec, node)
     if kind == "conv" and plan.resizes:
@@ -82,13 +84,15 @@ def config_decl(spec, index, node, plan):
     return f"static const graph_{kind}_t graph_cfg_{index} = {{{{{dimensions}}}, {fields}}};"
 
 
-def _conv_source(numeric, operators, graph_ops, static_planes=False, regular=None):
+def _conv_source(numeric, operators, graph_ops, static_planes=False, regular=None, *, quad=False):
     quantized = numeric is not None
     kind = numeric.name if quantized else "fp32"
     source = embedded_source(_TEMPLATES / "graph_conv.c.in")
+    if quad and "conv2d" in operators:
+        source = embedded_source(_TEMPLATES / "graph_quad.c.in") + "\n" + source
     values = {"KIND": kind, "TYPE": kind + "_t" if quantized else "float",
               "ACC": f"int{numeric.accumulator_bits}_t" if quantized else "float",
-              "QUANT": "1" if quantized else "0",
+              "QUANT": "1" if quantized else "0", "KIND_UPPER": kind.upper(),
               "SCALE_MEMBER": "\n    const float *scales;" if quantized else "",
               "SCALE_ARG": "float input_scale, " if quantized else "",
               "VALUE": "graph_rescale(sum, params->scales[oc], input_scale)" if quantized else "sum"}
@@ -198,6 +202,46 @@ def _row_width(spec, indices, *, separable=False):
     return width
 
 
+def _centered_windows(spec, plan, goal):
+    """Collect (kernel, stride, input width) for safe four- and eight-column scans."""
+    if goal == "flash" or plan.scales or plan.has_resize_window:
+        return {}
+    windows = {}
+    for i, node in enumerate(spec.metadata["nodes"]):
+        if node["op"] != "conv2d":
+            continue
+        _, shape, _ = _spatial_config(spec, node)
+        width, k, stride = shape[1], shape[4], shape[7]
+        if (k, stride) not in ((3, 1), (5, 1), (5, 2)) or width < 4 * stride:
+            continue
+        if shape[5:] == [k, stride, stride, k // 2, k // 2, 1, 1]:
+            windows[i] = k, stride, width
+    return windows
+
+
+def _schedule_five(spec, plan, flags, indices, windows):
+    """A stride-two Neon load requires sixteen real input bytes on its first block."""
+    five = {i: stride for i, (k, stride, width) in windows.items()
+            if k == 5 and (stride == 1 or width >= 16)}
+    strides = {five[i] for i in indices if i in five}
+    if not strides:
+        return
+    flags["FIVE_WINDOWS"] = True
+    flags["FIVE_ONLY"] = all(i in five for i in indices)
+    flags["FIVE_STEP"] = next(iter(strides)) if len(strides) == 1 else 0
+    nodes = spec.metadata["nodes"]
+    if any(nodes[i]["attrs"]["groups"] > 1 for i in indices if i in five):
+        flags["FIVE_GROUPS"] = True
+    if any(i not in plan.q28 for i in indices if i in five):
+        flags["FIVE_OUTPUT"] = True
+    if (flags.get("NEON_CANDIDATE") and flags["FIVE_ONLY"] and strides == {1}
+            and all(nodes[i]["shape"][0] == 1 and nodes[i]["shape"][-1] == 8 for i in indices)
+            and any(i in plan.q28 and plan.q28[i].pool is not None
+                    and nodes[i]["attrs"]["groups"] == 1
+                    and nodes[i]["shape"][1] % 2 == 0 for i in indices)):
+        flags["FIVE_POOL"] = True
+
+
 def _schedule_rows(spec, plan, flags, indices, target):
     """Keep graph proofs independent of the compiler's ISA selection."""
     if plan.has_resize_window or plan.packed or not flags["Q28_RELU"]:
@@ -238,13 +282,14 @@ def _schedule_rows(spec, plan, flags, indices, target):
             flags["M4_INLINE_ROWS"] = True
     # A full Neon vector covers one row even when no layer fuses a pool.
     # RVV retains its own dispatch for variable-length vectors.
-    if (flags.get("NEON_CANDIDATE") and width == 8
-            and all(plan.q28[i].pool is None for i in indices)):
+    if flags.get("NEON_CANDIDATE") and width == 8:
         flags["NEON_ROWS"] = True
     if len(indices) < 2:
         return
-    if (dsp and not width and _row_width(spec, indices, separable=True)
-            and plan.q28[indices[-1]].pool is not None):
+    separate = 0 if width else _row_width(spec, indices, separable=True)
+    if flags.get("NEON_CANDIDATE") and separate == 8:
+        flags["NEON_SEPARABLE_ROWS"] = True
+    if dsp and separate and plan.q28[indices[-1]].pool is not None:
         flags["SEPARABLE_ROWS"] = True
     if not width or not any(
             graph_q28.pool3_eligible(spec, plan, i) for i in indices):
@@ -255,6 +300,16 @@ def _schedule_rows(spec, plan, flags, indices, target):
     if width == 8 and (target == "auto"
                        or (profile and profile.backend in ("neon", "rvv"))):
         flags["VECTOR_ROWS"] = True
+
+
+def _schedule_dense(flags, candidates):
+    """Omit the mixed dispatch and its constant field on uniform graphs."""
+    layers = candidates["kernel_candidates"].get("dense_layers", ())
+    choices = {layer["m7_pair"] for layer in layers
+               if not layer["replay"] and layer["outputs"] >= 4
+               and layer["width"] >= (32 if layer["rescaled"] else 64)}
+    if True in choices:
+        flags["M7_MIXED_PAIR" if False in choices else "M7_DENSE_PAIR"] = True
 
 
 def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
@@ -271,10 +326,29 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
              "WIDE_RESCALE": wide_rescale, "POOL": bool(ops & POOL),
              "ADAPTIVE": bool(ops & ADAPTIVE_AVG),
              "ALLOW_SIMD": arm_simd,
-             "ALLOW_M_CORE": target == "auto" or (arm is not None and arm.schedule != 0),
+             "ALLOW_M_CORE": target == "auto" or bool(arm and (arm.schedule or arm.cpu == "cortex-m33")),
              "POST": bool(plan.fused.keys() - plan.deferred),
              "HARDSWISH": "hardswish" in ops, "HARDSIGMOID": "hardsigmoid" in ops}
     flags["STATIC_PLANES"] = bool(plan.per_channel and plan.scales)
+    windows = _centered_windows(spec, plan, goal)
+    # A mixed tap count requires a branch per row. Depthwise integer windows
+    # have only one input plane per group and cannot amortize a long prologue.
+    unit_stride = [i for i, (_, stride, _) in windows.items() if stride == 1]
+    depthwise = unit_stride and all(
+        i in plan.q28 and nodes[i]["attrs"]["groups"] > 1
+        and nodes[i]["attrs"]["groups"] == tensor_shape(spec, nodes[i]["inputs"][0])[1]
+        for i in unit_stride
+    )
+    if depthwise or len({windows[i][0] for i in unit_stride}) > 1:
+        flags["QUAD_LOOP"] = True
+    if any(stride == 2 for _, stride, _ in windows.values()):
+        flags["STRIDE_TWO_5"] = True
+    if (precision in ("fp32", "int16", "both")
+            and any((stride, width) == (1, 8) for _, stride, width in windows.values())):
+        flags["FULL_ROW_8"] = True
+    if (precision in ("fp32", "both")
+            and any(stride == 1 and width > 8 for _, stride, width in windows.values())):
+        flags["FP32_LONG_ROW"] = True
     if (goal != "flash" and precision in ("int8", "both")
             and (target == "auto" or (arm and arm.backend == "neon"))):
         flags["NEON_CANDIDATE"] = True
@@ -406,10 +480,20 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
                      Q28_CONV=bool(regular_convs),
                      Q28_LINEAR=bool(families["linear"]))
         if goal != "flash" and precision == "int8" and not ops & RECURRENT:
+            if (dsp and (target == "auto" or (arm and arm.schedule == 7))
+                    and flags["Q28_LINEAR"] and not flags["CONV"] and not plan.scales):
+                _schedule_dense(flags, candidates)
             if (regular_convs and dsp and (target == "auto" or (arm and arm.schedule == 4))
                     and not (plan.scales or plan.recompute or plan.has_resize_window)):
                 flags["M4_CANDIDATE"] = True
             _schedule_rows(spec, plan, flags, regular_convs, target)
+            # A mixed graph can still contain full eight-column 3x3 rows.
+            # Keep the cheaper whole-graph dispatch when all rows already qualify.
+            if (flags.get("NEON_CANDIDATE") and not flags.get("NEON_ROWS")
+                    and not flags.get("NEON_SEPARABLE_ROWS") and not flags.get("VECTOR_ROWS")
+                    and any(windows[i][0] == 3 and windows[i][2] >= 8
+                            for i in regular_convs if i in windows)):
+                flags["NEON_STRIPS"] = True
             if flags.get("M4_CANDIDATE") and not flags["Q28_CHANNELS"]:
                 # Three inlined convolutions or a single four-column tile
                 # incur higher code growth than the two-tile schedule.
@@ -418,6 +502,12 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
                         or (flags.get("COMPACT_POOL_ROWS") and len(regular_convs) == 2)
                         or (goal == "speed" and len(regular_convs) <= 2)):
                     flags["M4_ROW_MAC"] = True
+    if arm_simd and windows and precision in ("int8", "both"):
+        # The accumulation window is independent of the destination format.
+        # Include every integer convolution before dropping geometry checks.
+        convs = [i for i, node in enumerate(nodes)
+                 if node["op"] in ("conv1d", "conv2d") and i not in float_nodes]
+        _schedule_five(spec, plan, flags, convs, windows)
     if flags["ADAPTIVE"]:
         # The last exclusive endpoint has the largest numerator on each axis.
         flags["ADAPTIVE_32"] = all(
@@ -437,6 +527,8 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
     if (ops & (RECURRENT_CELLS | {"sigmoid", "tanh", "silu"} | EXTRA_ACTIVATIONS | PROBABILITIES)
             or ("abs" in ops and precision != "fp32")):
         code.append(embedded_source(LIBRARY / "src/nn_math.h"))
+    if ops & (AFFINE | RECURRENT):
+        code.append(embedded_source(_TEMPLATES / "graph_arm.h"))
     code.append(embedded_source(_TEMPLATES / "graph_quantization.h"))
     if precision != "fp32" and ops & (AFFINE | RECURRENT):
         if target == "auto" or (rv and rv.backend != "portable"):
@@ -452,7 +544,8 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
                 embedded_source(LIBRARY / "src/kernels/backends/avx2_ops.h"),
                 "#endif",
             ))
-        code.append(embedded_source(_TEMPLATES / "graph_dot.h"))
+        dot = embedded_source(_TEMPLATES / "graph_dot.h")
+        code.append(dot.replace('#include "graph_arm.h"', ""))
     if flags.get("MIXED"):
         code.append(embedded_source(_TEMPLATES / "graph_mixed.h"))
     code.append(embedded_source(_TEMPLATES / "graph_spatial.h"))
@@ -490,17 +583,27 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
         code.append(embedded_source(LIBRARY / "src/kernels/nn_silu_s8.h"))
     floating = ops if precision in ("fp32", "both") else {nodes[i]["op"] for i in float_nodes}
     integer = {node["op"] for i, node in enumerate(nodes) if i not in float_nodes}
+    quad = bool(windows)
     if (precision != "fp32" and integer & {"conv1d", "conv2d"}
             and (arm_simd or flags.get("COMPACT_POOL_ROWS"))):
         code.append(_arm_conv_source(spec, plan))
+    if flags.get("FIVE_WINDOWS"):
+        code.append(embedded_source(_TEMPLATES / "graph_five.h"))
+    if quad and "conv2d" in floating:
+        code.append("#if defined(GRAPH_FP32_NEON)\n#define NN_F32_WINDOW_NEON 1\n#endif")
+        code.append(embedded_source(LIBRARY / "src/kernels/nn_f32_window.h"))
+    if "linear" in floating:
+        code.append("#if defined(GRAPH_FP32_NEON)\n#define NN_F32_DOT_NEON 1\n#endif")
+        code.append(embedded_source(LIBRARY / "src/kernels/nn_f32_dot.h"))
     if floating & AFFINE:
-        code.append(_conv_source(None, floating, ops))
+        code.append(_conv_source(None, floating, ops, quad=quad))
     if precision != "fp32" and integer & AFFINE:
         promoted = set(plan.recurrent.get("int16_activations", ()))
         regular = {node["op"] for i, node in enumerate(nodes)
                    if i not in float_nodes and i not in plan.q28 and i not in plan.plane_outputs
                    and node["params"].get("weight") not in promoted}
-        code.append(_conv_source(plan.numeric, integer, ops, flags["STATIC_PLANES"], regular))
+        code.append(_conv_source(plan.numeric, integer, ops, flags["STATIC_PLANES"], regular,
+                                 quad=quad))
     if plan.plane_outputs:
         code.append(embedded_source(_TEMPLATES / "graph_planes.c.in"))
     if plan.per_channel - plan.q28.keys():
@@ -509,7 +612,8 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
     if plan.q28:
         if flags["Q28_TILES"]:
             code.append(embedded_source(_TEMPLATES / "graph_int8_tile.h"))
-        if flags.get("VECTOR_ROWS") or flags.get("NEON_ROWS"):
+        row_paths = ("VECTOR_ROWS", "NEON_ROWS", "NEON_SEPARABLE_ROWS", "NEON_STRIPS", "FIVE_POOL")
+        if any(flags.get(key) for key in row_paths):
             code.append(embedded_source(_TEMPLATES / "graph_vector_rows.h"))
         fixed = embedded_source(_TEMPLATES / "graph_q28.h")
         panel = "#define GRAPH_PANEL_ENABLED 0"

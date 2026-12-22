@@ -9,10 +9,12 @@
 #include <math.h>
 #include <stdint.h>
 
-/* VCVTR 只要求单精度 FPU。softfp 与 hard 的传参方式不同，函数内均可使用浮点寄存器。
- * 整数点积是否启用 DSP 不参与选择，纯软件浮点回退到 lrintf。 */
-#if defined(__ARM_ARCH_PROFILE) && __ARM_ARCH_PROFILE == 'M' && defined(__ARM_FP)                  \
-    && (__ARM_FP & 4) && (defined(__GNUC__) || defined(__clang__))
+/* AArch32 与 M 系列共用标量 VCVTR。只检查编译目标的单精度能力，无需 NEON 或 DSP。 */
+#if defined(__ARM_FP) && (__ARM_FP & 4) && (defined(__GNUC__) || defined(__clang__))               \
+    && (defined(__aarch64__)                                                                      \
+        || (defined(__ARM_ARCH_PROFILE) && __ARM_ARCH_PROFILE == 'M')                              \
+        || (defined(__arm__) && defined(__ARM_ARCH_PROFILE) && __ARM_ARCH_PROFILE == 'A'           \
+            && defined(__ARM_ARCH) && __ARM_ARCH >= 7 && !defined(__SOFTFP__)))
 #define NN_ARM_HW_RNE_AVAILABLE 1
 #else
 #define NN_ARM_HW_RNE_AVAILABLE 0
@@ -28,7 +30,10 @@
 /* 调用方保证输入有限且舍入后可用 int32_t 表示，适用于字节编码和定点系数。 */
 static inline int32_t nn_round_bounded_i32(float value)
 {
-#if NN_USE_ARM_HW_RNE && NN_ARM_HW_RNE_AVAILABLE
+#if NN_USE_ARM_HW_RNE && NN_ARM_HW_RNE_AVAILABLE && defined(__aarch64__)
+    /* FRINTX 遵循 FPCR 舍入模式，FCVTZS 直接生成有界整数，省去逐元素库调用。 */
+    return (int32_t)rintf(value);
+#elif NN_USE_ARM_HW_RNE && NN_ARM_HW_RNE_AVAILABLE
     int32_t result;
 
     /* VCVTR 按 FPSCR 设置舍入，部署时应选择就近舍入、中点取偶。

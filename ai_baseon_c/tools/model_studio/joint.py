@@ -9,6 +9,7 @@ import sys
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from .bindings import bind_arm_compiler, WriteTraces
 from .i18n import tr
 from . import presentation
 
@@ -40,9 +41,11 @@ def _receipt(study: dict, path: Path) -> str:
         tr("Flash 估算 {0:,} B，额外乘加 {1:,} 次", result['flash_bytes'], layout['extra_macs']),
     ]
     if "measurement" in study:
-        winner = study["measurement"]["candidates"][0]
+        winner = next(r for r in study["measurement"]["candidates"] if r["id"] == result["id"])
         lines.append(tr("实测选中 {0}，中位数 {1:,} 周期。", result['id'], winner['median_cycles']))
     else:
+        if study.get("prediction", {}).get("status") == "predicted":
+            lines.append(tr("已按同类网络的历史表现推荐，实际速度请用设备验证。"))
         lines.append(tr("暂用 {0}。请按各自的布局测速，再导入计时文件。", result['id']))
     lines.extend((tr("使用根目录的 model.o 和 model.h，链接后复核容量。"), str(path)))
     return "\n".join(lines)
@@ -60,7 +63,7 @@ class JointDialog(tk.Toplevel):
         panel = ttk.Frame(self, padding=18)
         panel.pack(expand=True, fill="both")
         panel.columnconfigure(1, weight=1)
-        ttk.Label(panel, text=tr("为当前卷积图选择内存布局和内核"),
+        ttk.Label(panel, text=tr("为卷积或全连接网络选择内存布局和内核"),
                   style="Title.TLabel").grid(row=0, columnspan=3, sticky="w")
         ttk.Label(panel, text=tr("请填写模型可用容量。预先扣除系统、外部库和中断用量。")
                   ).grid(row=1, columnspan=3, sticky="w", pady=(4, 12))
@@ -75,6 +78,7 @@ class JointDialog(tk.Toplevel):
         self.stack = tk.StringVar(self)
         self.compiler = tk.StringVar(self, _compiler())
         self.timings = tk.StringVar(self)
+        self.slack = tk.StringVar(self, "0")
         self.destination = tk.StringVar(self)
         sizes = ttk.Frame(panel)
         sizes.grid(row=2, columnspan=3, sticky="w", pady=(0, 8))
@@ -82,7 +86,8 @@ class JointDialog(tk.Toplevel):
             ttk.Label(sizes, text=label).pack(side="left")
             ttk.Entry(sizes, textvariable=var, width=12).pack(
                 side="left", padx=(8, 18))
-        ttk.Combobox(sizes, textvariable=self.core, values=("M4", "M7"),
+        cores = bind_arm_compiler(self, self.core, self.compiler)
+        ttk.Combobox(sizes, textvariable=self.core, values=cores,
                      state="readonly", width=6).pack(side="left")
         ttk.Label(panel, text=tr("RAM 已包含工作区、单帧输入输出、静态数据和模型栈。")
                   ).grid(row=3, columnspan=3, sticky="w", pady=(0, 10))
@@ -99,8 +104,19 @@ class JointDialog(tk.Toplevel):
         field(5, tr("栈上限 B（可选）"), self.stack)
         field(6, tr("计时 JSON（可选）"), self.timings, lambda: self._file(self.timings))
         field(7, tr("新输出目录"), self.destination, self._directory)
-        ttk.Label(panel, text=tr("首次生成合格方案和测速模板。导入实测记录后按中位周期选择。")
-                  ).grid(row=8, columnspan=3, sticky="w", pady=10)
+        policy = ttk.Frame(panel)
+        policy.grid(row=8, columnspan=3, sticky="w", pady=10)
+        ttk.Label(policy, text=tr("允许延迟增加 (%)")).pack(side="left")
+        menu = ttk.Combobox(policy, textvariable=self.slack, values=tuple(range(6)), width=3)
+        menu.pack(side="left", padx=8)
+        ttk.Label(policy, text=tr("导入计时后可选。0 优先速度，1–5 在限制内节省 Flash。")
+                  ).pack(side="left")
+
+        def update(*_):
+            menu.configure(state="readonly" if self.timings.get().strip() else "disabled")
+
+        WriteTraces(self).add(self.timings, update)
+        update()
         actions = ttk.Frame(panel)
         actions.grid(row=9, columnspan=3, sticky="e")
         ttk.Button(actions, text=tr("取消"), command=self.destroy).pack(side="left", padx=8)
@@ -157,6 +173,7 @@ class JointDialog(tk.Toplevel):
             depthwise_per_channel=settings.get("depthwise_per_channel"))
         compiler = self.compiler.get().strip()
         core = self.core.get().lower()
+        slack = int(self.slack.get()) if evidence else 0
 
         def run():
             from .services import state_digest
@@ -166,7 +183,7 @@ class JointDialog(tk.Toplevel):
                 current.spec, destination, checkpoint_sha256=digest,
                 options=options, limits=limits, core=core, compiler=compiler,
                 timings=Path(evidence) if evidence else None,
-                emit_trials=not evidence)
+                emit_trials=not evidence, slack_pct=slack)
 
         def done(report):
             app.status.set(tr("联合规划完成 · ") + report["selected"])

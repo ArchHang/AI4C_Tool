@@ -191,6 +191,18 @@ class PoolingBackendTests(unittest.TestCase):
                 binary.close()
             np.testing.assert_array_equal(actual, pool(x).numpy().ravel())
 
+    @torch.no_grad()
+    def test_max_comparison_preserves_clipped_windows_and_negative_peaks(self):
+        x = -torch.arange(1, 106, dtype=torch.float32).reshape(1, 3, 5, 7)
+        # A quantizable identity head exposes every pooled value to the two C entry points.
+        head = nn.Linear(36, 36, bias=False)
+        head.weight.copy_(torch.eye(36))
+        pool = nn.Sequential(nn.MaxPool2d(3, stride=2, padding=1), nn.Flatten(), head)
+        outputs = _run_variants(
+            pool, x, flags_pair=("-DNN_GRAPH_POOL_COMPARE=0", "-DNN_GRAPH_POOL_COMPARE=1")
+        )
+        np.testing.assert_array_equal(outputs[0].reshape(-1), pool(x).numpy().reshape(-1))
+
     def test_average_2x2_uses_both_rows_at_o3(self):
         # GCC 15.2 -O3 used to give 0.5 for the first window, ignoring row 1.
         x = torch.arange(512, dtype=torch.float32).view(1, 8, 8, 8)
@@ -285,6 +297,27 @@ class ArmDispatchTests(unittest.TestCase):
                         finally:
                             lib.close()
                     np.testing.assert_array_equal(*outputs)
+
+    def test_m7_uniform_pairs_require_bounded_matrices(self):
+        """A large classifier may narrow its own loop without vetoing earlier layers."""
+        with tempfile.TemporaryDirectory(dir=TEST_BUILD_DIR) as tmp:
+            for index, (width, rows, last, expected) in enumerate((
+                (32, 4, 2, False), (63, 7, 3, False), (64, 4, 2, True),
+                (65, 9, 3, False), (512, 32, 5, True), (1024, 16, 5, True),
+                (1025, 4, 5, False), (1024, 17, 5, False), (64, 128, 129, False),
+            )):
+                with self.subTest(width=width, rows=rows, last=last):
+                    net = nn.Sequential(nn.Linear(width, rows), nn.ReLU(), nn.Linear(rows, last))
+                    root = Path(tmp) / str(index)
+                    source = root.with_suffix(".pth")
+                    save_graph_checkpoint(net.eval(), torch.zeros(1, width), source)
+                    convert_checkpoint(source, root, precision="int8", q28=True)
+                    code = (root / "model.c").read_text(encoding="utf-8")
+                    self.assertEqual("#define GRAPH_M7_DENSE_PAIR 1" in code, expected)
+                    if last == 129:
+                        self.assertIn("#define GRAPH_M7_MIXED_PAIR 1", code)
+                        self.assertIn("GRAPH_DENSE_HINT(0, 1)", code)
+                        self.assertIn("GRAPH_DENSE_HINT(2, 0)", code)
 
     def test_row_proof_requires_all_windows_to_fit(self):
         """Ignore an incompatible chain even when the final layer fits."""

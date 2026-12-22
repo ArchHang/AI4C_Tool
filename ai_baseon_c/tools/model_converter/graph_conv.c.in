@@ -19,9 +19,11 @@ typedef struct graph_filter_@KIND@ {
 
 #if @NORMAL_CONV@ && NN_GRAPH_USE_POINTWISE && !defined(__OPTIMIZE_SIZE__)
 #ifndef NN_GRAPH_WIDE_POINTWISE
-/* M7 在未使用四列 DSP 内核时尝试较宽的连续读取。保留手动开关供其他
- * 缓存配置在目标板上配对测量。平台选择不影响输入数据布局。 */
-#if GRAPH_INT16
+/* AArch64 的 FP32 和 M7 的非 DSP 逐点卷积可连续读取更宽的输入。
+ * 保留手动开关供目标板对照。分块方式不改变输入布局。 */
+#if defined(GRAPH_FP32_NEON) && !@QUANT@ && !GRAPH_INT16
+#define NN_GRAPH_WIDE_POINTWISE 1
+#elif GRAPH_INT16
 /* 64 位累加器占两个寄存器，默认四列，避免扩大驻留的部分和。 */
 #define NN_GRAPH_WIDE_POINTWISE 0
 #elif GRAPH_ALLOW_SIMD && defined(__ARM_ARCH_7EM__) && defined(NN_GRAPH_M_CORE)
@@ -516,6 +518,57 @@ static inline void graph_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *gr
 }
 
 #if @NORMAL_CONV@
+/* 选择一次能完成的列数。每条路径都写同序的原始累加值，统一在外层缩放和激活。 */
+static inline int32_t graph_scan_@KIND@(const graph_conv_t *cfg, const @TYPE@ *group,
+                                        const @TYPE@ *filter, graph_window_t win, @ACC@ *sums)
+{
+    const graph_spatial_t *s = &cfg->spatial;
+
+#if @QUANT@ && !GRAPH_INT16 && defined(GRAPH_USE_FIVE) && defined(GRAPH_FIVE_OUTPUT)
+    /* 输出格式只影响缩放和偏置。与整数链共用相同的分组和边界处理。 */
+    if (graph_five_matches(s)) {
+        return graph_five_scan(cfg, group, filter, win, sums);
+    }
+
+#endif
+#if defined(GRAPH_QUAD_@KIND_UPPER@) && !defined(GRAPH_FLOAT_FOUR)
+    if (graph_quad_matches(s)) {
+#if defined(GRAPH_WIDE_@KIND_UPPER@)
+#if !@QUANT@ && defined(GRAPH_FP32_LONG_ROW) && defined(GRAPH_FP32_NEON)
+        if (s->stride_x == 1 && win.outputs >= 8) {
+#else
+        if (s->width == 8 && s->stride_x == 1) {
+#endif
+            graph_wide_@KIND@(cfg, group, filter, win, sums);
+            return 8;
+        }
+
+#endif
+        return graph_quad_@KIND@(cfg, group, filter, win, sums);
+    }
+
+#endif
+#if GRAPH_RESIZE_WINDOW
+    const int32_t border = cfg->source_width != 0;
+#elif @QUANT@ && defined(GRAPH_ROW3_WINDOW)
+    const int32_t border = graph_row3_allowed(s);
+#elif !@QUANT@ && defined(GRAPH_FLOAT_FOUR)
+    const int32_t border = 1;
+#else
+    const int32_t border = 0;
+#endif
+    const int32_t full = GRAPH_TILE_WIDTH > 1
+                         && s->kernel_width >= (@QUANT@ && !NN_GRAPH_USE_POINTWISE ? 2 : 1)
+                         && s->stride_x == 1 && s->dilation_x == 1 && win.x >= -border
+                         && win.outputs >= GRAPH_TILE_WIDTH
+                         && s->width - win.x - s->kernel_width >= GRAPH_TILE_WIDTH - 1 - border;
+
+    win.outputs = full ? GRAPH_TILE_WIDTH : 1;
+    graph_window_@KIND@(cfg, group, filter, win, sums);
+
+    return win.outputs;
+}
+
 static void graph_conv_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
                               const graph_filter_@KIND@_t *params, @SCALE_ARG@float *output)
 {
@@ -542,41 +595,38 @@ static void graph_conv_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
             const @TYPE@ *group = input + (batch * cfg->inputs + first_input) * plane;
             const @TYPE@ *filter = params->weights + oc * group_inputs * kernel;
             const float offset = params->bias == NULL ? 0.0f : params->bias[oc];
+#if NN_GRAPH_FILTER_CACHE_BYTES > 0
+            @TYPE@ cache[NN_GRAPH_FILTER_CACHE_BYTES / sizeof(@TYPE@)];
+            const size_t bytes = (size_t)group_inputs * kernel * sizeof(@TYPE@);
+
+            if (kernel > 1 && bytes <= sizeof(cache)) {
+                memcpy(cache, filter, bytes);
+                filter = cache;
+            }
+
+#endif
 
             for (int32_t oy = 0; oy < s->output_height; oy++) {
                 const int32_t origin_y = oy * s->stride_y - s->pad_y;
 
                 for (int32_t ox = 0; ox < s->output_width;) {
                     const int32_t origin = ox * s->stride_x - s->pad_x;
-#if GRAPH_RESIZE_WINDOW
-                    const int32_t border = cfg->source_width != 0;
-#elif @QUANT@ && defined(GRAPH_ROW3_WINDOW)
-                    const int32_t border = graph_row3_allowed(s);
-#elif !@QUANT@ && defined(GRAPH_FLOAT_FOUR)
-                    const int32_t border = 1;
+                    const graph_window_t window = {origin_y, origin, s->output_width - ox};
+#if defined(GRAPH_WIDE_@KIND_UPPER@)
+                    @ACC@ sums[8] = {0};
 #else
-                    const int32_t border = 0;
-#endif
-                    const int32_t full_tile = GRAPH_TILE_WIDTH > 1
-                        && s->kernel_width >= (@QUANT@ && !NN_GRAPH_USE_POINTWISE ? 2 : 1)
-                        && s->stride_x == 1 && s->dilation_x == 1 && origin >= -border
-                        && s->output_width - ox >= GRAPH_TILE_WIDTH
-                        && s->width - origin - s->kernel_width >= GRAPH_TILE_WIDTH - 1 - border;
-                    const graph_window_t window = {
-                        origin_y, origin, full_tile ? GRAPH_TILE_WIDTH : 1
-                    };
                     @ACC@ sums[GRAPH_TILE_WIDTH] = {0};
+#endif
+                    const int32_t count = graph_scan_@KIND@(cfg, group, filter, window, sums);
 
-                    graph_window_@KIND@(cfg, group, filter, window, sums);
-
-                    for (int32_t lane = 0; lane < window.outputs; lane++) {
+                    for (int32_t lane = 0; lane < count; lane++) {
                         const @ACC@ sum = sums[lane];
                         const float value = @VALUE@ + offset;
 
                         *output++ = graph_postprocess(value, params->post, oc);
                     }
 
-                    ox += window.outputs;
+                    ox += count;
                 }
             }
         }
@@ -616,7 +666,23 @@ static inline int32_t graph_head_dot(const int8_t *input, const int8_t *weights,
     int32_t sum = 0;
     size_t i = 0u;
 
-#if GRAPH_USE_ARM_DSP
+#if defined(GRAPH_NEON_FAST)
+    int32x4_t lanes = vdupq_n_s32(0);
+
+    /* 翻转符号位等价于加 128。先零扩展再乘有符号权重，避免重读特征。 */
+    for (; count - i >= 8u; i += 8u) {
+        const uint8x8_t raw = vreinterpret_u8_s8(vld1_s8(input + i));
+        const int16x8_t x = vreinterpretq_s16_u16(vmovl_u8(veor_u8(raw, vdup_n_u8(128))));
+        const int16x8_t w = vmovl_s8(vld1_s8(weights + i));
+
+        lanes = vmlal_s16(lanes, vget_low_s16(x), vget_low_s16(w));
+        lanes = vmlal_s16(lanes, vget_high_s16(x), vget_high_s16(w));
+    }
+
+    const int32x2_t pair = vadd_s32(vget_low_s32(lanes), vget_high_s32(lanes));
+
+    sum = vget_lane_s32(vpadd_s32(pair, pair), 0);
+#elif GRAPH_USE_ARM_DSP
     for (; count - i >= 4u; i += 4u) {
         const uint32_t x = graph_load_four(input + i) ^ UINT32_C(0x80808080);
         const uint32_t w = graph_load_four(weights + i);
@@ -644,7 +710,24 @@ static void graph_linear_@KIND@(const graph_dense_t *cfg, const @TYPE@ *input,
         const @TYPE@ *source = input + row * cfg->inputs;
         int32_t oc = 0;
 
-#if !@QUANT@ && GRAPH_ARM_M_FPU && !defined(__OPTIMIZE_SIZE__)
+#if !@QUANT@ && !GRAPH_ARM_M_FPU && !defined(__OPTIMIZE_SIZE__)                                    \
+    && (!defined(NN_GRAPH_DUAL_ROW) || NN_GRAPH_DUAL_ROW)
+        /* 四个输出共享一次输入读取。保留每个输出的求和次序。 */
+        const int32_t end = cfg->outputs - cfg->outputs % 4;
+
+        for (; oc < end; oc += 4) {
+            const float *weights = params->weights + (size_t)oc * cfg->inputs;
+            float sums[4] = {0};
+
+            nn_f32_dot_four(source, weights, (size_t)cfg->inputs, sums);
+
+            for (int32_t j = 0; j < 4; j++) {
+                *output++ = sums[j] + (params->bias == NULL ? 0.0f : params->bias[oc + j]);
+            }
+        }
+
+#elif !@QUANT@ && GRAPH_ARM_M_FPU && !defined(__OPTIMIZE_SIZE__)                                 \
+    && (!defined(NN_GRAPH_DUAL_ROW) || NN_GRAPH_DUAL_ROW)
         /* 两个输出共享一次输入读取。每行仍按原有次序累加。 */
         for (; oc + 1 < cfg->outputs; oc += 2) {
             const float *a = params->weights + oc * cfg->inputs;
@@ -668,7 +751,8 @@ static void graph_linear_@KIND@(const graph_dense_t *cfg, const @TYPE@ *input,
 #if GRAPH_INT16
         if (cfg->inputs >= GRAPH_S16_PAIR_MIN && cfg->outputs >= 4 && cfg->inputs % 4 == 0) {
 #else
-        if (cfg->inputs >= (GRAPH_USE_ARM_DSP ? 64 : 32) && cfg->outputs >= 4) {
+        if (GRAPH_DENSE_PAIR(cfg) && cfg->inputs >= (GRAPH_USE_ARM_DSP ? 64 : 32)
+            && cfg->outputs >= 4) {
 #endif
             for (; oc + 1 < cfg->outputs; oc += 2) {
                 @ACC@ sums[2];
@@ -687,17 +771,13 @@ static void graph_linear_@KIND@(const graph_dense_t *cfg, const @TYPE@ *input,
 
 #endif
         for (; oc < cfg->outputs; oc++) {
-            const @TYPE@ *filter = params->weights + oc * cfg->inputs;
+            const @TYPE@ *filter = params->weights + (size_t)oc * cfg->inputs;
 #if @QUANT@ && defined(GRAPH_U8_HEAD)
             const int32_t sum = graph_head_dot(source, filter, (size_t)cfg->inputs);
 #elif @QUANT@
             const @ACC@ sum = graph_dot_codes(source, filter, (size_t)cfg->inputs);
 #else
-            @ACC@ sum = 0;
-
-            for (int32_t i = 0; i < cfg->inputs; i++) {
-                sum += (@ACC@)source[i] * (@ACC@)filter[i];
-            }
+            const float sum = nn_f32_dot(source, filter, (size_t)cfg->inputs, 0.0f);
 
 #endif
             *output++ = @VALUE@ + (params->bias == NULL ? 0.0f : params->bias[oc]);

@@ -9,13 +9,21 @@ import shutil
 import sys
 import tempfile
 
-from . import arm_layers, arm_object, measurements, publication
+from arm_profiles import ARM_TARGETS, SCHEDULE_CORES as CORES
+from . import arm_cost, arm_layers, arm_object, measurements, publication
+from .budget import WIDTHS, aligned_workspace
 from .model_types import ConversionError
 
 FORMAT = "ai4c_arm_schedule_v1"
-_CORES = {"m4": "fpv4-sp-d16", "m7": "fpv5-d16"}
 _LEVELS = ("O3", "O2", "Os")
-_GOALS = ("default", "size", "stack", "measured")
+_GOALS = ("auto", "default", "size", "stack", "measured")
+
+
+def locate(compiler: str | None, core: str, work: Path) -> arm_object.Toolchain:
+    """Require a compiler matching the selected execution state."""
+    profile = ARM_TARGETS["cortex-" + core]
+    return arm_object.Toolchain.locate(compiler or profile.compiler, work,
+                                       aarch64=profile.abi == "aapcs64")
 
 
 def _hash(data: bytes) -> str:
@@ -54,9 +62,9 @@ def _package(path: Path) -> tuple[dict, bytes, bytes]:
             or not isinstance(q28.get("kernel_candidates"), dict)
             or not isinstance(nodes, list) or not nodes
             or not all(isinstance(n, dict) and isinstance(n.get("op"), str) for n in nodes)
-            or not any(n["op"] in ("conv1d", "conv2d") for n in nodes)
+            or not any(n["op"] in ("conv1d", "conv2d", "linear") for n in nodes)
             or not re.fullmatch(r"[0-9a-f]{64}", str(meta.get("checkpoint_sha256", "")))):
-        raise ConversionError("Expected an INT8 convolution graph with integer rescaling")
+        raise ConversionError("Expected an INT8 convolution or linear graph with integer rescaling")
     for key in ("workspace_bytes_lower_bound", "parameter_bytes"):
         if type(meta.get(key)) is not int or not 0 < meta[key] <= 0x7fffffff:
             raise ConversionError(f"Invalid manifest field {key}")
@@ -70,7 +78,31 @@ def _package(path: Path) -> tuple[dict, bytes, bytes]:
     if (b"#define GRAPH_INT16 0" not in source or not header
             or b"#define GRAPH_Q28_STATIC " + mode not in source):
         raise ConversionError("Check that model.c, model.h and manifest.json are from one export")
+    if (not any(n["op"] in ("conv1d", "conv2d") for n in nodes)
+            and (q28["mode"] != "dynamic" or b"#define GRAPH_Q28_LINEAR 1" not in source
+                 or not q28["kernel_candidates"].get("dense_layers"))):
+        raise ConversionError("Re-export a dynamic INT8 graph with linear rescaling")
     return meta, source, header
+
+
+def _workspace_bytes(meta: dict) -> int:
+    """Use the Arm struct size, including padding before and after arrays."""
+    members = meta.get("workspace_members")
+    if members is None:
+        return meta["workspace_bytes_lower_bound"]
+    if not isinstance(members, list) or not members:
+        raise ConversionError("Invalid Arm workspace declaration")
+    for member in members:
+        if (not isinstance(member, dict)
+                or not isinstance(member.get("type"), str)
+                or member["type"] not in WIDTHS
+                or type(member.get("elements")) is not int
+                or not 0 < member["elements"] <= 0x7fffffff):
+            raise ConversionError("Invalid Arm workspace member")
+    size = aligned_workspace(members)
+    if not meta["workspace_bytes_lower_bound"] <= size <= 0x7fffffff:
+        raise ConversionError("Inconsistent Arm workspace size")
+    return size
 
 
 def _variants(meta: dict, source: bytes, core: str, level: str) -> dict:
@@ -80,6 +112,13 @@ def _variants(meta: dict, source: bytes, core: str, level: str) -> dict:
         return flags
     q28 = meta["q28"]
     kernels = q28["kernel_candidates"]
+    convolution = any(n["op"] in ("conv1d", "conv2d") for n in meta["nodes"])
+    if core.startswith("a"):
+        if convolution and b"#define GRAPH_NEON_CANDIDATE 1" in source:
+            flags["compact"] = ["-DNN_GRAPH_NEON_TUNE=0"]
+        return flags
+    if not convolution:
+        return flags
     if q28["mode"] == "dynamic":
         flags["plain"] = ["-DNN_GRAPH_USE_WINDOW=0"]
         if (b"NN_GRAPH_KEEP_REPLAY" in source and b"#define GRAPH_Q28_REPLAY 0" in source):
@@ -98,19 +137,28 @@ def _variants(meta: dict, source: bytes, core: str, level: str) -> dict:
 
 def _compile(folder, toolchain, meta, source, header, core, level, mix_layers,
              *, joint=False):
-    common = [f"-mcpu=cortex-{core}", "-mthumb", "-mfpu=" + _CORES[core],
-              "-mfloat-abi=hard", "-std=c99", "-pedantic-errors", "-ffp-contract=off", "-fno-fast-math",
-              "-ffunction-sections", "-fdata-sections", "-" + level, "-Wall", "-Wextra",
-              "-Werror", "-DNN_GRAPH_M_CORE=" + core[1]]
+    profile = ARM_TARGETS["cortex-" + core]
+    common = [*profile.flags, "-std=c99", "-pedantic-errors", "-ffp-contract=off",
+              "-fno-fast-math", "-ffunction-sections", "-fdata-sections",
+              "-" + level, "-Wall", "-Wextra", "-Werror"]
+    if profile.schedule:
+        common.append(f"-DNN_GRAPH_M_CORE={profile.schedule}")
+    elif profile.abi != "aapcs64":
+        common.append("-marm")
     (folder / "model.c").write_bytes(source)
     (folder / "model.h").write_bytes(header)
     rows, seen = [], {}
     candidates = {key: {"switches": flags}
                   for key, flags in _variants(meta, source, core, level).items()}
-    if joint:
-        candidates.update(arm_layers.joint_variants(meta, source, core, level))
-    elif mix_layers:
-        candidates.update(arm_layers.variants(meta, source, core, level))
+    hardware = arm_layers.hardware(meta, source, core, level)
+    dense = arm_layers.dense_variants(hardware, core, level, joint or mix_layers)
+    if "compact" in candidates:
+        dense.pop("pair8", None)  # Same NEON switch, including any convolutions.
+    candidates.update(dense)
+    windows = meta["q28"]["kernel_candidates"].get("layer_windows")
+    if profile.schedule and windows and (joint or mix_layers):
+        expand = arm_layers.joint_variants if joint else arm_layers.variants
+        candidates.update(expand(meta, source, core, level))
     for name, candidate in candidates.items():
         flags = common + candidate["switches"]
         if joint:
@@ -129,8 +177,9 @@ def _compile(folder, toolchain, meta, source, header, core, level, mix_layers,
             "core": core, "flags": common, "model_c_sha256": _hash(source),
             "model_h_sha256": _hash(header), "checkpoint_sha256": meta["checkpoint_sha256"],
             "policy": meta["q28"]["mode"], "precision": meta["precision"],
-            "workspace_bytes": meta["workspace_bytes_lower_bound"],
+            "workspace_bytes": _workspace_bytes(meta),
             "parameter_bytes": meta["parameter_bytes"], "candidates": rows}
+    info["hardware"] = hardware
     info["study_sha256"] = _hash(json.dumps(info, sort_keys=True).encode())
     return info
 
@@ -146,8 +195,8 @@ def _eligible(row, load_limit, frame_limit, stack_goal):
     return True
 
 
-def _choose(report, goal, timings, load_limit, frame_limit):
-    """Use static budgets as filters. Only target evidence may rank by speed."""
+def _choose(report, goal, timings, load_limit, frame_limit, *, nodes=None):
+    """Apply hard limits before any estimated or measured ranking."""
     distinct = [c for c in report["candidates"] if "identical_to" not in c]
     allowed = [c for c in distinct if _eligible(c, load_limit, frame_limit, goal == "stack")]
     if not allowed:
@@ -157,6 +206,9 @@ def _choose(report, goal, timings, load_limit, frame_limit):
         report["measurement"] = evidence
         selected = evidence["selected"]
         return next(c for c in allowed if c["id"] == selected)
+    if goal == "auto":
+        baseline = min(allowed, key=lambda c: (c["id"] != "default", c["load_bytes"], c["id"]))
+        return arm_cost.choose(report, allowed, baseline, nodes or [])
     if goal == "default":
         if distinct[0] not in allowed:
             raise ConversionError("Default exceeds limits. Select size, stack or measured.")
@@ -167,8 +219,8 @@ def _choose(report, goal, timings, load_limit, frame_limit):
     return min(allowed, key=lambda c: (c[order[0]], c[order[1]], c["id"] != "default"))
 
 
-def schedule(package: Path, destination: Path, *, compiler: str, core: str,
-             level: str = "O3", goal: str = "default", timings: Path | None = None,
+def schedule(package: Path, destination: Path, *, compiler: str | None, core: str,
+             level: str = "O3", goal: str = "auto", timings: Path | None = None,
              max_load_bytes: int | None = None, max_frame_bytes: int | None = None,
              emit_trials: bool = False, mix_layers: bool = False) -> dict:
     """Compile trusted generated C into a new directory. Never execute target code.
@@ -176,10 +228,12 @@ def schedule(package: Path, destination: Path, *, compiler: str, core: str,
     Raises ConversionError on unsupported options, compiler errors or mismatched
     evidence. The output includes a linkable object and its public model header.
     """
-    if core not in _CORES or level not in _LEVELS or goal not in _GOALS:
+    if core not in CORES or level not in _LEVELS or goal not in _GOALS:
         raise ConversionError("Unsupported Arm target, optimization level or goal")
     if type(mix_layers) is not bool:
         raise ConversionError("mix_layers must be a boolean")
+    if mix_layers and level == "Os":
+        raise ConversionError("Layer scheduling requires -O2 or -O3")
     if (goal == "measured") != (timings is not None):
         raise ConversionError("Use --timings only and always with --goal measured")
     for limit in (max_load_bytes, max_frame_bytes):
@@ -189,13 +243,14 @@ def schedule(package: Path, destination: Path, *, compiler: str, core: str,
     records = _read_json(timings) if timings is not None else None
     with tempfile.TemporaryDirectory() as temporary:
         work = Path(temporary)
-        toolchain = arm_object.Toolchain.locate(compiler, work)
+        toolchain = locate(compiler, core, work)
         report = _compile(work, toolchain, meta, source, header, core, level, mix_layers)
-        selected = _choose(report, goal, records, max_load_bytes, max_frame_bytes)
+        selected = _choose(report, goal, records, max_load_bytes, max_frame_bytes,
+                           nodes=meta["nodes"])
         report.update(goal=goal, selected=selected["id"], max_load_bytes=max_load_bytes,
                       max_frame_bytes=max_frame_bytes,
                       scope="Object sections and individual GCC frames only. "
-                            "No linked size, task stack or latency inferred.")
+                            "No linked size, task stack or measured latency implied.")
         with publication.staged_export(destination) as out:
             if records is not None:
                 (out / "timings.json").write_text(
@@ -226,10 +281,10 @@ def main(argv: list[str]) -> int:
                                      allow_abbrev=False)
     parser.add_argument("package", type=Path, help="Trusted exported C directory")
     parser.add_argument("--output-dir", type=Path, required=True, help="New directory")
-    parser.add_argument("--compiler", default="arm-none-eabi-gcc")
-    parser.add_argument("--core", choices=tuple(_CORES), required=True)
+    parser.add_argument("--compiler", help="Bare-metal GCC matching --core")
+    parser.add_argument("--core", choices=CORES, required=True)
     parser.add_argument("--level", choices=_LEVELS, default="O3")
-    parser.add_argument("--goal", choices=_GOALS, default="default")
+    parser.add_argument("--goal", choices=_GOALS, default="auto")
     parser.add_argument("--max-load-bytes", type=int, help="Sum of model.o LOAD+ALLOC sections")
     parser.add_argument("--max-frame-bytes", type=int, help="Largest individual GCC stack frame")
     parser.add_argument("--timings", type=Path, help="Completed timing template for measured mode")

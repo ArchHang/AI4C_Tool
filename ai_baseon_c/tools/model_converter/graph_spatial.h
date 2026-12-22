@@ -11,6 +11,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* 仅在权重来自慢速不可缓存存储时，由应用为一次卷积显式预留栈空间。
+ * 容量不足以容纳当前滤波器时直接读取常量，不截断也不申请堆内存。 */
+#ifndef NN_GRAPH_FILTER_CACHE_BYTES
+#define NN_GRAPH_FILTER_CACHE_BYTES 0
+#endif
+#if NN_GRAPH_FILTER_CACHE_BYTES < 0 || NN_GRAPH_FILTER_CACHE_BYTES % 4 != 0
+#error "NN_GRAPH_FILTER_CACHE_BYTES must be a nonnegative multiple of four"
+#endif
+
 typedef struct graph_spatial {
     int32_t height, width, output_height, output_width;
     int32_t kernel_height, kernel_width, stride_y, stride_x;
@@ -146,9 +155,43 @@ static inline float graph_postprocess(float value, const graph_post_t *post, int
 #endif
 
 #if GRAPH_LINEAR
+#if defined(NN_GRAPH_NARROW_LAYER) && defined(GRAPH_Q28_LINEAR) && GRAPH_Q28_LINEAR                \
+    && !GRAPH_Q28_STATIC
+#define GRAPH_DENSE_TRIAL 1
+#endif
 typedef struct graph_dense {
     int32_t rows, inputs, outputs;
+#if defined(GRAPH_DENSE_DISPATCH) || defined(GRAPH_DENSE_TRIAL)
+    int32_t wide;
+#endif
 } graph_dense_t;
+
+/* 混合图的 M7 提示由转换器按层生成。实测候选可在一个指定层降低并行度，
+ * 其他层仍使用自动策略。常规单一策略没有第四个字段。 */
+#if defined(GRAPH_DENSE_DISPATCH)
+#define GRAPH_DENSE_DEFAULT(pair) (pair)
+#else
+#define GRAPH_DENSE_DEFAULT(pair) 1
+#endif
+#if defined(GRAPH_DENSE_TRIAL)
+#define GRAPH_DENSE_HINT(layer, pair)                                                              \
+    , ((layer) != NN_GRAPH_NARROW_LAYER && GRAPH_DENSE_DEFAULT(pair))
+#elif defined(GRAPH_DENSE_DISPATCH)
+#define GRAPH_DENSE_HINT(layer, pair) , (pair)
+#else
+#define GRAPH_DENSE_HINT(layer, pair)
+#endif
+
+#if defined(GRAPH_DENSE_TRIAL) && GRAPH_USE_NEON
+#define GRAPH_DENSE_FOUR(cfg) ((cfg)->wide)
+#else
+#define GRAPH_DENSE_FOUR(cfg) 1
+#endif
+#if defined(GRAPH_DENSE_DISPATCH) || (defined(GRAPH_DENSE_TRIAL) && GRAPH_USE_ARM_DSP)
+#define GRAPH_DENSE_PAIR(cfg) ((cfg)->wide)
+#else
+#define GRAPH_DENSE_PAIR(cfg) 1
+#endif
 #endif
 
 #if GRAPH_POOL
@@ -217,13 +260,28 @@ static void graph_average_pool(const graph_pool_t *cfg, const float *input, floa
     }
 }
 
-/* M4 的逐元素 fmaxf 可能进入软件库。只在已验证有限值的窗口中直接比较。
- * M7 保留 fmaxf，让编译器选择 VMAXNM。显式指定内核时优先使用其设置。 */
+/* GCC 对 FPv4 和 FPv5 单精度配置可能给出相同的特征宏。按常规配置选择，
+ * 在 M7 上运行 FPv4 目标文件时，可显式使用比较以避免逐项调用 fmaxf。 */
+#ifndef NN_GRAPH_POOL_COMPARE
+#if (GRAPH_ARM_M_FPU && !defined(__ARM_FPV5__) && !(__ARM_FP & 8)                                 \
+     && !defined(__ARM_FEATURE_NUMERIC_MAXMIN)                                                    \
+     && (!defined(NN_GRAPH_M_CORE) || NN_GRAPH_M_CORE == 4)                                        \
+     && (!defined(__CORTEX_M) || __CORTEX_M == 4))                                                 \
+    || (defined(__arm__) && defined(__ARM_ARCH_7A__) && defined(__ARM_FP) && (__ARM_FP & 4))
+#define NN_GRAPH_POOL_COMPARE 1
+#else
+#define NN_GRAPH_POOL_COMPARE 0
+#endif
+#endif
+
+#if NN_GRAPH_POOL_COMPARE != 0 && NN_GRAPH_POOL_COMPARE != 1
+#error "NN_GRAPH_POOL_COMPARE must be 0 or 1"
+#endif
+
+/* 最大池化从负无穷开始，直接比较路径只接收已经检查过的有限输入。 */
 static inline float graph_pool_max(float peak, float sample)
 {
-#if GRAPH_ARM_M_FPU && !defined(__ARM_FPV5__) && !(__ARM_FP & 8) \
-    && (!defined(NN_GRAPH_M_CORE) || NN_GRAPH_M_CORE == 4) \
-    && (!defined(__CORTEX_M) || __CORTEX_M == 4)
+#if NN_GRAPH_POOL_COMPARE
     /* 相等时保留首次命中的样本。 */
     return sample > peak ? sample : peak;
 #else

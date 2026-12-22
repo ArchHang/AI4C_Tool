@@ -3002,7 +3002,7 @@ class ModelStudio:
         self._require_model()
         if (self.current.spec.architecture != "graph" or self.precision.get() != "int8"
                 or self.activation_policy.get() != "dynamic" or self.runtime_target.get() != "auto"):
-            raise ValueError(tr("联合规划需要通用卷积图、INT8、动态激活与自动平台。静态整数重定标部署包请使用 Arm 编译与调度。"))
+            raise ValueError(tr("联合规划需要卷积或全连接图、INT8、动态激活与自动平台。静态整数重定标部署包请使用 Arm 编译与调度。"))
         if (self.export_limits.get("usage", "once") != "once"
                 or self.export_limits.get("instances", 1) != 1):
             raise ValueError(tr("联合规划仅适用于单实例、单次推理。"))

@@ -1,7 +1,93 @@
-"""Bounded, compile-time choices for the Q28 Arm convolution scheduler."""
+"""Bounded, compile-time choices for the INT8 Arm scheduler."""
 
 from dataclasses import dataclass
+import re
+
 from .model_types import ConversionError
+
+
+def _dense_shapes(meta: dict, source: bytes) -> list[dict]:
+    """Check dimensions and graph indices before using them in compiler switches."""
+    nodes = meta["nodes"]
+    entries = meta["q28"]["kernel_candidates"].get("dense_layers", [])
+    if not isinstance(entries, list) or len(entries) > len(nodes):
+        raise ConversionError("Invalid linear schedule in manifest")
+    if not entries:
+        return []
+    # Collect hints in one scan even for models with many large weight arrays.
+    hints = set(re.findall(
+        rb"graph_cfg_(\d+)\s*=\s*\{\s*\d+,\s*(\d+),\s*(\d+)\s+"
+        rb"GRAPH_DENSE_HINT\((\d+),\s*([01])\)", source))
+    seen = set()
+    for entry in entries:
+        i = entry.get("index") if isinstance(entry, dict) else None
+        if type(i) is not int or not 0 <= i < len(nodes) or i in seen:
+            raise ConversionError("Invalid linear layer index")
+        seen.add(i)
+        node = nodes[i]
+        width, outputs = entry.get("width"), entry.get("outputs")
+        if (node["op"] != "linear" or not isinstance(entry.get("name"), str)
+                or entry["name"] != node.get("name")
+                or not all(type(x) is int and 0 < x <= 0x7fffffff for x in (width, outputs))
+                or not all(type(entry.get(k)) is bool for k in
+                           ("rescaled", "replay", "m7_pair", "neon_four"))):
+            raise ConversionError("Invalid linear layer dimensions or policy")
+        hint = (i, width, outputs, i, int(entry["m7_pair"]))
+        if tuple(str(n).encode("ascii") for n in hint) not in hints:
+            raise ConversionError("Linear schedule does not match model.c")
+    return entries
+
+
+def hardware(meta: dict, source: bytes, core: str, level: str) -> dict:
+    """Report the default main loop, not an estimate of hardware cycles."""
+    neon = core.startswith("a")
+    tuned = level != "Os" and b"#define GRAPH_NEON_CANDIDATE 1" in source
+    m7 = level != "Os" and (b"#define GRAPH_M7_MIXED_PAIR 1" in source
+                           or b"#define GRAPH_M7_DENSE_PAIR 1" in source)
+    layers = []
+    for entry in _dense_shapes(meta, source):
+        minimum = 32 if neon or entry["rescaled"] else 64
+        can_pair = (entry["width"] >= minimum and entry["outputs"] >= 4
+                    and not entry["replay"])
+        rows = 1
+        if can_pair and (neon or core == "m4" or (m7 and entry["m7_pair"])):
+            rows = 4 if neon and tuned and entry["neon_four"] else 2
+        block = (16 if rows > 1 and tuned else 8) if neon else 4
+        layers.append({**entry, "default_rows": rows, "input_block": block,
+                       "can_pair": can_pair})
+    return {"isa": "neon" if neon else "dsp",
+            "state": "aarch64" if core in ("a35", "a53") else "arm" if neon else "thumb",
+            "dense_layers": layers,
+            "scope": "Default main loops only. Tails and trial overrides may use fewer rows."}
+
+
+def dense_variants(profile: dict, core: str, level: str, mix: bool) -> dict:
+    """Bound the search to global kernels and at most three single-layer changes."""
+    layers = [item for item in profile["dense_layers"] if item["can_pair"]]
+    if level == "Os" or not layers:
+        return {}
+    wide = [item for item in layers if item["default_rows"] > 1]
+    choices = {}
+    if wide:
+        choices["single"] = {"switches": ["-DNN_GRAPH_DUAL_ROW=0"]}
+    if core == "m7" and len(wide) != len(layers):
+        choices["pair"] = {"switches": ["-DNN_GRAPH_DUAL_ROW=1"]}
+    if profile["isa"] == "neon":
+        wide = [item for item in wide if item["default_rows"] == 4]
+        if wide:
+            choices["pair"] = {"switches": ["-DNN_GRAPH_NEON_FOUR=0"]}
+        choices["pair8"] = {"switches": ["-DNN_GRAPH_NEON_TUNE=0"]}
+    if mix and len(wide) > 1:
+        # A single narrower layer can avoid register spills or competing
+        # streams. Never expand this into the Cartesian product of all layers.
+        for layer in sorted(wide, key=lambda x: -x["width"] * x["outputs"])[:3]:
+            index = layer["index"]
+            choices[f"narrow{index}"] = {
+                "switches": [f"-DNN_GRAPH_NARROW_LAYER={index}"],
+                "layer_overrides": [{"index": index, "node": layer["name"], "kernel": "linear",
+                                     "rows": layer["default_rows"] // 2}],
+            }
+    return choices
 
 
 @dataclass(frozen=True)
@@ -115,7 +201,8 @@ def variants(meta: dict, source: bytes, core: str, level: str) -> dict:
                 candidate["switches"].append("-DNN_GRAPH_STATIC_PACK=1")
     if not fused and not packed:
         if len(windows) < 2:
-            raise ConversionError("At least two switchable windows are needed for a mixed schedule")
+            # A single ordinary window already has both global controls.
+            return result
         for layer in sorted(windows, key=lambda w: -w.macs)[:3]:
             add(plain=layer)
             add(dsp=layer)

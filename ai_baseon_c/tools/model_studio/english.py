@@ -1071,8 +1071,8 @@ MESSAGES = {
         "First 32 values"
     ),
     "查看操作记录（最近 {0} 条）": "Activity log (last {0})",
-    "联合规划需要通用卷积图、INT8、动态激活与自动平台。静态整数重定标部署包请使用 Arm 编译与调度。": (
-        "Joint planning needs a convolution graph, INT8, dynamic activations and Auto "
+    "联合规划需要卷积或全连接图、INT8、动态激活与自动平台。静态整数重定标部署包请使用 Arm 编译与调度。": (
+        "Joint planning needs a convolution or linear graph, INT8, dynamic activations and Auto "
         "target. For static packages use Arm scheduling."
     ),
     "联合规划仅适用于单实例、单次推理。": "Joint planning supports one instance and single inference only.",
@@ -1407,7 +1407,7 @@ MESSAGES = {
     "暂用 {0}。请按各自的布局测速，再导入计时文件。": "Provisional choice {0}. Time each layout and import the results.",
     "使用根目录的 model.o 和 model.h，链接后复核容量。": "Use model.o and model.h from the root directory. Check size after linking.",
     "联合规划 · 动态 INT8 整数重定标": "Joint planning · Dynamic INT8",
-    "为当前卷积图选择内存布局和内核": "Select memory layout and convolution kernels",
+    "为卷积或全连接网络选择内存布局和内核": "Plan memory and kernels for convolution or linear graphs",
     "请填写模型可用容量。预先扣除系统、外部库和中断用量。": (
         "Enter model capacity after reserving memory for the system, libraries and "
         "interrupts."
@@ -1416,9 +1416,9 @@ MESSAGES = {
     "栈上限 B（可选）": "Stack limit in B (optional)",
     "计时 JSON（可选）": "Timing JSON (optional)",
     "新输出目录": "New output folder",
-    "首次生成合格方案和测速模板。导入实测记录后按中位周期选择。": (
-        "First generate candidates and a timing template. Import measurements to select by "
-        "median cycles."
+    "允许延迟增加 (%)": "Latency allowance (%)",
+    "导入计时后可选。0 优先速度，1–5 在限制内节省 Flash。": (
+        "Requires timings. Set 0 for speed or 1–5 to save Flash within the limit."
     ),
     "开始规划": "Plan",
     "选择父目录": "Choose parent folder",
@@ -1429,6 +1429,11 @@ MESSAGES = {
     "联合规划完成 · ": "Planning complete · ",
     "联合规划完成": "Planning complete",
     "正在搜索布局并编译合格内核": "Searching layouts and compiling eligible kernels",
+    "自动推荐并生成测速文件": "Recommend a kernel and generate timing files",
+    "已按同类网络的历史表现推荐，实际速度请用设备验证。": (
+        "Recommendation based on similar networks. Verify speed on your device."),
+    "预算内优先参考已校准的全连接网络。证据不足时沿用可用的基准方案。": (
+        "Uses a calibrated dense model within budget. Otherwise keeps a feasible baseline."),
     "保留默认方案，生成测速文件": "Keep default and generate timing files",
     "按预算生成测速文件，保留最小装载段方案": "Generate under budget and keep smallest load size",
     "减小目标文件装载段": "Minimize loadable object size",
@@ -1440,9 +1445,8 @@ MESSAGES = {
     "请分别测量 trials 中的 {0} 个目标文件，填写 timings.template.json。": "Time the {0} objects in trials and fill in timings.template.json.",
     "请将 model.o 和 model.h 接入工程，避免同时编译 model.c。": "Integrate model.o and model.h. Do not also compile model.c.",
     "Arm 编译与调度": "Arm compilation and scheduling",
-    "选择可信的 INT8 整数重定标卷积部署包和 Arm GCC。仅适用硬浮点 ABI。": (
-        "Select a trusted INT8 convolution package with integer requantization and Arm "
-        "GCC. Requires hard-float ABI."
+    "选择可信的 INT8 整数重定标部署包和对应的 Arm GCC。": (
+        "Select a trusted INT8 package with integer requantization and the matching Arm GCC."
     ),
     "部署包目录": "Package folder",
     "编译器": "Compiler",
@@ -1452,7 +1456,7 @@ MESSAGES = {
     "装载段上限 B": "Load size limit (B)",
     "单函数栈帧上限 B": "Stack frame limit (B)",
     "留空表示不限": "Blank means unlimited",
-    "比较逐层混合调度（最多额外编译 6 个候选）": "Compare per-layer schedules (up to 6 more builds)",
+    "比较逐层混合调度（会增加编译时间）": "Compare per-layer schedules (longer compilation time)",
     "开始编译": "Compile",
     "默认方案超限时，请改选按预算生成测速文件。程序不会访问开发板。": (
         "If the default exceeds the limits, generate timing files under budget. No board "

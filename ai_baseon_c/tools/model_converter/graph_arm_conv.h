@@ -192,6 +192,24 @@ static inline void graph_neon_pointwise(const graph_code_t *input, const graph_c
 {
     graph_neon_tile_t tile = {0};
 
+#if GRAPH_INT16
+    /* 对称 INT16 权重不含 -32768。一次累加两个输入通道，随后扩展到 64 位。 */
+    int32_t ic = 0;
+
+    for (; channels - ic >= 2; ic += 2) {
+        const int16_t *row = input + (size_t)ic * plane;
+        const int32x4_t first = vmull_n_s16(vld1_s16(row), weights[ic]);
+        const int32x4_t pair = vmlal_n_s16(first, vld1_s16(row + plane), weights[ic + 1]);
+
+        tile.low = vaddw_s32(tile.low, vget_low_s32(pair));
+        tile.high = graph_addw_hi_s32(tile.high, pair);
+    }
+
+    if (ic < channels) {
+        graph_neon_mac(&tile, input + (size_t)ic * plane, weights[ic]);
+    }
+
+#else
     /* 每次只广播一个字节。适度展开让编译器交错安排加载、乘法和扩宽加法。 */
 #if defined(GRAPH_NEON_FAST) && defined(__GNUC__) && __GNUC__ >= 8 && !defined(__clang__)
 #if defined(GRAPH_NEON_SPEED)
@@ -206,16 +224,13 @@ static inline void graph_neon_pointwise(const graph_code_t *input, const graph_c
         const int16x8_t product = vmull_s8(x, vld1_dup_s8(weights + ic));
 
         tile.low = vaddw_s16(tile.low, vget_low_s16(product));
-#if defined(__aarch64__)
-        tile.high = vaddw_high_s16(tile.high, product);
-#else
-        tile.high = vaddw_s16(tile.high, vget_high_s16(product));
-#endif
+        tile.high = graph_addw_hi_s16(tile.high, product);
 #else
         graph_neon_mac(&tile, input + (size_t)ic * plane, weights[ic]);
 #endif
     }
 
+#endif
     graph_neon_store(sums, &tile);
 }
 #elif GRAPH_USE_ARM_DSP

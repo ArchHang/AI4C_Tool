@@ -81,7 +81,8 @@ def _execution_sections(deployment, plan, names, wide_rescale):
     spec, options, layout = deployment.spec, deployment.options, deployment.layout
     prefix, precision = options.prefix, options.precision
     nodes, offsets = spec.metadata["nodes"], layout.offsets
-    configurations = [config_decl(spec, i, node, plan) for i, node in enumerate(nodes)
+    pairs = {row["index"] for row in graph_q28.dense_layers(spec, plan) if row["m7_pair"]}
+    configurations = [config_decl(spec, i, node, plan, i in pairs) for i, node in enumerate(nodes)
                       if node["op"] in AFFINE | POOL | ADAPTIVE
                       and not (precision == "int8" and
                                (i in plan.integer_units or i in plan.dynamic_units)

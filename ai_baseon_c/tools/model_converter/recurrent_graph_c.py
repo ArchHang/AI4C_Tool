@@ -40,7 +40,7 @@ def recurrent_source(ops: set[str], *, int8: bool = False) -> str:
     if ops & RECURRENT_CELLS:
         source = Path(__file__).with_name("recurrent_graph_kernel.h")
         samples = [f"{word}u" for word in _gate_table()]
-        rows = ["        " + ", ".join(samples[i:i + 6]) + ","
+        rows = ["    " + ", ".join(samples[i:i + 6]) + ","
                 for i in range(0, len(samples), 6)]
         code = embedded_source(source).replace(
             "/* GRAPH_TANH_SAMPLES */", "\n".join(rows)

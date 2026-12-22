@@ -1,0 +1,382 @@
+/**
+ * @file graph_quad.c.in
+ * @brief 以相邻四列为单位计算小卷积。行边界只判断一次，不分配补零图。
+ */
+#if !defined(__OPTIMIZE_SIZE__) && (!defined(NN_GRAPH_USE_WINDOW) || NN_GRAPH_USE_WINDOW == 2)  \
+    && (!@QUANT@ || GRAPH_INT16 || (GRAPH_USE_ARM_DSP && !GRAPH_LAYER_MIX)                         \
+        || (!GRAPH_USE_ARM_DSP && !GRAPH_USE_NEON && !GRAPH_USE_RVV                             \
+            && !GRAPH_USE_NUCLEI && !GRAPH_USE_AVX2))
+#define GRAPH_QUAD_@KIND_UPPER@ 1
+
+#ifndef GRAPH_QUAD_GEOMETRY
+#define GRAPH_QUAD_GEOMETRY 1
+/* 横向起点对应输入中心。混合图逐层检验核、步幅、补零和膨胀系数。 */
+static inline int32_t graph_quad_matches(const graph_spatial_t *s)
+{
+    const int32_t k = s->kernel_width;
+
+#if defined(GRAPH_STRIDE_TWO_5)
+    if (s->stride_x == 2 && s->stride_y == 2 && k == 5 && s->kernel_height == 5) {
+#if GRAPH_INT16 && GRAPH_USE_ARM_DSP
+        /* 短行只余一列时，移窗重算的三列可能抵消双半字乘加的收益。 */
+        if (s->output_width <= 9 && s->output_width % 4 == 1) {
+            return 0;
+        }
+
+#endif
+        return s->width >= 8 && s->dilation_y == 1 && s->dilation_x == 1
+               && s->pad_y == 2 && s->pad_x == 2;
+    }
+
+#endif
+    return s->width >= 4 && (k == 3 || k == 5) && s->kernel_height == k
+           && s->stride_y == 1 && s->stride_x == 1 && s->dilation_y == 1 && s->dilation_x == 1
+           && s->pad_y == k / 2 && s->pad_x == k / 2;
+}
+#endif
+
+#if @QUANT@ && GRAPH_INT16 && GRAPH_USE_NEON
+/* 两项乘积可放入有符号 32 位。第三项之前必须提升到 64 位。 */
+static inline void graph_quad_add(int64x2x2_t *acc, int32x4_t v)
+{
+    acc->val[0] = vaddw_s32(acc->val[0], vget_low_s32(v));
+    acc->val[1] = vaddw_s32(acc->val[1], vget_high_s32(v));
+}
+#endif
+
+#if (defined(GRAPH_FULL_ROW_8) && defined(GRAPH_ARM_WIDE) && (!@QUANT@ || GRAPH_INT16))            \
+    || (!@QUANT@ && defined(GRAPH_FP32_LONG_ROW) && defined(GRAPH_FP32_NEON))
+#define GRAPH_WIDE_@KIND_UPPER@ 1
+
+/* 一次读八列。FP32 长行按八列向右推进，尾部不足八列时改走四列窗口。 */
+static inline void graph_wide_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
+                                     const @TYPE@ *filter, graph_window_t win, @ACC@ *sums)
+{
+    const int32_t y = win.y;
+    const int32_t k = cfg->spatial.kernel_width;
+    const int32_t height = cfg->spatial.height;
+#if !@QUANT@ && defined(GRAPH_FP32_LONG_ROW) && defined(GRAPH_FP32_NEON)
+    const int32_t width = cfg->spatial.width;
+    const int32_t x = win.x + k / 2;
+#else
+    const int32_t width = 8;
+    const int32_t x = 0;
+#endif
+    const int32_t channels = cfg->inputs / cfg->groups;
+    const int32_t first = y < 0 ? -y : 0;
+    const int32_t last = height - y < k ? height - y : k;
+#if @QUANT@
+    int64x2x2_t lo = {0};
+    int64x2x2_t hi = {0};
+#elif defined(GRAPH_FP32_NEON)
+    const nn_f32_window_t block = {x, width, k};
+    float32x4x2_t acc = {0};
+#endif
+
+    for (int32_t ic = 0; ic < channels; ic++) {
+        for (int32_t ky = first; ky < last; ky++) {
+            const @TYPE@ *row = input + (ic * height + (y + ky)) * width + x;
+            const @TYPE@ *w = filter + (ic * k + ky) * k;
+#if @QUANT@
+            const int16x8_t zero = vdupq_n_s16(0);
+            const int16x8_t mid = vld1q_s16(row);
+            const int16x8_t a = vextq_s16(zero, mid, 6);
+            const int16x8_t b = vextq_s16(zero, mid, 7);
+            const int16x8_t d = vextq_s16(mid, zero, 1);
+            const int16x8_t e = vextq_s16(mid, zero, 2);
+            const int32_t pos = k == 5 ? 1 : 0;
+
+            if (k == 5) {
+                graph_quad_add(&lo, vmlal_n_s16(vmull_n_s16(vget_low_s16(a), w[0]),
+                                                 vget_low_s16(e), w[4]));
+                graph_quad_add(&hi, graph_mlal_hi_n_s16(graph_mull_hi_n_s16(a, w[0]),
+                                                       e, w[4]));
+            }
+
+            graph_quad_add(&lo, vmlal_n_s16(vmull_n_s16(vget_low_s16(b), w[pos]),
+                                             vget_low_s16(d), w[pos + 2]));
+            graph_quad_add(&hi, graph_mlal_hi_n_s16(graph_mull_hi_n_s16(b, w[pos]),
+                                                       d, w[pos + 2]));
+            graph_quad_add(&lo, vmull_n_s16(vget_low_s16(mid), w[pos + 1]));
+            graph_quad_add(&hi, graph_mull_hi_n_s16(mid, w[pos + 1]));
+#elif defined(GRAPH_FP32_NEON)
+            nn_f32_window8(&acc, row, w, &block);
+#else
+            const float band[] = {
+                0, 0, row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], 0, 0
+            };
+
+            for (int32_t j = 0; j < k; j++) {
+                const float *src = band + (2 - k / 2) + j;
+
+                for (int32_t i = 0; i < 8; i++) {
+                    sums[i] += src[i] * w[j];
+                }
+            }
+
+#endif
+        }
+    }
+
+#if @QUANT@
+    vst1q_s64(sums, lo.val[0]);
+    vst1q_s64(sums + 2, lo.val[1]);
+    vst1q_s64(sums + 4, hi.val[0]);
+    vst1q_s64(sums + 6, hi.val[1]);
+#elif defined(GRAPH_FP32_NEON)
+    vst1q_f32(sums, acc.val[0]);
+    vst1q_f32(sums + 4, acc.val[1]);
+#endif
+}
+#endif
+
+#if defined(GRAPH_STRIDE_TWO_5)
+/* 步长 2 的四个窗口共覆盖 11 列。右侧短尾向左移，至少保留七个真实像素。 */
+static inline int32_t graph_skip_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
+                                        const @TYPE@ *filter, graph_window_t win, @ACC@ *sums)
+{
+    const graph_spatial_t *s = &cfg->spatial;
+    const int32_t out = (win.x + 2) / 2;
+    const int32_t start = out < s->output_width - 4 ? out : s->output_width - 4;
+    const int32_t x = start * 2;
+    const int32_t n = s->width - x;
+    const int32_t count = win.outputs < 4 ? win.outputs : 4;
+    const int32_t first = win.y < 0 ? -win.y : 0;
+    const int32_t last = s->height - win.y < 5 ? s->height - win.y : 5;
+    const int32_t channels = cfg->inputs / cfg->groups;
+    @ACC@ acc[4] = {0};
+#if !@QUANT@ && defined(GRAPH_FP32_NEON)
+    float32x4_t lanes = vdupq_n_f32(0.0f);
+#endif
+
+    for (int32_t ic = 0; ic < channels; ic++) {
+        const @TYPE@ *plane = input + (size_t)ic * s->height * s->width;
+
+        for (int32_t ky = first; ky < last; ky++) {
+            const @TYPE@ *row = plane + (win.y + ky) * s->width + x;
+            const @TYPE@ *w = filter + ic * 25 + ky * 5;
+#if !@QUANT@ && defined(GRAPH_FP32_NEON)
+            /* 解交织出奇偶列。只余七列时向左读一列，丢弃借入的像素并补零。 */
+            const float32x4x2_t pair = vld2q_f32(n == 7 ? row - 1 : row);
+            const float32x4_t zero = vdupq_n_f32(0.0f);
+            const float32x4_t even = n == 7 ? pair.val[1] : pair.val[0];
+            const float32x4_t odd = n == 7 ? vextq_f32(pair.val[0], zero, 1) : pair.val[1];
+            const float32x4_t a = x ? vdupq_n_f32(row[-2]) : zero;
+            const float32x4_t b = x ? vdupq_n_f32(row[-1]) : zero;
+            const float32x4_t end = n > 8 ? vdupq_n_f32(row[8]) : zero;
+
+            lanes = vaddq_f32(lanes, vmulq_n_f32(vextq_f32(a, even, 3), w[0]));
+            lanes = vaddq_f32(lanes, vmulq_n_f32(vextq_f32(b, odd, 3), w[1]));
+            lanes = vaddq_f32(lanes, vmulq_n_f32(even, w[2]));
+            lanes = vaddq_f32(lanes, vmulq_n_f32(odd, w[3]));
+            lanes = vaddq_f32(lanes, vmulq_n_f32(vextq_f32(even, end, 1), w[4]));
+#elif @QUANT@ && GRAPH_INT16 && GRAPH_USE_ARM_DSP
+            /* 顺序读取半字对，跨两个位置的输出共用中间三对输入。 */
+            const int16x2_t w01 = graph_load_pair(w);
+            const int16x2_t w23 = graph_load_pair(w + 2);
+            const int16x2_t a = x ? graph_load_pair(row - 2) : 0;
+            const int16x2_t b = graph_load_pair(row);
+            const int16x2_t c = graph_load_pair(row + 2);
+            const int16x2_t d = graph_load_pair(row + 4);
+            const int16x2_t e = n > 7 ? graph_load_pair(row + 6) : (int16x2_t)(uint16_t)row[6];
+
+            acc[0] = __smlald(a, w01, acc[0]);
+            acc[1] = __smlald(b, w01, acc[1]);
+            acc[2] = __smlald(c, w01, acc[2]);
+            acc[3] = __smlald(d, w01, acc[3]);
+
+            acc[0] = __smlald(b, w23, acc[0]) + row[2] * w[4];
+            acc[1] = __smlald(c, w23, acc[1]) + row[4] * w[4];
+            acc[2] = __smlald(d, w23, acc[2]) + row[6] * w[4];
+            acc[3] = __smlald(e, w23, acc[3]) + (n > 8 ? row[8] * w[4] : 0);
+#else
+            const @TYPE@ v[] = {
+                x ? row[-2] : 0, x ? row[-1] : 0, row[0], row[1], row[2], row[3],
+                row[4], row[5], row[6], n > 7 ? row[7] : 0, n > 8 ? row[8] : 0
+            };
+
+            for (int32_t j = 0; j < 5; j++) {
+                acc[0] += v[j] * w[j];
+                acc[1] += v[j + 2] * w[j];
+                acc[2] += v[j + 4] * w[j];
+                acc[3] += v[j + 6] * w[j];
+            }
+
+#endif
+        }
+    }
+
+#if !@QUANT@ && defined(GRAPH_FP32_NEON)
+    vst1q_f32(acc, lanes);
+#endif
+    for (int32_t i = 0; i < count; i++) {
+        sums[i] = acc[out - start + i];
+    }
+
+    return count;
+}
+#endif
+
+/* 混合核宽、单平面深度卷积、长行宽累加和 A64 标量路径保留短循环，减轻寄存器压力。 */
+#if (defined(GRAPH_QUAD_LOOP) && @QUANT@ && GRAPH_USE_ARM_DSP)                                  \
+    || (@QUANT@ && GRAPH_INT16 && !defined(GRAPH_FULL_ROW_8))                                     \
+    || (defined(__aarch64__) && !GRAPH_ARM_NEON                                                   \
+        && ((@QUANT@ && !GRAPH_INT16) || !defined(GRAPH_FULL_ROW_8)))
+#define GRAPH_COMPACT_@KIND_UPPER@ 1
+#endif
+
+#if @QUANT@ && !defined(GRAPH_COMPACT_@KIND_UPPER@)
+/* 连续四列共享权重。直接传入真实像素和边界零，避免复制整个窗口再二次索引。 */
+static inline void graph_tap_@KIND@(@ACC@ acc[4], @TYPE@ w, @TYPE@ a, @TYPE@ b,
+                                    @TYPE@ c, @TYPE@ d)
+{
+    acc[0] += a * w;
+    acc[1] += b * w;
+    acc[2] += c * w;
+    acc[3] += d * w;
+}
+#endif
+
+/* 每次读一行的中心四列和最多两侧各两个像素。相邻输出共享同一个系数。
+ * FP32 保持每个结果的累加顺序，INT16 在跨核累加前扩宽到 64 位。 */
+static inline int32_t graph_quad_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
+                                        const @TYPE@ *filter, graph_window_t win, @ACC@ *sums)
+{
+    const graph_spatial_t *s = &cfg->spatial;
+    const int32_t k = s->kernel_width;
+    const int32_t out = win.x + s->pad_x;
+    const int32_t x = out < s->width - 4 ? out : s->width - 4;
+#if @QUANT@ || defined(GRAPH_COMPACT_@KIND_UPPER@)
+    const int32_t n = s->width - x;
+#endif
+    const int32_t count = win.outputs < 4 ? win.outputs : 4;
+    const int32_t first = win.y < 0 ? -win.y : 0;
+    const int32_t last = s->height - win.y < k ? s->height - win.y : k;
+    const int32_t channels = cfg->inputs / cfg->groups;
+    @ACC@ acc[4] = {0};
+#if @QUANT@ && GRAPH_INT16 && GRAPH_USE_NEON
+    int64x2x2_t lanes = {0};
+#endif
+
+#if defined(GRAPH_STRIDE_TWO_5)
+    if (s->stride_x == 2) {
+        return graph_skip_@KIND@(cfg, input, filter, win, sums);
+    }
+
+#endif
+    for (int32_t ic = 0; ic < channels; ic++) {
+        const @TYPE@ *plane = input + (size_t)ic * s->height * s->width;
+
+        for (int32_t ky = first; ky < last; ky++) {
+            const @TYPE@ *row = plane + (win.y + ky) * s->width + x;
+            const @TYPE@ *w = filter + (ic * k + ky) * k;
+#if @QUANT@ && GRAPH_INT16 && GRAPH_USE_NEON
+            const int16x4_t mid = vld1_s16(row);
+            const int16x4_t zero = vdup_n_s16(0);
+            const int16x4_t a = x >= 2 ? vld1_s16(row - 2)
+                                : x ? vext_s16(zero, vld1_s16(row - 1), 3)
+                                    : vext_s16(zero, mid, 2);
+            const int16x4_t e = n >= 6 ? vld1_s16(row + 2)
+                                : n == 5 ? vext_s16(vld1_s16(row + 1), zero, 1)
+                                         : vext_s16(mid, zero, 2);
+            const int16x4_t b = vext_s16(a, e, 1);
+            const int16x4_t d = vext_s16(a, e, 3);
+
+            if (k == 5) {
+                graph_quad_add(&lanes, vmlal_n_s16(vmull_n_s16(a, w[0]), b, w[1]));
+                graph_quad_add(&lanes, vmlal_n_s16(vmull_n_s16(mid, w[2]), d, w[3]));
+                graph_quad_add(&lanes, vmull_n_s16(e, w[4]));
+            } else {
+                graph_quad_add(&lanes, vmlal_n_s16(vmull_n_s16(b, w[0]), mid, w[1]));
+                graph_quad_add(&lanes, vmull_n_s16(d, w[2]));
+            }
+
+#elif @QUANT@ && GRAPH_INT16 && GRAPH_USE_ARM_DSP
+            const int16x2_t middle = graph_load_pair(row);
+            const int16x2_t right = graph_load_pair(row + 2);
+            const int16x2_t left = x >= 2 ? graph_load_pair(row - 2)
+                                   : x ? (int16x2_t)((uint32_t)(uint16_t)row[-1] << 16) : 0;
+            const int16x2_t end = n >= 6 ? graph_load_pair(row + 4)
+                                  : n == 5 ? (int16x2_t)(uint16_t)row[4] : 0;
+            const int16x2_t ab = (int16x2_t)(((uint32_t)left >> 16) | ((uint32_t)middle << 16));
+            const int16x2_t bc = graph_load_pair(row + 1);
+            const int16x2_t cd = (int16x2_t)(((uint32_t)right >> 16) | ((uint32_t)end << 16));
+
+            if (k == 5) {
+                const int16x2_t l = graph_load_pair(w);
+                const int16x2_t r = graph_load_pair(w + 3);
+
+                acc[0] = __smlald(left, l, acc[0]);
+                acc[1] = __smlald(ab, l, acc[1]);
+                acc[2] = __smlald(middle, l, acc[2]);
+                acc[3] = __smlald(bc, l, acc[3]);
+
+                acc[0] = __smlald(bc, r, acc[0]);
+                acc[1] = __smlald(right, r, acc[1]);
+                acc[2] = __smlald(cd, r, acc[2]);
+                acc[3] = __smlald(end, r, acc[3]);
+            } else {
+                const int16x2_t pair = graph_load_pair(w);
+
+                acc[0] = __smlald(ab, pair, acc[0]) + row[1] * w[2];
+                acc[1] = __smlald(middle, pair, acc[1]) + row[2] * w[2];
+                acc[2] = __smlald(bc, pair, acc[2]) + row[3] * w[2];
+                acc[3] = __smlald(right, pair, acc[3]) + (n >= 5 ? row[4] * w[2] : 0);
+                continue;
+            }
+
+            for (int32_t i = 0; i < 4; i++) {
+                acc[i] += (int32_t)row[i] * w[k / 2];
+            }
+
+#elif defined(GRAPH_COMPACT_@KIND_UPPER@)
+            const @TYPE@ pixels[] = {
+                x >= 2 ? row[-2] : 0, x ? row[-1] : 0, row[0], row[1], row[2], row[3],
+                n >= 5 ? row[4] : 0, n >= 6 ? row[5] : 0
+            };
+            const @TYPE@ *v = pixels + (2 - k / 2);
+
+            for (int32_t j = 0; j < k; j++) {
+                acc[0] += v[j] * w[j];
+                acc[1] += v[j + 1] * w[j];
+                acc[2] += v[j + 2] * w[j];
+                acc[3] += v[j + 3] * w[j];
+            }
+
+#elif !@QUANT@
+            const nn_f32_window_t block = {x, s->width, k};
+
+            nn_f32_window4(acc, row, w, &block);
+#else
+            const @TYPE@ left = x ? row[-1] : 0;
+            const @TYPE@ right = n >= 5 ? row[4] : 0;
+            const @TYPE@ *center = w + k / 2;
+
+            if (k == 5) {
+                graph_tap_@KIND@(acc, w[0], x >= 2 ? row[-2] : 0, left, row[0], row[1]);
+            }
+
+            graph_tap_@KIND@(acc, center[-1], left, row[0], row[1], row[2]);
+            graph_tap_@KIND@(acc, center[0], row[0], row[1], row[2], row[3]);
+            graph_tap_@KIND@(acc, center[1], row[1], row[2], row[3], right);
+
+            if (k == 5) {
+                graph_tap_@KIND@(acc, w[4], row[2], row[3], right, n >= 6 ? row[5] : 0);
+            }
+
+#endif
+        }
+    }
+
+#if @QUANT@ && GRAPH_INT16 && GRAPH_USE_NEON
+    vst1q_s64(acc, lanes.val[0]);
+    vst1q_s64(acc + 2, lanes.val[1]);
+#endif
+
+    for (int32_t i = 0; i < count; i++) {
+        sums[i] = acc[out - x + i];
+    }
+
+    return count;
+}
+#endif

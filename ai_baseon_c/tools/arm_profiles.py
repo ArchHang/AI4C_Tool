@@ -124,6 +124,7 @@ def _profiles() -> dict[str, ArmTarget]:
 
 
 ARM_TARGETS = _profiles()
+SCHEDULE_CORES = ("m4", "m7", "a7", "a9", "a35", "a53")
 ARM_CPUS = tuple(key for key, p in ARM_TARGETS.items() if key == p.cpu)
 
 

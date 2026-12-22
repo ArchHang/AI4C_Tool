@@ -4,6 +4,25 @@ from collections.abc import Callable
 import tkinter as tk
 
 
+def bind_arm_compiler(owner, core: tk.StringVar, compiler: tk.StringVar) -> tuple[str, ...]:
+    """Follow the selected ABI until the user supplies a custom toolchain path."""
+    from arm_profiles import ARM_TARGETS, SCHEDULE_CORES
+
+    initial = compiler.get()
+    previous = initial
+
+    def update(*_):
+        nonlocal previous
+        profile = ARM_TARGETS["cortex-" + core.get().lower()]
+        suggestion = profile.compiler if profile.abi == "aapcs64" else initial
+        if compiler.get() == previous:
+            compiler.set(suggestion)
+        previous = suggestion
+
+    WriteTraces(owner).add(core, update)
+    return tuple(key.upper() for key in SCHEDULE_CORES)
+
+
 class WriteTraces:
     """Remove Tcl commands on the GUI thread when their owner is destroyed."""
 

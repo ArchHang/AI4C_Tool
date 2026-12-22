@@ -15,7 +15,7 @@ import torch.nn.functional as F
 
 import model_converter as mc
 from model_converter import arm_layers, arm_object, compiler_schedule, measurements
-from model_converter import joint_schedule
+from model_converter import arm_cost, joint_schedule
 from model_converter.measurements import select_measured
 from model_converter.elf_memory import inspect_elf
 from test_model_converter import TEST_BUILD_DIR
@@ -185,6 +185,98 @@ class MeasurementTests(unittest.TestCase):
                 select_measured([base, dict(smaller, **{field: value})])
 
 
+class PredictionTests(unittest.TestCase):
+    """Exercise the offline ranking and its conservative boundaries."""
+
+    @staticmethod
+    def fixture(core, widths):
+        nodes, layers = [], []
+        for index, (width, outputs) in enumerate(zip(widths, widths[1:])):
+            last = index == len(widths) - 2
+            if index:
+                nodes.append(dict(op="relu", shape=[1, width], inputs=[2 * index - 2]))
+            nodes.append(dict(op="linear", shape=[1, outputs], inputs=[2 * index - 1]))
+            layers.append(dict(index=index * 2, width=width, outputs=outputs,
+                               rescaled=not last, replay=False, can_pair=width >= 32,
+                               default_rows=1 if core == "m7" or width < 32
+                               else 4 if not last and width % 16 == 0 else 2))
+        kernels = ["default", "pair"] if core == "m7" else ["default", "pair", "pair8", "single"]
+        candidates = [dict(id=k, code_bytes=3000, max_frame_bytes=64, load_bytes=9000,
+                           sp_relative_instructions=55, dual_mac_instructions=0,
+                           neon_widen_or_dot_instructions=16, stack_qualifiers=["static"])
+                      for k in kernels]
+        report = dict(core=core, flags=["-O3"], policy="dynamic", precision="int8",
+                      compiler="Arm GCC 14.3.1" if core == "m7" else "Arm GCC 11.2.0",
+                      candidates=candidates, hardware=dict(dense_layers=layers))
+        return report, nodes
+
+    def test_fixed_and_joint_use_same_prior_and_do_not_mutate_objects(self):
+        report, nodes = self.fixture("m7", [53, 17, 5])
+        before = json.dumps(report["candidates"])
+        pick = compiler_schedule._choose(report, "auto", None, None, None, nodes=nodes)
+        self.assertEqual(pick["id"], "pair")
+        self.assertEqual(before, json.dumps(report["candidates"]))
+        self.assertEqual(report["prediction"]["status"], "predicted")
+        self.assertEqual(compiler_schedule._choose(
+            report, "default", None, None, None, nodes=nodes)["id"], "default")
+
+        layout = dict(extra_macs=0, copy_bytes=0, hardware=report.pop("hardware"))
+        report["layouts"] = {"m0": layout, "m1": {**layout, "extra_macs": 40}}
+        rows = report["candidates"]
+        for row in rows:
+            row.update(kernel=row["id"], layout="m0", ram_bytes=512, flash_bytes=9000, excluded=[])
+        rows.append({**rows[1], "id": "replay", "layout": "m1"})
+        self.assertIs(joint_schedule._choose(report, None, nodes=nodes)[0], rows[1])
+        self.assertIs(joint_schedule._choose(report, None)[0], rows[0])
+        rows[1]["excluded"] = ["stack_bytes"]
+        self.assertIs(joint_schedule._choose(report, None, nodes=nodes)[0], rows[0])
+        self.assertEqual(len(report["prediction"]["candidates"]), 1)
+
+    def test_target_shape_and_policy_boundaries(self):
+        for fields in (dict(core="m4"), dict(compiler="Arm GCC 14.4.0"),
+                       dict(policy="static"), dict(flags=["-O2"]), dict(precision="int16")):
+            report, nodes = self.fixture("m7", [53, 17, 5])
+            report.update(fields)
+            rows = report["candidates"]
+            self.assertIs(arm_cost.choose(report, rows, rows[0], nodes), rows[0])
+            self.assertEqual(report["prediction"]["status"], "fallback")
+        for widths in ([1024, 32, 5], [51, 11, 7], [31, 16, 5], [1025, 8, 5]):
+            report, nodes = self.fixture("m7", widths)
+            rows = report["candidates"]
+            self.assertIs(arm_cost.choose(report, rows, rows[0], nodes), rows[0])
+        report, nodes = self.fixture("m7", [53, 17, 5])
+        rows = report["candidates"]
+        nodes[1]["op"] = "abs"
+        self.assertIs(arm_cost.choose(report, rows, rows[0], nodes), rows[0])
+        nodes[1]["op"] = "relu"
+        report["hardware"]["dense_layers"][0]["replay"] = True
+        self.assertIs(arm_cost.choose(report, rows, rows[0], nodes), rows[0])
+
+    def test_neon_mixed_loops_and_scalar_tails(self):
+        report, nodes = self.fixture("a35", [95, 64, 16, 5])
+        rows = report["candidates"]
+        self.assertIs(arm_cost.choose(report, rows, rows[0], nodes), rows[1])
+        # A smaller compiled object can change the A35 ordering at fixed shape.
+        rows[2]["code_bytes"] -= 2500
+        self.assertIs(arm_cost.choose(report, rows, rows[0], nodes), rows[2])
+        report, nodes = self.fixture("a35", [96, 13, 5])
+        rows = report["candidates"]
+        self.assertIs(arm_cost.choose(report, rows, rows[0], nodes), rows[0])
+        layers = report["hardware"]["dense_layers"]
+        x = arm_cost._features("a35", layers, rows[0])
+        self.assertAlmostEqual(x[0], 96 * 12 / (96 * 13 + 13 * 5))
+        self.assertEqual(x[0], x[1])
+
+    def test_arm_workspace_includes_trailing_alignment(self):
+        members = [dict(type="int32_t", elements=144), dict(type="uint8_t", elements=3)]
+        args = dict(workspace_members=members, workspace_bytes_lower_bound=579)
+        self.assertEqual(compiler_schedule._workspace_bytes(args), 580)
+        for v in (False, -1, 0, 1 << 31):
+            members[0]["elements"] = v
+            with self.assertRaises(mc.ConversionError):
+                compiler_schedule._workspace_bytes(args)
+
+
 class ScheduleTests(unittest.TestCase):
     """Exercise the host policy without requiring an Arm toolchain in CI."""
 
@@ -239,7 +331,7 @@ Disassembly of section .text.net:
 """
         self.assertEqual(arm_object.inspect_sections(asm), dict(
             code_bytes=8, load_bytes=20, instructions=2, sp_relative_instructions=1,
-            dual_mac_instructions=1))
+            dual_mac_instructions=1, neon_widen_or_dot_instructions=0))
         stack = arm_object.inspect_stack("c:2:1:run\t16\tstatic\nc:3:1:f\t32\tdynamic,bounded")
         self.assertEqual(stack["max_frame_bytes"], 32)
         self.assertEqual(stack["largest_frame_function"], "f")
@@ -249,6 +341,66 @@ Disassembly of section .text.net:
                               (arm_object.inspect_stack, ""), (arm_object.inspect_stack, "bad")):
             with self.assertRaises(mc.ConversionError):
                 inspect(data)
+
+    def test_neon_abi_and_bounded_projection_search(self):
+        """Armv7-A and AArch64 use separate compilers and no Thumb switches."""
+        for core in ("a7", "a9", "a35", "a53"):
+            result = compiler_schedule.schedule(
+                self.package, self.root / core, core=core, level="O3", goal="default",
+                compiler="unused")
+            flags = result["flags"]
+            self.assertIn("-mcpu=cortex-" + core, flags)
+            self.assertNotIn("-mthumb", flags)
+            self.assertEqual("-marm" in flags, core in ("a7", "a9"))
+            self.assertEqual("-mfloat-abi=hard" in flags, core in ("a7", "a9"))
+            self.assertFalse(any("NN_GRAPH_M_CORE" in f for f in flags))
+        asm = """model.o: file format elf64-littleaarch64
+  0 .text 00000008 0 0 0 2**2
+    CONTENTS, ALLOC, LOAD, READONLY, CODE
+Disassembly of section .text:
+   0: smull v2.8h, v0.8b, v1.8b
+   4: smlal2 v2.8h, v0.16b, v1.16b
+"""
+        self.assertEqual(arm_object.inspect_sections(asm)["neon_widen_or_dot_instructions"], 2)
+        dense = [dict(index=i, name=str(i), width=64, outputs=i + 4, can_pair=True, default_rows=4)
+                 for i in range(20)]
+        profile = dict(isa="neon", dense_layers=dense)
+        variants = arm_layers.dense_variants(profile, "a35", "O3", True)
+        self.assertEqual(set(variants),
+                         {"single", "pair", "pair8", "narrow19", "narrow18", "narrow17"})
+        self.assertEqual(arm_layers.dense_variants(profile, "a35", "Os", True), {})
+
+    def test_dense_hint_requires_the_same_layer_and_ignores_non_numeric_ids(self):
+        """Only existing numeric indices may contribute to trial flags."""
+        entry = dict(name="dense", index=0, width=256, outputs=32, rescaled=True,
+                     replay=False, m7_pair=True, neon_four=True)
+        meta = dict(nodes=[dict(op="linear", name="dense")],
+                    q28=dict(kernel_candidates=dict(dense_layers=[entry])))
+        config = b"graph_cfg_0 = {1, 256, 32 GRAPH_DENSE_HINT(0, 1)};"
+        source = b"#define GRAPH_M7_DENSE_PAIR 1\n" + config
+        info = arm_layers.hardware(meta, source, "m7", "O3")
+        self.assertEqual(info["dense_layers"][0]["default_rows"], 2)
+        for invalid in (dict(index=False), dict(index="0 -D"), dict(width=255),
+                        dict(outputs=0), dict(replay=1), dict(name="missing")):
+            with patch.dict(entry, invalid), self.assertRaises(mc.ConversionError):
+                arm_layers.hardware(meta, source, "m7", "O3")
+
+    def test_latency_slack_guards_both_median_and_tail(self):
+        """The compact outlier must lose despite having the fastest median tie."""
+        rows = {name: dict(flash_bytes=size, ram_bytes=100)
+                for size, name in enumerate(("tail", "slow", "near", "fast"))}
+        values = {"tail": (100, 106), "slow": (106, 106), "near": (105, 105), "fast": (100, 100)}
+        metrics = {name: dict(median_cycles=a, p95_cycles_nearest_rank=b)
+                   for name, (a, b) in values.items()}
+        with patch.object(measurements, "_compiled_runs",
+                          return_value=(rows, set(rows), {}, metrics, {}, 32)):
+            for slack, expected in ((0, "fast"), (4, "fast"), (5, "near")):
+                actual = measurements.select_joint({}, {}, [], slack_pct=slack)
+                self.assertEqual(actual["fastest"], "fast")
+                self.assertEqual(actual["selected"], expected)
+            for invalid in (True, -1, 6, 1.5):
+                with self.assertRaises(mc.ConversionError):
+                    measurements.select_joint({}, {}, [], slack_pct=invalid)
 
     def test_joint_memory_cost_and_exact_limits(self):
         asm = """  0 .text 00000008 0 0 0 2**2
@@ -362,7 +514,8 @@ Disassembly of section .text.net:
         self.assertEqual(self.schedule("small", goal="size")["selected"], "plain")
         self.assertEqual((self.root / "small/model.o").read_bytes(), b"simple")
         self.assertEqual(self.schedule("frame", goal="stack")["selected"], "default")
-        for opts in (dict(max_load_bytes=99), dict(goal="size", max_frame_bytes=20),
+        self.assertEqual(self.schedule("auto_cap", max_load_bytes=99)["selected"], "plain")
+        for opts in (dict(goal="default", max_load_bytes=99), dict(goal="size", max_frame_bytes=20),
                      dict(goal="measured"), dict(max_load_bytes=True)):
             with self.assertRaises(mc.ConversionError):
                 self.schedule("missing", **opts)

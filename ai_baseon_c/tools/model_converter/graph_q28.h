@@ -132,9 +132,33 @@ static GRAPH_SCAN_INLINE int32_t graph_q28_scan(const graph_conv_t *cfg, const i
     graph_eight_columns(cfg, input, weights, win.y, sums);
 
     return 8;
+#elif defined(GRAPH_USE_FIVE) && GRAPH_FIVE_ONLY && defined(GRAPH_NEON_WINDOWS)
+    return graph_five_scan(cfg, input, weights, win, sums);
 #else
     const graph_spatial_t *s = &cfg->spatial;
 
+#if defined(GRAPH_USE_FIVE)
+    if (graph_five_matches(s)) {
+        return graph_five_scan(cfg, input, weights, win, sums);
+    }
+
+#endif
+#if defined(GRAPH_QUAD_INT8) && (!defined(NN_GRAPH_USE_Q28_TILES) || NN_GRAPH_USE_Q28_TILES)
+    if (graph_quad_matches(s)) {
+        return graph_quad_int8(cfg, input, weights, win, sums);
+    }
+
+#endif
+#if defined(GRAPH_USE_NEON_STRIPS)
+    /* 同图可混用其他几何参数。尾列由原窗口裁剪，池化上下行的分块保持一致。 */
+    if (win.outputs >= 8 && s->kernel_width == 3 && s->kernel_height == 3
+        && s->pad_x == 1 && s->pad_y == 1 && s->stride_x == 1 && s->stride_y == 1
+        && s->dilation_x == 1 && s->dilation_y == 1) {
+        graph_neon_strip8(cfg, input, weights, win, sums);
+        return 8;
+    }
+
+#endif
 #if defined(GRAPH_INLINE_POOL_ROWS) && defined(GRAPH_SEPARABLE_ROWS)
     /* 已证明三层依次为普通卷积、逐通道卷积和无补零的逐点投影。 */
     if (s->kernel_width == 3) {

@@ -10,7 +10,7 @@ import shutil
 import sys
 import tempfile
 
-from . import arm_object, compiler_schedule, deployment, emitter
+from . import arm_cost, arm_object, compiler_schedule, deployment, emitter
 from . import graph_resources, measurements, publication
 from .budget import aligned_workspace
 from .loaders import load_checkpoint
@@ -66,6 +66,7 @@ def _layout_info(layout: graph_resources.GraphLayout, info: dict) -> dict:
             replay[node] = count
             extra += entry["extra_macs"]
     return {
+        "hardware": info["hardware"],
         "strategy": move.get("strategy", "replay" if replay else "retain"),
         "copy_bytes": move.get("copy_bytes", 0),
         "recomputed_channels": replay, "extra_macs": extra,
@@ -141,14 +142,15 @@ def _compile_study(work: Path, base: deployment.DeploymentPlan,
     return study
 
 
-def _choose(study: dict, records: dict | None) -> tuple[dict, list[dict]]:
+def _choose(study: dict, records: dict | None, slack_pct: int = 0,
+            *, nodes: list[dict] | None = None) -> tuple[dict, list[dict]]:
     unique = [r for r in study["candidates"] if "identical_to" not in r]
     allowed = [r for r in unique if not r["excluded"]]
     if not allowed:
         reasons = sorted({s for row in unique for s in row["excluded"]})
         raise ConversionError("No joint candidate fits. Check " + ", ".join(reasons))
     if records is not None:
-        result = measurements.select_joint(study, records, allowed)
+        result = measurements.select_joint(study, records, allowed, slack_pct=slack_pct)
         study["measurement"] = result
         best = next(r for r in allowed if r["id"] == result["selected"])
     else:
@@ -160,6 +162,8 @@ def _choose(study: dict, records: dict | None) -> tuple[dict, list[dict]]:
                     row["kernel"] != "default", row["flash_bytes"],
                     row["ram_bytes"], row["id"])
         best = min(allowed, key=cost)
+        if nodes is not None:
+            best = arm_cost.choose(study, allowed, best, nodes)
     return best, allowed
 
 
@@ -169,9 +173,9 @@ def _write_json(path: Path, data: dict) -> None:
 
 
 def _publish(work: Path, out: Path, study: dict, records: dict | None,
-             emit_trials: bool) -> None:
+             emit_trials: bool, slack_pct: int, nodes: list[dict] | None) -> None:
     """Ship the exact header, source and object belonging to the winner."""
-    best, allowed = _choose(study, records)
+    best, allowed = _choose(study, records, slack_pct, nodes=nodes)
     study.update(selected=best["id"], eligible_count=len(allowed),
                  selection="measured" if records is not None else "provisional")
 
@@ -213,18 +217,21 @@ def _publish(work: Path, out: Path, study: dict, records: dict | None,
 
 
 def schedule(spec: ModelSpec, destination: Path, *, checkpoint_sha256: str,
-             limits: Limits, compiler: str = "arm-none-eabi-gcc",
+             limits: Limits, compiler: str | None = None,
              core: str = "m4", level: str = "O3",
              options: deployment.DeploymentOptions = deployment.DeploymentOptions(q28=True),
-             timings: Path | None = None, emit_trials: bool = False) -> dict:
+             timings: Path | None = None, emit_trials: bool = False,
+             slack_pct: int = 0, predict: bool = True) -> dict:
     """Search one dynamic INT8 graph. A timing-free selection is provisional.
 
     Pass a validated, immutable graph and its checkpoint or state SHA-256.
     The caller supplies capacity only. No address map or device I/O is used.
     """
+    if type(slack_pct) is not int or not 0 <= slack_pct <= 5 or (slack_pct and timings is None):
+        raise ConversionError("Use 0 to 5 percent latency slack with measured timings only")
     if (not isinstance(limits, Limits) or type(emit_trials) is not bool
-            or core not in ("m4", "m7") or level not in ("O2", "O3")):
-        raise ConversionError("Expected Arm M4 or M7, O2 or O3 and valid limits")
+            or core not in compiler_schedule.CORES or level not in ("O2", "O3")):
+        raise ConversionError("Expected a supported Arm core, O2 or O3 and valid limits")
     if (spec.architecture != "graph" or options.precision != "int8"
             or options.activation_policy != "dynamic" or not options.q28
             or options.runtime_target != "auto" or options.usage != "once"
@@ -238,16 +245,18 @@ def schedule(spec: ModelSpec, destination: Path, *, checkpoint_sha256: str,
     options = replace(options, optimize="manual")
     base = deployment.plan_deployment(spec, options)
     if not base.layout.plan.q28 or not any(
-            node["op"] in ("conv1d", "conv2d") for node in spec.metadata["nodes"]):
-        raise ConversionError("No supported integer-rescaled convolution found")
+            spec.metadata["nodes"][i]["op"] in ("conv1d", "conv2d", "linear")
+            for i in base.layout.plan.q28):
+        raise ConversionError("No supported integer-rescaled projection found")
     records = compiler_schedule._read_json(timings) if timings is not None else None
     with publication.staged_export(destination) as out:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            tool = arm_object.Toolchain.locate(compiler, work)
+            tool = compiler_schedule.locate(compiler, core, work)
             study = _compile_study(work, base, checkpoint_sha256,
                                    limits, tool, core, level)
-            _publish(work, out, study, records, emit_trials)
+            _publish(work, out, study, records, emit_trials, slack_pct,
+                     spec.metadata["nodes"] if predict else None)
     return study
 
 
@@ -272,12 +281,16 @@ def main(argv: list[str]) -> int:
                         help="Model load sections with alignment allowance")
     parser.add_argument("--stack-bytes", type=int,
                         help="Optional cap within RAM on summed model frames")
-    parser.add_argument("--core", choices=("m4", "m7"), default="m4")
-    parser.add_argument("--compiler", default="arm-none-eabi-gcc")
+    parser.add_argument("--core", choices=compiler_schedule.CORES, default="m4")
+    parser.add_argument("--compiler", help="Bare-metal GCC matching --core")
     parser.add_argument("--level", choices=("O2", "O3"), default="O3")
     parser.add_argument("--emit-trials", action="store_true")
+    parser.add_argument("--no-prediction", action="store_true",
+                        help="Use the resource-based baseline before measurements")
     parser.add_argument("--timings", type=Path,
                         help="Completed timing template from this exact joint study")
+    parser.add_argument("--latency-slack-pct", type=int, choices=range(6), default=0,
+                        help="With timings, prefer smaller Flash within median and p95 limits")
     parser.add_argument("--input-scale", type=float, default=1 / 255)
     parser.add_argument("--input-zero-point", type=int, default=0)
     parser.add_argument("--weight-scaling", default="maxabs")
@@ -290,7 +303,8 @@ def main(argv: list[str]) -> int:
             args.checkpoint, args.output_dir, options=options,
             limits=Limits(args.ram_bytes, args.flash_bytes, args.stack_bytes),
             core=args.core, level=args.level, compiler=args.compiler,
-            timings=args.timings, emit_trials=args.emit_trials)
+            timings=args.timings, emit_trials=args.emit_trials,
+            slack_pct=args.latency_slack_pct, predict=not args.no_prediction)
     except (OSError, ConversionError) as exc:
         print(f"Joint planning failed: {exc}", file=sys.stderr)
         return 2
@@ -299,5 +313,6 @@ def main(argv: list[str]) -> int:
           f" | RAM {row['ram_bytes']} B including stack {row['model_stack_bytes']} B"
           f" | Flash {row['flash_bytes']} B")
     if "measurement" in study:
-        print("Measured median cycles:", study["measurement"]["candidates"][0]["median_cycles"])
+        data = next(r for r in study["measurement"]["candidates"] if r["id"] == row["id"])
+        print("Measured median cycles:", data["median_cycles"])
     return 0

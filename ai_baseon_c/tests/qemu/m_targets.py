@@ -16,6 +16,7 @@ TARGETS = {
     "m3": ("mps2-an385", "cortex-m3", 0, 1),
     "m4": ("mps2-an386", "cortex-m4", 0, 2),
     "m7": ("mps2-an500", "cortex-m7", 0, 2),
+    "m55": ("mps3-an547", "cortex-m55", 0, 2),
     "f407-no-dsp": ("netduinoplus2", "cortex-m4", 0x08000000, 1),
 }
 
@@ -88,7 +89,7 @@ def _audit_elf(elf, gcc, target, multilib, timeout, abi="soft"):
 
 
 def run_target(target, work, package, harness, *, vitis, timeout=120, compiler=None,
-               extra_cflags=(), soft_float=False):
+               extra_cflags=(), soft_float=False, harness_includes_model=False):
     """Compile and run one bundle. Use an M-profile Arm GCC for its matching newlib."""
     machine, cpu, rom, backend = TARGETS[target]
     work, package, vitis = (Path(item).resolve() for item in (work, package, vitis))
@@ -105,7 +106,8 @@ def run_target(target, work, package, harness, *, vitis, timeout=120, compiler=N
         abi = runtime.get("arm_float_abi", "soft")
     else:
         flags = ["-mthumb", "-mcpu=" + cpu]
-        if target == "m3" or soft_float:
+        # The Vitis AN547 machine faults on FP instructions. DSP is independent.
+        if target in ("m3", "m55") or soft_float:
             flags += ["-mfloat-abi=soft"]
         else:
             fpu = "fpv4-sp-d16" if target == "m4" else "fpv5-sp-d16"
@@ -122,12 +124,14 @@ def run_target(target, work, package, harness, *, vitis, timeout=120, compiler=N
             f"-Wl,--defsym,qemu_rom_base={rom:#x}", "-T", HERE / "m_image.ld",
             "-Wl,--start-group", "-lm", "-lc", "-lgcc", "-lnosys", "-Wl,--end-group"]
     try:
-        compile_cmd = [gcc, *flags, "-I", package, "-I", package / "runtime",
-                       HERE / "m_start.S", Path(harness).resolve(), package / "model.c", *sources]
+        units = [HERE / "m_start.S", Path(harness).resolve()]
+        if not harness_includes_model:
+            units.append(package / "model.c")
+        units.extend(sources)
+        compile_cmd = [gcc, *flags, "-I", package, "-I", package / "runtime", *units]
         if target == "f407-no-dsp":
             run_command([*compile_cmd, "-c"], cwd=work, timeout=timeout)
-            objects = [path.stem + ".o" for path in
-                       (HERE / "m_start.S", Path(harness), package / "model.c", *sources)]
+            objects = [path.stem + ".o" for path in units]
             command = [gcc, *link_flags, *objects]
         else:
             command = compile_cmd

@@ -697,13 +697,11 @@ static inline int32_t graph_nearest_high(uint64_t raw)
 }
 #endif
 
-#if defined(GRAPH_NEON_PACK)
+#if defined(GRAPH_NEON_PACK) || (defined(GRAPH_NEON_A64) && GRAPH_Q28_JOIN)
 /* 同一输出通道共用倍率和偏置。两条长乘加链各处理两个 INT32，
  * 低字为零时清除高字的最低位，负数中点也向偶数舍入。 */
-static inline int32x4_t graph_neon_round4(const int8_t *source, int32_t gain, int64x2_t bias)
+static inline int32x4_t graph_neon_high4(int32x4_t sums, int32_t gain, int64x2_t bias)
 {
-    /* 按字节加载，不要求输入按字对齐，避免 AArch32 通过栈转存。 */
-    const int32x4_t sums = vreinterpretq_s32_s8(vld1q_s8(source));
 #if defined(__aarch64__)
     const int64x2_t a = vmlal_n_s32(bias, vget_low_s32(sums), gain);
     const int64x2_t b = vmlal_high_n_s32(bias, sums, gain);
@@ -717,12 +715,26 @@ static inline int32x4_t graph_neon_round4(const int8_t *source, int32_t gain, in
 
     return vbicq_s32(words.val[1], vreinterpretq_s32_u32(vshrq_n_u32(tie, 31)));
 }
+#endif
+
+#if defined(GRAPH_NEON_PACK)
+/* 按字节加载，不要求输入按字对齐，避免 AArch32 通过栈转存。 */
+static inline int32x4_t graph_neon_round4(const int8_t *source, int32_t gain, int64x2_t bias)
+{
+    return graph_neon_high4(vreinterpretq_s32_s8(vld1q_s8(source)), gain, bias);
+}
+
+#if defined(__aarch64__)
+#define GRAPH_PACK_INLINE inline
+#else
+#define GRAPH_PACK_INLINE __attribute__((noinline))
+#endif
 
 /* 允许在累加区原位压缩。读完八个点积再写八个字节，尾部交给通用编码。
  * 在收窄前显式限幅，避免改变处理器的累积饱和标志。 */
-static __attribute__((noinline)) void graph_neon_pack(const graph_pack_span_t *span,
-                                                      const graph_q28_filter_t *filter,
-                                                      int32_t gain, int64_t bias)
+static GRAPH_PACK_INLINE void graph_neon_pack(const graph_pack_span_t *span,
+                                               const graph_q28_filter_t *filter,
+                                               int32_t gain, int64_t bias)
 {
 #if defined(GRAPH_U8_HEAD)
     const int32_t offset = filter->activation == GRAPH_DYN_RELU_U8 ? 128 : 0;
@@ -744,12 +756,21 @@ static __attribute__((noinline)) void graph_neon_pack(const graph_pack_span_t *s
         const int32x4_t first = vminq_s32(vmaxq_s32(a, lower), upper);
         const int32x4_t second = vminq_s32(vmaxq_s32(b, lower), upper);
         const int16x8_t codes = vcombine_s16(vmovn_s32(first), vmovn_s32(second));
+        int8x8_t packed = vmovn_s16(vsubq_s16(codes, vdupq_n_s16((int16_t)offset)));
 
-        vst1_s8(output, vmovn_s16(vsubq_s16(codes, vdupq_n_s16((int16_t)offset))));
+#if defined(GRAPH_NEON_A64) && GRAPH_Q28_ABS
+        /* 有符号编码已限制到 [-127,127]，绝对值可以直接在字节域中计算。 */
+        if (filter->activation == GRAPH_DYN_ABS) {
+            packed = vabs_s8(packed);
+        }
+
+#endif
+        vst1_s8(output, packed);
         source += 32;
         output += 8;
     }
 }
+#undef GRAPH_PACK_INLINE
 #endif
 
 /* 每读一个 INT32 才写一个字节，允许原地压缩。通过只读指针传递区间，
@@ -825,6 +846,9 @@ static GRAPH_DYNAMIC_PACK void graph_q28_pack_channel(const graph_q28_filter_t *
 #if defined(GRAPH_M4_SIGNED_PACK) || (defined(GRAPH_NEON_PACK) && !GRAPH_Q28_RELU)
             || filter->activation == GRAPH_DYN_IDENTITY
 #endif
+#if defined(GRAPH_NEON_A64) && GRAPH_Q28_ABS && defined(GRAPH_NEON_PACK)
+            || filter->activation == GRAPH_DYN_ABS
+#endif
             )
         && row.multiplier >= -gain_limit && row.multiplier <= gain_limit && row.offset > -bias_limit
         && row.offset < bias_limit) {
@@ -835,6 +859,10 @@ static GRAPH_DYNAMIC_PACK void graph_q28_pack_channel(const graph_q28_filter_t *
         const int32_t packed = area - area % 8;
 
         graph_neon_pack(span, filter, gain, bias);
+        if (packed == area) {
+            return;
+        }
+
         source += (size_t)packed * sizeof(int32_t);
         buffer += packed;
         area -= packed;
@@ -885,6 +913,36 @@ static GRAPH_DYNAMIC_PACK void graph_q28_pack_channel(const graph_q28_filter_t *
     }
 }
 
+#if defined(GRAPH_NEON_A64) && (GRAPH_Q28_SILU || GRAPH_Q28_HARDSWISH) && !GRAPH_Q28_DIRECT_POOL
+#define GRAPH_DEFER_GATE 1
+
+/* 每层仅建一次门控表。输入是该层已完成取整的有符号码，正负两侧都按原算法处理。 */
+static inline void graph_neon_apply_gate(const graph_q28_filter_t *filter,
+                                         const graph_q28_scale_t *scale, int8_t *codes,
+                                         size_t count)
+{
+    int8_t *table = codes + count;
+
+#if GRAPH_Q28_SILU
+    if (filter->activation == GRAPH_DYN_SILU) {
+        nn_build_silu_s8_table(scale->silu_key, table);
+    }
+
+#endif
+#if GRAPH_Q28_HARDSWISH
+    if (filter->activation == GRAPH_DYN_HARDSWISH) {
+        for (int32_t k = -128; k <= 127; k++) {
+            table[k + 128] = graph_q28_gate(filter, scale, (int8_t)k);
+        }
+    }
+
+#endif
+    for (size_t i = 0; i < count; i++) {
+        codes[i] = table[128 + (int32_t)codes[i]];
+    }
+}
+#endif
+
 static void graph_q28_pack(const graph_q28_filter_t *filter, graph_q28_scale_t *scale,
                            int8_t *buffer, graph_q28_layout_t layout, float peak)
 {
@@ -901,6 +959,23 @@ static void graph_q28_pack(const graph_q28_filter_t *filter, graph_q28_scale_t *
         return;
     }
 
+#if defined(GRAPH_DEFER_GATE)
+    /* 大平面先生成有符号编码。等全部累加值都已消费后，再复用空出的
+     * 3 × count 字节建表。表以本次输出步长生成，不跨层、跨帧共享。 */
+    const size_t count = (size_t)layout.batches * layout.channels * layout.plane;
+    const int32_t use_table = (filter->activation == GRAPH_DYN_SILU && count >= 256u)
+                              || (filter->activation == GRAPH_DYN_HARDSWISH && count >= 512u);
+    int8_t *codes = buffer;
+    const graph_q28_filter_t *original = filter;
+    graph_q28_filter_t linear;
+
+    if (use_table) {
+        linear = *filter;
+        linear.activation = GRAPH_DYN_IDENTITY;
+        filter = &linear;
+    }
+
+#endif
     for (int32_t batch = 0; batch < layout.batches; batch++) {
         for (int32_t oc = 0; oc < layout.channels; oc++) {
 #if GRAPH_Q28_CHANNELS
@@ -916,6 +991,12 @@ static void graph_q28_pack(const graph_q28_filter_t *filter, graph_q28_scale_t *
             buffer += layout.plane;
         }
     }
+
+#if defined(GRAPH_DEFER_GATE)
+    if (use_table) {
+        graph_neon_apply_gate(original, scale, codes, count);
+    }
+#endif
 }
 
 #if GRAPH_Q28_JOIN
@@ -948,6 +1029,26 @@ static inline int32_t graph_q28_combine(const graph_q28_join_t *cfg, const int8_
     /* 转换器保证窗口面积乘以 127 不超过 INT32_MAX。 */
     int32_t sum = 0;
 
+#if defined(GRAPH_NEON_A64)
+    /* 整行宽度的池化窗口在内存中连续。每 16 项先成对扩展，再累加到 32 位。 */
+    if (cfg->kernel_width == cfg->width) {
+        const int32_t count = cfg->kernel_height * cfg->width;
+        int32x4_t acc = vdupq_n_s32(0);
+        int32_t i = 0;
+
+        for (; count - i >= 16; i += 16) {
+            acc = vpadalq_s16(acc, vpaddlq_s8(vld1q_s8(left + i)));
+        }
+
+        sum = vaddvq_s32(acc);
+        for (; i < count; i++) {
+            sum += left[i];
+        }
+
+        return sum;
+    }
+
+#endif
     for (int32_t y = 0; y < cfg->kernel_height; y++) {
         for (int32_t x = 0; x < cfg->kernel_width; x++) {
             sum += left[y * cfg->width + x];
@@ -956,6 +1057,55 @@ static inline int32_t graph_q28_combine(const graph_q28_join_t *cfg, const int8_
 
     return sum;
 }
+
+#if defined(GRAPH_NEON_A64)
+/* 每次只读四个编码，广播分支只读单个通道值。与原地写入共用地址时也先读后写。 */
+static inline int32x4_t graph_neon_load4(const int8_t *source, int32_t gate)
+{
+    uint32_t bytes;
+
+    if (gate) {
+        return vdupq_n_s32(*source);
+    }
+
+    memcpy(&bytes, source, sizeof(bytes));
+
+    return vmovl_s16(vget_low_s16(vmovl_s8(vcreate_s8(bytes))));
+}
+
+/* 2×2 均值池化读取两行八列。加法或乘法读取两个输入各自的四个同位置编码。 */
+static inline int32x4_t graph_neon_join4(const graph_q28_join_t *cfg, int32_t c, int32_t i,
+                                         int32_t left_gain, int32_t right_gain)
+{
+    if (cfg->kind == GRAPH_JOIN_MEAN) {
+        const int8_t *row = cfg->left + i;
+        const int16x4_t first = vpaddl_s8(vld1_s8(row));
+
+        return vmovl_s16(vpadal_s8(first, vld1_s8(row + cfg->width)));
+    }
+
+    const int32x4_t a = graph_neon_load4(cfg->left + (cfg->left_gate ? c : i), cfg->left_gate);
+    const int32x4_t b = graph_neon_load4(cfg->right + (cfg->right_gate ? c : i), cfg->right_gate);
+
+    if (cfg->kind == GRAPH_JOIN_MUL) {
+        return vmulq_s32(a, b);
+    }
+
+    return vmlaq_n_s32(vmulq_n_s32(a, left_gain), b, right_gain);
+}
+
+/* Q28 增益左移四位后与卷积共用取偶数逻辑。一次写入四个字节，不触及尾部。 */
+static inline void graph_neon_store_join(int8_t *output, int32x4_t value, int32_t gain)
+{
+    const int64x2_t half = vdupq_n_s64(INT64_C(0x80000000));
+    const int32x4_t q = graph_neon_high4(value, gain * 16, half);
+    const int32x4_t low = vmaxq_s32(q, vdupq_n_s32(-127));
+    const int16x4_t codes = vmovn_s32(vminq_s32(low, vdupq_n_s32(127)));
+    const int8x8_t bytes = vmovn_s16(vcombine_s16(codes, codes));
+
+    memcpy(output, &bytes, 4);
+}
+#endif
 
 /* 首遍读取整数范围，第二遍直接写出编码。输入步长按值保留，输出可接管
  * 最后一次读取的步长槽。同形状的输入允许原地覆盖，广播门值保持只读。 */
@@ -983,7 +1133,35 @@ static int32_t graph_q28_join(const graph_q28_join_t *cfg, int8_t *output, float
     for (int32_t pass = 0; pass < 2; pass++) {
         for (int32_t c = 0; c < cfg->planes; c++) {
             for (int32_t y = 0; y <= cfg->height - cfg->kernel_height; y += cfg->kernel_height) {
-                for (int32_t x = 0; x <= cfg->width - cfg->kernel_width; x += cfg->kernel_width) {
+                int32_t x = 0;
+
+#if defined(GRAPH_NEON_A64)
+                /* 过大的增益保留 64 位标量乘法。两遍可以分别选择不同的路径。 */
+                if (gain <= INT32_MAX / 16
+                    && (cfg->kind != GRAPH_JOIN_MEAN
+                        || (cfg->kernel_width == 2 && cfg->kernel_height == 2))) {
+                    const int32_t stride = cfg->kind == GRAPH_JOIN_MEAN ? 8 : 4;
+                    const int32x4_t zero = vdupq_n_s32(0);
+                    int32x4_t maxima = vdupq_n_s32(peak);
+
+                    for (; cfg->width - x >= stride; x += stride) {
+                        const int32_t i = c * plane + y * cfg->width + x;
+                        const int32x4_t raw = graph_neon_join4(cfg, c, i, left_gain, right_gain);
+                        const int32x4_t value = cfg->relu ? vmaxq_s32(raw, zero) : raw;
+
+                        if (!pass) {
+                            maxima = vmaxq_s32(maxima, vabsq_s32(value));
+                        } else {
+                            graph_neon_store_join(output, value, (int32_t)gain);
+                            output += 4;
+                        }
+                    }
+
+                    peak = vmaxvq_s32(maxima);
+                }
+
+#endif
+                for (; x <= cfg->width - cfg->kernel_width; x += cfg->kernel_width) {
                     const int32_t i = c * plane + y * cfg->width + x;
                     const int8_t *a = cfg->left + (cfg->left_gate ? c : i);
                     const int8_t *b = cfg->right + (cfg->right_gate ? c : i);
@@ -1031,6 +1209,58 @@ typedef struct graph_q28_plane {
     int32_t second_pass;
 } graph_q28_plane_t;
 
+#if defined(GRAPH_NEON_A64)
+/* 每个权重仅广播一次。INT8 权重绝对值至多 127，两个乘积之和不超过
+ * 2 × 128 × 127，成对处理后再扩展到 INT32。奇数通道只读有效的一项。 */
+static inline int32_t graph_neon_plane16(const graph_q28_plane_t *plane, int32_t terms,
+                                         int32_t *low, int32_t *high)
+{
+    const int32_t size = plane->elements;
+    const int32_t end = size - size % 16;
+    int32x4_t lower = vdupq_n_s32(INT32_MAX);
+    int32x4_t upper = vdupq_n_s32(INT32_MIN);
+
+    for (int32_t pos = 0; pos < end; pos += 16) {
+        int32x4x4_t sums = {0};
+
+        for (int32_t ic = 0; ic < terms; ic += 2) {
+            const int8_t *src = plane->input + ic * size + pos;
+            const int8x16_t x = vld1q_s8(src);
+            const int8x16_t w = vld1q_dup_s8(plane->weights + ic);
+            int16x8_t a = vmull_s8(vget_low_s8(x), vget_low_s8(w));
+            int16x8_t b = vmull_high_s8(x, w);
+
+            if (ic + 1 < terms) {
+                const int8x16_t y = vld1q_s8(src + size);
+                const int8x16_t v = vld1q_dup_s8(plane->weights + ic + 1);
+
+                a = vmlal_s8(a, vget_low_s8(y), vget_low_s8(v));
+                b = vmlal_high_s8(b, y, v);
+            }
+
+            sums.val[0] = vaddw_s16(sums.val[0], vget_low_s16(a));
+            sums.val[1] = vaddw_high_s16(sums.val[1], a);
+            sums.val[2] = vaddw_s16(sums.val[2], vget_low_s16(b));
+            sums.val[3] = vaddw_high_s16(sums.val[3], b);
+        }
+
+        for (int32_t i = 0; i < 4; i++) {
+            lower = vminq_s32(lower, sums.val[i]);
+            upper = vmaxq_s32(upper, sums.val[i]);
+        }
+
+        if (plane->output != NULL) {
+            memcpy(plane->output + (size_t)pos * sizeof(int32_t), sums.val, sizeof(sums.val));
+        }
+    }
+
+    *low = vminvq_s32(lower);
+    *high = vmaxvq_s32(upper);
+
+    return end;
+}
+#endif
+
 /* 无补零、无下采样的 1×1 卷积沿连续平面取数。逐通道只还原两个端点，
  * 第二遍若需要重算则直接写最终编码，不分配额外的累加数组。 */
 static inline int32_t graph_q28_plane_run(const graph_q28_plane_t *plane,
@@ -1042,13 +1272,20 @@ static inline int32_t graph_q28_plane_run(const graph_q28_plane_t *plane,
     const int32_t channel = plane->channel;
     int32_t low = INT32_MAX;
     int32_t high = INT32_MIN;
+    int32_t pos = 0;
     graph_q28_row_t row = {0};
 
     if (plane->second_pass) {
         row = graph_q28_prepare(filter, channel, scale);
     }
 
-    for (int32_t pos = 0; pos < size;) {
+#if defined(GRAPH_NEON_A64)
+    if (!plane->second_pass && size >= 16) {
+        pos = graph_neon_plane16(plane, terms, &low, &high);
+    }
+
+#endif
+    while (pos < size) {
         int32_t sums[GRAPH_Q28_LANES] = {0};
         const int32_t remaining = size - pos;
         const int32_t count = remaining < GRAPH_Q28_LANES ? remaining : GRAPH_Q28_LANES;
@@ -1135,6 +1372,74 @@ static inline int8_t *graph_q28_finish_channel(const graph_q28_filter_t *filter,
 }
 #endif
 
+#if defined(GRAPH_NEON_POOL_PAIR)
+/* 导出器已证明单批、八列和单位步幅。写回布局与逐通道扫描一致，
+ * 后续继续共用整层定标和原位压缩。奇数高度的末行不进入池化。 */
+static inline int32_t graph_neon_pool_planes(const graph_conv_t *cfg, const int8_t *input,
+                                             const graph_q28_filter_t *filter, int8_t *output,
+                                             graph_q28_scale_t *scale, float *peak)
+{
+    const int32_t height = cfg->spatial.height;
+    const size_t stride = (size_t)(height / 2) * sizeof(int32x4_t);
+
+    for (int32_t oc = 0; oc < cfg->outputs; oc += 2) {
+        const int8_t *weights = filter->weights + oc * scale->terms;
+        const int32_t rev0 = filter->bn_scale != NULL && filter->bn_scale[oc] < 0.0f;
+        const int32_t rev1 = filter->bn_scale != NULL && filter->bn_scale[oc + 1] < 0.0f;
+        const int32x4_t lower = vdupq_n_s32(INT32_MAX);
+        const int32x4_t upper = vdupq_n_s32(INT32_MIN);
+        int32x4_t low[2] = {lower, lower};
+        int32x4_t high[2] = {upper, upper};
+#if NN_GRAPH_FILTER_CACHE_BYTES > 0
+        int8_t cache[NN_GRAPH_FILTER_CACHE_BYTES];
+
+        /* 两通道联合扫描时只允许完整搬入两组滤波器。 */
+        if (scale->terms <= NN_GRAPH_FILTER_CACHE_BYTES / 2) {
+            memcpy(cache, weights, (size_t)scale->terms * 2);
+            weights = cache;
+        }
+
+#endif
+
+        for (int32_t y = 0; y + 1 < height; y += 2) {
+            const int32x4x2_t pooled = graph_neon_pool_block(cfg, input, weights, y, rev0, rev1);
+            const int32x4_t *sums = pooled.val;
+
+            for (int32_t i = 0; i < 2; i++) {
+                int8_t *dst = output + (oc + i) * stride + (y / 2) * sizeof(int32x4_t);
+
+                memcpy(dst, &sums[i], sizeof(sums[i]));
+                low[i] = vminq_s32(low[i], sums[i]);
+                high[i] = vmaxq_s32(high[i], sums[i]);
+            }
+        }
+
+        for (int32_t i = 0; i < 2; i++) {
+#if defined(GRAPH_NEON_A64)
+            const int32_t lo = vminvq_s32(low[i]);
+            const int32_t hi = vmaxvq_s32(high[i]);
+#else
+            /* AArch32 没有整向量归约指令。每个平面只在所有池化行完成后归约一次。 */
+            const int32x2_t a2 = vmin_s32(vget_low_s32(low[i]), vget_high_s32(low[i]));
+            const int32x2_t b2 = vmax_s32(vget_low_s32(high[i]), vget_high_s32(high[i]));
+            const int32_t lo = vget_lane_s32(vpmin_s32(a2, a2), 0);
+            const int32_t hi = vget_lane_s32(vpmax_s32(b2, b2), 0);
+#endif
+            const float a = graph_q28_real(filter, oc + i, lo, scale->input);
+            const float b = graph_q28_real(filter, oc + i, hi, scale->input);
+
+            graph_track_limit(scale, lo, hi);
+            if (graph_q28_peak(filter, a, peak) != CNN_NORMAL
+                || graph_q28_peak(filter, b, peak) != CNN_NORMAL) {
+                return CNN_DATA_EXCEPTION;
+            }
+        }
+    }
+
+    return CNN_NORMAL;
+}
+#endif
+
 /* 同一池化窗口的两行按列同步扫描。跨块只需暂存左列，奇数尾部不参与定标。 */
 static GRAPH_DYNAMIC_CONV int32_t graph_q28_conv(const graph_conv_t *cfg, const int8_t *input,
                                                  const graph_q28_filter_t *filter, int8_t *output,
@@ -1180,6 +1485,21 @@ static GRAPH_DYNAMIC_CONV int32_t graph_q28_conv(const graph_conv_t *cfg, const 
         int8_t *cursor = output + (size_t)begin * area;
 
         for (int32_t batch = 0; batch < cfg->batches; batch++) {
+#if defined(GRAPH_NEON_POOL_PAIR)
+            if (!replay && height == 2 && cfg->groups == 1 && cfg->outputs % 2 == 0
+#if GRAPH_Q28_CHANNELS
+                && !write_steps && scale.input_steps == NULL
+#endif
+            ) {
+                if (graph_neon_pool_planes(cfg, input, filter, output, &scale, &peak)
+                    != CNN_NORMAL) {
+                    return CNN_DATA_EXCEPTION;
+                }
+
+                continue;
+            }
+
+#endif
             for (int32_t oc = begin; oc < cfg->outputs; oc++) {
                 const int32_t keep = !replay || oc < saved;
                 const int32_t first = (oc / outputs) * inputs;
@@ -1190,6 +1510,15 @@ static GRAPH_DYNAMIC_CONV int32_t graph_q28_conv(const graph_conv_t *cfg, const 
 #endif
                 int32_t low = INT32_MAX;
                 int32_t high = INT32_MIN;
+#if NN_GRAPH_FILTER_CACHE_BYTES > 0
+                int8_t cache[NN_GRAPH_FILTER_CACHE_BYTES];
+
+                if (s->kernel_width > 1 && terms <= NN_GRAPH_FILTER_CACHE_BYTES) {
+                    memcpy(cache, weights, (size_t)terms);
+                    weights = cache;
+                }
+
+#endif
 #if GRAPH_Q28_CHANNELS
                 int8_t *start = cursor;
 
@@ -1269,6 +1598,26 @@ static GRAPH_DYNAMIC_CONV int32_t graph_q28_conv(const graph_conv_t *cfg, const 
                         int32_t sums[GRAPH_TILE_WIDTH] = {0};
 
                         win.outputs = graph_q28_scan(cfg, group, weights, win, sums);
+#if defined(GRAPH_NEON_A64) && defined(GRAPH_USE_VECTOR_ROWS)
+                        /* 无池化的完整块只需两个向量归约。先消费点积再连续写入已分配的区域。 */
+                        if (!run && width == 1) {
+                            const int32x4_t a = vld1q_s32(sums);
+                            const int32x4_t b = vld1q_s32(sums + 4);
+                            const int32_t minimum = vminvq_s32(vminq_s32(a, b));
+                            const int32_t maximum = vmaxvq_s32(vmaxq_s32(a, b));
+
+                            low = minimum < low ? minimum : low;
+                            high = maximum > high ? maximum : high;
+                            if (keep) {
+                                memcpy(cursor, sums, sizeof(sums));
+                                cursor += sizeof(sums);
+                            }
+
+                            x += 8;
+                            continue;
+                        }
+
+#endif
 #if GRAPH_Q28_POOL
                         if (height == 2) {
                             const graph_window_t below = {top + s->stride_y, left, win.outputs};
@@ -1370,6 +1719,60 @@ static GRAPH_DYNAMIC_CONV int32_t graph_q28_conv(const graph_conv_t *cfg, const 
 #endif
 
 #if GRAPH_Q28_LINEAR
+#ifndef NN_GRAPH_NEON_FOUR
+#define NN_GRAPH_NEON_FOUR 1
+#endif
+#if NN_GRAPH_NEON_FOUR != 0 && NN_GRAPH_NEON_FOUR != 1
+#error "NN_GRAPH_NEON_FOUR must be 0 or 1"
+#endif
+
+#if defined(GRAPH_NEON_WINDOWS) && GRAPH_USE_DUAL_ROW && !GRAPH_USE_DOTPROD && NN_GRAPH_NEON_FOUR
+#define GRAPH_NEON_DENSE4 1
+/* 动态 INT8 权重在 [-127,127]。即使输入取到 -128，两项绝对值之和也至多
+ * 32512。先合并高低半的两个乘积，第三次累加前必须扩展到 INT32。 */
+static inline int32x4_t graph_neon_acc16(int32x4_t sum, int8x16_t input, const int8_t *weights)
+{
+    const int8x16_t w = vld1q_s8(weights);
+    const int16x8_t low = vmull_s8(vget_low_s8(input), vget_low_s8(w));
+
+#if defined(__aarch64__)
+    return vpadalq_s16(sum, vmlal_high_s8(low, input, w));
+#else
+    return vpadalq_s16(sum, vmlal_s8(low, vget_high_s8(input), vget_high_s8(w)));
+#endif
+}
+
+/* 四个输出共用一次输入读取，四条独立累加链让乘加与访存交错执行。
+ * 调用方已验证输入宽度是 16 的倍数，输出尾行仍由通用点积处理。 */
+static inline int32x4_t graph_neon_dense4(const int8_t *src, const int8_t *weights, int32_t size)
+{
+    int32x4_t a = vdupq_n_s32(0);
+    int32x4_t b = vdupq_n_s32(0);
+    int32x4_t c = vdupq_n_s32(0);
+    int32x4_t d = vdupq_n_s32(0);
+
+    for (int32_t i = 0; i < size; i += 16) {
+        const int8x16_t x = vld1q_s8(src + i);
+
+        a = graph_neon_acc16(a, x, weights + i);
+        b = graph_neon_acc16(b, x, weights + i + size);
+        c = graph_neon_acc16(c, x, weights + i + size * 2);
+        d = graph_neon_acc16(d, x, weights + i + size * 3);
+    }
+
+#if defined(__aarch64__)
+    return vpaddq_s32(vpaddq_s32(a, b), vpaddq_s32(c, d));
+#else
+    const int32x2_t sa = vadd_s32(vget_low_s32(a), vget_high_s32(a));
+    const int32x2_t sb = vadd_s32(vget_low_s32(b), vget_high_s32(b));
+    const int32x2_t sc = vadd_s32(vget_low_s32(c), vget_high_s32(c));
+    const int32x2_t sd = vadd_s32(vget_low_s32(d), vget_high_s32(d));
+
+    return vcombine_s32(vpadd_s32(sa, sb), vpadd_s32(sc, sd));
+#endif
+}
+#endif
+
 /* 全连接共享整张量步长。窄图已在调用处展开卷积，将全连接留在独立函数中，
  * 让寄存器分配器分别处理卷积窗口和双行点积的临时值。 */
 static GRAPH_DYNAMIC_PACK int32_t graph_q28_linear(const graph_dense_t *cfg, const int8_t *input,
@@ -1385,9 +1788,30 @@ static GRAPH_DYNAMIC_PACK int32_t graph_q28_linear(const graph_dense_t *cfg, con
         const int8_t *src = input + i * cfg->inputs;
         int32_t oc = 0;
 
+#if defined(GRAPH_NEON_DENSE4)
+        if (!replay && GRAPH_DENSE_FOUR(cfg) && cfg->inputs >= 32 && cfg->inputs % 16 == 0) {
+            for (; cfg->outputs - oc >= 4; oc += 4) {
+                const int8_t *weights = filter->weights + oc * cfg->inputs;
+                int32_t sums[4];
+
+                vst1q_s32(sums, graph_neon_dense4(src, weights, cfg->inputs));
+                for (int32_t j = 0; j < 4; j++) {
+                    const float value = graph_q28_real(filter, oc + j, sums[j], scale.input);
+
+                    if (graph_q28_peak(filter, value, &peak) != CNN_NORMAL) {
+                        return CNN_DATA_EXCEPTION;
+                    }
+                }
+
+                memcpy(cursor, sums, sizeof(sums));
+                cursor += sizeof(sums);
+            }
+        }
+
+#endif
 #if GRAPH_USE_DUAL_ROW
         /* 保留累加值时，每次复用同一个输入寄存器计算两行，奇数尾行单独处理。 */
-        if (!replay && cfg->inputs >= 32 && cfg->outputs >= 4) {
+        if (!replay && GRAPH_DENSE_PAIR(cfg) && cfg->inputs >= 32 && cfg->outputs >= 4) {
             for (; oc + 1 < cfg->outputs; oc += 2) {
                 const int8_t *weights = filter->weights + oc * cfg->inputs;
                 int32_t sums[2];

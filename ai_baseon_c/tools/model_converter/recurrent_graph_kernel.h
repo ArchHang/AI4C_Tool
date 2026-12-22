@@ -159,11 +159,12 @@ static float graph_rnn_tanh(float value)
 #if GRAPH_QUANTIZE && NN_GRAPH_FIXED_GATES
 /* 每个节点的低 21 位保存 Q20 函数值，高 11 位保存右侧区间的曲率系数。
  * 正半轴使用 128 段，负半轴利用奇对称性恢复符号。 */
+static const uint32_t graph_tanh_samples[129] = {
+/* GRAPH_TANH_SAMPLES */
+};
+
 static inline int32_t graph_tanh_q20(float input)
 {
-    static const uint32_t samples[129] = {
-/* GRAPH_TANH_SAMPLES */
-    };
     const float magnitude = fabsf(input);
 
     if (!(magnitude < 8.0f)) {
@@ -179,8 +180,8 @@ static inline int32_t graph_tanh_q20(float input)
     const uint32_t fraction = coord & 65535u;
 
     /* 无符号差的低 21 位等于相邻函数值之差，不受高位系数影响。 */
-    const uint32_t value = samples[index];
-    const uint32_t delta = (samples[index + 1u] - value) & 2097151u;
+    const uint32_t value = graph_tanh_samples[index];
+    const uint32_t delta = (graph_tanh_samples[index + 1u] - value) & 2097151u;
     const uint32_t bend = value >> 21;
 
     /* 补入 bend*t*(1-t)。曲率系数不超过 delta，增量单调且不越过右端点。
@@ -202,6 +203,51 @@ static inline float graph_gate_sigmoid(float value)
 {
     return (float)(1048576 + graph_tanh_q20(value * 0.5f)) * (1.0f / 2097152.0f);
 }
+
+#if defined(GRAPH_NEON_A64)
+/* 四个门共用原有的 Q20 表。先清除饱和位置，保证所有索引都在 0～127，
+ * 最后一次两点读取刚好到第 128 个节点，不依赖表后的内存。 */
+static inline float32x4_t graph_neon_tanh4(float32x4_t input)
+{
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const float32x4_t mag = vabsq_f32(input);
+    const uint32x4_t inside = vcltq_f32(mag, vdupq_n_f32(8.0f));
+    const float32x4_t bounded = vbslq_f32(inside, mag, zero);
+    const uint32x4_t pos = vcvtq_n_u32_f32(bounded, 21);
+    const uint32x4_t band = vminq_u32(vshrq_n_u32(pos, 22), vdupq_n_u32(2u));
+    const uint32x4_t coord = vshlq_u32(pos, vnegq_s32(vreinterpretq_s32_u32(band)));
+    const uint32x4_t index = vaddq_u32(vshrq_n_u32(coord, 16), vshlq_n_u32(band, 5));
+
+    /* NEON 没有离散读取指令。每个地址取相邻两个节点，再拆成左端点和右端点。 */
+    const uint32x2_t a = vld1_u32(graph_tanh_samples + vgetq_lane_u32(index, 0));
+    const uint32x2_t b = vld1_u32(graph_tanh_samples + vgetq_lane_u32(index, 1));
+    const uint32x2_t c = vld1_u32(graph_tanh_samples + vgetq_lane_u32(index, 2));
+    const uint32x2_t d = vld1_u32(graph_tanh_samples + vgetq_lane_u32(index, 3));
+    const uint32x4x2_t ends = vuzpq_u32(vcombine_u32(a, b), vcombine_u32(c, d));
+    const uint32x4_t mask = vdupq_n_u32(2097151u);
+    const uint32x4_t left = ends.val[0];
+    const uint32x4_t delta = vandq_u32(vsubq_u32(ends.val[1], left), mask);
+    const uint32x4_t frac = vandq_u32(coord, vdupq_n_u32(65535u));
+
+    /* 保持标量插值的截断点。在整数域恢复符号，极小负数舍入到零时也得到正零。 */
+    const uint32x4_t arch = vmulq_u32(frac, vsubq_u32(vdupq_n_u32(65536u), frac));
+    const uint32x4_t total = vmlaq_u32(vmulq_u32(delta, frac), vshrq_n_u32(left, 21),
+                                       vshrq_n_u32(arch, 16));
+    const uint32x4_t code = vrsraq_n_u32(vandq_u32(left, mask), total, 16);
+    const int32x4_t value = vreinterpretq_s32_u32(vbslq_u32(inside, code, vdupq_n_u32(1048576u)));
+    const int32x4_t result = vbslq_s32(vcltq_f32(input, zero), vnegq_s32(value), value);
+
+    return vcvtq_n_f32_s32(result, 20);
+}
+
+/* Q20 的值加一后仍可精确表示，除以二得到与标量门相同的 Q21 结果。 */
+static inline float32x4_t graph_neon_sigmoid4(float32x4_t x)
+{
+    const float32x4_t y = graph_neon_tanh4(vmulq_n_f32(x, 0.5f));
+
+    return vmulq_n_f32(vaddq_f32(y, vdupq_n_f32(1.0f)), 0.5f);
+}
+#endif
 
 /* 纯 INT8 包的每个方向均使用整数投影。直接返回常量，避免通用循环函数
  * 仍为不可达的浮点门保留 expf、tanhf 和运行库数据。双模式包按方向判断。 */
@@ -237,8 +283,23 @@ static inline float graph_gru_sigmoid(const graph_direction_t *cfg, float value)
 static inline void graph_update_gru(const graph_direction_t *cfg, graph_state_t state)
 {
     const size_t width = graph_hidden_width(cfg);
+    size_t i = 0u;
 
-    for (size_t i = 0; i < width; ++i) {
+#if defined(GRAPH_NEON_A64) && GRAPH_QUANTIZE && NN_GRAPH_FIXED_GATES
+    if (graph_uses_fixed_gates(cfg)) {
+        const size_t end = width - width % 4u;
+
+        for (; i < end; i += 4u) {
+            const float32x4_t z = graph_neon_sigmoid4(vld1q_f32(state.gates + width + i));
+            const float32x4_t n = graph_neon_tanh4(vld1q_f32(state.gates + 2u * width + i));
+            const float32x4_t h = vld1q_f32(state.hidden + i);
+
+            vst1q_f32(state.hidden + i, vaddq_f32(n, vmulq_f32(z, vsubq_f32(h, n))));
+        }
+    }
+
+#endif
+    for (; i < width; ++i) {
         const float update = graph_gru_sigmoid(cfg, state.gates[width + i]);
         const float value = state.gates[2u * width + i];
 #if GRAPH_QUANTIZE && NN_GRAPH_FIXED_GATES
@@ -276,8 +337,33 @@ static inline void graph_update_state(const graph_direction_t *cfg, graph_state_
 #endif
 #if GRAPH_QUANTIZE && NN_GRAPH_FIXED_GATES
     if (graph_uses_fixed_gates(cfg)) {
+        size_t i = 0u;
+
+#if defined(GRAPH_NEON_A64)
+        const size_t end = h - h % 4u;
+
+        /* 同一时刻不同隐藏单元相互独立。先写细胞状态，再由新状态计算隐藏输出。 */
+        if (cell != NULL) {
+            for (; i < end; i += 4u) {
+                const float32x4_t f = graph_neon_sigmoid4(vld1q_f32(gates + h + i));
+                const float32x4_t x = graph_neon_sigmoid4(vld1q_f32(gates + i));
+                const float32x4_t g = graph_neon_tanh4(vld1q_f32(gates + 2u * h + i));
+                const float32x4_t o = graph_neon_sigmoid4(vld1q_f32(gates + 3u * h + i));
+                const float32x4_t prev = vmulq_f32(f, vld1q_f32(cell + i));
+                const float32x4_t next = vaddq_f32(prev, vmulq_f32(x, g));
+
+                vst1q_f32(cell + i, next);
+                vst1q_f32(hidden + i, vmulq_f32(o, graph_neon_tanh4(next)));
+            }
+        } else if (!relu) {
+            for (; i < end; i += 4u) {
+                vst1q_f32(hidden + i, graph_neon_tanh4(vld1q_f32(gates + i)));
+            }
+        }
+
+#endif
         /* 仅量化路径选择定点门函数，双模式包中的 FP32 参考值保持不变。 */
-        for (size_t i = 0; i < h; ++i) {
+        for (; i < h; ++i) {
             if (cell == NULL) {
                 hidden[i] = relu ? fmaxf(gates[i], 0.0f) : graph_gate_tanh(gates[i]);
             } else {

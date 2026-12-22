@@ -155,9 +155,15 @@ static inline uint32_t nn_silu_tail_s8(uint32_t magnitude, uint64_t scaled)
     uint32_t low = 0u;
     uint32_t high = magnitude / 2u;
 
+    /* 只有 INT8 的绝对值才是合法输入。0 和 1 的尾量恒为零，禁止向前查表。 */
+    if (magnitude < 2u || magnitude > 128u) {
+        return 0u;
+    }
+
     while (low < high) {
-        const uint32_t middle = (low + high) / 2u;
-        const uint64_t boundary = nn_log_odd_q48[magnitude - middle - 1u] - nn_log_odd_q48[middle];
+        const uint32_t middle = low + (high - low) / 2u;
+        const uint32_t other = magnitude - 1u - middle;
+        const uint64_t boundary = nn_log_odd_q48[other] - nn_log_odd_q48[middle];
 
         if (scaled < boundary) {
             low = middle + 1u;

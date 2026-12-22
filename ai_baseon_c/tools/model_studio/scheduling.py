@@ -4,11 +4,12 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from .bindings import WriteTraces
+from .bindings import bind_arm_compiler, WriteTraces
 from .i18n import labels, tr
 
 
 _GOALS = labels({
+    "自动推荐并生成测速文件": "auto",
     "保留默认方案，生成测速文件": "default",
     "按预算生成测速文件，保留最小装载段方案": "trials",
     "减小目标文件装载段": "size",
@@ -28,7 +29,9 @@ def _receipt(report, destination):
         timing = report["measurement"]
         metric = next(m for m in timing["candidates"] if m["id"] == row["id"])
         summary.append(tr("所给 {0} 组计时的中位数为 {1:,} 周期。", timing['samples'], metric['median_cycles']))
-    elif (destination / "trials").is_dir():
+    elif report.get("prediction", {}).get("status") == "predicted":
+        summary.append(tr("已按同类网络的历史表现推荐，实际速度请用设备验证。"))
+    if "measurement" not in report and (destination / "trials").is_dir():
         count = len(list((destination / "trials").glob("*.o")))
         summary.append(tr("请分别测量 trials 中的 {0} 个目标文件，填写 timings.template.json。", count))
     summary.extend(("", tr("请将 model.o 和 model.h 接入工程，避免同时编译 model.c。"), str(destination)))
@@ -51,12 +54,13 @@ class ScheduleDialog(tk.Toplevel):
         self.compiler = tk.StringVar(self, "arm-none-eabi-gcc")
         self.destination = tk.StringVar(self)
         self.core = tk.StringVar(self, "M4")
+        cores = bind_arm_compiler(self, self.core, self.compiler)
         self.goal = tk.StringVar(self, next(iter(_GOALS)))
         self.timings = tk.StringVar(self)
         self.mix_layers = tk.BooleanVar(self, False)
         self.load_limit = tk.StringVar(self)
         self.frame_limit = tk.StringVar(self)
-        ttk.Label(panel, text=tr("选择可信的 INT8 整数重定标卷积部署包和 Arm GCC。仅适用硬浮点 ABI。")
+        ttk.Label(panel, text=tr("选择可信的 INT8 整数重定标部署包和对应的 Arm GCC。")
                   ).grid(row=0, columnspan=3, sticky="w", pady=(0, 10))
 
         def field(index, label, variable, browse):
@@ -70,7 +74,7 @@ class ScheduleDialog(tk.Toplevel):
         field(1, tr("部署包目录"), self.package, self._package)
         field(2, tr("编译器"), self.compiler, lambda: self._file(self.compiler))
         for i, (label, variable, values) in enumerate((
-            (tr("处理器"), self.core, ("M4", "M7")), (tr("选择目标"), self.goal, tuple(_GOALS)),
+            (tr("处理器"), self.core, cores), (tr("选择目标"), self.goal, tuple(_GOALS)),
         ), 3):
             ttk.Label(panel, text=label).grid(row=i, column=0, sticky="w")
             menu = ttk.Combobox(panel, textvariable=variable, values=values, state="readonly")
@@ -86,7 +90,7 @@ class ScheduleDialog(tk.Toplevel):
         ttk.Entry(limits, textvariable=self.frame_limit, width=9).pack(side="left", padx=10)
         ttk.Label(limits, text=tr("留空表示不限")).pack(side="left")
         ttk.Checkbutton(panel, variable=self.mix_layers,
-                        text=tr("比较逐层混合调度（最多额外编译 6 个候选）")
+                        text=tr("比较逐层混合调度（会增加编译时间）")
                         ).grid(row=8, columnspan=3, sticky="w", pady=(8, 0))
         ttk.Label(panel, textvariable=self.hint).grid(row=9, columnspan=3, sticky="w", pady=8)
         actions = ttk.Frame(panel)
@@ -103,7 +107,8 @@ class ScheduleDialog(tk.Toplevel):
         mode = _GOALS[self.goal.get()]
         for item in self.evidence:
             item.configure(state="normal" if mode == "measured" else "disabled")
-        hints = {"default": tr("默认方案超限时，请改选按预算生成测速文件。程序不会访问开发板。"),
+        hints = {"auto": tr("预算内优先参考已校准的全连接网络。证据不足时沿用可用的基准方案。"),
+                 "default": tr("默认方案超限时，请改选按预算生成测速文件。程序不会访问开发板。"),
                  "trials": tr("只为符合上限的候选生成测速文件。请在实测选型时沿用相同上限。"),
                  "measured": tr("使用相同编译器和部署包，按相同输入顺序测量所有符合上限的候选。")}
         self.hint.set(hints.get(mode, tr("仅比较编译结果。实际速度和任务栈仍需在设备上验证。")))
@@ -138,7 +143,7 @@ class ScheduleDialog(tk.Toplevel):
             return messagebox.showerror(tr("检查输出目录"), tr("请指定一个尚未创建的新目录。"), parent=self)
         options = dict(compiler=self.compiler.get().strip(), core=self.core.get().lower(),
                        goal="size" if goal == "trials" else goal, timings=timing,
-                       emit_trials=goal in ("default", "trials"))
+                       emit_trials=goal in ("auto", "default", "trials"))
         for field, variable in (("max_load_bytes", self.load_limit),
                                 ("max_frame_bytes", self.frame_limit)):
             value = variable.get().strip()

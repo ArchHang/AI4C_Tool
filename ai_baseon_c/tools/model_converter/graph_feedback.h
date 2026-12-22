@@ -209,6 +209,47 @@ static inline int32_t graph_gate_pair_finite(const float *pair)
 }
 #endif
 
+#if defined(GRAPH_NEON_A64) && defined(GRAPH_NEON_SHORT_ROWS) && GRAPH_USE_DUAL_ROW                \
+    && !GRAPH_USE_DOTPROD && !GRAPH_WIDE_RESCALE
+#define GRAPH_NEON_FEEDBACK4 1
+
+/* 短行只读一次输入，复用到四个相邻输出。先扩展再相加，两个 -128 × -128
+ * 的乘积之和也能表示。两次成对归约后，每个元素对应一个独立的门值。 */
+static inline int32x4_t graph_neon_dot4(const int8_t *input, const int8_t *weights, size_t width)
+{
+    const int8x8_t x = vld1_s8(input);
+    int32x4_t part[4];
+
+    for (size_t i = 0; i < 4u; i++) {
+        const int8x8_t w = vld1_s8(weights + i * width);
+
+        part[i] = vpaddlq_s16(vmull_s8(x, w));
+    }
+
+    if (width == 16u) {
+        const int8x8_t tail = vld1_s8(input + 8);
+
+        for (size_t i = 0; i < 4u; i++) {
+            const int8x8_t w = vld1_s8(weights + i * width + 8);
+
+            part[i] = vpadalq_s16(part[i], vmull_s8(tail, w));
+        }
+    }
+
+    return vpaddq_s32(vpaddq_s32(part[0], part[1]), vpaddq_s32(part[2], part[3]));
+}
+
+/* 保持 graph_rescale 和 graph_merge_feedback 的乘法、偏置相加顺序。 */
+static inline float32x4_t graph_neon_rescale4(const graph_projection_t *matrix, size_t row,
+                                             int32x4_t sums, float step)
+{
+    const float32x4_t bias = matrix->bias ? vld1q_f32(matrix->bias + row) : vdupq_n_f32(0.0f);
+    const float32x4_t weighted = vmulq_f32(vcvtq_f32_s32(sums), vld1q_f32(matrix->scales + row));
+
+    return vaddq_f32(vmulq_n_f32(weighted, step), bias);
+}
+#endif
+
 /* 所有门都必须读完同一份旧状态，才能原地写入下一步状态。 */
 static GRAPH_PROJECT_INLINE int32_t graph_project_feedback(const graph_feedback_t *frame,
                                                            float *gates, const float *saved)
@@ -225,6 +266,60 @@ static GRAPH_PROJECT_INLINE int32_t graph_project_feedback(const graph_feedback_
 #endif
     size_t row = 0u;
 
+#if defined(GRAPH_NEON_FEEDBACK4)
+    /* GRU 的候选状态依赖刚写回的重置门，保留原有门控乘法与计算顺序。 */
+    if (!wide_x && !wide_h && (cfg->inputs == 8u || cfg->inputs == 16u)
+        && (width == 8u || width == 16u)) {
+#if defined(GRAPH_HAS_GRU)
+#if NN_GRAPH_FIXED_GATES
+        const int32_t scalar_reset = cfg->gates == 3u && !graph_uses_fixed_gates(cfg);
+#else
+        const int32_t scalar_reset = cfg->gates == 3u;
+#endif
+        const size_t stop = scalar_reset ? 2u * width : rows;
+#else
+        const size_t stop = rows;
+#endif
+
+        for (; row + 4u <= stop; row += 4u) {
+            int32x4_t x;
+            int32x4_t h = vdupq_n_s32(0);
+
+            if (saved != NULL) {
+                memcpy(&x, saved + row, sizeof(x));
+            } else {
+                x = graph_neon_dot4(frame->input, cfg->input.codes + row * cfg->inputs,
+                                    cfg->inputs);
+            }
+
+            if (frame->hidden != NULL) {
+                h = graph_neon_dot4(frame->hidden, cfg->recurrent.codes + row * width, width);
+            }
+
+            const float32x4_t a = graph_neon_rescale4(&cfg->input, row, x, frame->input_scale);
+            float32x4_t b = graph_neon_rescale4(&cfg->recurrent, row, h, frame->hidden_scale);
+
+#if defined(GRAPH_HAS_GRU) && NN_GRAPH_FIXED_GATES
+            /* 前两组门已写完。候选值按 r × (Wh + b) 计算，偏置也受重置门控制。 */
+            if (cfg->gates == 3u && row >= 2u * width) {
+                const float32x4_t reset = vld1q_f32(frame->gates + (row - 2u * width));
+
+                b = vmulq_f32(graph_neon_sigmoid4(reset), b);
+            }
+
+#endif
+            const float32x4_t values = vaddq_f32(a, b);
+            const uint32x4_t bits = vreinterpretq_u32_f32(vabsq_f32(values));
+
+            if (vmaxvq_u32(bits) >= UINT32_C(0x7f800000)) {
+                return CNN_DATA_EXCEPTION;
+            }
+
+            vst1q_f32(gates + row, values);
+        }
+    }
+
+#endif
 #if GRAPH_USE_DUAL_ROW
     /* 用最后一个完整行对的边界约束循环。门数为偶数时没有单行尾部。 */
     const size_t paired_rows = rows - rows % 2u;

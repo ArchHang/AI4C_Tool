@@ -7,7 +7,8 @@
 #define AI4C_GRAPH_QUANTIZATION_H_
 
 /* 是否可按位比较、是否能执行浮点指令和是否有整数 DSP 是三个独立条件。 */
-#if GRAPH_ALLOW_M_CORE && (defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_7M__))                  \
+#if GRAPH_ALLOW_M_CORE && (defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_7M__)                  \
+                          || defined(__ARM_ARCH_8M_MAIN__) || defined(__ARM_ARCH_8_1M_MAIN__))     \
     && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE)                                         \
     && (!defined(NN_FORCE_SCALAR) || !NN_FORCE_SCALAR)
 #define GRAPH_ARM_M_TARGET 1
@@ -32,10 +33,18 @@ typedef int32_t graph_acc_t;
 #endif
 
 #if GRAPH_QUANTIZE
-/* 无 FPU 的 M 核也可以用整数扫描，避免逐元素调用软件浮点比较函数。
+/* AArch64 的有界舍入可以内联。限制 GCC 的展开宽度，避免为每个短向量
+ * 复制整段除法和编码。少用的字节回退路径只保留一个循环体。 */
+#if defined(__aarch64__) && defined(__GNUC__) && __GNUC__ >= 8 && !defined(__clang__)              \
+    && defined(GRAPH_NEON_CANDIDATE) && !defined(__OPTIMIZE_SIZE__) && NN_USE_ARM_HW_RNE
+#define GRAPH_LIMIT_ENCODING_UNROLL 1
+#endif
+
+/* M 核和 AArch32 共用无符号峰值扫描。前者可以省去软件浮点比较，后者允许 GCC 向量化。
  * 显式开启时要求 binary32 和整数的存储顺序相同，舍入模式为就近取偶。 */
 #ifndef NN_GRAPH_FAST_DYNAMIC
-#if GRAPH_ARM_M_TARGET && defined(__SIZEOF_FLOAT__) && __SIZEOF_FLOAT__ == 4                       \
+#if (GRAPH_ARM_M_TARGET || (defined(GRAPH_ARM_WIDE) && !defined(__aarch64__)))                    \
+    && defined(__SIZEOF_FLOAT__) && __SIZEOF_FLOAT__ == 4                                         \
     && defined(__FLT_MANT_DIG__) && __FLT_MANT_DIG__ == 24 && defined(__FLT_MAX_EXP__)             \
     && __FLT_MAX_EXP__ == 128 && defined(__BYTE_ORDER__)                                           \
     && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__                                                   \
@@ -196,6 +205,9 @@ static inline graph_code_t graph_symmetric_code(float input, float scale)
 
 static inline void graph_encode(const float *input, size_t count, graph_code_t *codes, float scale)
 {
+#if defined(GRAPH_LIMIT_ENCODING_UNROLL)
+#pragma GCC unroll 2
+#endif
     for (size_t i = 0; i < count; i++) {
         codes[i] = graph_symmetric_code(input[i], scale);
     }
@@ -209,6 +221,9 @@ static inline float graph_quantize_limit(const float *input, size_t count, graph
 #if NN_GRAPH_FAST_DYNAMIC
     /* 步长来自同一向量且有正下限。两次除法的最坏舍入偏差远低于半个码，
      * 所以无需逐项限幅。静态步长和其他来源的步长仍由 graph_encode 限幅。 */
+#if defined(GRAPH_LIMIT_ENCODING_UNROLL)
+#pragma GCC unroll 2
+#endif
     for (size_t i = 0; i < count; ++i) {
         codes[i] = (graph_code_t)nn_round_bounded_i32(input[i] / scale);
     }
@@ -370,6 +385,9 @@ static inline float graph_encode_bytes(const uint8_t *input, size_t count, graph
         return scale;
     }
 
+#endif
+#if defined(GRAPH_LIMIT_ENCODING_UNROLL)
+#pragma GCC unroll 1
 #endif
     for (size_t i = 0; i < count; i++) {
         const float value = (float)(input[i] - zero_point) * input_scale;

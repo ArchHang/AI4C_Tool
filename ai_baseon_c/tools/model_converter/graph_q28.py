@@ -386,6 +386,37 @@ def _layer_windows(spec: ModelSpec, plan: GraphPlan) -> list[dict]:
     return layers
 
 
+def dense_layers(spec: ModelSpec, plan: GraphPlan) -> list[dict]:
+    """Describe each projection, including the last INT8-to-float classifier."""
+    if not plan.q28 or plan.scales:
+        return []
+    nodes = spec.metadata["nodes"]
+    # Consider the weight streams of the retained projections together. These
+    # thresholds bound speculation; the compiler study can test either side.
+    streams = [spec.arrays[nodes[i]["params"]["weight"]].size for i in plan.q28
+               if nodes[i]["op"] == "linear" and not plan.recompute.get(i)]
+    total = sum(streams)
+    # If one large projection competes with other long streams, prefer
+    # sequential reads until measurements for this layout are available.
+    competing = total > 32768 and max(streams, default=0) > 16384
+    layers = []
+    for i, node in enumerate(nodes):
+        if node["op"] != "linear" or i in plan.floating:
+            continue
+        width = tensor_shape(spec, node["inputs"][0])[-1]
+        outputs = node["shape"][-1]
+        retained = i in plan.q28 and not plan.recompute.get(i)
+        limit = 32768 if retained and width <= 512 and total <= 32768 else 16384
+        layers.append({
+            "index": i, "name": node["name"], "width": width, "outputs": outputs,
+            "rescaled": i in plan.q28, "replay": bool(plan.recompute.get(i)),
+            "m7_pair": (not competing and 64 <= width <= 1024 and width % 4 == 0
+                        and outputs >= 4 and width * outputs <= limit),
+            "neon_four": retained and width >= 32 and width % 16 == 0 and outputs >= 4,
+        })
+    return layers
+
+
 def kernel_candidates(spec: ModelSpec, plan: GraphPlan) -> dict:
     """Report shape eligibility separately from compiler and ISA availability."""
     nodes = spec.metadata["nodes"]
@@ -422,6 +453,8 @@ def kernel_candidates(spec: ModelSpec, plan: GraphPlan) -> dict:
         "layout": "contiguous NCW/NCHW or last-axis linear",
         "fallback": "scalar C",
     }
+    if families["linear"] and not plan.scales:
+        contract["dense_layers"] = dense_layers(spec, plan)
     if panels:
         contract["dsp_panel"] = {
             "nodes": panels, "temporary_stack_arrays_bytes": 512,
