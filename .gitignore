@@ -43,6 +43,14 @@
 **/*.d
 **/*.su
 **/*.pyz
+**/*.gcda
+**/*.gcno
+**/*.gcov
+**/*.stackdump
+**/*.raw
+**/.coverage
+**/.coverage.*
+**/htmlcov/
 **/.pytest_cache/
 **/.mypy_cache/
 **/.ruff_cache/
@@ -67,19 +75,8 @@
 **/*.mp3
 **/*.flac
 
-# Optional historical board/experiment tools are not the public application.
-/ai_baseon_c/tools/f446_studio/
-/ai_baseon_c/tools/speaker_benchmark/
-/ai_baseon_c/tools/speaker_refinement/
-/ai_baseon_c/tools/speaker_performance/
-/ai_baseon_c/tools/speaker_diagnostics_firmware/
-/ai_baseon_c/tools/speaker_diagnostic_board.py
-/ai_baseon_c/tests/python/test_speaker_*.py
-/ai_baseon_c/tests/python/test_kernel_refinement.py
-/ai_baseon_c/tests/python/test_f446_studio_*.py
-/ai_baseon_c/tests/python/test_studio_optimization.py
-
-# Explicit public developer tools; historical orchestration stays local.
+# Allow only the maintained developer tools. Machine-specific experiments
+# and board orchestration not listed here stay in the local workspace.
 /ai_baseon_c/tools/*
 !/ai_baseon_c/tools/model_converter/
 !/ai_baseon_c/tools/model_studio/
@@ -112,6 +109,21 @@
 # Keep generated test models, reports and replays out of the source tree.
 /ai_baseon_c/tests/c/*
 !/ai_baseon_c/tests/c/*.c
+# FS01 runners write JTAG transcripts, OCM images and device metadata.
+# Only source inputs and the offline visualization belong in the checkout.
+/ai_baseon_c/tests/fs01/*
+!/ai_baseon_c/tests/fs01/*.[ch]
+!/ai_baseon_c/tests/fs01/*.S
+!/ai_baseon_c/tests/fs01/*.py
+!/ai_baseon_c/tests/fs01/*.ld
+!/ai_baseon_c/tests/fs01/*.tcl
+!/ai_baseon_c/tests/fs01/bench/
+/ai_baseon_c/tests/fs01/bench/*
+!/ai_baseon_c/tests/fs01/bench/*.[ch]
+!/ai_baseon_c/tests/fs01/bench/*.S
+!/ai_baseon_c/tests/fs01/bench/*.py
+!/ai_baseon_c/tests/fs01/bench/*.tcl
+!/ai_baseon_c/tests/fs01/bench/dashboard.html
 /ai_baseon_c/tests/validation/*
 !/ai_baseon_c/tests/validation/verify_*.py
 /ai_baseon_c/tests/python/*
@@ -126,7 +138,8 @@
 !/ai_baseon_c/tests/fixtures/recurrent/rnn_params.npz
 !/ai_baseon_c/tests/fixtures/recurrent/lstm_params.npz
 
-# Documentation is for users. Reports and measurements go in results/.
+# Public documentation and aggregate measurements only. All other results
+# (including archive/ and recovery backups) remain local.
 !/results/
 /results/*
 !/results/README.md

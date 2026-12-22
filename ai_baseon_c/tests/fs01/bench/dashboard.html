@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>AI4C Tool · FS01 实机性能</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1180px;padding:26px;background:#f3f6fa;color:#142942;font:15px/1.65 "Segoe UI","Microsoft YaHei",sans-serif}
+h1,h2,h3,p{margin:.4em 0}h1{font-size:clamp(22px,4vw,32px)}h2{font-size:20px}h3{font-size:16px}
+header,nav,.row{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+aside,small,footer{color:#48627c}section{background:white;padding:20px;border:1px solid #dce5ef;border-radius:14px;margin-top:16px}
+button,select{font:inherit;color:inherit;background:white;border:1px solid #b8c7d6;border-radius:7px;padding:6px 14px}
+button{cursor:pointer}button[aria-pressed=true]{background:#154774;color:white;border-color:#154774}
+nav{justify-content:start;margin-top:16px}table{width:100%;border-collapse:collapse;font-size:14px;white-space:nowrap;font-variant-numeric:tabular-nums}
+td,th{text-align:right;padding:7px 9px;border-bottom:1px solid #e8eef3}th{background:#edf4f9}
+th:first-child,td:first-child{text-align:left}tr:hover td{background:#edf9f6}
+.chart{overflow:auto;margin:12px 0}svg{width:100%;min-width:670px;display:block}
+.bar{display:grid;grid-template-columns:minmax(120px,1fr) 2fr 81px;gap:10px;align-items:center;margin:6px 0}
+.bar i{display:block;background:#ecf1f6;height:12px;border-radius:4px;overflow:hidden}
+.bar b{display:block;background:#098877;height:100%}.bar:first-child b{background:#2258a0}
+.bar span:last-child{text-align:right;font-variant-numeric:tabular-nums}footer{margin-top:20px;font-size:13px}
+@media(max-width:600px){body{padding:12px}section{padding:12px}nav{gap:6px}button{padding:6px 8px}}
+</style>
+<header>
+<div><small>AI4C TOOL　/　安路 FS01</small>
+<h1>Cortex-A35 实机性能</h1></div>
+<label>核编号　<select id="core"><option value="0">CPU 0</option><option value="1">CPU 1</option></select></label>
+</header>
+<aside>两个核轮流运行　·　实测约 @MHZ@ MHz　·　基准套件 @RUNS@ 次运行　·　@SCORES@ 个分数与参考逐位一致</aside>
+<nav id="tabs">
+<button data-page="model" aria-pressed="true">基准模型</button>
+<button data-page="cache" aria-pressed="false">缓存和 DDR</button>
+<button data-page="compute" aria-pressed="false">算术和点积</button>
+</nav>
+<main id="main"></main>
+<footer>安路 FD 2026.2　·　GCC 12.3.1　·　AArch64 裸机　·　时间按实测核频估算。每项表格使用独立对照组。可在同一目录的 CSV 中查阅周期、退休指令、重填计数及各轮范围。</footer>
+<script>
+"use strict";
+const data = /*PAYLOAD*/{};
+const $ = id => document.getElementById(id);
+const names = {cnn:"CNN",dw:"深度可分离 CNN",rnn:"RNN",gru:"GRU",lstm:"LSTM"};
+let tab = "model", net = "cnn", precision = "int8", length = 1024, cache = "wb", source = "ddr";
+function rows(key, criteria={}) {
+    return data[key].filter(r=>r.core===+$("core").value &&
+        Object.entries(criteria).every(([k,v])=>r[k]===v));
+}
+function fmt(x,n=0){return Number(x).toLocaleString("zh-CN",{minimumFractionDigits:n,maximumFractionDigits:n})}
+function table(head, cells) {
+    return '<div class="chart"><table><thead><tr>'+head.map(h=>'<th>'+h+'</th>').join("")+
+        '</tr></thead><tbody>'+cells.map(row=>'<tr>'+row.map(c=>'<td>'+c+'</td>').join("")+
+        '</tr>').join("")+'</tbody></table></div>';
+}
+function box(title,text,content,control="") {
+    return '<section><div class="row"><h2>'+title+'</h2><div>'+control+'</div></div><p>'+text+'</p>'+content+'</section>';
+}
+function select(id, label, choices, value) {
+    return '<label>'+label+' <select id="'+id+'">'+Object.entries(choices).map(([k,v])=>
+        '<option value="'+k+'"'+(String(value)===k?' selected':'')+'>'+v+'</option>').join("")+'</select></label> ';
+}
+function stageName(title){
+    if(title==="input")return "输入检查与编码";
+    if(title==="shared requantization")return "单独计时的重新量化";
+    if(title==="state update / copy")return "状态更新、复制及循环控制";
+    if(title.includes("projection"))return "输入编码与投影";
+    return title.replace("conv2d + relu + maxpool2d + flatten","卷积、激活及融合池化")
+      .replace("conv2d + relu","卷积和激活").replace("maxpool2d","池化结果处理")
+      .replace("linear","全连接").replace("recurrent_view","循环输出视图")
+      .replace("tensor_slice","切片及输出编码").replace("relu","激活");
+}
+function optimizationPage(){
+    const paired=rows("trials").filter(r=>r.session==="run_ab"||r.session==="run_ba");
+    const results=Object.entries(names).map(([model,name])=>{
+        const series=stage=>paired.filter(r=>r.model===model&&r.stage===stage);
+        const mean=group=>group.reduce((n,r)=>n+r.mean_cycles,0)/group.length;
+        const a=series("ref"), b=series("final"), old=mean(a), now=mean(b);
+        const peak=group=>Math.max(...group.map(r=>r.stack_B));
+        return [name,fmt(old),fmt(now),fmt((1-now/old)*100,2)+"%",fmt(b[0].workspace_B),
+                fmt(peak(a))+" → "+fmt(peak(b)),fmt(b[0].text_B-a[0].text_B)];
+    });
+    let html=box("动态 INT8 · 同频前后对照","每个核独立统计正序和逆序两轮。每轮 360 帧，重复 3 遍。栈为整个固件的实测高水位，代码变化取 ELF 的 text 段差值。",
+        table(["模型","原版周期","新版周期","耗时下降","工作区 B","栈 B","text 变化 B"],results));
+    const model=net+"_int8", query={model,variant:"auto",workspace:"ocm"};
+    const before=rows("layers",query), after=rows("final_layers",query);
+    const parts=after.filter(r=>r.share_pct!=="").sort((a,b)=>b.share_pct-a.share_pct).map(r=>{
+        const old=before.find(x=>x.stage===r.stage);
+        return [stageName(r.stage),fmt(old.cycles),fmt(r.cycles),fmt(old.share_pct,1)+"%",fmt(r.share_pct,1)+"%"];
+    });
+    const delta=after.find(r=>r.stage==="whole").trace_delta_pct;
+    html+=box(names[net]+" · 耗时分布","单独构建的分段固件，用于定位热点。新版插桩相对同包未插桩入口变化 "+fmt(delta,2)+"%。",
+        table(["阶段","原版周期","新版周期","原占比","新占比"],parts),select("net","模型",names,net));
+    const locations={ocm_wb:"片内缓存",ddr_wb:"DDR 可缓存",ddr_nc:"DDR 绕过缓存"};
+    const routes=Object.entries(locations).map(([location,label])=>{
+        const cost=(key,evicted)=>fmt(rows(key,{model,location,evicted})[0].cycles);
+        return [label,cost("routes","hot"),cost("final_routes","hot"),
+                cost("routes","parameters"),cost("final_routes","parameters")];
+    });
+    return html+box("参数放在哪里","固定权重虚拟地址，改变页映射。逐帧逐出权重的操作本身不计时。",
+        table(["权重位置","原版热运行","新版热运行","原版逐出","新版逐出"],routes));
+}
+function modelPage(){
+    const p=rows("layers",{workspace:"ocm",variant:"auto",model:net+"_"+precision});
+    const total=p.find(r=>r.stage==="whole");
+    const bars=p.filter(r=>r.share_pct!=="").sort((a,b)=>b.share_pct-a.share_pct).map(r=>
+        '<div class="bar"><span>'+stageName(r.stage)+'</span><i><b style="width:'+r.share_pct+
+        '%"></b></i><span>'+fmt(r.share_pct,2)+'%</span></div>').join("");
+    let html=box("单帧时间花在哪里","原始整网每帧 "+fmt(total.cycles)+" 周期。分段计时合计相对原始路径变化 "+
+        fmt(total.trace_delta_pct,2)+"%。占比按分段总和归一化，编号对应导出图的起始节点。",
+        bars, select("net","模型",names,net)+select("precision","精度",{int8:"INT8",int16:"INT16",fp32:"FP32"},precision));
+    const controls=Object.entries(names).map(([k,v])=>{
+        const model=k+"_int8";
+        const cost=variant=>rows("layers",{model,variant,workspace:"ocm",stage:"whole"})[0].cycles;
+        return [v,fmt(cost("scalar")),fmt(cost("neon")),fmt(cost("scalar")/cost("neon"),2)+"×",
+                fmt(cost("auto")),fmt((cost("auto_unroll")/cost("auto")-1)*100,2)+"%"];
+    });
+    html+=box("动态 INT8 的整网对照","标量和显式 NEON 均关闭编译器自动向量化。最后一列相对默认自动后端，负数表示用时缩短。",
+        table(["模型","标量周期","NEON 周期","加速比","自动周期","启用循环展开"],controls));
+    const route=rows("routes",{location:"ocm_wb",evicted:"hot"}).map(r=>{
+        const cost=(location,evicted="hot")=>rows("routes",{model:r.model,location,evicted})[0].cycles;
+        const wb=cost("ddr_wb"),nc=cost("ddr_nc");
+        return [r.model,fmt(r.cycles),fmt(wb),fmt(cost("ddr_wb","parameters")),fmt(nc),fmt(nc/wb,2)+"×"];
+    });
+    return html+box("同一份代码，把参数放到不同的存储区","固定虚拟地址与指令，只改变权重页的物理映射。逐帧逐出在计时前执行。此组独立链接，表内比较。",
+        table(["模型","片内热缓存","DDR 热缓存","DDR 逐帧逐出","DDR 不缓存","不缓存耗时倍数"],route));
+}
+function curve(samples) {
+    const step=Math.max(1,Math.ceil(Math.max(...samples.flatMap(s=>[s.random,s.sequential]))/4));
+    const x=i=>62+i*910/Math.max(1,samples.length-1), y=v=>220-48*v/step;
+    let svg='<div class="chart"><svg viewBox="0 0 1020 278" role="img" aria-label="不同容量下每次依赖读的周期，横轴按样本等距排列">';
+    for(let c=0;c<=4*step;c+=step){
+        svg+='<path stroke="#dbe5ed" d="M56 '+y(c)+'H990"/><text x="9" y="'+(y(c)+4)+'">'+c+'</text>';
+    }
+    for(const [key,color] of [["random","#2258a0"],["sequential","#098877"]]){
+        svg+='<polyline fill="none" stroke="'+color+'" stroke-width="3" points="'+samples.map((r,i)=>x(i)+','+y(r[key])).join(" ")+'"/>';
+        samples.forEach((v,i)=>{
+            svg+='<circle cx="'+x(i)+'" cy="'+y(v[key])+'" r="4" fill="'+color+'"><title>'+v.kib+' KiB　'+fmt(v[key],2)+' 周期</title></circle>';
+        });
+    }
+    samples.forEach((v,i)=>svg+='<text text-anchor="middle" font-size="13" x="'+x(i)+'" y="244">'+v.kib+'</text>');
+    return svg+'<text x="520" y="273" text-anchor="middle" font-size="13">工作集大小（KiB，按测点等距）</text></svg></div>';
+}
+function cachePage(){
+    const all=rows("memory",{source,cache});
+    const sizes=all.filter(r=>r.access==="random").sort((a,b)=>a.kib-b.kib).map(r=>{
+        const item=key=>all.find(v=>v.access===key&&v.kib===r.kib);
+        return {kib:r.kib,random:r.cycles_per_load,sequential:item("sequential").cycles_per_load,
+                ns:r.ns_per_load,refill:r.l2_refill_per_load,speed:["read_gpr","read_neon","write_gpr","write_neon","copy_gpr","copy_neon"].map(k=>fmt(item(k).MB_s))};
+    });
+    const header=select("source","数据",{ddr:"DDR",ocm:"片内 RAM"},source)+select("cache","缓存",{wb:"开启",nc:"绕过"},cache);
+    let html=box("一次依赖读取需要多少周期","蓝线为随机，绿线为顺序。每条缓存行只读取一个指针。相邻读操作相互依赖，顺序模式仍可能受预取影响。",
+        curve(sizes)+table(["KiB","顺序周期","随机周期","随机延迟 ns","随机 L2 重填/次"], sizes.map(v=>[v.kib,fmt(v.sequential,2),fmt(v.random,2),fmt(v.ns,1),cache==="wb"?fmt(v.refill,3):"绕过"])),header);
+    html+=box("连续访问吞吐 · MB/s","通用寄存器和 NEON 均采用成对读写。复制按读加写计，实际复制的有效载荷为表中一半。缓存写入反映 CPU 提交速率。",
+         table(["KiB","通用读","向量读","通用写","向量写","通用复制","向量复制"],sizes.map(v=>[v.kib,...v.speed])));
+    return html+box("指令缓存","改变连续 ADD 代码长度，测同一依赖链每条 ADD 的平均成本。",
+        table(["代码 KiB","周期/ADD","每遍 L1I 重填"],rows("instruction").map(r=>[r.kib,fmt(r.cycles_per_add,3),fmt(r.refills_per_pass,2)])));
+}
+function computePage(){
+    const lengths={8:8,16:16,64:64,192:192,1024:1024};
+    const dots=rows("dot",{length,unroll:false}).map(r=>[r.kernel,fmt(r.cycles_per_term,3),fmt(r.mmac_s,2),
+        fmt(rows("dot",{length,unroll:true,kernel:r.kernel})[0].cycles_per_term,3)]);
+    let html=box("真实点积","计入访存、扩位、归约和函数调用。INT4 需拆包，长度 8 时该项向量版走标量尾部。",
+       table(["内核","周期/项","百万乘加/秒","循环展开后周期/项"],dots),select("length","向量长度",lengths,length));
+    html+=box("FP16 存储的成本","两组都用 FP32 融合乘加，单独比较读取半精度并扩位的影响。",
+       table(["输入内核","周期/项","百万乘加/秒"],rows("half",{length}).map(r=>[r.kernel,fmt(r.cycles_per_term,3),fmt(r.mmac_s,2)])));
+    return html+box("纯寄存器指令","同一寄存器反复使用测依赖链。八组独立寄存器测吞吐。窄累加可能回绕，列出的通道数不能直接当作可安全使用的点积吞吐。",
+       table(["指令","依赖链周期/条","独立链周期/条","通道/条","通道/周期"],rows("arithmetic",{chains:1}).map(r=>{
+         const s=rows("arithmetic",{operation:r.operation,chains:8})[0];
+         return [r.instruction,fmt(r.cycles_per_op,3),fmt(s.cycles_per_op,3),r.lanes,fmt(s.lanes_per_cycle,3)];
+       })));
+}
+function draw(){
+    $("main").innerHTML=({optimized:optimizationPage,model:modelPage,cache:cachePage,compute:computePage})[tab]();
+    for(const btn of $("tabs").children)btn.setAttribute("aria-pressed",String(tab===btn.dataset.page));
+}
+$("tabs").onclick=e=>{if(e.target.dataset.page){tab=e.target.dataset.page;draw()}};
+document.onchange=e=>{
+    const v=e.target.value;
+    switch(e.target.id){
+        case "net": net=v;break;
+        case "precision":precision=v;break;
+        case "length":length=+v;break;
+        case "cache":cache=v;break;
+        case "source":source=v;break;
+    }
+    draw();
+    $(e.target.id)?.focus();
+};
+if(data.trials){
+    tab="optimized";
+    $("tabs").insertAdjacentHTML("afterbegin",'<button data-page="optimized">优化对照</button>');
+}
+draw();
+</script>
+</html>
