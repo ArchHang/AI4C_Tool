@@ -4,7 +4,11 @@
 
 本目录下的 `include/` 和 `src/` 提供可单独链接的 C99 算子。`tools/` 负责在电脑上生成部署包，`packaging/` 和 `tests/` 用于打包和验证。嵌入式工程只需引入实际链接的库或部署包。
 
-如果已有转换器生成的 `model.c`，请先看部署包的 `README.txt` 和[整网调用方法](../docs/guide.md#c-api)。通用图已包含所需算子。以下步骤适用于直接调用底层算子，或为未附带运行库的时序模型链接静态库。
+| 当前材料 | 集成方式 |
+|---|---|
+| 已生成普通 C 部署包 | 先读包内的 `README.txt` 和 `manifest.json`，按[整网调用方法](../docs/guide.md#c-api)接入 |
+| Arm 调度输出含 `model.o` 和 `flags.rsp` | 使用同一目录的 `model.o`、`model.h`。需要重编译时按响应文件的选项构建 `model.c`，不要重复链接。不同布局的头文件可能不兼容 |
+| 直接使用底层算子或需要补齐运行库 | 按下文构建静态库，确认调用方与库的编译选项一致 |
 
 ## 加到已有工程
 
@@ -17,7 +21,7 @@ target_link_libraries(my_app PRIVATE ai_baseon_c::ai_baseon_c)
 
 需要安装静态库或使用 Python 导出独立运行库时，请保留仓库结构。`LICENSE` 和 `NOTICE.md` 与 `ai_baseon_c/` 同级。如果应用有自己的许可文件，可将完整仓库放到 `third_party/ai4c/` 下，改用 `add_subdirectory(third_party/ai4c/ai_baseon_c)`，链接目标保持不变。
 
-手动集成时，把 `include/` 加入头文件搜索路径，保留 `src/` 下的私有头文件和目录结构。编译 `src/platform.c` 和实际调用的组件。只使用 RNN 时加 `src/rnn.c`，只使用 LSTM 时加 `src/lstm.c`。两者均可独立完成隐藏状态量化、序列更新和分类。直接调用 `cnn.h` 的公开函数时加 `src/cnn.c`。使用 GCC 时链接数学库并保留 `-ffp-contract=off -fno-fast-math`。
+手动集成时，把 `include/` 加入头文件搜索路径，保留 `src/` 下的私有头文件和目录结构。`src/kernels/` 的点积与行窗口头文件由实现文件包含，无需逐个加入编译目标。编译 `src/platform.c` 和实际调用的组件。只使用 RNN 时加 `src/rnn.c`，只使用 LSTM 时加 `src/lstm.c`。两者均可独立完成隐藏状态量化、序列更新和分类。直接调用 `cnn.h` 的公开函数时加 `src/cnn.c`。使用 GCC 时链接数学库并保留 `-ffp-contract=off -fno-fast-math`。
 
 在 [Keil 工程](../docs/guide.md#keil-c99)中，Arm Compiler 5 选择 `--c99`，Arm Compiler 6 选择 `-std=c99`。如需先验证通用内核，可在全工程定义 `NN_FORCE_PORTABLE=1` 并移除强制启用的其他后端。所有编译单元使用一致的结构体对齐、浮点 ABI 和内核设置。
 

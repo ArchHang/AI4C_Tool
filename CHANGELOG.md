@@ -2,6 +2,14 @@
 
 ## 未发布 / Unreleased
 
+### 部署与调度
+
+- Arm 联合规划与固定布局编译共用[离线性能预测](docs/algorithms.md#arm-predictor)。先检查预算，再对已校准的 M7、A35 全连接网络推荐内核。导入合格实测记录后按实测选择。适用范围和盲测误差见[实板报告](results/README.md#arm-first-choice)。
+- `--schedule` 的默认目标改为 `auto`。需要固定原内核的脚本请显式使用 `--goal default`。联合规划用 `--no-prediction` 生成未预测的对照。固定布局的工作区报告现计入成员对齐和尾部填充。
+- 新增按层缩小并行度的编译候选，扩展 FP32、整数卷积和 5×5 行窗口的标量、DSP、NEON 路径。加入[指令集代理验证](results/README.md#arm-proxy)和 FS01 的独立测试入口。
+
+### 兼容性与维护
+
 - 统一使用 Bytecoin 项目署名。源码、CMake 安装文件、独立运行库和 Windows 应用共用根目录的 [BSD 3-Clause 许可文本](LICENSE)，适用范围见 [NOTICE](NOTICE.md)。
 - 优化 Arm NEON 的 INT8 卷积、动态重定标、全连接和循环投影。支持点积扩展时，运行库可对 UINT8 输入和 INT8 权重使用两组有符号点积。保留基础 NEON 和标量路径。[算法与限制](docs/algorithms.md#neon-kernels) · [数值与指令对照](results/README.md#neon-kernels)。
 - 优化 Cortex-M4 上的动态 INT8 重定标、3×3 卷积与 1×1 投影。转换器按图形状筛选路径，保留对称限幅和中点取偶规则。可用 `NN_GRAPH_M4_DYNAMIC=0` 单独关闭。[算法与使用限制](docs/algorithms.md#m4-dynamic) · [速度、内存与一致性验证](results/README.md#m4-dynamic)。
@@ -11,7 +19,7 @@
 - 修复从目录别名导入模型时的兼容性报告。工具同时识别导入路径和解析后的完整路径，避免把已执行的 `forward` 分支标为待确认。其他目录的同名文件不会被计入。
 - C 单元测试和后端编译探针集中在 `ai_baseon_c/tests/c/`，需要单独运行的模型、性能及打包验证入口集中在 `ai_baseon_c/tests/validation/`。Make、CMake、跨平台检查和 QEMU 脚本已同步调整。
 - 源码安装统一使用 `ai_baseon_c/requirements.txt`。开发测试和可选 ONNX 依赖仍可分别安装。文档检查覆盖变更记录、授权说明和部署技能中的内部链接。
-- [首页](README.md)提供最短上手路径。[操作手册](docs/guide.md)、[算子表](docs/operators.md)、[技术手册](docs/algorithms.md)和[实测记录](results/README.md)分别维护操作步骤、支持边界、算法和证据。
+- [使用手册](docs/guide.md)集中说明导出、预算和设备计时，[算法手册](docs/algorithms.md)记录设计及边界，[验证报告](results/README.md)统一收录实测证据。
 
 <a id="studio-rc3"></a>
 ## 1.0.0-rc.3 · 本地候选版 / Local candidate

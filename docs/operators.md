@@ -2,7 +2,7 @@
 
 [使用手册](guide.md) · [英文速查](guide.en.md#operators) · [ONNX 节点](#onnx) · [PyTorch 整图条件](#pytorch)
 
-**查找顺序**　先选文件格式，再核对具体调用的参数和形状。PyTorch 与 ONNX 的可用算子范围不同。支持导入的操作也可能以 FP32 执行。[确认哪些连接可传递整数](guide.md#q28)。
+**怎么查**　先选 [PyTorch](#pytorch) 或 [ONNX](#onnx)，再核对调用方式、参数、输入布局和输出形状。下表说明哪些操作能导出。要确认执行精度，请查[整数传递条件](guide.md#q28)和实际部署包的 `manifest.json`。是否能用 [Arm 优化内核](guide.md#arm-schedule)还取决于形状、目标指令集和编译选项。
 
 [卷积与全连接](#layers) · [填充](#padding) · [池化](#pooling) · [统计](#reduce) · [上采样](#resize) · [激活与概率](#activations) · [分支与广播](#branches) · [形状与索引](#shapes) · [循环网络](#recurrent) · [不支持的写法](#unsupported)
 

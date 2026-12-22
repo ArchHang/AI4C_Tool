@@ -1,10 +1,17 @@
 # AI4C Tool
 
-[English guide](docs/guide.en.md) · [中文手册](docs/guide.md) · [算子支持表](docs/operators.md) · [变更记录](CHANGELOG.md)
+[English guide](docs/guide.en.md) · [中文使用手册](docs/guide.md) · [算子支持](docs/operators.md) · [开发指南](CONTRIBUTING.md) · [变更记录](CHANGELOG.md)
 
 AI4C Tool 在电脑上将 PyTorch 模型和受支持的 ONNX 模型转换为可移植的 **C99 推理代码**。可在离线环境完成量化、工作区规划和数值检查。设备端无需 Python、PyTorch 或操作系统。
 
 支持图像、时序等固定形状的推理任务，包括卷积、残差、RNN、GRU、LSTM 及其组合。转换取决于计算图中的操作、参数和张量形状，批量大小为 1。模型文件能够打开时，仍需检查它是否包含可导出的计算图。
+
+| 从哪里开始 | 输入 | 得到什么 |
+|---|---|---|
+| [桌面工作台](docs/guide.md#gui) | 模型文件、可选的样本 | 图结构、逐层开销、压缩比较和部署包 |
+| [命令行与自动化](docs/guide.md#ai-agent) | 模型、部署参数和资源预算 | 可重复的规划、导出与主机校验结果 |
+| [Arm 联合规划](docs/guide.md#joint-plan) | 可调度的 INT8 图、交叉编译器、RAM 和 Flash 额度 | 经过预算筛选的目标文件、调度理由和可选的测速候选 |
+| [独立 C99 库](ai_baseon_c/README.md) | 已有的 C 或 C++ 工程 | 可直接链接的算子、平台探测和状态接口 |
 
 ## 运行第一个示例
 
@@ -24,7 +31,7 @@ python ai_baseon_c/tools/convert_model.py --demo image --output-dir build/first-
 
 快速示例把模型保存在 `build/first-image/model.pth`，并附带可核对的答案。手册中的工作区规划和 Arm 编译示例使用另一份未训练模型 `build/examples/image.pth`，请先用[示例模型生成器](docs/guide.md#conversion)创建它。
 
-**使用图形界面**　已安装 Tk 时运行 `python ai_baseon_c/tools/model_studio_gui.py`。已有 Windows 本地候选包时，直接启动 `AI4C-Model-Studio.exe`。在欢迎页试用示例或按 `Ctrl+O` 打开模型，进入[导入与分析](docs/guide.md#gui)。界面默认中文，可在 [Language](docs/guide.md#language) 切换为英文。
+**使用图形界面**　已安装 Tk 时运行 `python ai_baseon_c/tools/model_studio_gui.py`。Windows 本地候选包可运行 `AI4C-Model-Studio.exe`，功能以包内版本为准。在欢迎页试用示例或按 `Ctrl+O` 打开模型，进入[导入与分析](docs/guide.md#gui)。界面默认中文，可在 [Language](docs/guide.md#language) 切换为英文。
 
 ![在 Model Studio 中查看模型、逐层尺寸和资源估算](docs/assets/model-studio.png)
 
@@ -40,14 +47,14 @@ python ai_baseon_c/tools/convert_model.py --demo image --output-dir build/first-
 
 首次部署可用默认的动态 INT8 和均衡模式，无需校准集。按训练时的顺序准备输入，用独立样本[核对数值与任务指标](docs/guide.md#host-check)。工作区估算只覆盖推理所需的部分内存，最终请核对[链接结果、栈和并发状态](docs/guide.md#deployment-budget)。
 
-## 按任务查阅
+## 深入使用与开发
 
 | 任务 | 入口 |
 |---|---|
 | 选择精度和目标处理器 | [精度选择](docs/guide.md#quantization) · [自动规划](docs/guide.md#auto-plan) · [Arm](docs/guide.md#arm-targets) · [RISC-V](docs/guide.md#riscv) |
 | 比较方案、定位误差 | [方案比较](docs/guide.md#compare-plans) · [逐层诊断](docs/guide.md#diagnose) · [连续流](docs/guide.md#streaming) |
-| 从脚本或 AI 助手调用 | [CLI 与 MCP](docs/guide.md#ai-agent) · [ai4c-deploy Skill](.agents/skills/ai4c-deploy/SKILL.md) |
-| 开发和验证 | [C 算子库](ai_baseon_c/README.md) · [算法技术手册](docs/algorithms.md) · [目录与贡献指南](CONTRIBUTING.md) · [实测记录](results/README.md) |
+| 选择布局、内核和测速方式 | [联合规划](docs/guide.md#joint-plan) · [已有 C 包](docs/guide.md#arm-schedule) · [预测范围](docs/algorithms.md#arm-predictor) |
+| 修改工具或复核性能 | [目录和测试入口](CONTRIBUTING.md#layout) · [算法技术手册](docs/algorithms.md) · [实测报告](results/README.md) |
 
 ## 许可与反馈
 

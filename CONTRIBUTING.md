@@ -16,7 +16,7 @@
 | 转换器 | [tools/model_converter/](ai_baseon_c/tools/model_converter) 负责图捕获、形状校验、量化、内存规划和 C 生成。`tools/arm_profiles.py` 定义 Arm 目标组合、编译检查与链接参数，`tools/library_sources.py` 收集独立运行库文件 |
 | 图形工作台 | [tools/model_studio/](ai_baseon_c/tools/model_studio) 负责导入、分析、剪枝、验证和交付。Windows 打包方案在 [packaging/windows/](ai_baseon_c/packaging/windows) |
 | 单元测试 | [tests/c/](ai_baseon_c/tests/c) 放 C 单测与编译探针，[tests/python/](ai_baseon_c/tests/python) 放 Python 回归用例 |
-| 独立验收 | [tests/validation/](ai_baseon_c/tests/validation) 放跨模块验证脚本。[QEMU](ai_baseon_c/tests/qemu)、[F446](ai_baseon_c/tests/f446) 和 [H743](ai_baseon_c/tests/h743) 各用独立目录 |
+| 独立验收 | [tests/validation/](ai_baseon_c/tests/validation) 验证跨模块流程，[tests/qemu/](ai_baseon_c/tests/qemu) 检查目标指令与数值。实板工具单独放在 [F446](ai_baseon_c/tests/f446)、[H743](ai_baseon_c/tests/h743) 和 [FS01](ai_baseon_c/tests/fs01) 下 |
 | 固定测试输入 | [tests/fixtures/](ai_baseon_c/tests/fixtures) 中的 `recurrent/` 同时保存 C 头文件及 Python 的 NPZ 参考。`benchmark-summary.json` 用于检验报告计算与绘图，`studio_packaged_factory.py` 用于打包流程检查 |
 
 ### 从输入到部署包
@@ -32,6 +32,7 @@
 | 发布 | 在临时目录完成导出和验证后发布完整目录。部署包中的 `manifest.json` 描述实际配置 | `publication.py` 管理目录及冲突恢复，`tools/library_sources.py` 收集依赖。Studio 的 `services.py` 复用同一次规划并补充分析和来源 |
 | [动态整数重定标联合规划](docs/guide.md#joint-plan) | 由同一张已校验图生成一组连续工作区布局，按布局重新编译，核对总 RAM、Flash 和可选栈上限 | `graph_resources.joint_layouts` 调用现有生命周期校验和重算规划，`joint_schedule.py` 管理候选和发布，`arm_object.py` 核算段与帧，`measurements.select_joint` 只对可比较的设备计时排序 |
 | [可选的 Arm 编译与调度](docs/guide.md#arm-schedule) | 保持已发布的图、量化和工作区不变，编译若干内核实现并选择一份 `model.o` | `graph_q28.py` 判断层的适用条件，`arm_layers.py` 组合逐层候选，`compiler_schedule.py` 编译、去重和发布。`arm_object.py` 分析目标文件，`measurements.py` 核对实测数据并排序 |
+| [首次自动调度](docs/algorithms.md#arm-predictor) | 在预算内为经过校准的全连接网络推荐等价内核 | `arm_cost.py` 只为同布局的可行候选排序。保留原始选择和预测理由，不修改候选标识或测速摘要。有设备计时时由 `measurements.py` 选择 |
 
 **供脚本和 AI 助手使用。** 先按[示例模型生成步骤](docs/guide.md#conversion)创建 `build/examples/image.pth`，再用 [`--plan`](docs/guide.md#plan) 或下方的 Python 接口检查部署方案。修改模型定义、导出选项或生成器后，重新生成整包。应用层仅通过生成的 `model.h` 调用，避免把手工改动留在可重建的文件中。
 
@@ -110,6 +111,7 @@ flowchart TD
 - **调整 C 内核**时，`src/cnn.c`、`src/rnn.c`、`src/lstm.c` 各自实现公开接口。共享的按行量化放在 `src/quantization.h`，整数分类头在 `src/kernels/nn_affine_u8.h`，点积由 `nn_dot.h` 选择平台后端。私有头文件使用带双引号的直接包含，导出器会收集所有条件编译分支。通用图在 `model.c` 内展开所需的 C 模板，Windows 打包会收集转换器目录的 `.h` 和 `.c.in` 文件。
 - **修改前端或自动化接口**时，保持 `model_converter` 独立于 `model_studio` 和 Tk。新增影响部署的选项应进入 `DeploymentOptions`，经命令行、Python、Studio 逐一验证。`test_model_deployment_plan.py` 对照规划、预览、清单和独立编译，`test_repository_tools.py` 检查导入方向与循环依赖。
 - **新增调度策略**时，在 `optimization.py` 中限制合法候选并记录可复算的成本。所有候选共用部署评估器，禁止借机切换精度、定标粒度或校准方式。只在确定方案后读取校准样本和生成 C。检查 `ArenaTrace.verify` 是否覆盖新临时区的完整生命周期。用 `test_model_auto_compiler.py` 验证边界、候选选择和生成代码的结果。
+- **更新性能预测器**时，用网络结构分组留出，同一网络的重复运行和编译版本归入同一组。先固定候选摘要、测试网络和预测结果，再测设备周期。报告命中数、平均与最大差距、P95 和容量变化。补充不支持的编译器、重算布局和超预算路径的测试。参见[调度测试](ai_baseon_c/tests/python/test_model_ports.py)和[首次选型对照](results/README.md#arm-first-choice)。
 - **增加导出后的卷积选择**时，先在图规划中证明几何、缓冲区、定标和融合顺序等价，再让生成代码在层入口选路。编译参数只从固定开关和已校验的节点序号生成。保留整网对照，检查默认构建、尺寸优先、禁用 DSP、负 BN、奇数边缘与累加值重算。测试见 `test_model_graph_deployment.py`、`test_model_ports.py` 和 `tests/qemu/check_arm_kernels.py`。
 - **修改行窗口或循环层内联**时，运行 `tests/qemu/check_arm_kernels.py --cases narrow separable pool-mixed rnn-fixed lstm-fixed` 和 `tests/qemu/check_riscv.py --cases narrow rnn-fixed lstm-fixed`，按本机安装位置提供工具链路径。使用 `narrow` 核对包含边界补零的整行与标量输出。还需检查 `--optimize flash`、不对齐的层宽和双模式导出，避免用单一模型的加速结果扩大适用条件。
 
@@ -124,6 +126,10 @@ flowchart TD
 | 公开测试结果 | [实板验证报告](results/README.md)记录适用条件、测量方法、取舍和已知风险。[汇总表](results/benchmarks.csv)只包含脱敏的配置和聚合指标 |
 | 原始输出、固件、恢复备份和详细实验记录 | 按项目和日期放在本地 `results/`。无外部路径引用的已结束项目可整组移入 `results/archive/`。保留输入、命令、版本和失败记录 |
 | 训练数据、业务模型及开发环境 | 本地 `datasets/`、`speech/`、`vision/`、`integration/`、`environment_migration/` 等独立目录。公开源码检出不依赖这些内容 |
+
+发布前用 `git status --short`、`git diff --cached --stat` 和 `git diff --cached --check` 核对清单。在只含公开文件的副本中复跑回归，以发现忽略规则漏收的依赖。切勿向公开仓库提交个人路径、设备标识、原始采集数据、厂商工具链、构建目录或本地候选包。
+
+**本地历史归档**　先查生产脚本、测试、文档、工程清单与回放工具对原路径的依赖。仍被引用的资料保留原路径。已结束且没有外部引用的实验可以按用途打包，使用 `results/archive/<批次>/index.csv` 记录原目录、文件数、字节数和压缩包 SHA-256。逐文件回读核对后再移除展开副本。恢复时先解到独立目录，核对原路径，避免覆盖现有数据。
 
 `tools/train_models.py` 默认在 `ai_baseon_c/build/marker-training/run-*/model/` 生成合成模型的参考数组、头文件、检查点和 C 部署包。只有显式指定 `--refresh-fixtures` 才更新四个固定参考文件。`tools/test_platform_matrix.py` 和 `tools/verify_cnn_model.py` 的默认结果分别位于库内 `build/platform-matrix/` 和 `build/cnn-verification/`。可用 `--output-dir` 指定新目录。
 
@@ -153,6 +159,22 @@ python ai_baseon_c/tests/qemu/check_arm_kernels.py --vitis "Vitis/2022.2" --m-co
 第一条命令对比 CNN、RNN、LSTM 和统计分类图的模拟器、主机 C 与 PyTorch 结果。三种 M4 配置都禁用 DSP。`cortex-m4-no-dsp` 使用单精度 FPU 和硬浮点 ABI，`cortex-m4-no-dsp-softfp` 使用单精度 FPU 和软浮点调用约定，`cortex-m4-no-dsp-soft` 使用软件浮点。编译器需要提供对应的 Thumb 运行库。
 
 第二条命令检查动态重定标、卷积和循环投影。它比较同目标标量输出和主机参考值，检查实际链接的指令，并在符合条件的 `signed` 用例中运行 NEON 边界测试。`m4-soft` 仍启用 DSP。两条命令都只使用模拟器，无法测得目标芯片延迟。
+
+额外的 `five-mixed`、`five-pool`、`linear-tail-i16`、`linear-four` 和 `activations` 用例覆盖 5×5 卷积、尾部处理、并行行数和激活函数。按 `check_arm_kernels.py --help` 核对组合。代理执行只能证明所测程序在相应执行状态下的行为，目标硬件的缓存、执行单元和频率仍需单独测量。
+
+<a id="fs01-checks"></a>
+### FS01 的离线构建与回读验证
+
+在构建终端将 `ANLOGIC_FD` 设为本机安路 FD 安装根目录。纯编译也可直接使用 PATH 中的 `aarch64-none-elf-*` 工具。下列命令生成探针与时钟测试镜像，不访问设备。
+
+```sh
+python ai_baseon_c/tests/fs01/build.py build/fs01 --only probe
+python ai_baseon_c/tests/fs01/bench/build_bench.py build/fs01 clock
+```
+
+有原始采集目录时，用 `python ai_baseon_c/tests/fs01/run_board.py <采集目录>` 离线校验保存的记录。连接硬件另需显式指定 `--run`、板上已知的 PL 状态、经核验的镜像与厂商 OpenOCD。脚本通过外部 `anlogic-fs01` 的 `scripts/cable.py` 核对唯一适配器，用 `--skill` 指定可信工具目录。实板运行要求目标处于空闲 JTAG 启动状态。改变时钟和 DDR 训练有独立限制，训练会覆盖指定测试区。详见[运行守卫](ai_baseon_c/tests/fs01/run_board.py)和[验证范围](results/README.md#fs01-a35)。
+
+上板前检查三项 JTAG ID、PL 状态及两核等待指令。先测试探针，再按 `jobs.json` 核对镜像和缓存模式。运行期间保持供电和线缆连接。发生通信错误时保留备份并检查恢复记录，切勿跨电源周期直接写回。
 
 ### 验证 RISC-V 内核
 

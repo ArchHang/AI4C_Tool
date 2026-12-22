@@ -16,6 +16,7 @@ AI4C Tool turns a PyTorch model or a supported ONNX graph into C99 source, a hea
 | Automate a deployment | [Headless CLI, MCP and Skill](#ai-agent) |
 | Reduce error or memory use | [Quantization](#quantization) · [Calibration and pruning](#compression) |
 | Build firmware | [Compilation and scheduling](#platforms) · [Runtime calls](#c-api) · [Streaming](#streaming) |
+| Select an Arm kernel | [Joint planning or fixed layout](#arm-schedule) · [Read a prediction](#prediction) |
 | Confirm a deployment | [Verification and troubleshooting](#validation) |
 
 <a id="supported-models"></a>
@@ -483,6 +484,13 @@ General operator graphs can be quantized directly. Prune and fine-tune a custom 
 <a id="platforms"></a>
 ## 8. Compile for an embedded target
 
+| Starting point | Next step |
+|---|---|
+| A C package for your build system | Compile the sources in the manifest using the [C99 settings](#keil-c99). |
+| An INT8 graph and a memory limit | Use [joint planning](#joint-plan) to compare layouts and kernels. |
+| An existing Arm deployment with a fixed layout | Use [Arm scheduling](#arm-schedule) to compile alternative kernels. |
+| A selected object and matching header | Link `model.o` once. Exclude `model.c` and all other trials from that target. |
+
 <a id="keil-c99"></a>
 ### Files and compiler settings
 
@@ -558,19 +566,32 @@ python ai_baseon_c/tools/convert_model.py stream.pth --plan --usage stream --ins
 <a id="arm-schedule"></a>
 ### Compare schedules on Arm
 
-Use **Tools → Plan RAM and Flash** for an eligible dynamic INT8 convolution graph with automatic target selection and integer requantization. This search needs available sizes rather than addresses. It evaluates memory layout, recomputation and kernel choices. For a compatible existing export, use **Tools → Compile and schedule for Arm**. Install a supported cross-compiler or pass its path with `--compiler`.
+Use **Tools → Plan RAM and Flash** for a dynamic INT8 graph with automatic target selection and integer requantization. It needs at least one eligible convolution or linear projection with an intermediate integer output. Enter available capacities. The planner evaluates contiguous workspaces, recomputation and kernel choices. For an existing export, use **Tools → Compile and schedule for Arm**. Static INT8 scheduling applies to convolution graphs.
+
+Set `--core` to `m4` or `m7` for Thumb DSP with hard-float FPv4-SP or FPv5-D16 respectively. Use `a7` or `a9` for Arm state with NEON and hard-float AArch32. These four profiles use `arm-none-eabi-gcc`. Select `a35` or `a53` for AArch64 Advanced SIMD with `aarch64-none-elf-gcc`. Each requires its matching objdump in the same directory. Check your firmware ABI and actual extensions. Use `--compiler` to specify an installed compiler. Studio updates its suggested compiler when you change profiles and preserves a custom path.
 
 ```sh
 python ai_baseon_c/tools/convert_model.py --joint model.pth --ram-bytes 24576 --flash-bytes 147456 --emit-trials --output-dir build/joint
 ```
 
-Read `schedule.json`. An unmeasured selection is provisional. Link one object at a time with the header for its layout. Copy `timings.template.json` to `timings.json` and enter measured cycles from at least five identical, ordered inputs per candidate. Keep clocks, compiler, memory placement and timing boundaries constant. Check the outputs against the same host C reference and retain the required integrity fields. Then run:
+<a id="prediction"></a>
+#### Read the first recommendation
+
+The converter first removes objects outside your limits and selects a layout with little recomputation or copying. It can then rank eligible kernels in that layout on the host. In `schedule.json`, `prediction.status` is `predicted` for a change, `retained` for insufficient evidence to switch, or `fallback` for an uncalibrated case. A candidate's `relative_cycles` of 0.95 predicts about 5% fewer cycles than the baseline. Use `--joint ... --no-prediction` for the baseline. Importing valid timings bypasses prediction.
+
+The calibrated profiles are Cortex-M7 with Arm GCC 14.3.1 and Cortex-A35 AArch64 with Arm GCC 11.2.0, both at `-O3`. The model covers single-sample dynamic INT8 chains of two to four Linear layers with ReLU between them, five outputs and no recomputation, subject to [shape limits](algorithms.md#arm-predictor). Other targets and graphs retain the existing rules. Clock, cache and memory placement can change the ranking.
+
+Read `schedule.json`. An unmeasured selection is provisional. Link one object at a time with the header for its layout. Copy `timings.template.json` to `timings.json` and enter measured cycles from at least five identical, ordered inputs per candidate. Keep clocks, compiler, memory placement and timing boundaries constant. Check the outputs against the same host C reference and retain the required integrity fields. Use the same options for the measured selection.
 
 ```sh
 python ai_baseon_c/tools/convert_model.py --joint model.pth --ram-bytes 24576 --flash-bytes 147456 --timings build/joint/timings.json --output-dir build/selected
 ```
 
-For an existing package, `python ai_baseon_c/tools/convert_model.py --schedule build/network --core m4 --output-dir build/trial --emit-trials` generates eligible trials. Studio does not program a board automatically. Verify the selected firmware again after linking.
+For an existing package, `python ai_baseon_c/tools/convert_model.py --schedule build/network --core m4 --output-dir build/trial --emit-trials` generates eligible trials. Studio does not program a board automatically. Verify the selected firmware again after linking. The default `--goal auto` applies the same prediction rules. When the original kernel exceeds the limits, it uses the feasible object with the smallest load size. Use `--goal default` to require the original kernel.
+
+In `schedule.json`, inspect `hardware.dense_layers` for the default number of simultaneous outputs and the input block size. Joint planning records this separately for each layout. Candidate switches can change these defaults. For a fixed export, add `--mix-layers` to both runs to compare individual projection changes. Convolution window overrides use the M4 and M7 DSP profiles. Turning off layer comparisons still allows whole-model alternatives.
+
+Once you supply valid timings, joint planning selects the fastest eligible median by default. The option `--latency-slack-pct 3` lets the planner minimize Flash and then RAM among candidates whose median and p95 are both at most 103% of the fastest candidate's corresponding values. The allowed range is 0–5. Compare `measurement.fastest` and `selected` and confirm the result on independent inputs.
 
 <a id="c-api"></a>
 ## 9. Call the model from C
