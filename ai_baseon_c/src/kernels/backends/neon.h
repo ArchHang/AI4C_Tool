@@ -17,13 +17,22 @@
     && (!defined(NN_USE_DOTPROD) || NN_USE_DOTPROD)
 #define NN_NEON_DOTPROD 1
 
+/** @brief 将无符号输入拆成低七位和符号位贡献，以便复用有符号点积。 */
 typedef struct nn_neon_u8_dot {
-    int32x4_t low;
-    int32x4_t sign;
+    int32x4_t low;  /*!< 低位部分的分组点积。 */
+    int32x4_t sign; /*!< 最高位对应的修正项。 */
 } nn_neon_u8_dot_t;
 
-/* 将 UINT8 拆成两个有符号字节的差，最高位单独解释为 0 或 -128。
- * 两部分绝对值之和等于原输入，沿用原始点积的累加上界，无需权重行和。 */
+/**
+ * @brief 用两组有符号点积表示无符号激活与有符号权重的乘积。
+ *
+ * 将 UINT8 拆成两个有符号字节的差，最高位单独解释为 0 或 -128。
+ * 两部分绝对值之和等于原输入，沿用原始点积的累加上界，无需权重行和。
+ * @param[in] input 连续十六个激活码。
+ * @param[in] weights 对应的十六个权重。
+ * @param[in,out] acc 低七位和最高位各自的部分和。
+ * @return 无。
+ */
 static inline void nn_neon_dot16(const uint8_t *input, int8x16_t weights, nn_neon_u8_dot_t *acc)
 {
     const uint8x16_t bytes = vld1q_u8(input);
@@ -36,8 +45,13 @@ static inline void nn_neon_dot16(const uint8_t *input, int8x16_t weights, nn_neo
 }
 #else
 #define NN_NEON_DOTPROD 0
-#endif
+#endif /* __ARM_FEATURE_DOTPROD */
 
+/**
+ * @brief 按目标指令集归约四个点积通道。
+ * @param[in] value 四个可安全相加的部分和。
+ * @return 标量点积。
+ */
 static inline int32_t nn_neon_sum_i32x4(int32x4_t value)
 {
 #if defined(__aarch64__)
@@ -49,11 +63,19 @@ static inline int32_t nn_neon_sum_i32x4(int32x4_t value)
     sum = vpadd_s32(sum, sum);
 
     return vget_lane_s32(sum, 0);
-#endif
+#endif /* __aarch64__ */
 }
 
-/* 输入为 UINT8 减去 UINT8 零点，单项绝对值不超过 255 × 128 = 32640。
- * 半字只存单个乘积，配对求和前扩展到 32 位，每八项只依赖一次旧累加值。 */
+/**
+ * @brief 在半字内计算八项乘积，扩宽后成对相加。
+ *
+ * 输入为 UINT8 减去 UINT8 零点，单项绝对值不超过 255 × 128 = 32640。
+ * 半字只存单个乘积，配对求和前扩展到 32 位，每八项只依赖一次旧累加值。
+ * @param[in] sum 四个部分和。
+ * @param[in] input 八个已扣零点的输入，绝对值不超过 255。
+ * @param[in] weights 八个扩宽的字节权重。
+ * @return 四个更新后的部分和。
+ */
 static inline int32x4_t nn_neon_mac8_centered(int32x4_t sum, int16x8_t input, int16x8_t weights)
 {
     const int16x8_t products = vmulq_s16(input, weights);
@@ -61,26 +83,40 @@ static inline int32x4_t nn_neon_mac8_centered(int32x4_t sum, int16x8_t input, in
     return vpadalq_s16(sum, products);
 }
 
+/**
+ * @brief 将字节权重扩宽后与已扩展的输入向量乘加。
+ * @param[in] sum 四个部分和。
+ * @param[in] input 八个输入半字，绝对值不超过 255。
+ * @param[in] weights 八个连续的有符号字节。
+ * @return 四个更新后的部分和。
+ */
 static inline int32x4_t nn_neon_mac8_i16(int32x4_t sum, int16x8_t input, const int8_t *weights)
 {
     return nn_neon_mac8_centered(sum, input, vmovl_s8(vld1_s8(weights)));
 }
 
-static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights, uint32_t size)
+/**
+ * @brief 计算输入与单行权重的原始点积。
+ * @param[in] input 含 count 个无符号激活值的数组，空行可传 NULL。
+ * @param[in] weights 含 count 个有符号权重的数组，空行可传 NULL。
+ * @param[in] count 每行的元素个数，须满足 nn_dot.h 中的累加范围限制。
+ * @return 精确的 int32_t 点积，空行返回 0。
+ */
+static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights, uint32_t count)
 {
-    uint32_t index = 0;
+    uint32_t index = 0u;
     int32x4_t accum = vdupq_n_s32(0);
 
 #if NN_NEON_DOTPROD
     nn_neon_u8_dot_t parts = {accum, accum};
 
-    for (; size - index >= 16u; index += 16u) {
+    for (; count - index >= 16u; index += 16u) {
         nn_neon_dot16(input + index, vld1q_s8(weights + index), &parts);
     }
 
     accum = vsubq_s32(parts.low, parts.sign);
-#endif
-    for (; size - index >= 8; index += 8) {
+#endif /* NN_NEON_DOTPROD */
+    for (; count - index >= 8u; index += 8u) {
         const int16x8_t values = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(input + index)));
 
         accum = nn_neon_mac8_i16(accum, values, weights + index);
@@ -88,24 +124,33 @@ static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights, 
 
     int32_t sum = nn_neon_sum_i32x4(accum);
 
-    for (; index < size; index++) {
+    for (; index < count; index++) {
         sum += (int32_t)input[index] * (int32_t)weights[index];
     }
 
     return sum;
 }
 
+/**
+ * @brief 将输入减去零点，再分别与四行权重做点积。
+ * @param[in] input 含 count 个激活值的数组，空行可传 NULL。
+ * @param[in] weights 四个行指针组成的数组，每行含 count 个权重。空行的行指针可为 NULL。
+ * @param[in] count 每行的元素个数，须满足 nn_dot.h 中的累加范围限制。
+ * @param[in] zero_point 实数零对应的激活量化值，范围为 [0, 255]。
+ * @param[out] sums 按权重行顺序写入四个 int32_t 点积，空行时全部写 0。
+ * @return 无。
+ */
 static inline void nn_dot4_u8_s8_centered(const uint8_t *input, const int8_t *const weights[4],
-                                          uint32_t size, int32_t zero_point, int32_t sums[4])
+                                          uint32_t count, int32_t zero_point, int32_t sums[4])
 {
     const int16x8_t offset = vdupq_n_s16((int16_t)zero_point);
-    uint32_t index = 0;
+    uint32_t index = 0u;
     int32x4_t accum0 = vdupq_n_s32(0);
     int32x4_t accum1 = accum0;
     int32x4_t accum2 = accum0;
     int32x4_t accum3 = accum0;
 
-    for (; size - index >= 8; index += 8) {
+    for (; count - index >= 8u; index += 8u) {
         const int16x8_t values =
             vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(input + index))), offset);
 
@@ -120,7 +165,7 @@ static inline void nn_dot4_u8_s8_centered(const uint8_t *input, const int8_t *co
     int32_t sum2 = nn_neon_sum_i32x4(accum2);
     int32_t sum3 = nn_neon_sum_i32x4(accum3);
 
-    for (; index < size; index++) {
+    for (; index < count; index++) {
         const int32_t value = (int32_t)input[index] - zero_point;
 
         sum0 += value * (int32_t)weights[0][index];
@@ -135,7 +180,15 @@ static inline void nn_dot4_u8_s8_centered(const uint8_t *input, const int8_t *co
     sums[3] = sum3;
 }
 
-/* 八个相邻位置共用同一个卷积核系数。只读八个输入字节，分别累加到对应位置。 */
+/**
+ * @brief 在相邻八列上复用同一个核系数，保留各列独立的点积。
+ *
+ * 八个相邻位置共用同一个卷积核系数。只读八个输入字节，分别累加到对应位置。
+ * @param[in] input 八个连续的激活码。
+ * @param[in] weight 本列核系数。
+ * @param[in,out] sums 八个输出列的部分和。
+ * @return 无。
+ */
 static inline void nn_neon_mac8_u8_s8(const uint8_t *input, int8_t weight, int32_t sums[8])
 {
     const int16x8_t values = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(input)));
@@ -149,4 +202,4 @@ static inline void nn_neon_mac8_u8_s8(const uint8_t *input, int8_t weight, int32
     vst1q_s32(sums + 4, second);
 }
 
-#endif
+#endif /* AI_BASEON_C_SRC_KERNELS_BACKENDS_NEON_H_ */

@@ -13,4 +13,4 @@
 #include "nn_status.h"
 #include "rnn.h"
 
-#endif
+#endif /* AI_BASEON_C_INCLUDE_NN_H_ */

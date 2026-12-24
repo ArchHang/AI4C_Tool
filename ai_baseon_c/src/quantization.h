@@ -15,13 +15,26 @@
 /* 每项的绝对值最多为 255 × 128。将点积长度限制在 32896 项，
  * 即使分别按最坏情况估算原始点积和零点修正量，两者之差仍在 int32_t 范围内。 */
 #define NN_MAX_MACS 32896u
-#define NN_QUANT_BITS 28u
+#define NN_QUANT_BITS 28u /*!< 静态卷积和全连接共用的二进制小数位数。 */
 
+/**
+ * @brief 检查无符号字节编码的步长和零点。
+ * @param[in] scale 量化步长。
+ * @param[in] zero_point 零点编码。
+ * @return 步长有限且为正，零点在字节范围内时为真。
+ */
 static inline int32_t nn_quant_metadata_is_valid(float scale, int32_t zero_point)
 {
     return isfinite(scale) && scale > 0.0f && zero_point >= 0 && zero_point <= 255;
 }
 
+/**
+ * @brief 按步长与零点编码并在窄化之前限制范围。
+ * @param[in] value 待编码的浮点标量。
+ * @param[in] scale 有限正步长。
+ * @param[in] zero_point 零点编码，范围为 0 到 255。
+ * @return 饱和到无符号字节的编码。
+ */
 static inline uint8_t nn_quantize_u8_scalar(float value, float scale, int32_t zero_point)
 {
     const float normalized = value / scale;
@@ -32,21 +45,31 @@ static inline uint8_t nn_quantize_u8_scalar(float value, float scale, int32_t ze
     }
 
     if (normalized <= (float)-zero_point) {
-        return 0;
+        return 0u;
     }
 
     if (normalized >= (float)(255 - zero_point)) {
-        return 255;
+        return 255u;
     }
 
     return (uint8_t)(nn_round_bounded_i32(normalized) + zero_point);
 }
 
-/* 公开入口已验证参数，循环网络的步长和零点由当前隐藏状态计算得到。 */
-static inline void nn_quantize_u8_row(const float *input, uint32_t size, float scale,
+/**
+ * @brief 按同一组参数编码一行浮点值。
+ *
+ * 公开入口已验证参数，循环网络的步长和零点由当前隐藏状态计算得到。
+ * @param[in] input 连续浮点输入。
+ * @param[in] count 元素个数。
+ * @param[in] scale 有限正步长。
+ * @param[in] zero_point 合法的字节零点。
+ * @param[out] output 至少容纳同样元素个数的编码区。
+ * @return 无。
+ */
+static inline void nn_quantize_u8_row(const float *input, uint32_t count, float scale,
                                       int32_t zero_point, uint8_t *output)
 {
-    for (uint32_t index = 0; index < size; index++) {
+    for (uint32_t index = 0u; index < count; index++) {
         output[index] = nn_quantize_u8_scalar(input[index], scale, zero_point);
     }
 }
@@ -54,12 +77,22 @@ static inline void nn_quantize_u8_row(const float *input, uint32_t size, float s
 /* 设为 0 可复现只依据隐藏状态极差定标的模型分数。 */
 #ifndef NN_RECURRENT_INCLUDE_ZERO
 #define NN_RECURRENT_INCLUDE_ZERO 1
-#endif
+#endif /* NN_RECURRENT_INCLUDE_ZERO */
+
 #if NN_RECURRENT_INCLUDE_ZERO != 0 && NN_RECURRENT_INCLUDE_ZERO != 1
 #error "NN_RECURRENT_INCLUDE_ZERO must be 0 or 1"
-#endif
+#endif /* NN_RECURRENT_INCLUDE_ZERO */
 
-/* RNN 和 LSTM 每个时间步共用一组隐藏状态量化参数，整行算完后再确定步长。 */
+/**
+ * @brief 依据本帧的隐藏值范围计算下一次反馈所需的量化参数。
+ *
+ * RNN 和 LSTM 每个时间步共用一组隐藏状态量化参数，整行算完后再确定步长。
+ * @param[in] minimum 本帧最小值。
+ * @param[in] maximum 本帧最大值。
+ * @param[out] scale 量化步长。
+ * @param[out] zero_point 无符号字节零点。
+ * @return 无。
+ */
 static inline void nn_recurrent_quant_params(float minimum, float maximum, float *scale,
                                              int32_t *zero_point)
 {
@@ -94,11 +127,11 @@ static inline void nn_recurrent_quant_params(float minimum, float maximum, float
         return;
     }
 
-#endif
+#endif /* NN_RECURRENT_INCLUDE_ZERO */
     /* 零点先限制在字节范围内，再向零截断。这里的取整规则与样本量化不同。 */
     const float offset = -minimum / *scale;
 
     *zero_point = (int32_t)(offset < 0.0f ? 0.0f : (offset > 255.0f ? 255.0f : offset));
 }
 
-#endif
+#endif /* AI_BASEON_C_SRC_QUANTIZATION_H_ */

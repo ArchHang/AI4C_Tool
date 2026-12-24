@@ -1,10 +1,10 @@
 /**
  * @file test_kernels.c
- * @brief Deterministic CNN reference, boundary and timing tests, without model training.
+ * @brief 使用固定种子验证 CNN 算子的数值、边界和执行时间。
  *
- * NCHW input and output; independent scalar references use channel -> row -> column MACs.
- * Default: functional tests. --bench: median timing CSV. --robust-case NAME: one invalid case.
- * tools/test_robustness.py runs each invalid input in a separate process and enforces a timeout.
+ * 输入输出按 NCHW 存放，独立标量参考依次遍历通道、行和列。
+ * 默认执行功能回归，--bench 输出计时中位数，--robust-case NAME 单独验证异常输入。
+ * tools/test_robustness.py 为每个异常用例启动独立进程并限制运行时间。
  */
 
 #include "ai_baseon_c/cnn.h"
@@ -150,7 +150,14 @@ static uint8_t quantize_reference(float value, float scale, int zero_point)
     return (uint8_t)rounded;
 }
 
-/* Division and remainder provide a reference independent of the library's bit-shift helper. */
+/**
+ * @brief 用整数除法和余数独立验证卷积重定标的最近偶数舍入。
+ * @param[in] accumulator 参考点积。
+ * @param[in] multiplier 测试生成的非负倍率，最大约为 0.00031。
+ * @param[in] bias 测试偏置，范围为 [-1, 1]。
+ * @param[in] scale 输出步长，最小为 1e-9。
+ * @return 经 ReLU 和饱和处理的输出码。
+ */
 static uint8_t requantize_fixed_reference(int32_t accumulator, float multiplier, float bias,
                                           float scale)
 {
@@ -158,20 +165,33 @@ static uint8_t requantize_fixed_reference(int32_t accumulator, float multiplier,
         (int64_t)nearbyint((double)multiplier / (double)scale * (double)TEST_FIXED_UNIT);
     const int64_t offset =
         (int64_t)nearbyint((double)bias / (double)scale * (double)TEST_FIXED_UNIT);
-    const int64_t value = (int64_t)accumulator * coefficient + offset;
+    const int64_t ceiling = INT64_C(255) * TEST_FIXED_UNIT;
     int64_t quotient;
     int64_t remainder;
+
+    /* 步长接近下限时直接相乘可能溢出。先反解饱和边界，只有边界内才计算乘积。
+     * 测试偏置的绝对值不超过 1，因此两个阈值的分子均可由 int64_t 表示。 */
+    if (coefficient > 0 && accumulator < -offset / coefficient) {
+        return 0u;
+    }
+
+    if (coefficient > 0 && accumulator > (ceiling - offset) / coefficient) {
+        return 255u;
+    }
+
+    const int64_t value = (int64_t)accumulator * coefficient + offset;
 
     if (value <= 0) {
         return 0u;
     }
 
-    if (value >= INT64_C(255) * TEST_FIXED_UNIT) {
+    if (value >= ceiling) {
         return 255u;
     }
 
     quotient = value / TEST_FIXED_UNIT;
     remainder = value % TEST_FIXED_UNIT;
+
     if (remainder > TEST_FIXED_UNIT / 2
         || (remainder == TEST_FIXED_UNIT / 2 && (quotient % 2) != 0)) {
         quotient++;
@@ -230,6 +250,12 @@ static void reference_conv_fp32(const test_shape_t *shape)
     }
 }
 
+/**
+ * @brief 用 INT64 逐点累加，将测试范围内可由 INT32 表示的结果保存在参考数组中。
+ * @param[in] shape 测试输入、卷积核和输出的尺寸。
+ * @param[in] zero_point 输入零点，范围为 0 至 255。
+ * @return 无。
+ */
 static void reference_conv_accumulators(const test_shape_t *shape, int zero_point)
 {
     const uint32_t out_plane = output_rows(shape) * output_columns(shape);
@@ -329,6 +355,12 @@ static void fill_shape(const test_shape_t *shape)
     }
 }
 
+/**
+ * @brief 在同一组输入上检查浮点卷积和量化卷积，分别验证输出与临时点积。
+ * @param[in] shape 满足测试缓冲区容量限制的卷积几何。
+ * @param[in] zero_point 输入零点，范围为 0 至 255。
+ * @return 无。失败项计入测试汇总。
+ */
 static void test_conv_shape(const test_shape_t *shape, int zero_point)
 {
     const uint32_t size = output_rows(shape) * output_columns(shape) * shape->outputs;
@@ -386,15 +418,32 @@ static void test_conv_shape(const test_shape_t *shape, int zero_point)
         {
             const size_t scratch_size = conv2d_int8_get_scratch_size(&input_u8, &config_i8);
             const float saved_scale = out_quant.scale;
+            int32_t *scratch = NULL;
+
+            /* 前半段保留参考点积，后半段接收内核写入的点积，避免结果覆盖参考值。 */
+            if (dynamic) {
+                if (size > TEST_CAPACITY / 2u || scratch_size != (size_t)size * sizeof(*scratch)) {
+                    check_condition(0, "conv scratch comparison capacity");
+                    return;
+                }
+
+                scratch = test_buffers.accumulators + TEST_CAPACITY / 2u;
+            }
 
             memset(output_u8.data, TEST_GUARD, size);
             check_condition(scratch_size == (dynamic ? (size_t)size * sizeof(int32_t) : 0u),
                             "conv scratch size");
             check_condition(conv2d_int8_run_with_scratch(&input_u8, &config_i8, &output_u8,
-                                                         dynamic ? test_buffers.accumulators : NULL,
-                                                         scratch_size)
+                                                         scratch, scratch_size)
                                 == CNN_NORMAL,
                             "conv scratch return");
+
+            if (dynamic) {
+                /* ReLU 和量化饱和可能掩盖边缘补零、通道偏移或尾列计算错误。 */
+                check_condition(memcmp(scratch, test_buffers.accumulators, scratch_size) == 0,
+                                "conv raw sums vs int64 reference");
+            }
+
             check_u8_array(output_u8.data, test_buffers.reference_u8, size,
                            "conv scratch independent reference");
             check_condition(saved_scale == out_quant.scale, "conv scratch scale");
@@ -414,6 +463,10 @@ static void test_conv_shape(const test_shape_t *shape, int zero_point)
     }
 }
 
+/**
+ * @brief 检查动态量化的中点舍入、全负输出和最小步长下的饱和处理。
+ * @return 无。失败项计入测试汇总。
+ */
 static void test_dynamic_ties(void)
 {
     uint8_t input_data[] = {1, 5, 9, 255};
@@ -428,10 +481,17 @@ static void test_dynamic_ties(void)
     quant_param_t out_quant = {0.0f, 0};
     conv2d_config_i8_t config = {1, 0, &filter, {1.0f, 0}, 1, &out_quant};
 
+    /* 两个点积都超出直接乘以定点倍率的安全范围，预期输出分别饱和到两端。 */
+    check_condition(requantize_fixed_reference(-146421, 0.00024f, -0.25f, 1e-9f) == 0u,
+                    "negative reference product overflow");
+    check_condition(requantize_fixed_reference(146421, 0.00024f, 0.25f, 1e-9f) == 255u,
+                    "positive reference product overflow");
+
     check_condition(conv2d_int8_run(&input, &config, &output) == CNN_NORMAL,
                     "dynamic half-even return");
     check_condition(out_quant.scale == 1.0f, "dynamic half-even scale");
     check_u8_array(output_data, expected, 8, "dynamic exact ties to even");
+
     weights[1] = 0;
     bias[0] = -1.0f;
     bias[1] = -5.0f;
@@ -599,6 +659,36 @@ static void test_linear_shape(uint32_t inputs, uint32_t outputs, int zero_point)
                     "linear guards");
 }
 
+/**
+ * @brief 最后一行参数非法时，前四行也不能提前写回。
+ * @return 无。失败交由测试框架统一统计。
+ */
+static void test_linear_metadata(void)
+{
+    const uint8_t input[] = {1u};
+    const int8_t weights[] = {1, 1, 1, 1, 1};
+    const float invalid_scales[] = {NAN, INFINITY, -INFINITY, 0.0f, -0.0f, -1.0f, FLT_MAX};
+    const quant_param_t quant = {2.0f, 0};
+    float scales[] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    float bias[5] = {0.0f};
+    float output[5] = {0.0f};
+    const linear_param_i8_t config = {1u, 5u, weights, scales, bias};
+
+    /* FLT_MAX 本身有限，但乘以输入步长后溢出。 */
+    for (size_t i = 0u; i < sizeof(invalid_scales) / sizeof(invalid_scales[0]); i++) {
+        scales[4] = invalid_scales[i];
+        check_condition(linear_int8_run(input, &config, &quant, output) == CNN_DATA_EXCEPTION,
+                        "linear invalid row scale");
+        check_condition(output[0] == 0.0f && output[4] == 0.0f, "linear scale guard");
+    }
+
+    scales[4] = 1.0f;
+    bias[4] = NAN;
+    check_condition(linear_int8_run(input, &config, &quant, output) == CNN_DATA_EXCEPTION,
+                    "linear invalid row bias");
+    check_condition(output[0] == 0.0f && output[4] == 0.0f, "linear bias guard");
+}
+
 static void test_pool_shape(const test_shape_t *shape)
 {
     const uint32_t out_plane = output_rows(shape) * output_columns(shape);
@@ -651,7 +741,7 @@ static void test_pool_shape(const test_shape_t *shape)
 
 static void test_pool2x2_comparison_order(void)
 {
-    /* Two odd-sized planes exercise compacted in-place stores and discarded edges. */
+    /* 两个奇数尺寸的平面同时覆盖原地紧凑写回和舍弃末行末列。 */
     const float samples[2][3][7] = {{{NAN, 1.0f, -0.0f, 0.0f, 1.0f, NAN, 99.0f},
                                      {8.0f, 2.0f, 0.0f, -0.0f, 3.0f, 2.0f, 99.0f},
                                      {99.0f}},
@@ -763,7 +853,7 @@ static void test_cnn_boundary_contracts(void)
                     "rejected overflowing BN scale");
 }
 
-/* This harness also builds against archived runtime headers for paired benchmarks. */
+/* 对照编译时只启用当前运行库头文件声明的可选能力。 */
 #ifdef CNN_HAS_ECA1D
 static void test_channel_attention(void)
 {
@@ -789,8 +879,7 @@ static void test_channel_attention(void)
                     "ECA padded asymmetric channel convolution");
     check_float_array(data, expected, COUNT, "ECA rolling-window dependencies");
 
-    /* A positive odd zero point distinguishes rounding the centered value from
-     * rounding after adding zp. A kernel wider than one channel must still align its center. */
+    /* 正奇数零点能区分加零点前后的中点舍入。核宽大于通道数时仍需对齐核中心。 */
     const cnn_eca1d_params_t one_channel = {kernel, 1u, 8u, 9u};
     uint8_t codes[] = {0, 1, 2, 3, 4, 5, 6, 255};
     const uint8_t rounded[] = {1, 1, 1, 2, 3, 3, 3, 128};
@@ -830,6 +919,10 @@ static void test_channel_attention_errors(void)
 }
 #endif
 
+/**
+ * @brief 先验证已知边界，再用固定种子的随机数据扩大尺寸覆盖范围。
+ * @return 全部通过时返回 0，出现失败时返回 1。
+ */
 static int run_functional_tests(void)
 {
     const test_shape_t shapes[] = {
@@ -839,7 +932,14 @@ static int run_functional_tests(void)
         {2, 3, 1, 5, 5, 2, 3, 1},  {1, 9, 3, 3, 3, 1, 2, 3},  {2, 3, 2, 1, 1, 3, 7, 2},
         /* 完整四列、八列、八加四以及不满一组的行都对照朴素卷积的每一个比特。 */
         {1, 4, 2, 3, 3, 1, 1, 1},  {7, 8, 4, 5, 5, 1, 2, 3},  {3, 12, 3, 5, 5, 1, 2, 5},
-        {6, 16, 2, 3, 3, 1, 1, 3}, {5, 11, 3, 5, 5, 1, 2, 1}};
+        {6, 16, 2, 3, 3, 1, 1, 3}, {5, 11, 3, 5, 5, 1, 2, 1},
+        /* 八列整块、逐点卷积的末列，以及只在部分核行上有输入的窗口。 */
+        {4u, 8u, 3u, 1u, 1u, 1u, 0u, 3u},  {3u, 9u, 4u, 1u, 1u, 1u, 0u, 2u},
+        {4u, 3u, 3u, 3u, 3u, 1u, 1u, 2u},  {2u, 3u, 2u, 5u, 5u, 1u, 5u, 2u},
+        /* 奇偶核宽交界、超过短核上限、整块落在填充区和非单位步长。 */
+        {3u, 12u, 2u, 3u, 7u, 1u, 3u, 2u}, {4u, 16u, 3u, 2u, 8u, 1u, 2u, 3u},
+        {3u, 17u, 2u, 3u, 9u, 1u, 4u, 2u}, {1u, 3u, 1u, 1u, 3u, 1u, 12u, 1u},
+        {2u, 1u, 2u, 2u, 3u, 1u, 10u, 1u}, {4u, 10u, 2u, 3u, 3u, 2u, 1u, 2u}};
     const test_shape_t pools[] = {{1, 35, 3, 1, 3, 1, 0, 3},
                                   {1, 35, 5, 1, 3, 3, 0, 5},
                                   {9, 13, 3, 3, 2, 2, 0, 3},
@@ -887,6 +987,19 @@ static int run_functional_tests(void)
 
         test_conv_shape(&shape, zero_points[repeat % 3u]);
     }
+
+    /* 完整四行、单独尾行和非整字行宽都要正确扣除输入零点。 */
+    test_linear_shape(4u, 13u, 0);
+    test_linear_shape(31u, 13u, 123);
+    test_linear_shape(63u, 16u, 255);
+    test_linear_shape(64u, 3u, 255);
+    test_linear_shape(65u, 6u, 1);
+    test_linear_metadata();
+
+    /* 偶数高度允许合并通道，奇数宽度的尾列仍需按行跳过。 */
+    test_pool_shape(&(const test_shape_t){8u, 12u, 4u, 2u, 2u, 2u, 0u, 4u});
+    test_pool_shape(&(const test_shape_t){8u, 13u, 4u, 2u, 2u, 2u, 0u, 4u});
+    test_pool_shape(&(const test_shape_t){9u, 13u, 4u, 2u, 2u, 2u, 0u, 4u});
 
     printf("RESULT checks=%" PRIu32 " failures=%" PRIu32
            " dynamic_float_one_code_differences=%" PRIu32 " seed=0x761c02ab\n",
@@ -1244,7 +1357,12 @@ static int run_robust_case(const char *name)
     return status == CNN_NORMAL ? 1 : 0;
 }
 
-/** @brief Run deterministic validation or an explicitly selected timing/invalid-input case. */
+/**
+ * @brief 选择功能回归、计时或单项异常输入检查。
+ * @param[in] argc 命令行参数个数，含程序名。
+ * @param[in] argv 命令行参数列表。
+ * @return 成功返回 0，参数格式错误返回 2，其他失败由所选测试返回。
+ */
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--bench") == 0) {

@@ -21,24 +21,32 @@
 
 #if defined(__FAST_MATH__)
 #error "Deterministic activations require strict floating-point evaluation"
-#endif
+#endif /* __FAST_MATH__ */
+
 #if FLT_RADIX != 2 || FLT_MANT_DIG != 24 || FLT_MAX_EXP != 128 || FLT_EVAL_METHOD != 0
 #error "Deterministic activations require binary32 without excess precision"
-#endif
+#endif /* FLT_RADIX */
 
 /* 浮点位编码要求两个成员等宽。类型不匹配时数组长度为负，编译立即失败。 */
+/** @brief 在 C99 编译期确认位模式与单精度数的宽度相同。 */
 typedef char nn_require_float32_t[sizeof(float) == sizeof(uint32_t) ? 1 : -1];
 
-#define NN_F32_ABS_MASK UINT32_C(0x7fffffff)
-#define NN_F32_INF_BITS UINT32_C(0x7f800000)
-#define NN_F32_NAN_BITS UINT32_C(0x7fc00000)
-#define NN_F32_SIGN_BIT UINT32_C(0x80000000)
+#define NN_F32_ABS_MASK UINT32_C(0x7fffffff) /*!< 保留指数和尾数，清除符号位。 */
+#define NN_F32_INF_BITS UINT32_C(0x7f800000) /*!< 正无穷的位模式。 */
+#define NN_F32_NAN_BITS UINT32_C(0x7fc00000) /*!< 统一的静默 NaN 位模式。 */
+#define NN_F32_SIGN_BIT UINT32_C(0x80000000) /*!< 用于恢复符号的单精度符号位。 */
 
+/** @brief 同一个单精度数及其二进制位表示。 */
 typedef union nn_float_bits {
-    float value;
-    uint32_t bits;
+    float value;   /*!< 单精度值。 */
+    uint32_t bits; /*!< 浮点位模式。 */
 } nn_float_bits_t;
 
+/**
+ * @brief 按原位模式构造单精度数，避免数值转换。
+ * @param[in] bits 单精度的 32 位表示。
+ * @return 具有指定位模式的浮点值。
+ */
 static inline float nn_from_bits(uint32_t bits)
 {
     nn_float_bits_t item;
@@ -48,6 +56,11 @@ static inline float nn_from_bits(uint32_t bits)
     return item.value;
 }
 
+/**
+ * @brief 提取单精度位模式用于指数和特殊值判断。
+ * @param[in] value 单精度数。
+ * @return 对应的无符号位模式。
+ */
 static inline uint32_t nn_to_bits(float value)
 {
     nn_float_bits_t item;
@@ -57,6 +70,11 @@ static inline uint32_t nn_to_bits(float value)
     return item.bits;
 }
 
+/**
+ * @brief 按浮点范围分段处理指数，供循环网络激活复用。
+ * @param[in] value 单精度自变量。
+ * @return 单精度自然指数。
+ */
 static inline float nn_exp_f32(float value)
 {
     /* 先处理特殊值和必然溢出或舍入到零的输入，避免后续转整数时越界。 */
@@ -109,6 +127,11 @@ static inline float nn_exp_f32(float value)
     return polynomial * nn_from_bits(power);
 }
 
+/**
+ * @brief 计算候选值和隐藏输出所需的双曲正切。
+ * @param[in] value 单精度预激活值。
+ * @return 双曲正切值。
+ */
 static inline float nn_tanh_f32(float value)
 {
 #if NN_FAST_ACTIVATIONS
@@ -121,7 +144,7 @@ static inline float nn_tanh_f32(float value)
         return nn_from_bits(NN_F32_NAN_BITS);
     }
 
-    if (magnitude == 0) {
+    if (magnitude == 0u) {
         return value;
     }
 
@@ -149,10 +172,15 @@ static inline float nn_tanh_f32(float value)
         result = numerator / denominator;
     }
 
-    return (bits & NN_F32_SIGN_BIT) != 0 ? -result : result;
-#endif
+    return (bits & NN_F32_SIGN_BIT) != 0u ? -result : result;
+#endif /* NN_FAST_ACTIVATIONS */
 }
 
+/**
+ * @brief 计算循环网络门值并处理大幅值输入。
+ * @param[in] value 门的预激活值。
+ * @return 单精度 Sigmoid 值。
+ */
 static inline float nn_sigmoid_f32(float value)
 {
 #if NN_FAST_ACTIVATIONS
@@ -170,7 +198,7 @@ static inline float nn_sigmoid_f32(float value)
     const float denominator = 1.0f + exponential;
 
     return 1.0f / denominator;
-#endif
+#endif /* NN_FAST_ACTIVATIONS */
 }
 
-#endif
+#endif /* AI_BASEON_C_SRC_NN_ACTIVATIONS_H_ */

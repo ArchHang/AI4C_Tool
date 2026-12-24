@@ -13,7 +13,7 @@
 #include <stdio.h>
 
 #define TEST_CAPACITY 4096u
-#define TEST_CHANNELS 12u
+#define TEST_CHANNELS 65u
 #define TEST_GUARD UINT8_C(173)
 #define TEST_ACC_GUARD INT32_C(73911921)
 #define TEST_FIXED_UNIT INT64_C(268435456)
@@ -257,13 +257,15 @@ static void test_random_cases(void)
     }
 }
 
-/* Five filters exercise both paired and unpaired rows. With five convolution
- * positions, dynamic calibration sees the last position and static pooling drops it. */
-static void test_patch_tails(void)
+/**
+ * @brief 对照独立标量实现，验证成对窗口、奇数末列和跨组峰值。
+ * @param[in] rows 输出通道数，最多为 TEST_CHANNELS。
+ * @return 无。
+ */
+static void check_patch_tails(uint32_t rows)
 {
     const uint32_t widths[] = {4, 5, 6, 7, 157, 158, 159, 160, 161};
-    const uint32_t rows = 5;
-    cnn_requant_q28_t coefficients[5];
+    cnn_requant_q28_t coefficients[TEST_CHANNELS];
     const cnn_static_conv_params_t params = {coefficients, rows, NULL, 0};
     uint8_t *input_data = storage.input + 1;
     int8_t *weights = storage.weights + 1;
@@ -278,6 +280,11 @@ static void test_patch_tails(void)
     for (size_t test = 0; test < sizeof(widths) / sizeof(widths[0]); test++) {
         const uint32_t width = widths[test];
         const uint32_t columns = width + 4u;
+
+        /* 权重起点偏移一个字节。宽核由小通道用例覆盖，避免放大测试缓冲区。 */
+        if (rows * width > TEST_CAPACITY - 1u) {
+            continue;
+        }
 
         for (uint32_t col = 0; col < columns; col++) {
             input_data[col] = (uint8_t)((col * 61u + 19u) % 256u);
@@ -323,6 +330,282 @@ static void test_patch_tails(void)
         check_condition(storage.actual[0] == TEST_GUARD
                             && storage.actual[2u * rows + 1u] == TEST_GUARD,
                         "static tail guards");
+    }
+}
+
+/**
+ * @brief 覆盖 32 通道分界、整组、跨两组的单通道尾部和 48 通道卷积。
+ * @return 无。
+ */
+static void test_patch_tails(void)
+{
+    const uint32_t channels[] = {5u, 31u, 32u, 33u, 48u, 63u, 64u, TEST_CHANNELS};
+
+    for (size_t i = 0u; i < sizeof(channels) / sizeof(channels[0]); i++) {
+        check_patch_tails(channels[i]);
+    }
+}
+
+/**
+ * @brief 检查跨通道拼窗、零点、极值权重和奇数尾列，覆盖快路径两侧的边界。
+ *
+ * 输入和权重均偏移一个字节。第一个输出通道只看每个窗口的末项，
+ * 让最后一个未配对窗口也可能决定整层的量化步长。
+ */
+static void test_neon_pool_windows(void)
+{
+    static const uint32_t shapes[][3] = {
+        /* 输入通道数、核宽、输出通道数。每组权重不超过 TEST_CAPACITY - 1。 */
+        {8, 3, 8}, {8, 5, 64}, {8, 5, 65}, {8, 5, 7}, {7, 5, 12},
+        {32, 5, 24}, {33, 5, 24}, {40, 5, 8}, {48, 3, 16}, {8, 7, 8}
+    };
+    static const int32_t zeros[] = {0, 127, 128, 255};
+    uint8_t *const data = storage.input + 1;
+    int8_t *const weights = storage.weights + 1;
+
+    for (size_t i = 0u; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
+        const uint32_t channels = shapes[i][0];
+        const uint32_t taps = shapes[i][1];
+        const uint32_t rows = shapes[i][2];
+        const uint32_t terms = channels * taps;
+        const conv2d_filter_i8_t filter = {
+            1, taps, channels, rows, weights, storage.scales, storage.biases
+        };
+
+        for (uint32_t row = 0u; row < rows; row++) {
+            storage.scales[row] = row == 0u ? 1.0f : 0.00390625f;
+            storage.biases[row] = (float)row / 32.0f;
+            for (uint32_t k = 0u; k < terms; k++) {
+                const int8_t sign = (k + row) % 3u == 0u ? INT8_MIN : INT8_MAX;
+
+                weights[row * terms + k] = row == 0u ? (k == terms - 1u ? INT8_MAX : 0) : sign;
+            }
+        }
+
+        for (uint32_t width = 2u; width <= 9u; width++) {
+            const uint32_t columns = width + taps - 1u;
+            conv2d_data_i8_t input = {1, columns, channels, data};
+
+            for (uint32_t j = 0u; j < channels * columns; j++) {
+                data[j] = (uint8_t)((j * 113u) % 129u);
+            }
+
+            data[channels * columns - 1u] = UINT8_MAX;
+            for (size_t z = 0u; z < sizeof(zeros) / sizeof(zeros[0]); z++) {
+                quant_param_t out = {1.0f, 0};
+                conv2d_config_i8_t config = {1, 0, &filter, {1.0f / 256.0f, zeros[z]}, 1, &out};
+
+                check_case(&input, &config);
+            }
+        }
+    }
+}
+
+#if CNN_HAS_POOL5_INTERLEAVED
+/**
+ * @brief 用与转换器独立的标量重排验证交错入口，包括非对齐权重与拒绝路径。
+ * @param[in] input 原始输入码。
+ * @param[in] config 含真实输入零点的行主序卷积配置。
+ * @param[in] params 尚未折叠零点的定点系数。
+ * @param[in] count 期望输出字节数。
+ * @return 无。失败记录到测试计数器。
+ */
+static void check_interleaved(const conv2d_data_i8_t *input, const conv2d_config_i8_t *config,
+                              const cnn_static_conv_params_t *params, uint32_t count)
+{
+    static int8_t interleaved[24 * 32 * 5 + 1];
+    static uint8_t codes[24 * 30 + 2];
+    cnn_requant_q28_t folded[24];
+    conv2d_filter_i8_t filter = *config->filter;
+    conv2d_config_i8_t direct = *config;
+    const uint32_t terms = input->channel * 5u;
+    const cnn_static_conv_params_t table = {folded, params->rows, NULL, 0u};
+    conv2d_data_i8_t output = {0, 0, 0, codes + 1};
+
+    if (input->col < 12u || params->rows % 4u != 0u) {
+        check_condition(conv2d_int8_maxpool2_run_interleaved(input, config, &output, count, params)
+                            == CNN_DATA_EXCEPTION, "interleaved shape");
+        return;
+    }
+
+    for (uint32_t row = 0u; row < params->rows; row++) {
+        int32_t sum = 0;
+
+        for (uint32_t j = 0u; j < terms; j++) {
+            const int8_t value = filter.data[row * terms + j];
+
+            interleaved[1u + (row / 4u * terms + j) * 4u + row % 4u] = value;
+            sum += value;
+        }
+
+        folded[row] = params->coefficients[row];
+        folded[row].bias -= folded[row].multiplier * config->in_act.zp * sum;
+    }
+
+    filter.data = interleaved + 1;
+    direct.filter = &filter;
+    direct.in_act.zp = 0;
+    memset(codes, TEST_GUARD, count + 2u);
+    check_condition(conv2d_int8_maxpool2_run_interleaved(input, &direct, &output, count, &table)
+                        == CNN_NORMAL, "interleaved return");
+    check_condition(memcmp(codes + 1, storage.actual + 1, count) == 0, "interleaved values");
+    check_condition(codes[0] == TEST_GUARD && codes[count + 1u] == TEST_GUARD,
+                    "interleaved guards");
+
+    direct.in_act.zp = 1;
+    check_condition(conv2d_int8_maxpool2_run_interleaved(input, &direct, &output, count, &table)
+                        == CNN_DATA_EXCEPTION, "interleaved zp");
+    direct.in_act.zp = 0;
+    direct.pad = 1u;
+    check_condition(conv2d_int8_maxpool2_run_interleaved(input, &direct, &output, count, &table)
+                        == CNN_DATA_EXCEPTION, "interleaved padding");
+}
+#endif /* CNN_HAS_POOL5_INTERLEAVED */
+
+/**
+ * @brief 静态五点核与标量逐项参考比较，覆盖四列分块前后和不完整的通道组。
+ *
+ * 输入、权重和输出均偏移一字节。极值权重、非零零点和半码偏置用于验证
+ * 修正和舍入顺序。参考路径先独立重定标两列，再做最大池化。
+ */
+static void test_static_pool5(void)
+{
+    static const uint32_t shapes[][2] = {{1u, 4u}, {3u, 7u}, {7u, 12u}, {32u, 24u}};
+    static const uint32_t columns[] = {10u, 11u, 12u, 13u, 14u, 16u, 18u, 20u, 21u, 30u, 64u};
+    static const int32_t zeros[] = {0, 1, 73, 127, 128, 254, 255};
+    cnn_requant_q28_t coefficients[24];
+    uint8_t *const data = storage.input + 1;
+    int8_t *const weights = storage.weights + 1;
+
+    for (size_t i = 0u; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
+        const uint32_t channels = shapes[i][0];
+        const uint32_t rows = shapes[i][1];
+        const conv2d_filter_i8_t filter = {
+            1, 5, channels, rows, weights, storage.scales, storage.biases};
+        const cnn_static_conv_params_t params = {coefficients, rows, NULL, 0u};
+
+        for (uint32_t row = 0u; row < rows; row++) {
+            const uint32_t shift = 8u + row % 6u;
+
+            storage.scales[row] = 1.0f / (float)(1u << shift);
+            storage.biases[row] = (float)row + 0.5f;
+            coefficients[row].multiplier = TEST_FIXED_UNIT >> shift;
+            coefficients[row].bias = (int64_t)row * TEST_FIXED_UNIT + TEST_FIXED_UNIT / 2;
+
+            for (uint32_t j = 0u; j < 5u * channels; j++) {
+                const int32_t code = (int32_t)((j * 29u + row * 17u) % 256u) - 128;
+
+                weights[row * 5u * channels + j] =
+                    row == 0u ? INT8_MIN : (row == 1u ? INT8_MAX : (int8_t)code);
+            }
+        }
+
+        for (size_t j = 0u; j < sizeof(columns) / sizeof(columns[0]); j++) {
+            const uint32_t width = columns[j] - 4u;
+            const uint32_t pooled = width / 2u;
+            const uint32_t count = rows * pooled;
+            conv2d_data_i8_t input = {1, columns[j], channels, data};
+
+            for (uint32_t k = 0u; k < channels * columns[j]; k++) {
+                data[k] = (uint8_t)((k * 113u + j * 7u) % 256u);
+            }
+
+            data[channels * columns[j] - 1u] = UINT8_MAX;
+
+            for (size_t z = 0u; z < sizeof(zeros) / sizeof(zeros[0]); z++) {
+                quant_param_t out = {1.0f, 0};
+                conv2d_config_i8_t config = {1, 0, &filter, {1.0f, zeros[z]}, 0, &out};
+                conv2d_data_i8_t output = {0, 0, 0, storage.actual + 1};
+
+                (void)reference_run(&input, &config);
+                memset(storage.actual, TEST_GUARD, count + 2u);
+                check_condition(conv2d_int8_maxpool2_run_static(&input, &config, &output, count,
+                                                               &params) == CNN_NORMAL,
+                                "static pool5 return");
+
+                for (uint32_t k = 0u; k < count; k++) {
+                    const uint32_t row = k / pooled;
+                    const uint32_t first = row * width + 2u * (k % pooled);
+                    const float step = storage.scales[row];
+                    const float bias = storage.biases[row];
+                    const uint8_t a = reference_quantize(storage.accumulators[first], step, bias,
+                                                         1.0f, channels * 5u);
+                    const uint8_t b = reference_quantize(storage.accumulators[first + 1u], step,
+                                                         bias, 1.0f, channels * 5u);
+
+                    check_condition(output.data[k] == (a > b ? a : b), "static pool5 code");
+                }
+
+                check_condition(storage.actual[0] == TEST_GUARD
+                                    && storage.actual[count + 1u] == TEST_GUARD,
+                                "static pool5 guards");
+#if CNN_HAS_POOL5_INTERLEAVED
+                check_interleaved(&input, &config, &params, count);
+#endif /* CNN_HAS_POOL5_INTERLEAVED */
+            }
+        }
+    }
+}
+
+/**
+ * @brief 用已知点积 1 构造半码两侧、跨字进位和极端饱和输入。
+ *
+ * 同一个值分别经四路池化和全连接写回。最后一行乘数超出 INT32，
+ * 用于验证同一组中允许单行保留宽乘法。
+ */
+static void test_static_store_limits(void)
+{
+    static const int64_t gains[4] = {0, 539587, INT32_MAX, INT64_C(2147483648)};
+    static const int64_t extremes[] = {
+        -(INT64_C(1) << 61) + TEST_FIXED_UNIT / 2,
+        INT64_C(1) << 36,
+        INT64_C(1) << 61
+    };
+    uint8_t inputs[12];
+    int8_t weights[20] = {0};
+    uint8_t codes[4];
+    uint8_t pooled[16];
+    cnn_requant_q28_t coeff[4];
+    const cnn_static_conv_params_t params = {coeff, 4, NULL, 0u};
+    const conv2d_filter_i8_t filter = {1, 5, 1, 4, weights, storage.scales, storage.biases};
+    conv2d_data_i8_t input = {1, 12, 1, inputs};
+    conv2d_data_i8_t output = {0, 0, 0, pooled};
+    quant_param_t out = {1.0f, 0};
+    conv2d_config_i8_t config = {1, 0, &filter, {1.0f, 0}, 0, &out};
+    const uint32_t transitions = 3u * 256u;
+    const uint32_t count = transitions + (uint32_t)(sizeof(extremes) / sizeof(extremes[0]));
+
+    memset(inputs, 1, sizeof(inputs));
+
+    for (uint32_t row = 0u; row < 4u; row++) {
+        weights[5u * row] = 1;
+        storage.scales[row] = 1.0f;
+        storage.biases[row] = 0.0f;
+    }
+
+    for (uint32_t i = 0u; i < count; i++) {
+        const int32_t whole = (int32_t)(i / 3u);
+        const int32_t delta = (int32_t)(i % 3u) - 1;
+        const int32_t nearest = whole + (delta > 0 || (delta == 0 && whole % 2 != 0));
+        const int64_t value = i < transitions ? whole * TEST_FIXED_UNIT + TEST_FIXED_UNIT / 2 + delta
+                                               : extremes[i - transitions];
+        const uint8_t expected = value < 0 ? 0u : (nearest > 255 ? 255u : (uint8_t)nearest);
+
+        for (uint32_t row = 0u; row < 4u; row++) {
+            coeff[row].multiplier = gains[row];
+            coeff[row].bias = value - gains[row];
+        }
+
+        check_condition(linear_int8_q28(inputs, 5u, weights, coeff, 4u, codes) == CNN_NORMAL,
+                        "linear Q28 boundary status");
+        check_condition(conv2d_int8_maxpool2_run_static(&input, &config, &output, sizeof(pooled),
+                                                        &params) == CNN_NORMAL,
+                        "pool Q28 boundary status");
+
+        for (uint32_t j = 0u; j < sizeof(pooled); j++) {
+            check_condition(pooled[j] == expected && codes[j / 4u] == expected,
+                            "Q28 tie, carry or saturation");
+        }
     }
 }
 
@@ -639,6 +922,9 @@ int main(void)
 {
     test_random_cases();
     test_patch_tails();
+    test_neon_pool_windows();
+    test_static_pool5();
+    test_static_store_limits();
     test_boundaries();
     test_unpaired_patch_peak();
     test_invalid_cases();

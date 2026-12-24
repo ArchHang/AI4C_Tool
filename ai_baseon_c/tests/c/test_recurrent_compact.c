@@ -158,13 +158,14 @@ static int32_t test_one_sided_hidden_state(void)
     const uint8_t input = 0u;
     const int8_t weights[GATE_ROWS * CELLS] = {0};
     const int32_t sums[GATE_ROWS] = {0};
-    const float scales[GATE_ROWS] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    const float gate_scales[GATE_ROWS] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
     const float zero_bias[CELLS] = {0};
     float gates[GATE_ROWS] = {0};
     float *candidate = gates + 2 * CELLS;
-    const rnn_int8_param_t rnn = {1u,        CELLS,   weights, scales, sums,
-                                  candidate, weights, scales,  sums,   zero_bias};
-    const lstm_int8_param_t lstm = {1u, CELLS, weights, scales, sums, weights, scales, sums, gates};
+    const rnn_int8_param_t rnn = {1u,        CELLS,   weights,     gate_scales, sums,
+                                  candidate, weights, gate_scales, sums,        zero_bias};
+    const lstm_int8_param_t lstm = {1u,      CELLS,       weights, gate_scales, sums,
+                                    weights, gate_scales, sums,    gates};
     uint8_t codes[CELLS];
     float work[LSTM_INT8_WORK_SIZE(CELLS)];
     float step;

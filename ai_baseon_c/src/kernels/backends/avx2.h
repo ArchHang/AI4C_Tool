@@ -12,17 +12,29 @@
 
 #include "avx2_ops.h"
 
+/**
+ * @brief 将十六个激活编码零扩展为可参与乘加的半字。
+ * @param[in] source 至少十六个可读字节。
+ * @return 十六个非负半字。
+ */
 static inline __m256i nn_avx2_load_u8x16(const uint8_t *source)
 {
     return _mm256_cvtepu8_epi16(nn_avx2_load_bytes(source));
 }
 
-static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights, uint32_t size)
+/**
+ * @brief 计算输入与单行权重的原始点积。
+ * @param[in] input 含 count 个无符号激活值的数组，空行可传 NULL。
+ * @param[in] weights 含 count 个有符号权重的数组，空行可传 NULL。
+ * @param[in] count 每行的元素个数，须满足 nn_dot.h 中的累加范围限制。
+ * @return 精确的 int32_t 点积，空行返回 0。
+ */
+static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights, uint32_t count)
 {
-    uint32_t index = 0;
+    uint32_t index = 0u;
     __m256i accum = _mm256_setzero_si256();
 
-    for (; size - index >= 16; index += 16) {
+    for (; count - index >= 16u; index += 16u) {
         const __m256i inputs = nn_avx2_load_u8x16(input + index);
 
         accum = nn_avx2_mac16(accum, inputs, weights + index);
@@ -30,24 +42,33 @@ static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights, 
 
     int32_t sum = nn_sum_i32x8(accum);
 
-    for (; index < size; index++) {
+    for (; index < count; index++) {
         sum += (int32_t)input[index] * (int32_t)weights[index];
     }
 
     return sum;
 }
 
+/**
+ * @brief 将输入减去零点，再分别与四行权重做点积。
+ * @param[in] input 含 count 个激活值的数组，空行可传 NULL。
+ * @param[in] weights 四个行指针组成的数组，每行含 count 个权重。空行的行指针可为 NULL。
+ * @param[in] count 每行的元素个数，须满足 nn_dot.h 中的累加范围限制。
+ * @param[in] zero_point 实数零对应的激活量化值，范围为 [0, 255]。
+ * @param[out] sums 按权重行顺序写入四个 int32_t 点积，空行时全部写 0。
+ * @return 无。
+ */
 static inline void nn_dot4_u8_s8_centered(const uint8_t *input, const int8_t *const weights[4],
-                                          uint32_t size, int32_t zero_point, int32_t sums[4])
+                                          uint32_t count, int32_t zero_point, int32_t sums[4])
 {
     const __m256i offset = _mm256_set1_epi16((int16_t)zero_point);
-    uint32_t index = 0;
+    uint32_t index = 0u;
     __m256i accum0 = _mm256_setzero_si256();
     __m256i accum1 = accum0;
     __m256i accum2 = accum0;
     __m256i accum3 = accum0;
 
-    for (; size - index >= 16; index += 16) {
+    for (; count - index >= 16u; index += 16u) {
         const __m256i inputs = _mm256_sub_epi16(nn_avx2_load_u8x16(input + index), offset);
 
         accum0 = nn_avx2_mac16(accum0, inputs, weights[0] + index);
@@ -61,7 +82,7 @@ static inline void nn_dot4_u8_s8_centered(const uint8_t *input, const int8_t *co
     int32_t sum2 = nn_sum_i32x8(accum2);
     int32_t sum3 = nn_sum_i32x8(accum3);
 
-    for (; index < size; index++) {
+    for (; index < count; index++) {
         const int32_t value = (int32_t)input[index] - zero_point;
 
         sum0 += value * (int32_t)weights[0][index];
@@ -76,4 +97,4 @@ static inline void nn_dot4_u8_s8_centered(const uint8_t *input, const int8_t *co
     sums[3] = sum3;
 }
 
-#endif
+#endif /* AI_BASEON_C_SRC_KERNELS_BACKENDS_AVX2_H_ */

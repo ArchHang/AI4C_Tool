@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 /* 第 i 项是 round(ln(2*i+1) * 2^48)。阈值单调，只需比较两个表项之差。 */
-static const uint64_t nn_log_odd_q48[128] = {
+static const uint64_t nn_log_odd_q48_table[128] = {
     0x0ULL,
     0x1193ea7aad031ULL,
     0x19c041f7ed8d3ULL,
@@ -140,7 +140,13 @@ static const uint64_t nn_log_odd_q48[128] = {
     0x58a903f68f8f3ULL,
 };
 
-/* 调用方保证步长是有限正数。大于 6 的步长与 6 的所有输出编码相同。 */
+/**
+ * @brief 在建表阶段把输入步长转换成定点比较单位。
+ *
+ * 调用方保证步长是有限正数。大于 6 的步长与 6 的所有输出编码相同。
+ * @param[in] scale 有限且为正的实数步长。
+ * @return 限制到有效区间的 Q48 步长。
+ */
 static inline uint64_t nn_silu_scale_q48(float scale)
 {
     const float bounded = scale < 6.0f ? scale : 6.0f;
@@ -148,8 +154,15 @@ static inline uint64_t nn_silu_scale_q48(float scale)
     return (uint64_t)(bounded * 0x1p48f);
 }
 
-/* 对幅度 n，负输入的输出为 -d，正输入为 n-d，d 是 n/(1+exp(n*s)) 的最近整数。
- * d 越过 k+0.5 等价于 n*s < ln(2*n-2*k-1) - ln(2*k+1)。 */
+/**
+ * @brief 通过单调对数阈值搜索 SiLU 相对于线性部分的修正幅度。
+ *
+ * 对幅度 n，负输入的输出为 -d，正输入为 n-d，d 是 n/(1+exp(n*s)) 的最近整数。
+ * d 越过 k+0.5 等价于 n*s < ln(2*n-2*k-1) - ln(2*k+1)。
+ * @param[in] magnitude 字节编码的绝对值。
+ * @param[in] scaled 输入幅度乘以 Q48 步长。
+ * @return 按最近整数规则得到的修正幅度。
+ */
 static inline uint32_t nn_silu_tail_s8(uint32_t magnitude, uint64_t scaled)
 {
     uint32_t low = 0u;
@@ -163,7 +176,7 @@ static inline uint32_t nn_silu_tail_s8(uint32_t magnitude, uint64_t scaled)
     while (low < high) {
         const uint32_t middle = low + (high - low) / 2u;
         const uint32_t other = magnitude - 1u - middle;
-        const uint64_t boundary = nn_log_odd_q48[other] - nn_log_odd_q48[middle];
+        const uint64_t boundary = nn_log_odd_q48_table[other] - nn_log_odd_q48_table[middle];
 
         if (scaled < boundary) {
             low = middle + 1u;
@@ -175,6 +188,12 @@ static inline uint32_t nn_silu_tail_s8(uint32_t magnitude, uint64_t scaled)
     return low;
 }
 
+/**
+ * @brief 利用正负输入共享的尾量计算同尺度 SiLU 编码。
+ * @param[in] code 输入的有符号字节。
+ * @param[in] scale_q48 经限制的 Q48 步长。
+ * @return 与输入共用零点和步长的输出码。
+ */
 static inline int8_t nn_silu_s8_code(int8_t code, uint64_t scale_q48)
 {
     const int32_t value = (int32_t)code;
@@ -184,8 +203,15 @@ static inline int8_t nn_silu_s8_code(int8_t code, uint64_t scale_q48)
     return (int8_t)(value < 0 ? -tail : value - tail);
 }
 
-/* 连续两个幅度对应的实数尾量之差小于 1，其舍入值至多移动一个编码。
- * 按幅度递增生成全部输出，正负两侧共用一次阈值判断。下标为 code + 128。 */
+/**
+ * @brief 沿幅度递推修正量，同时建立正负两侧的 SiLU 查找表。
+ *
+ * 连续两个幅度对应的实数尾量之差小于 1，其舍入值至多移动一个编码。
+ * 按幅度递增生成全部输出，正负两侧共用一次阈值判断。下标为 code + 128。
+ * @param[in] scale_q48 已限制的 Q48 步长。
+ * @param[out] table 按输入编码偏移 128 后索引的 256 项数组。
+ * @return 无。
+ */
 static inline void nn_build_silu_s8_table(uint64_t scale_q48, int8_t *table)
 {
     uint64_t scaled = 0u;
@@ -194,9 +220,11 @@ static inline void nn_build_silu_s8_table(uint64_t scale_q48, int8_t *table)
     table[128] = 0;
     for (uint32_t n = 1u; n <= 128u; n++) {
         scaled += scale_q48;
-        if (tail < n / 2u && scaled < nn_log_odd_q48[n - tail - 1u] - nn_log_odd_q48[tail]) {
+        if (tail < n / 2u
+            && scaled < nn_log_odd_q48_table[n - tail - 1u] - nn_log_odd_q48_table[tail]) {
             tail++;
-        } else if (tail > 0u && scaled >= nn_log_odd_q48[n - tail] - nn_log_odd_q48[tail - 1u]) {
+        } else if (tail > 0u
+                   && scaled >= nn_log_odd_q48_table[n - tail] - nn_log_odd_q48_table[tail - 1u]) {
             tail--;
         }
 
@@ -207,4 +235,4 @@ static inline void nn_build_silu_s8_table(uint64_t scale_q48, int8_t *table)
     }
 }
 
-#endif
+#endif /* AI_BASEON_C_SRC_KERNELS_NN_SILU_S8_H_ */

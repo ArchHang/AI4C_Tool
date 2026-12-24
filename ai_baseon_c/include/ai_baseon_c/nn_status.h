@@ -16,19 +16,28 @@
 #ifndef AI_BASEON_C_NN_STATUS_H_
 #define AI_BASEON_C_NN_STATUS_H_
 
+#ifdef __cplusplus
+extern "C" {
+#endif /* __cplusplus */
+
+/** @brief 公共状态码。不同接口只返回其中适用的子集。 */
 typedef enum cnn_error {
-    CNN_ERR_GENERIC = -1,
-    CNN_NORMAL = 0,
-    CNN_MALLOC_FAIL,
-    CNN_DATA_NOT_ENOUGH,
-    CNN_DATA_EXCEPTION,
-    CNN_DATA_NULL,
-    CNN_DATA_INVALID,
-    CNN_DATA_TOO_MANY,
-    CNN_ERR_LOCAL_FREE,
-    CNN_POINTER_NULL,
-    CNN_DATA_QUALITY_POOR,
-    CNN_IO_EXCEPTION
+    CNN_ERR_GENERIC = -1,  /*!< 未分类的错误。 */
+    CNN_NORMAL = 0,        /*!< 执行成功。 */
+    CNN_MALLOC_FAIL,       /*!< 内存分配失败。 */
+    CNN_DATA_NOT_ENOUGH,   /*!< 输入或缓冲区容量不足。 */
+    CNN_DATA_EXCEPTION,    /*!< 参数、形状或数值超出允许范围。 */
+    CNN_DATA_NULL,         /*!< 缺少数据。 */
+    CNN_DATA_INVALID,      /*!< 数据格式或内容无效。 */
+    CNN_DATA_TOO_MANY,     /*!< 数据数量超过限制。 */
+    CNN_ERR_LOCAL_FREE,    /*!< 释放资源失败。 */
+    CNN_POINTER_NULL,      /*!< 必需的指针为空。 */
+    CNN_DATA_QUALITY_POOR, /*!< 输入质量不满足要求。 */
+    CNN_IO_EXCEPTION       /*!< 输入或输出操作失败。 */
 } cnn_error_t;
+
+#ifdef __cplusplus
+}
+#endif /* __cplusplus */
 
 #endif /* AI_BASEON_C_NN_STATUS_H_ */

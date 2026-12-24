@@ -13,13 +13,19 @@
 
 #ifndef NN_FAST_ACTIVATIONS
 #define NN_FAST_ACTIVATIONS 0
-#endif
+#endif /* NN_FAST_ACTIVATIONS */
 
 #if NN_FAST_ACTIVATIONS != 0 && NN_FAST_ACTIVATIONS != 1
 #error "NN_FAST_ACTIVATIONS must be 0 or 1"
-#endif
+#endif /* NN_FAST_ACTIVATIONS */
 
-/* 量化门的峰值和快速激活共用同一套范围缩减，避免不同数学库在半码附近分歧。 */
+/**
+ * @brief 对指数作范围缩减，在小区间上计算多项式。
+ *
+ * 量化门的峰值和快速激活共用同一套范围缩减，避免不同数学库在半码附近分歧。
+ * @param[in] value 指数自变量。
+ * @return 单精度指数近似值。
+ */
 static inline float nn_math_exp_approx(float value)
 {
 #if FLT_RADIX == 2 && FLT_MANT_DIG == 24 && FLT_MAX_EXP == 128
@@ -46,21 +52,33 @@ static inline float nn_math_exp_approx(float value)
         return scale * polynomial;
     }
 
-#endif
+#endif /* FLT_RADIX */
     return expf(value);
 }
 
-/* 普通浮点算子只在显式开启快速激活后使用近似。 */
+/**
+ * @brief 统一非正指数的实现，供稳定形式的激活函数复用。
+ *
+ * 普通浮点算子只在显式开启快速激活后使用近似。
+ * @param[in] value 非正的指数自变量。
+ * @return 自然指数值。
+ */
 static inline float nn_math_exp_nonpositive(float value)
 {
 #if NN_FAST_ACTIVATIONS
     return nn_math_exp_approx(value);
 #else
     return expf(value);
-#endif
+#endif /* NN_FAST_ACTIVATIONS */
 }
 
-/* 只对非正数求指数，两端的极限值和很小的负侧概率均可正常表示。 */
+/**
+ * @brief 仅计算非正指数，避免负输入使中间指数溢出。
+ *
+ * 只对非正数求指数，两端的极限值和很小的负侧概率均可正常表示。
+ * @param[in] value 激活前的标量。
+ * @return 单精度 Sigmoid 值。
+ */
 static inline float nn_math_sigmoid_stable(float value)
 {
     const float term = nn_math_exp_nonpositive(-fabsf(value));
@@ -68,26 +86,43 @@ static inline float nn_math_sigmoid_stable(float value)
     return (value < 0.0f ? term : 1.0f) / (1.0f + term);
 }
 
+/**
+ * @brief 根据编译配置选取 Sigmoid 的求值路径。
+ * @param[in] value 激活前的标量。
+ * @return 单精度 Sigmoid 值。
+ */
 static inline float nn_math_sigmoid(float value)
 {
 #if NN_FAST_ACTIVATIONS
     return nn_math_sigmoid_stable(value);
 #else
     return 1.0f / (1.0f + expf(-value));
-#endif
+#endif /* NN_FAST_ACTIVATIONS */
 }
 
-/* PyTorch 的 FP32 SiLU 直接除以分母，保留负零。快速模式复用已验证的稳定 Sigmoid。 */
+/**
+ * @brief 复用 Sigmoid 的指数计算规则求 SiLU。
+ *
+ * PyTorch 的 FP32 SiLU 直接除以分母，保留负零。快速模式复用已验证的稳定 Sigmoid。
+ * @param[in] value 激活前的标量。
+ * @return 输入与其 Sigmoid 的乘积。
+ */
 static inline float nn_math_silu(float value)
 {
 #if NN_FAST_ACTIVATIONS
     return value * nn_math_sigmoid_stable(value);
 #else
     return value / (1.0f + expf(-value));
-#endif
+#endif /* NN_FAST_ACTIVATIONS */
 }
 
-/* -128 的绝对值超出有符号字节，量化结果饱和到 127。 */
+/**
+ * @brief 对最小负编码单独饱和，避免绝对值无法用有符号字节表示。
+ *
+ * -128 的绝对值超出有符号字节，量化结果饱和到 127。
+ * @param[in] code 输入的有符号字节。
+ * @return 范围为 0 到 127 的绝对值。
+ */
 static inline int8_t nn_abs_s8_code(int8_t code)
 {
     if (code == INT8_MIN) {
@@ -97,6 +132,11 @@ static inline int8_t nn_abs_s8_code(int8_t code)
     return (int8_t)(code < 0 ? -code : code);
 }
 
+/**
+ * @brief 按输入区间选择双曲正切的求值方法。
+ * @param[in] value 激活前的标量。
+ * @return 单精度双曲正切值。
+ */
 static inline float nn_math_tanh(float value)
 {
 #if NN_FAST_ACTIVATIONS
@@ -120,10 +160,16 @@ static inline float nn_math_tanh(float value)
     return copysignf((1.0f - term) / (1.0f + term), value);
 #else
     return tanhf(value);
-#endif
+#endif /* NN_FAST_ACTIVATIONS */
 }
 
-/* 分段线性门控。先判断饱和区，避免大正数在乘以 6 时溢出。 */
+/**
+ * @brief 计算在负三和正三处截断的线性门值。
+ *
+ * 分段线性门控。先判断饱和区，避免大正数在乘以 6 时溢出。
+ * @param[in] value 激活前的标量。
+ * @return 限制到零和一之间的门值。
+ */
 static inline float nn_math_hardsigmoid(float value)
 {
     if (value <= -3.0f) {
@@ -133,6 +179,11 @@ static inline float nn_math_hardsigmoid(float value)
     return value >= 3.0f ? 1.0f : (value + 3.0f) / 6.0f;
 }
 
+/**
+ * @brief 在饱和区直接返回常量或输入值，区间内计算二次项。
+ * @param[in] value 激活前的标量。
+ * @return 输入与硬 Sigmoid 的乘积。
+ */
 static inline float nn_math_hardswish(float value)
 {
     if (value <= -3.0f) {
@@ -142,15 +193,27 @@ static inline float nn_math_hardswish(float value)
     return value >= 3.0f ? value : value * (value + 3.0f) / 6.0f;
 }
 
+/**
+ * @brief 按指定斜率保留负半轴的响应。
+ * @param[in] value 激活前的标量。
+ * @param[in] negative_slope 负半轴斜率。
+ * @return 分段线性激活值。
+ */
 static inline float nn_math_leaky_relu(float value, float negative_slope)
 {
     return value > 0.0f ? value : value * negative_slope;
 }
 
 #if NN_FAST_ACTIVATIONS
-/* 近似标准正态右尾概率 P(Z > x)，输入为非负数。每个单位区间取八个
+/**
+ * @brief 对非负输入计算标准正态分布的右尾概率。
+ *
+ * 近似标准正态右尾概率 P(Z > x)，输入为非负数。每个单位区间取八个
  * 切比雪夫节点 t_j = cos((2j+1)π/16)/2，在中心 k+0.5 处展开。
- * 表中各行按升幂排列，目标值为 erfc((k+0.5+t_j)/sqrt(2))/2。 */
+ * 表中各行按升幂排列，目标值为 erfc((k+0.5+t_j)/sqrt(2))/2。
+ * @param[in] magnitude 输入的绝对值。
+ * @return 右尾概率。
+ */
 static inline float nn_math_normal_tail(float magnitude)
 {
     static const float coefficients[6][8] = {
@@ -185,8 +248,13 @@ static inline float nn_math_normal_tail(float magnitude)
 
     return probability;
 }
-#endif
+#endif /* NN_FAST_ACTIVATIONS */
 
+/**
+ * @brief 按标准正态分布的累积分布函数计算 GELU。
+ * @param[in] value 激活前的标量。
+ * @return 输入与标准正态累积概率的乘积。
+ */
 static inline float nn_math_gelu(float value)
 {
 #if NN_FAST_ACTIVATIONS
@@ -196,9 +264,14 @@ static inline float nn_math_gelu(float value)
 #else
     /* 先缩小输入，有限输入乘以误差函数的饱和值时也不会溢出。 */
     return (0.5f * value) * (1.0f + erff(0.7071067811865475f * value));
-#endif
+#endif /* NN_FAST_ACTIVATIONS */
 }
 
+/**
+ * @brief 按双曲正切近似求 GELU，单独处理饱和区。
+ * @param[in] value 激活前的标量。
+ * @return 近似 GELU 值。
+ */
 static inline float nn_math_gelu_tanh(float value)
 {
     /* 此区间外 tanh 已舍入到正负 1，直接返回极限，省去三次项。 */
@@ -212,8 +285,14 @@ static inline float nn_math_gelu_tanh(float value)
     return (0.5f * value) * (1.0f + nn_math_tanh(argument));
 }
 
-/* 仅用于 0 <= term <= 1。令 u = term/(2+term)，则 ln(1+term) = 2 atanh(u)。
- * |u| <= 1/3，保留到 13 次项后实数截断误差小于 1.1e-8。 */
+/**
+ * @brief 在单位区间计算自然对数，减少小量与一相加时的精度损失。
+ *
+ * 仅用于 0 <= term <= 1。令 u = term/(2+term)，则 ln(1+term) = 2 atanh(u)。
+ * |u| <= 1/3，保留到 13 次项后实数截断误差小于 1.1e-8。
+ * @param[in] term 零到一之间的非负项。
+ * @return 一加输入后的自然对数。
+ */
 static inline float nn_math_log1p_unit(float term)
 {
 #if NN_FAST_ACTIVATIONS
@@ -235,9 +314,16 @@ static inline float nn_math_log1p_unit(float term)
     return (2.0f * ratio) * (1.0f + square * series);
 #else
     return log1pf(term);
-#endif
+#endif /* NN_FAST_ACTIVATIONS */
 }
 
+/**
+ * @brief 在阈值以上进入线性区，避免大正输入引起指数溢出。
+ * @param[in] value 激活前的标量。
+ * @param[in] beta 正的缩放因子。
+ * @param[in] threshold 按缩放后自变量判断的线性阈值。
+ * @return 单精度 Softplus 值。
+ */
 static inline float nn_math_softplus(float value, float beta, float threshold)
 {
     const float scaled = beta * value;
@@ -253,4 +339,4 @@ static inline float nn_math_softplus(float value, float beta, float threshold)
     return scaled > 0.0f ? value + correction : correction;
 }
 
-#endif
+#endif /* AI_BASEON_C_SRC_NN_MATH_H_ */

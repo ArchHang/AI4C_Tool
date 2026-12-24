@@ -32,171 +32,80 @@
 
 #ifdef __cplusplus
 extern "C" {
-#endif
+#endif /* __cplusplus */
 
 /**
  * @brief RNN FP32 权重参数。
  */
 typedef struct rnn_fp32_param {
-    uint32_t input_size;  ///< 输入维度
-    uint32_t hidden_size; ///< 隐藏单元数
-    const float *w_ih;    ///< 输入权重 [hidden_size][input_size]
-    const float *b_ih;    ///< 输入偏置 [hidden_size]
-    const float *w_hh;    ///< 循环权重 [hidden_size][hidden_size]
-    const float *b_hh;    ///< 循环偏置 [hidden_size]
+    uint32_t input_size;  /*!< 输入维度 */
+    uint32_t hidden_size; /*!< 隐藏单元数 */
+    const float *w_ih;    /*!< 输入权重 [hidden_size][input_size] */
+    const float *b_ih;    /*!< 输入偏置 [hidden_size] */
+    const float *w_hh;    /*!< 循环权重 [hidden_size][hidden_size] */
+    const float *b_hh;    /*!< 循环偏置 [hidden_size] */
 } rnn_fp32_param_t;
 
 /**
  * @brief RNN INT8 动态量化权重参数。
  */
 typedef struct rnn_int8_param {
-    uint32_t input_size;        ///< 输入维度
-    uint32_t hidden_size;       ///< 隐藏单元数
-    const int8_t *w_ih;         ///< INT8 权重 [hidden_size][input_size]
-    const float *w_ih_scale;    ///< 逐行权重量化步长 [hidden_size]
-    const int32_t *w_ih_rowsum; ///< INT8 权重行和 [hidden_size]（用于校正零点）
-    const float *b_ih;          ///< FP32 偏置 [hidden_size]
-    const int8_t *w_hh;         ///< INT8 权重 [hidden_size][hidden_size]
-    const float *w_hh_scale;    ///< 逐行权重量化步长 [hidden_size]
-    const int32_t *w_hh_rowsum; ///< INT8 权重行和 [hidden_size]（用于校正零点）
-    const float *b_hh;          ///< FP32 偏置 [hidden_size]
+    uint32_t input_size;        /*!< 输入维度 */
+    uint32_t hidden_size;       /*!< 隐藏单元数 */
+    const int8_t *w_ih;         /*!< INT8 权重 [hidden_size][input_size] */
+    const float *w_ih_scale;    /*!< 逐行权重量化步长 [hidden_size] */
+    const int32_t *w_ih_rowsum; /*!< INT8 权重行和 [hidden_size]（用于校正零点） */
+    const float *b_ih;          /*!< FP32 偏置 [hidden_size] */
+    const int8_t *w_hh;         /*!< INT8 权重 [hidden_size][hidden_size] */
+    const float *w_hh_scale;    /*!< 逐行权重量化步长 [hidden_size] */
+    const int32_t *w_hh_rowsum; /*!< INT8 权重行和 [hidden_size]（用于校正零点） */
+    const float *b_hh;          /*!< FP32 偏置 [hidden_size] */
 } rnn_int8_param_t;
 
 /**
  * @brief 分类层 FP32 参数。
  */
 typedef struct rnn_out_fp32 {
-    uint32_t hidden_size; ///< 必须等于循环层的 hidden_size
-    uint32_t num_classes; ///< 输出类别数
-    const float *w;       ///< 分类权重 [num_classes][hidden_size]
-    const float *b;       ///< 分类偏置 [num_classes]
+    uint32_t hidden_size; /*!< 必须等于循环层的 hidden_size */
+    uint32_t num_classes; /*!< 输出类别数 */
+    const float *w;       /*!< 分类权重 [num_classes][hidden_size] */
+    const float *b;       /*!< 分类偏置 [num_classes] */
 } rnn_out_fp32_t;
 
 /**
  * @brief 分类层 INT8 参数。
  */
 typedef struct rnn_out_int8 {
-    uint32_t hidden_size; ///< 必须等于循环层的 hidden_size
-    uint32_t num_classes; ///< 输出类别数
-    const int8_t *w;      ///< INT8 权重 [num_classes][hidden_size]
-    const float *w_scale; ///< 逐行权重量化步长 [num_classes]
-    const float *b;       ///< FP32 偏置 [num_classes]
+    uint32_t hidden_size; /*!< 必须等于循环层的 hidden_size */
+    uint32_t num_classes; /*!< 输出类别数 */
+    const int8_t *w;      /*!< INT8 权重 [num_classes][hidden_size] */
+    const float *w_scale; /*!< 逐行权重量化步长 [num_classes] */
+    const float *b;       /*!< FP32 偏置 [num_classes] */
 } rnn_out_int8_t;
 
-/**
- * @brief RNN FP32 前向推理。
- *
- * 初始隐藏状态为 0。提供 out 时须同时提供 logits，用于接收末帧的分类分数。
- * 输入、输出缓冲不得重叠；调用方必须提供各布局的完整容量。
- * 无法在目标平台上表示的数组尺寸返回 CNN_DATA_EXCEPTION。
- * 非有限隐藏状态或 logits 返回 CNN_DATA_EXCEPTION；失败时缓冲可能已部分更新。
- *
- * @param[in] p RNN FP32 权重
- * @param[in] out 分类层参数。传 NULL 时跳过分类。
- * @param[in] x 输入序列，布局 [seq_len][input_size]
- * @param[in] seq_len 序列长度，>0
- * @param[out] h_seq 每步隐藏状态，布局 [seq_len][hidden_size]
- * @param[out] logits out 非 NULL 时必填，容量至少为 num_classes 个 float；out 为 NULL 时不访问。
- * @return CNN_NORMAL 表示成功；CNN_POINTER_NULL 表示缺少必填张量；
- *         CNN_DATA_EXCEPTION 表示尺寸、数值或分类头配置无效。
- */
-int rnn_forward_fp32(const rnn_fp32_param_t *p, const rnn_out_fp32_t *out, const float *x,
-                     uint32_t seq_len, float *h_seq, float *logits);
+/* 末帧分类，检查输入、工作区及输出容量 */
+int rnn_classify_fp32_run(const rnn_fp32_param_t *params, const rnn_out_fp32_t *head,
+                          const nn_recurrent_fp32_io_t *io);
+int rnn_classify_int8_run(const rnn_int8_param_t *params, const rnn_out_int8_t *head,
+                          const nn_recurrent_int8_io_t *io);
 
-/**
- * @brief RNN INT8 动态量化前向推理。
- *
- * 输入按给定步长和零点量化为 UINT8。每个时间步根据隐藏状态的最小值和最大值
- * 重新确定量化参数，常规零点向零截断。若量化步长小于 1e-9，则改用绝对峰值
- * 除以 128 作为步长。若峰值也不超过 1e-9，则步长取 1e-9，零点取 0。
- * input_size 和 hidden_size 均不得超过 32896，以免零点校正时 INT32 累加值溢出。
- * 权重的量化步长必须为有限正数，偏置必须有限，每行的预计算权重和须与实际权重一致。
- * 输入、输出与临时缓冲区不得重叠。调用方须提供完整容量。
- *
- * @param[in] p RNN INT8 权重
- * @param[in] out 分类层 INT8 参数。传 NULL 时跳过分类。
- * @param[in] x_q 量化输入序列，布局 [seq_len][input_size]
- * @param[in] seq_len 序列长度，>0
- * @param[in] x_scale 输入量化步长，必须有限且 >0
- * @param[in] x_zp 输入量化零点，范围 [0,255]
- * @param[out] h_q_seq 每步量化隐藏状态，布局 [seq_len][hidden_size]
- * @param[out] h_scale_seq 每步隐藏状态的量化步长，长度 seq_len
- * @param[out] h_zp_seq 每步隐藏状态的零点，长度 seq_len
- * @param[out] h_work 临时浮点缓冲，长度 hidden_size
- * @param[out] logits out 非 NULL 时必填，容量至少为 num_classes 个 float；out 为 NULL 时不访问。
- * @return CNN_NORMAL 表示成功；CNN_POINTER_NULL 表示缺少必填张量；
- *         CNN_DATA_EXCEPTION 表示尺寸、数值或分类头配置无效。
- */
-int rnn_forward_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out, const uint8_t *x_q,
+/* 逐帧推理，保留完整的隐藏状态序列 */
+int rnn_forward_fp32(const rnn_fp32_param_t *params, const rnn_out_fp32_t *head, const float *x,
+                     uint32_t seq_len, float *h_seq, float *logits);
+int rnn_forward_int8(const rnn_int8_param_t *params, const rnn_out_int8_t *head, const uint8_t *x_q,
                      uint32_t seq_len, float x_scale, int x_zp, uint8_t *h_q_seq,
                      float *h_scale_seq, int *h_zp_seq, float *h_work, float *logits);
 
-/**
- * @brief 使用滚动隐藏状态计算末帧的 FP32 分类分数。
- *
- * H 为 hidden_size。各缓冲区独立，初始状态为零；失败时部分缓冲区可能已更新。
- * @param[in] p 循环层权重及维度。
- * @param[in] out 必填分类层，hidden_size 必须与 p 一致。
- * @param[in] x 按时间顺序排列的输入 [seq_len][input_size]。
- * @param[in] seq_len 输入步数，必须大于零。
- * @param[out] hidden 滚动隐藏状态，成功时末帧位于 ((seq_len - 1) % 2) × H 处。
- * @param[in] hidden_capacity hidden 中的 float 个数，至少 min(seq_len, 2) × H。
- * @param[out] logits 分类分数，容量至少为 out->num_classes 个 float。
- * @return CNN_NORMAL 表示成功；CNN_POINTER_NULL 表示缺少必填张量；
- *         CNN_DATA_EXCEPTION 表示容量不足、尺寸、数值或分类头配置无效。
- */
-int rnn_classify_fp32(const rnn_fp32_param_t *p, const rnn_out_fp32_t *out, const float *x,
+/* 末帧分类，调用方保证输入和分类输出容量 */
+int rnn_classify_fp32(const rnn_fp32_param_t *params, const rnn_out_fp32_t *head, const float *x,
                       uint32_t seq_len, float *hidden, size_t hidden_capacity, float *logits);
-
-/**
- * @brief 使用滚动状态执行 INT8 推理并计算末帧的分类分数。
- *
- * H 为 hidden_size。各缓冲区独立，初始状态为零；失败时部分缓冲区可能已更新。
- * @param[in] p 量化权重、逐行量化步长、偏置及预先计算的行和。
- * @param[in] out 必填分类层，hidden_size 必须与 p 一致。
- * @param[in] x_q 按时间顺序排列的量化输入 [seq_len][input_size]。
- * @param[in] seq_len 输入步数，必须大于零。
- * @param[in] x_scale 输入尺度，必须为有限正数。
- * @param[in] x_zp 输入零点，范围 [0,255]。
- * @param[out] hidden 成功时为末帧量化隐藏状态，含 H 个 uint8_t。
- * @param[in] hidden_capacity hidden 的字节数，至少 H。
- * @param[out] work 浮点工作区。
- * @param[in] work_capacity work 中的 float 个数，至少 H。
- * @param[out] projection 相邻两步的输入投影工作区；传 NULL 时使用单步点积。
- * @param[in] projection_capacity projection 中的 int32_t 个数，至少 2H；传 NULL 时须为 0。
- * @param[out] logits 分类分数，容量至少为 out->num_classes 个 float。
- * @return CNN_NORMAL 表示成功；CNN_POINTER_NULL 表示缺少必填张量；
- *         CNN_DATA_EXCEPTION 表示容量不足、尺寸、数值或分类头配置无效。
- */
-int rnn_classify_int8(const rnn_int8_param_t *p, const rnn_out_int8_t *out, const uint8_t *x_q,
-                      uint32_t seq_len, float x_scale, int x_zp, uint8_t *hidden,
-                      size_t hidden_capacity, float *work, size_t work_capacity,
+int rnn_classify_int8(const rnn_int8_param_t *params, const rnn_out_int8_t *head,
+                      const uint8_t *x_q, uint32_t seq_len, float x_scale, int x_zp,
+                      uint8_t *hidden, size_t hidden_capacity, float *work, size_t work_capacity,
                       int32_t *projection, size_t projection_capacity, float *logits);
-
-/**
- * @brief 使用带容量的缓冲区计算 RNN 末帧 FP32 分类分数。
- * @param[in] p 循环层的维度和权重，必填。
- * @param[in] out 分类头，必填；隐藏维度必须与 p 一致。
- * @param[in] io 输入序列及可写缓冲区，必填；各指针、容量与布局见 nn_recurrent_fp32_io_t。
- * @return CNN_NORMAL 表示成功，CNN_POINTER_NULL 表示缺少必填缓冲或参数，
- *         CNN_DATA_EXCEPTION 表示容量、维度、量化参数或数值无效。
- */
-int rnn_classify_fp32_run(const rnn_fp32_param_t *p, const rnn_out_fp32_t *out,
-                          const nn_recurrent_fp32_io_t *io);
-
-/**
- * @brief 使用带容量的缓冲区计算 RNN 末帧 INT8 分类分数。
- * @param[in] p 循环层的维度和权重，必填。
- * @param[in] out 分类头，必填；隐藏维度必须与 p 一致。
- * @param[in] io 输入序列及可写缓冲区，必填；各指针、容量与布局见 nn_recurrent_int8_io_t。
- * @return CNN_NORMAL 表示成功，CNN_POINTER_NULL 表示缺少必填缓冲或参数，
- *         CNN_DATA_EXCEPTION 表示容量、维度、量化参数或数值无效。
- */
-int rnn_classify_int8_run(const rnn_int8_param_t *p, const rnn_out_int8_t *out,
-                          const nn_recurrent_int8_io_t *io);
 
 #ifdef __cplusplus
 }
-#endif
+#endif /* __cplusplus */
 
-#endif // AI_BASEON_C_RNN_H_
+#endif /* AI_BASEON_C_RNN_H_ */
