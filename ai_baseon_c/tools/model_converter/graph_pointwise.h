@@ -12,7 +12,7 @@
 #endif
 
 /* 内核型号只选择调度策略，使用 DSP 仍须通过指令集与后端检查。 */
-#define GRAPH_PANEL_AUTO (NN_GRAPH_M_CORE == 4 || NN_GRAPH_M_CORE == 7)
+#define GRAPH_PANEL_AUTO (NN_GRAPH_M_CORE == 4 || NN_GRAPH_M_CORE == 7 || GRAPH_SPECIAL_M7)
 #define GRAPH_PANEL_ENABLED (GRAPH_DSP_POINTWISE && (NN_GRAPH_DSP_PANEL == 1 || \
                               (NN_GRAPH_DSP_PANEL == 2 && GRAPH_PANEL_AUTO)))
 
@@ -87,14 +87,42 @@ static inline graph_q28_target_t graph_panel_target(graph_q28_target_t dst, int3
     return dst;
 }
 
+/**
+ * @brief 一次扩展四个空间位置，在最多十六个输出行之间复用。
+ * @param[in] cfg 单批次、单组 1×1 卷积。输入通道为四的倍数。
+ * @param[in] input 当前空间块在首个输入通道中的起点。
+ * @param[in] weights 当前输出块的第一行权重。
+ * @param[in] rows 有效输出行数。
+ * @param[in,out] sums 已清零的四列部分和，所有输入块合并后再舍入。
+ */
+static inline void graph_panel_reduce(const graph_conv_t *cfg, const int8_t *input,
+                                       const int8_t *weights, int32_t rows, int32_t sums[][4])
+{
+    const int32_t plane = graph_input_plane(cfg);
+    graph_panel_t panel;
+
+    for (int32_t ic = 0; ic < cfg->inputs;) {
+        const int32_t left = cfg->inputs - ic;
+        const int32_t count = left < GRAPH_PANEL_INPUTS ? left : GRAPH_PANEL_INPUTS;
+
+        graph_panel_fill(&panel, input + ic * plane, plane, count);
+
+        for (int32_t oc = 0; oc < rows; oc++) {
+            graph_panel_dot(&panel, weights + oc * cfg->inputs + ic, count, sums[oc]);
+        }
+
+        ic += count;
+    }
+}
+
 /* 输入和输出均为完整的连续平面，输入通道为 4 的倍数。
  * 外循环固定一组输出，限制权重访问范围并控制局部数组大小。 */
+GRAPH_SHARED_CONV
 static void graph_panel_conv(const graph_conv_t *cfg, const int8_t *input,
                              const graph_q28_filter_t *filter, graph_q28_target_t output)
 {
     const int32_t plane = graph_input_plane(cfg);
     const int32_t inputs = cfg->inputs;
-    graph_panel_t panel;
 
     for (int32_t first = 0; first < cfg->outputs;) {
         const int32_t remaining = cfg->outputs - first;
@@ -104,28 +132,36 @@ static void graph_panel_conv(const graph_conv_t *cfg, const int8_t *input,
         for (; plane - pos >= 4; pos += 4) {
             int32_t sums[GRAPH_PANEL_OUTPUTS][4] = {0};
 
-            /* 所有输入块都累加到同一组 INT32 中间量，只在最后舍入一次。 */
-            for (int32_t ic = 0; ic < inputs;) {
-                const int32_t left = inputs - ic;
-                const int32_t count = left < GRAPH_PANEL_INPUTS ? left : GRAPH_PANEL_INPUTS;
-
-                graph_panel_fill(&panel, input + ic * plane + pos, plane, count);
-
-                for (int32_t oc = 0; oc < rows; oc++) {
-                    const int8_t *weights = filter->weights + (first + oc) * inputs + ic;
-
-                    graph_panel_dot(&panel, weights, count, sums[oc]);
-                }
-
-                ic += count;
-            }
+            graph_panel_reduce(cfg, input + pos, filter->weights + first * inputs, rows, sums);
 
             /* 复用原定点路径，保留每行独立的乘数、偏置、查表和残差。 */
             for (int32_t oc = 0; oc < rows; oc++) {
-                const int64_t *row = filter->rows + 2 * (first + oc);
+                int64_t row[2];
+
+                graph_load_constants(filter, first + oc, row);
                 const int32_t index = (first + oc) * plane + pos;
                 graph_q28_target_t dst = graph_panel_target(output, index);
 
+#if GRAPH_SPECIAL_M7 && defined(GRAPH_Q28_WORD_STORE)
+                /* 在四列之外排除查表与残差。宽乘加、一次舍入和饱和次序均与通用路径一致。 */
+                if (GRAPH_AFFINE_BITS == 28u && filter->lookup == NULL
+#if GRAPH_Q28_RESIDUAL
+                    && dst.skip == NULL
+#endif
+                ) {
+                    const int32_t lower = filter->relu ? 0 : -127;
+
+                    for (int32_t j = 0; j < 4; j++) {
+                        const int64_t value = sums[oc][j] * graph_affine_gain(row) + row[1];
+                        const int32_t q = graph_round_word28(value);
+
+                        dst.data[j] = (int8_t)(q < lower ? lower : (q > 127 ? 127 : q));
+                    }
+
+                    continue;
+                }
+
+#endif
                 for (int32_t j = 0; j < 4; j++) {
                     const int64_t value = sums[oc][j] * graph_affine_gain(row) + row[1];
 
@@ -136,7 +172,9 @@ static void graph_panel_conv(const graph_conv_t *cfg, const int8_t *input,
 
         /* 剩余一到三列走标量路径，任何读写都不越过当前平面。 */
         for (int32_t oc = first; oc < first + rows && pos < plane; oc++) {
-            const int64_t *row = filter->rows + 2 * oc;
+            int64_t row[2];
+
+            graph_load_constants(filter, oc, row);
             graph_q28_target_t dst = graph_panel_target(output, oc * plane + pos);
 
             for (int32_t j = pos; j < plane; j++) {
@@ -153,4 +191,87 @@ static void graph_panel_conv(const graph_conv_t *cfg, const int8_t *input,
         first += rows;
     }
 }
+
+#if defined(GRAPH_SITE_PANEL_POST) && GRAPH_SPECIAL_M7
+#define GRAPH_PANEL_POST_ACTIVE 1
+/**
+ * @brief 为输出浮点激活的 1×1 层复用整数面板，保持缩放、偏置、激活的原有顺序。
+ * @param[in] cfg 转换器已确认单批次、无分组、完整的连续平面。
+ * @param[in] input 零点为零的有符号输入。
+ * @param[in] params 原始权重、逐通道步长和后处理参数。
+ * @param[in] input_scale 本层输入步长。
+ * @param[out] output 连续的浮点输出平面。
+ */
+GRAPH_SHARED_CONV
+static void graph_panel_post(const graph_conv_t *cfg, const int8_t *input,
+                             const graph_filter_int8_t *params, float input_scale, float *output)
+{
+    const int32_t plane = graph_input_plane(cfg);
+    const int32_t inputs = cfg->inputs;
+
+    for (int32_t first = 0; first < cfg->outputs;) {
+        const int32_t left = cfg->outputs - first;
+        const int32_t rows = left < GRAPH_PANEL_OUTPUTS ? left : GRAPH_PANEL_OUTPUTS;
+        int32_t pos = 0;
+
+        for (; plane - pos >= 4; pos += 4) {
+            int32_t sums[GRAPH_PANEL_OUTPUTS][4] = {0};
+
+            graph_panel_reduce(cfg, input + pos, params->weights + first * inputs, rows, sums);
+
+            for (int32_t oc = 0; oc < rows; oc++) {
+                const int32_t c = first + oc;
+                const float bias = params->bias == NULL ? 0.0f : params->bias[c];
+                float *dst = output + c * plane + pos;
+
+#if GRAPH_POST && GRAPH_HARDSWISH
+                /* 同一行的四列共享仿射参数。保留缩放、偏置、归一化和激活的浮点顺序。 */
+                const graph_post_t *post = params->post;
+
+                if (post != NULL && post->scale != NULL
+                    && post->activation == GRAPH_ACT_HARDSWISH) {
+                    const float weight = params->scales[c];
+                    const float scale = post->scale[c];
+                    const float offset = post->offset[c];
+
+                    for (int32_t j = 0; j < 4; j++) {
+                        const float value = graph_rescale(sums[oc][j], weight, input_scale);
+                        const float affine = (value + bias) * scale + offset;
+
+                        dst[j] = isfinite(affine) ? nn_math_hardswish(affine) : affine;
+                    }
+
+                    continue;
+                }
+
+#endif
+                for (int32_t j = 0; j < 4; j++) {
+                    const float v = graph_rescale(sums[oc][j], params->scales[c], input_scale);
+
+                    dst[j] = graph_postprocess(v + bias, params->post, c);
+                }
+            }
+        }
+
+        /* 尾部不足四列时，禁止跨通道拼接相邻字节。 */
+        for (int32_t c = first; c < first + rows && pos < plane; c++) {
+            const float bias = params->bias == NULL ? 0.0f : params->bias[c];
+
+            for (int32_t j = pos; j < plane; j++) {
+                int32_t sum = 0;
+
+                for (int32_t ic = 0; ic < inputs; ic++) {
+                    sum += input[ic * plane + j] * params->weights[c * inputs + ic];
+                }
+
+                const float value = graph_rescale(sum, params->scales[c], input_scale);
+
+                output[c * plane + j] = graph_postprocess(value + bias, params->post, c);
+            }
+        }
+
+        first += rows;
+    }
+}
+#endif
 #endif

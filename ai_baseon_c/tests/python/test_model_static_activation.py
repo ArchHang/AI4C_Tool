@@ -15,7 +15,8 @@ import numpy as np
 import torch
 
 from test_model_converter import ExportedModel, LIBRARY, make_cnn, make_recurrent, reference_eca_codes
-from model_converter.emitter import emit_model, quantize_parameters
+from model_converter.emitter import _fold_input_zero_point, emit_model, quantize_parameters
+from model_converter.graph_integer import compact_coefficients
 from model_converter.schema import ConversionError, parse_spec
 
 
@@ -54,6 +55,40 @@ def reference(spec, frame, manifest):
         bias = bias + np.asarray(correction["offsets"], np.float32)
     logits = dots.astype(np.float32) * (qweights["fc2_weight_scale"] * scale) + bias
     return feature, logits
+
+
+class OfflineConstantTests(unittest.TestCase):
+    def test_fold_extreme_codes_and_reject_unsafe_bias(self):
+        weights = np.array([[-128, 127, -127], [127, 127, 127]], dtype=np.int8)
+        rows = np.array([[8, -91], [123, 47]], dtype=np.int64)
+        for zp in (0, 1, 73, 128, 254, 255):
+            result = _fold_input_zero_point(rows, weights, zp)
+            for codes in ([0, 0, 0], [255, 255, 255], [0, 127, 255]):
+                x = np.asarray(codes, dtype=np.int64)
+                expected = (weights @ (x - zp)) * rows[:, 0] + rows[:, 1]
+                actual = (weights @ x) * result[:, 0] + result[:, 1]
+                np.testing.assert_array_equal(expected, actual)
+        rows[0, 1] = (1 << 62) - 1
+        self.assertIsNone(_fold_input_zero_point(rows, weights, 1))
+
+    def test_signed_columns_keep_extremes_and_word_order(self):
+        limits = {32: (-(1 << 31), (1 << 31) - 1), 64: (-(1 << 63), (1 << 63) - 1)}
+        for left in limits:
+            for right in limits:
+                table = np.array([limits[left], limits[right]], dtype=np.int64).T
+                data, widths = compact_coefficients(table.ravel())
+                self.assertEqual(widths, (left, right))
+                self.assertEqual(data.nbytes, 2 * (left + right) // 8)
+                if widths == (64, 64):
+                    np.testing.assert_array_equal(data, table)
+                    continue
+                offset = 0
+                for index, bits in enumerate(widths):
+                    values = data[:, offset].astype(np.int64)
+                    if bits == 64:
+                        values = (values & 0xffffffff) + data[:, offset + 1].astype(np.int64) * 2**32
+                    np.testing.assert_array_equal(values, table[:, index])
+                    offset += bits // 32
 
 
 class StaticActivationTests(unittest.TestCase):
@@ -286,6 +321,8 @@ class StaticActivationTests(unittest.TestCase):
                                   calibration_data=self.path, calibration_samples=7, cache_policy=policy,
                                   input_zero_point=81)
             self.assertEqual(manifest["activation_calibration"]["label_counts"], [3, 2, 2])
+            self.assertEqual(manifest["activation_calibration"]["layers"]["conv0"]
+                             ["folded_input_zero_point"], 81)
             model = ExportedModel(directory, self.spec, precision, cache_policy=policy)
             try:
                 for frame in [*self.frames, np.zeros(self.width, np.uint8),

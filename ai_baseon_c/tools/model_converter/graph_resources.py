@@ -140,7 +140,7 @@ def _workspace(spec, precision, plan, *, projections=None, split_pool=None,
     graph_q28.compact_counts(plan, counts, precision)
     offsets, aliases, active, capacity = {}, {}, {}, 0
     for index in range(-1, len(nodes)):
-        if roots[index] == -1 and (plan.direct_input or plan.sequence_input):
+        if roots[index] == -1 and plan.reads_external_input:
             # Private input views share the caller's storage. Recurrent inputs
             # need only the current step's codes, regardless of sequence length.
             offsets[index] = 0
@@ -276,6 +276,9 @@ def _resources(spec, kinds, members, counts, plan):
         if key in scales:
             sizes[key] += 4 * int(array.shape[0])
     # Keep generated tables outside the namespace of checkpoint identifiers.
+    if plan.head_offset_bytes:
+        head = plan.q28[plan.unsigned_head].consumer
+        sizes[f"head_offset:{head}"] = plan.head_offset_bytes
     if plan.gate_owner is not None:
         sizes[f"fixed_gates:{plan.gate_owner}"] = recurrent_schedule.GATE_TABLE_BYTES
     sizes.update({f"activation_step:{i}": 4 * n for i, n in counts.items()

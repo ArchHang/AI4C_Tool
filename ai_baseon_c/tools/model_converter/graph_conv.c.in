@@ -38,6 +38,15 @@ typedef struct graph_filter_@KIND@ {
 #error "NN_GRAPH_WIDE_POINTWISE must be 0 or 1"
 #endif
 
+#if @QUANT@ && defined(GRAPH_NEON_POINTWISE4) && !NN_GRAPH_WIDE_POINTWISE
+@NEON_POST@
+/* 限制函数内联和 GCC 常量传播产生的逐层副本，让多层共用同一段向量循环。 */
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
+__attribute__((noinline, noclone))
+#elif defined(__clang__)
+__attribute__((noinline))
+#endif
+#endif
 /* 无补零且步幅为 1 时，将整个空间平面看成一行。跨越图像行尾仍为同一
  * 输入通道，无需在乘加循环内重复计算窗口、边界和步幅。 */
 static void graph_pointwise_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
@@ -50,7 +59,55 @@ static void graph_pointwise_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
     for (int32_t batch = 0; batch < cfg->batches; batch++) {
         size_t first_scalar = 0u;
 
-#if NN_GRAPH_WIDE_POINTWISE && !(@QUANT@ && GRAPH_DSP_POINTWISE)
+#if @QUANT@ && defined(GRAPH_NEON_POINTWISE4) && !NN_GRAPH_WIDE_POINTWISE
+        first_scalar = graph_neon_prefix(channels, outputs, plane);
+
+        /* 保留逐通道浮点缩放、偏置和激活顺序。每个通道剩余的位置交给下方尾部循环。 */
+        for (int32_t oc = 0; first_scalar != 0u && oc < cfg->outputs; oc += 4) {
+            const int32_t first = batch * cfg->inputs + (oc / outputs) * channels;
+            const int8_t *group = input + (size_t)first * plane;
+            const int8_t *weights = params->weights + oc * channels;
+#if defined(GRAPH_NEON_TRIPLES)
+            const int32_t merge = graph_can_merge(params->weights, oc / 4);
+#endif
+
+            for (size_t pos = 0u; pos < first_scalar; pos += 8u) {
+                int32_t sums[4][8];
+
+#if defined(GRAPH_NEON_TRIPLES)
+                if (merge) {
+                    graph_neon_grouped4(group + pos, weights, plane, channels, sums);
+                } else
+#endif
+                {
+                    graph_neon_pointwise4(group + pos, weights, plane, channels, sums);
+                }
+
+                for (int32_t row = 0; row < 4; row++) {
+                    const int32_t channel = oc + row;
+                    const float offset = params->bias == NULL ? 0.0f : params->bias[channel];
+                    float *dst = output + (size_t)channel * plane + pos;
+
+#if defined(GRAPH_NEON_AFFINE_HSWISH)
+                    if (params->post != NULL && params->post->scale != NULL
+                        && params->post->activation == GRAPH_ACT_HARDSWISH) {
+                        graph_neon_store_hardswish(params, channel, sums[row], input_scale, dst);
+                        continue;
+                    }
+
+#endif
+                    for (int32_t lane = 0; lane < 8; lane++) {
+                        const float value =
+                            graph_rescale(sums[row][lane], params->scales[channel], input_scale)
+                            + offset;
+
+                        dst[lane] = graph_postprocess(value, params->post, channel);
+                    }
+                }
+            }
+        }
+
+#elif NN_GRAPH_WIDE_POINTWISE && !(@QUANT@ && GRAPH_DSP_POINTWISE)
         /* 大平面在外部存储器中可能超出数据缓存。固定一段空间位置后，
          * 依次计算各输出通道，以便重用刚读入的输入缓存行。 */
         enum { lanes = @QUANT@ ? 8 : 16 };
@@ -526,7 +583,7 @@ static inline int32_t graph_scan_@KIND@(const graph_conv_t *cfg, const @TYPE@ *g
 
 #if @QUANT@ && !GRAPH_INT16 && defined(GRAPH_USE_FIVE) && defined(GRAPH_FIVE_OUTPUT)
     /* 输出格式只影响缩放和偏置。与整数链共用相同的分组和边界处理。 */
-    if (graph_five_matches(s)) {
+    if (graph_five_matches(cfg)) {
         return graph_five_scan(cfg, group, filter, win, sums);
     }
 
@@ -659,6 +716,16 @@ static void graph_linear_mixed(const graph_dense_t *cfg, const int8_t *input,
 
 #if GRAPH_LINEAR && @NORMAL_LINEAR@
 #if @QUANT@ && defined(GRAPH_U8_HEAD)
+#if defined(GRAPH_HEAD_PRECOMPUTED) && defined(GRAPH_NEON_A64)
+#define GRAPH_HEAD_CORRECTION 1
+/**
+ * @brief 仅对独占 ReLU 的分类头加回零点贡献，其他平台保留原始解码。
+ * @param[in] sum 当前输出通道的原始有符号点积。
+ * @param[in] channel 分类头输出通道下标，同时索引离线修正表。
+ * @return 经转换器检查、可用 INT32 表示的零点修正结果。
+ */
+static inline int32_t graph_head_correct(int32_t sum, int32_t channel);
+#else
 /* 上游只供这个全连接层读取。平移后按无符号字节扩展，权重仍为有符号数。
  * 导出器已按 255 × 127 检查整行的 INT32 累加上界。 */
 static inline int32_t graph_head_dot(const int8_t *input, const int8_t *weights, size_t count)
@@ -701,6 +768,7 @@ static inline int32_t graph_head_dot(const int8_t *input, const int8_t *weights,
     return sum;
 }
 #endif
+#endif
 
 /* 全连接沿最后一维做点积。输入和权重在行内连续存放，无需判断补零或步幅。 */
 static void graph_linear_@KIND@(const graph_dense_t *cfg, const @TYPE@ *input,
@@ -710,6 +778,22 @@ static void graph_linear_@KIND@(const graph_dense_t *cfg, const @TYPE@ *input,
         const @TYPE@ *source = input + row * cfg->inputs;
         int32_t oc = 0;
 
+#if @QUANT@ && defined(GRAPH_NEON_PANEL8)
+        /* 分类头共用整数点积。仅最终输出按各自的尺度还原为浮点数。 */
+        for (; oc < cfg->panel_end; oc += 8) {
+            const int8_t *weights = params->weights + (size_t)oc * cfg->inputs;
+            int32_t sums[8];
+
+            graph_neon_panel8(source, weights, cfg->inputs, sums);
+            for (int32_t j = 0; j < 8; j++) {
+                const float value = graph_rescale(sums[j], params->scales[oc + j], input_scale);
+                const float bias = params->bias == NULL ? 0.0f : params->bias[oc + j];
+
+                *output++ = value + bias;
+            }
+        }
+
+#endif
 #if !@QUANT@ && !GRAPH_ARM_M_FPU && !defined(__OPTIMIZE_SIZE__)                                    \
     && (!defined(NN_GRAPH_DUAL_ROW) || NN_GRAPH_DUAL_ROW)
         /* 四个输出共享一次输入读取。保留每个输出的求和次序。 */
@@ -744,7 +828,7 @@ static void graph_linear_@KIND@(const graph_dense_t *cfg, const @TYPE@ *input,
             *output++ = right + (params->bias == NULL ? 0.0f : params->bias[oc + 1]);
         }
 
-#elif @QUANT@ && !defined(GRAPH_U8_HEAD) \
+#elif @QUANT@ && (!defined(GRAPH_U8_HEAD) || defined(GRAPH_HEAD_CORRECTION))                      \
     && ((!GRAPH_INT16 && GRAPH_USE_DUAL_ROW) || defined(GRAPH_S16_PAIR))
         /* 短分类头继续用单行，避免 DSP 内核展开后挤占指令空间。
          * 两行各自缩放并加偏置，奇数尾行沿用单行点积。 */
@@ -758,6 +842,11 @@ static void graph_linear_@KIND@(const graph_dense_t *cfg, const @TYPE@ *input,
                 @ACC@ sums[2];
 
                 graph_dense_pair(source, params->weights + oc * cfg->inputs, cfg->inputs, sums);
+#if defined(GRAPH_HEAD_CORRECTION)
+                /* 在整数域恢复两行零点贡献，再应用本次输入的动态步长。 */
+                sums[0] = graph_head_correct(sums[0], oc);
+                sums[1] = graph_head_correct(sums[1], oc + 1);
+#endif
 
                 for (int32_t j = 0; j < 2; j++) {
                     const float scale = params->scales[oc + j];
@@ -772,7 +861,10 @@ static void graph_linear_@KIND@(const graph_dense_t *cfg, const @TYPE@ *input,
 #endif
         for (; oc < cfg->outputs; oc++) {
             const @TYPE@ *filter = params->weights + (size_t)oc * cfg->inputs;
-#if @QUANT@ && defined(GRAPH_U8_HEAD)
+#if @QUANT@ && defined(GRAPH_HEAD_CORRECTION)
+            const int32_t raw = graph_dot_codes(source, filter, (size_t)cfg->inputs);
+            const int32_t sum = graph_head_correct(raw, oc);
+#elif @QUANT@ && defined(GRAPH_U8_HEAD)
             const int32_t sum = graph_head_dot(source, filter, (size_t)cfg->inputs);
 #elif @QUANT@
             const @ACC@ sum = graph_dot_codes(source, filter, (size_t)cfg->inputs);

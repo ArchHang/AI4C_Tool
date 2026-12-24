@@ -186,6 +186,140 @@ static inline void graph_neon_window(const graph_conv_t *cfg, const graph_code_t
     graph_neon_store(sums, &tile);
 }
 
+#if defined(GRAPH_NEON_A64)
+#define GRAPH_NEON_POINTWISE4 1
+
+/**
+ * @brief 为每个输出通道选择完整的八位置块。组边界和通道尾部不跨越。
+ * @param[in] channels 每组输入通道数。
+ * @param[in] outputs 每组输出通道数。
+ * @param[in] plane 每通道的空间位置数。
+ * @return 四通道内核处理的前缀长度。零表示保留单通道路径。
+ */
+static inline size_t graph_neon_prefix(int32_t channels, int32_t outputs, size_t plane)
+{
+    if (channels < 8 || channels % 8 != 0 || outputs % 4 != 0 || plane < 8u) {
+        return 0u;
+    }
+
+    return plane - plane % 8u;
+}
+
+#if defined(GRAPH_NEON_PAIR_SAFE) || defined(GRAPH_NEON_PLANE_PATCH)                              \
+    || defined(GRAPH_NEON_DEPTH_PATCH)
+/**
+ * @brief 将已证明安全的 INT16 局部和扩展到 INT32，再跨组累加。
+ * @param[in,out] tile 单个输出通道的八个部分和。
+ * @param[in] pair 一组有符号乘积之和，范围由转换器验证。
+ */
+static inline void graph_neon_widen(graph_neon_tile_t *tile, int16x8_t pair)
+{
+    tile->low = vaddw_s16(tile->low, vget_low_s16(pair));
+    tile->high = vaddw_high_s16(tile->high, pair);
+}
+#endif
+
+#if !defined(GRAPH_NEON_PAIR_SAFE)
+/**
+ * @brief 单个输入通道的八个位置乘以同一个权重，以 INT32 累加。
+ * @param[in,out] tile 当前输出通道的八个部分和。
+ * @param[in] x 已扩展的输入，由四个输出通道共用。
+ * @param[in] weight 从权重向量中选出的一个分量。
+ */
+static inline void graph_neon_accumulate(graph_neon_tile_t *tile, int16x8_t x, int16_t weight)
+{
+    tile->low = vmlal_n_s16(tile->low, vget_low_s16(x), weight);
+    tile->high = vmlal_high_n_s16(tile->high, x, weight);
+}
+#endif
+
+/* GRAPH_INT16_PARTITIONS */
+
+/**
+ * @brief 计算同组四个输出通道、八个空间位置的逐点卷积。
+ *
+ * 每轮加载四行、每行八个权重。输入只读取和扩展一次，八条独立累加链
+ * 分别对应四个输出通道的前后半块。原始 NCHW 和权重布局均保持不变。
+ * @param[in] input 输入组第一通道的块起点。
+ * @param[in] weights 第一行权重。使用两项局部和时由转换器保证权重不含 -128。
+ * @param[in] plane 输入通道之间的字节距离。
+ * @param[in] channels 每行权重长度，已验证为 8 的正整数倍。
+ * @param[out] sums 四行未重定标的点积，供定点和浮点后处理共用。
+ */
+#if defined(GRAPH_NEON_TRIPLES)
+/* 两个内核在同一处调度。分离函数体可减少 A35 循环中的栈访问。 */
+static void graph_neon_pointwise4(const int8_t *input, const int8_t *weights, size_t plane,
+                                  int32_t channels, int32_t sums[4][8])
+#else
+static inline void graph_neon_pointwise4(const int8_t *input, const int8_t *weights, size_t plane,
+                                         int32_t channels, int32_t sums[4][8])
+#endif
+{
+    graph_neon_tile_t a = {0};
+    graph_neon_tile_t b = {0};
+    graph_neon_tile_t c = {0};
+    graph_neon_tile_t d = {0};
+
+    for (int32_t ic = 0; ic < channels; ic += 8) {
+        const int8_t *w = weights + ic;
+        const int8_t *src = input + (size_t)ic * plane;
+        const int16x8_t wa = vmovl_s8(vld1_s8(w));
+        const int16x8_t wb = vmovl_s8(vld1_s8(w + channels));
+        const int16x8_t wc = vmovl_s8(vld1_s8(w + 2 * channels));
+        const int16x8_t wd = vmovl_s8(vld1_s8(w + 3 * channels));
+
+#if defined(GRAPH_NEON_PAIR_SAFE)
+        /* 先读两行输入，再交错处理四个独立通道。每个输入允许取 -128。
+         * 转换器逐张量检查最终权重，2 × 128 × 127 = 32512，故两项可精确相加。 */
+#define GRAPH_NEON_PAIR(lane)                                                                     \
+    do {                                                                                          \
+        const int16x8_t x = vmovl_s8(vld1_s8(src + (lane) * plane));                             \
+        const int16x8_t y = vmovl_s8(vld1_s8(src + ((lane) + 1u) * plane));                      \
+        const int16x8_t pa = vmulq_laneq_s16(x, wa, lane);                                       \
+        const int16x8_t pb = vmulq_laneq_s16(x, wb, lane);                                       \
+        const int16x8_t pc = vmulq_laneq_s16(x, wc, lane);                                       \
+        const int16x8_t pd = vmulq_laneq_s16(x, wd, lane);                                       \
+                                                                                                  \
+        graph_neon_widen(&a, vmlaq_laneq_s16(pa, y, wa, (lane) + 1));                         \
+        graph_neon_widen(&b, vmlaq_laneq_s16(pb, y, wb, (lane) + 1));                         \
+        graph_neon_widen(&c, vmlaq_laneq_s16(pc, y, wc, (lane) + 1));                         \
+        graph_neon_widen(&d, vmlaq_laneq_s16(pd, y, wd, (lane) + 1));                         \
+    } while (0)
+        GRAPH_NEON_PAIR(0);
+        GRAPH_NEON_PAIR(2);
+        GRAPH_NEON_PAIR(4);
+        GRAPH_NEON_PAIR(6);
+#undef GRAPH_NEON_PAIR
+#else
+        /* NEON 的分量下标必须为编译期常量。只在本循环内展开八次相同操作。 */
+#define GRAPH_NEON_STEP(lane)                                                                     \
+    do {                                                                                          \
+        const int16x8_t x = vmovl_s8(vld1_s8(src + (lane) * plane));                             \
+                                                                                                  \
+        graph_neon_accumulate(&a, x, vgetq_lane_s16(wa, lane));                                   \
+        graph_neon_accumulate(&b, x, vgetq_lane_s16(wb, lane));                                   \
+        graph_neon_accumulate(&c, x, vgetq_lane_s16(wc, lane));                                   \
+        graph_neon_accumulate(&d, x, vgetq_lane_s16(wd, lane));                                   \
+    } while (0)
+        GRAPH_NEON_STEP(0);
+        GRAPH_NEON_STEP(1);
+        GRAPH_NEON_STEP(2);
+        GRAPH_NEON_STEP(3);
+        GRAPH_NEON_STEP(4);
+        GRAPH_NEON_STEP(5);
+        GRAPH_NEON_STEP(6);
+        GRAPH_NEON_STEP(7);
+#undef GRAPH_NEON_STEP
+#endif
+    }
+
+    graph_neon_store(sums[0], &a);
+    graph_neon_store(sums[1], &b);
+    graph_neon_store(sums[2], &c);
+    graph_neon_store(sums[3], &d);
+}
+#endif /* GRAPH_NEON_A64 */
+
 /* 逐点卷积按通道跨过一个输入平面。每个权重同时参与一整组位置的乘加。 */
 static inline void graph_neon_pointwise(const graph_code_t *input, const graph_code_t *weights,
                                         size_t plane, int32_t channels, graph_acc_t *sums)

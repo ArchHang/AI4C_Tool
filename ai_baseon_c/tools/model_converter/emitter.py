@@ -1,5 +1,6 @@
 """Emit typed, reentrant, caller-owned C workspaces and immutable model parameters."""
 
+from dataclasses import replace
 import io
 import json
 from pathlib import Path
@@ -42,6 +43,45 @@ def quantize_parameters(spec, weight_scaling="maxabs", mse_min_ratio=0.5, mse_st
     return quantized, metrics
 
 
+def _fold_input_zero_point(rows, weights, zero_point):
+    """Move the row-constant term into the bias of a valid, unpadded convolution."""
+    if not zero_point:
+        return rows
+    sums = weights.reshape(len(rows), -1).sum(axis=1, dtype=np.int64)
+    # Use Python integers until the entire table satisfies the C validator's bound.
+    offsets = [int(b) - int(zero_point) * int(m) * int(total)
+               for (m, b), total in zip(rows, sums)]
+    if any(abs(value) > (2**63 - 1) // 2 for value in offsets):
+        return None
+    folded = rows.copy()
+    folded[:, 1] = offsets
+    return folded
+
+
+def _plan_static_convolutions(spec, arrays, tables, calibration, zero_point, cache, bundled):
+    """Plan only the fixed CHW Conv1d → ReLU → MaxPool2 blocks of the CNN exporter."""
+    interleaved = set()
+    if not calibration or spec.architecture != "cnn":
+        return interleaved
+    cached = {entry["layer"] for entry in cache}
+    for index, (outputs, _, taps, _, pooled) in enumerate(spec.dimensions["conv_shapes"]):
+        layer = f"conv{index}"
+        key = layer + "_weight_q"
+        zp = zero_point if index == 0 else 0
+        rows = _fold_input_zero_point(tables[layer], arrays[key], zp)
+        if rows is None:
+            continue
+        tables[layer] = rows
+        info = calibration["layers"][layer]
+        if zp:
+            info["folded_input_zero_point"] = int(zp)
+        if bundled and index not in cached and taps == 5 and outputs % 4 == 0 and pooled >= 4:
+            interleaved.add(key)
+            info["weight_layout"] = {"condition": "CNN_HAS_POOL5_INTERLEAVED",
+                                     "enabled": "group_input_tap_row4", "fallback": "row_major"}
+    return interleaved
+
+
 def _write_model_source(stream, spec, prefix, precision, scale, input_zero_point, cache,
                         calibration, recurrent_block, bundled_target, arrays, tables):
     include_dir = "runtime" if bundled_target is not None else "ai_baseon_c"
@@ -59,9 +99,26 @@ def _write_model_source(stream, spec, prefix, precision, scale, input_zero_point
     if precision in ("int8", "both"):
         # The unbundled package can link a prebuilt library without its private headers.
         stream.write(embedded_source(LIBRARY / "src/kernels/nn_round.h").rstrip() + "\n\n")
+        stream.write('''#if NN_HAS_NEON && defined(__aarch64__) && NN_USE_ARM_HW_RNE && !defined(__OPTIMIZE_SIZE__)
+#include <arm_neon.h>
+#define AI4C_NEON_INPUT 1
+#endif
+
+''')
     stream.write("/* 只读模型参数。各层通过下方的描述符引用这些数组。 */\n\n")
+    interleaved = _plan_static_convolutions(spec, arrays, tables, calibration, input_zero_point,
+                                           cache, bundled_target is not None)
     for name, array in arrays.items():
-        _write_c_array(stream, prefix + "_" + name, array)
+        symbol = prefix + "_" + name
+        if name in interleaved:
+            # One compiled copy. Four output rows share every input window and tap.
+            packed = array.reshape(array.shape[0] // 4, 4, -1, 5).transpose(0, 2, 3, 1)
+            stream.write("#if CNN_HAS_POOL5_INTERLEAVED\n")
+            _write_c_array(stream, symbol, packed)
+            stream.write("#else\n")
+        _write_c_array(stream, symbol, array)
+        if name in interleaved:
+            stream.write("#endif /* CNN_HAS_POOL5_INTERLEAVED */\n\n")
     for layer, table in tables.items():
         stream.write(f"static const cnn_requant_q28_t {prefix}_{layer}_q28[{len(table)}] = {{\n")
         for multiplier, bias in table:
@@ -160,6 +217,19 @@ def emit_resolved(
             from .graph_emit import emit_graph
 
             manifest = emit_graph(deployment, output_dir, **inputs)
+        # The pre-calibration placement is reusable. Publish the fitted sizes on a copy
+        # without changing the wide upper bound used for subsequent calibrations.
+        if "coefficient_storage" in manifest:
+            payload = dict(deployment.layout.payload)
+            for index, widths in manifest["coefficient_storage"]["layers"].items():
+                key = f"q28_rows:{index}"
+                payload[key] = payload[key] // 16 * (sum(widths) // 8)
+            size = manifest["parameter_bytes"]
+            if sum(payload.values()) != size:
+                raise ConversionError("Inconsistent fixed-point coefficient storage")
+            deployment = replace(deployment, payload=payload,
+                                 memory=dict(deployment.memory, parameter_array_bytes=size),
+                                 budget=dict(deployment.budget, parameter_bytes=size))
     else:
         manifest = _emit_template(deployment, output_dir, checkpoint_sha256, calibration_data,
                                   calibration_samples, calibration_protected_classes, static_head_profile)

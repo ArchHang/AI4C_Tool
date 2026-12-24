@@ -80,7 +80,9 @@ static int check_table(void)
 
     for (uint32_t n = 2; n <= 128; n++) {
         for (uint32_t k = 0; k < n / 2; k++) {
-            const uint64_t edge = (nn_log_odd_q48[n - k - 1u] - nn_log_odd_q48[k]) / n;
+            const uint64_t upper = nn_log_odd_q48_table[n - k - 1u];
+            const uint64_t lower = nn_log_odd_q48_table[k];
+            const uint64_t edge = (upper - lower) / n;
 
             for (uint64_t key = edge - 1u; key <= edge + 1u; key++) {
                 nn_build_silu_s8_table(key, table);
@@ -118,6 +120,54 @@ static int check_join(void)
     return output[0] != 1 || output[5] != 2;
 }
 
+/**
+ * @brief 验证四行共用输入的点积与分块边界，输入和权重均偏移一个字节。
+ * @return 成功返回零，否则返回失败项。
+ */
+static int check_four_rows(void)
+{
+    int8_t data[32 * 17 + 1];
+    int8_t weights[4 * 32 + 1];
+    int32_t sums[4][8];
+
+    if (graph_neon_prefix(8, 4, 7u) != 0u || graph_neon_prefix(7, 4, 16u) != 0u
+        || graph_neon_prefix(9, 4, 16u) != 0u || graph_neon_prefix(8, 6, 16u) != 0u
+        || graph_neon_prefix(16, 8, 17u) != 16u) {
+        return 1;
+    }
+
+    for (size_t i = 0u; i < sizeof(data); i++) {
+        data[i] = i % 3u == 0u ? INT8_MIN : (int8_t)((int32_t)(i * 79u % 256u) - 128);
+    }
+
+    for (size_t i = 0u; i < sizeof(weights); i++) {
+        weights[i] = i % 5u < 3u ? INT8_MIN : INT8_MAX;
+    }
+
+    for (int32_t channels = 8; channels <= 32; channels += 8) {
+        for (int32_t pos = 0; pos < 16; pos += 8) {
+            const int8_t *src = data + 1 + pos;
+
+            graph_neon_pointwise4(src, weights + 1, 17u, channels, sums);
+            for (int32_t row = 0; row < 4; row++) {
+                for (int32_t lane = 0; lane < 8; lane++) {
+                    int32_t reference = 0;
+
+                    for (int32_t ic = 0; ic < channels; ic++) {
+                        reference += src[ic * 17 + lane] * weights[1 + row * channels + ic];
+                    }
+
+                    if (sums[row][lane] != reference) {
+                        return 2;
+                    }
+                }
+            }
+        }
+    }
+
+    return 0;
+}
+
 int run_models(void)
 {
     const int plane = check_planes();
@@ -132,6 +182,10 @@ int run_models(void)
 
     if (check_join()) {
         return 6;
+    }
+
+    if (check_four_rows()) {
+        return 7;
     }
 
     qemu_write("POINTWISE_OK\n");

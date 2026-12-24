@@ -11,14 +11,15 @@ from library_sources import (
     ARM_TARGETS, RISCV_TARGETS, arm_preamble, bundled_build_notes,
     riscv_preamble, target_metadata,
 )
-from . import graph_integer, graph_q28, graph_resize, graph_stream
+from . import graph_bounds, graph_groups, graph_integer, graph_q28, graph_resize, graph_stream
 from .c_graph import (
     _write_c_array, default_entry, emit_common, emit_header, entry_signature, source_intro,
 )
 from .c_layout import render_c
 from .deployment import DeploymentPlan
 from .graph_execution import emit_entry, emit_execution
-from .graph_kernels import config_decl, kernel_source
+from .graph_specialization import specialize
+from .graph_kernels import config_decl, has_neon_pair_work, kernel_source, pointwise_work
 from .graph_ops import ADAPTIVE, AFFINE, POOL, needs_step
 from .model_types import ConversionError, GRAPH_INT8_POINTWISE, depthwise_indices
 from .quantization import quantize_rows
@@ -76,22 +77,26 @@ int main(void)
 """
 
 
-def _execution_sections(deployment, plan, names, wide_rescale):
+def _execution_sections(deployment, plan, names, wide_rescale, parameters):
     """Render the calibrated plan, keeping mode-specific kernels and entries together."""
     spec, options, layout = deployment.spec, deployment.options, deployment.layout
     prefix, precision = options.prefix, options.precision
     nodes, offsets = spec.metadata["nodes"], layout.offsets
     pairs = {row["index"] for row in graph_q28.dense_layers(spec, plan) if row["m7_pair"]}
-    configurations = [config_decl(spec, i, node, plan, i in pairs) for i, node in enumerate(nodes)
-                      if node["op"] in AFFINE | POOL | ADAPTIVE
-                      and not (precision == "int8" and
-                               (i in plan.integer_units or i in plan.dynamic_units)
-                               and (node["op"] in graph_integer.MEAN or i in plan.fused_max_pools))]
-    source = [
+    configurations = [
+        config_decl(spec, i, node, plan, i in pairs, parameters.panels)
+        for i, node in enumerate(nodes)
+        if node["op"] in AFFINE | POOL | ADAPTIVE
+        and not (precision == "int8" and (i in plan.integer_units or i in plan.dynamic_units)
+                 and (node["op"] in graph_integer.MEAN or i in plan.fused_max_pools))
+    ]
+    kernels = [
         "/* 图内核。生成器在 graph_kernels.py 中按执行计划选择实现。 */",
         kernel_source(spec, precision, wide_rescale, plan, options.runtime_target,
-                      goal=options.optimize),
+                      goal=options.optimize, dense_panels=bool(parameters.panels),
+                      partitions=graph_groups.emit(parameters.reduction, names)),
     ]
+    source = []
     if configurations:
         source.extend(["/* 算子配置。描述符下标对应图中的节点编号。 */", *configurations])
     source.extend(["/* 工作区初始化与边界检查。 */", emit_common(prefix)])
@@ -120,7 +125,7 @@ def _execution_sections(deployment, plan, names, wide_rescale):
     return {prefix}_{delegate}(input, input_elements, logits, logits_capacity, workspace);
 }}
 """)
-    return source, stream_api
+    return kernels, source, stream_api
 
 
 def _parameter_notes(nodes):
@@ -163,10 +168,55 @@ class _ParameterSummary:
     row_scales: dict
     dot_limit: int
     has_affine: bool
+    panels: dict
+    bounds: dict
+    head_offsets: np.ndarray | None
+    reduction: graph_groups.Reduction | None
+
+
+def _dense_candidates(nodes, options, plan):
+    """Only linear consumers may share a reordered matrix. Exclude other encoding contracts."""
+    arm = ARM_TARGETS.get(options.runtime_target)
+    if (options.precision != "int8" or options.optimize == "flash" or not plan.scales
+            or plan.recurrent or plan.unsigned_head is not None
+            or (options.runtime_target != "auto"
+                and not (arm and arm.architecture == "__aarch64__" and arm.backend == "neon"))):
+        return set()
+    eligible, excluded = set(), set()
+    for node in nodes:
+        for role, key in node.get("params", {}).items():
+            if node["op"] == "linear" and role == "weight":
+                eligible.add(key)
+            else:
+                excluded.add(key)
+    return eligible - excluded
+
+
+def _pack_dense8(codes):
+    """Group eight output rows by 16 input columns. Tail rows keep their exact offsets."""
+    rows, width = codes.shape
+    end = rows - rows % 8
+    tiles = codes[:end].reshape(-1, 8, width // 16, 16)
+    packed = np.empty_like(codes, order="C")
+    packed[:end].reshape(-1, width // 16, 8, 16)[:] = tiles.transpose(0, 2, 1, 3)
+    packed[end:] = codes[end:]
+    return packed
+
+
+def _write_dense_panels(stream, panels, names):
+    """Use the very same capability switch as the kernel. Only one copy reaches the ELF."""
+    for key, codes in panels.items():
+        name = names[key] + "_q"
+        stream.write("/* 每八行按 16 列交错，余行保持原序。编译目标只保留一种布局。 */\n")
+        stream.write("#if defined(GRAPH_NEON_PANEL8)\n")
+        _write_c_array(stream, name, _pack_dense8(codes))
+        stream.write("#else\n")
+        _write_c_array(stream, name, codes)
+        stream.write("#endif\n\n")
 
 
 def _write_parameters(stream, deployment, plan, names, *, projection, row_methods, rounding):
-    """Write one tensor at a time. Keep only the scales and bounds needed for rescaling."""
+    """Stream ordinary weights and defer panel candidates until backend macros are defined."""
     spec, options = deployment.spec, deployment.options
     nodes = spec.metadata["nodes"]
     floating, quantized, needed_scales = deployment.layout.kinds
@@ -177,7 +227,31 @@ def _write_parameters(stream, deployment, plan, names, *, projection, row_method
         if plan.scales or edge.activation not in graph_q28.SMOOTH_GATES
     }
     dot_limit = 0
+    # Prove the bound on the final codes, including any data-aware rounding.
+    # A manual or future encoder that emits -128 must keep the INT32 kernel.
+    has_pointwise_weights = False
+    pair_safe = True
     row_scales = {}
+    candidates = _dense_candidates(nodes, options, plan)
+    # A constrained build keeps the original code and constant budget. Only
+    # static, non-recurrent INT8 graphs have been measured on the A64 target.
+    arm = ARM_TARGETS.get(options.runtime_target)
+    work = {}
+    if (options.precision == "int8" and plan.scales and not plan.recurrent
+            and options.optimize not in ("flash", "manual") and not options.flash_budget_bytes
+            and (options.runtime_target == "auto"
+                 or (arm and arm.architecture == "__aarch64__" and arm.backend == "neon"))):
+        work = pointwise_work(spec, plan)
+    pointwise = {}
+    reduction = None
+    panels = {}
+    bounds = {}
+    offsets = None
+    head_key = None
+    if plan.unsigned_head is not None:
+        head = plan.q28[plan.unsigned_head].consumer
+        head_key = nodes[head]["params"]["weight"]
+    affine_keys = {node["params"]["weight"] for node in nodes if node["op"] in AFFINE}
     notes = _parameter_notes(nodes)
     for key, array in spec.arrays.items():
         if not np.all(np.isfinite(array)) or array.dtype != np.float32:
@@ -201,14 +275,42 @@ def _write_parameters(stream, deployment, plan, names, *, projection, row_method
                 errors[key]["scale_selection"] = method
             elif rounding is not None:
                 rounding.apply(key, array, codes, scales, plan.scales, errors[key])
-            if key in affine_weights:
+            # Always prove the final codes, after any calibration or reconstruction.
+            if codes.dtype == np.int8 and key in affine_keys:
+                proof, correction = graph_bounds.prove(codes, unsigned=key == head_key)
+                bounds[key] = proof
+                if key == head_key and plan.head_offset_bytes:
+                    offsets = correction
+                if codes.ndim in (3, 4) and math.prod(codes.shape[2:]) == 1:
+                    has_pointwise_weights = True
+                    pair_safe &= proof.pair_safe
+                    if key in work:
+                        pointwise[key] = codes
+                if key in affine_weights:
+                    dot_limit = max(dot_limit, proof.signed_abs)
+            elif key in affine_weights:
                 dot_limit = max(dot_limit, graph_integer.dot_bound(codes))
-            _write_c_array(stream, names[key] + "_q", codes)
+            if (key in candidates and codes.dtype == np.int8 and codes.ndim == 2
+                    and codes.shape[0] >= 8 and codes.shape[1] >= 64
+                    and codes.shape[1] % 16 == 0 and bounds[key].pair_safe):
+                panels[key] = codes
+            else:
+                _write_c_array(stream, names[key] + "_q", codes)
             if key in needed_scales:
                 _write_c_array(stream, names[key] + "_scale", scales)
             if key in fixed_weights:
                 row_scales[key] = scales
-    return _ParameterSummary(errors, row_scales, dot_limit, bool(affine_weights))
+    if has_pointwise_weights and pair_safe and has_neon_pair_work(spec, plan):
+        stream.write("#define GRAPH_NEON_PAIR_SAFE 1\n")
+        reduction = graph_groups.select(pointwise, work)
+    if bounds and not plan.recurrent and all(item.pair_safe for item in bounds.values()):
+        stream.write("#define GRAPH_DOT_PAIR_SAFE 1\n")
+    if plan.head_offset_bytes:
+        if offsets is None or offsets.nbytes != plan.head_offset_bytes:
+            raise ConversionError("Readout correction does not match the deployment plan")
+        stream.write("#define GRAPH_HEAD_PRECOMPUTED 1\n")
+    return _ParameterSummary(errors, row_scales, dot_limit, bool(affine_weights), panels,
+                             bounds, offsets, reduction)
 
 
 def _record_activation_policy(manifest, spec, plan, calibration, bits):
@@ -392,12 +494,9 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
         max(float(a.max()), -float(a.min())) * (2 * activation_limit * math.prod(a.shape[1:])) > float(np.finfo(np.float32).max)
         for a in (spec.arrays[key] for key in quantized)
     )
-    source, stream_api = _execution_sections(deployment, plan, names, wide_rescale)
-
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
-    header = emit_header(spec, prefix, precision, members, stream_api=stream_api)
-    (output / "model.h").write_text(header, encoding="utf-8")
+    saved_bytes = 0
     with (output / "model.c").open("w", encoding="utf-8") as stream:
         _write_preamble(stream, o, plan)
         parameters = _write_parameters(stream, deployment, plan, names, projection=projection,
@@ -410,13 +509,28 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
                 step = plan.scales[plan.input_consumer][0]
                 table = graph_integer.encode_bytes(input_scale, input_zero_point, step)
                 _write_c_array(stream, "q28_input_codes", table)
+            # Strips and channel slices take direct row pointers. Leave their layout intact.
+            # On small graphs the reader can cost more Flash than the columns save.
+            row_count = sum(spec.arrays[nodes[i]["params"]["weight"]].shape[0] for i in plan.q28)
+            compact = row_count >= 1024 and not plan.channel_tiles and not plan.static_strips
+            widths = {}
             for name, array in graph_integer.constants(spec, plan, parameters.row_scales, calibration,
                                                         output_peaks, lookup_inputs,
                                                         graph_q28.static_rows,
                                                         adaptive=o.adaptive_q28,
                                                         fraction_bits=o.fraction_bits,
                                                         preferred=preferred):
+                if compact and name.startswith("q28_rows_"):
+                    original = array.nbytes
+                    index = int(name.removeprefix("q28_rows_"))
+                    array, widths[index] = graph_integer.compact_coefficients(array)
+                    saved_bytes += original - array.nbytes
                 _write_c_array(stream, name, array)
+            if saved_bytes:
+                plan = replace(plan, coefficient_bits=widths)
+                stream.write("#define GRAPH_COMPACT_ROWS 1\n")
+                if (64, 32) in widths.values():
+                    stream.write("#define GRAPH_WIDE_GAIN_ONLY 1\n")
             bounds = calibration["affine_bounds"]
             stream.write(f"#define GRAPH_GAIN_INT32 {int(bounds['gain_int32'])}\n")
             stream.write(f"#define GRAPH_ROUND_INT32 {int(bounds['rounded_int32'])}\n\n")
@@ -431,7 +545,22 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
             if needs_step(plan, index):
                 _write_c_array(stream, f"activation_step_{index}", steps)
         graph_resize.write_tables(stream, nodes, plan, _write_c_array)
+        plan = specialize(spec, plan, o)
+        kernels, source, stream_api = _execution_sections(
+            deployment, plan, names, wide_rescale, parameters)
+        stream.write(render_c(*kernels) + "\n")
+        if parameters.head_offsets is not None:
+            # Only the selected machine code needs this table. Portable builds
+            # retain the byte decoder and do not store unused constants.
+            stream.write("#if defined(GRAPH_HEAD_CORRECTION)\n")
+            _write_c_array(stream, "graph_head_offset_table", parameters.head_offsets)
+            stream.write("/* 将 -z × Σw 加回原始有符号点积，再乘本次推理的动态步长。 */\n"
+                         "static inline int32_t graph_head_correct(int32_t sum, int32_t channel)\n"
+                         "{\n    return sum + graph_head_offset_table[channel];\n}\n#endif\n\n")
+        _write_dense_panels(stream, parameters.panels, names)
         stream.write(render_c(*source))
+    header = emit_header(spec, prefix, precision, members, stream_api=stream_api)
+    (output / "model.h").write_text(header, encoding="utf-8")
     runtime = _runtime_info(target)
     manifest = {"format_version": 1, "architecture": spec.architecture, "schema": spec.schema,
                 "prefix": prefix, "precision": precision, "checkpoint_sha256": checkpoint_sha256,
@@ -454,12 +583,49 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
                 "workspace_bytes_lower_bound": memory["workspace_bytes_lower_bound"],
                 "workspace_size": "query <prefix>_workspace_size() on target ABI",
                 "workspace_alignment": "query <prefix>_workspace_alignment() on target ABI",
-                "weight_cache": memory["weight_cache"], "parameter_bytes": memory["parameter_array_bytes"],
+                "weight_cache": memory["weight_cache"],
+                "parameter_bytes": memory["parameter_array_bytes"] - saved_bytes,
                 "bundled_runtime": runtime}
+    if plan.arm_gates:
+        manifest["arm_channel_gates"] = {
+            "broadcast_input": {str(i): gate for i, gate in plan.arm_gates.items()},
+            "control": "NN_GRAPH_SPECIALIZE",
+            "scope": "Static INT8, signed 32-bit gain, AArch64 NEON or Cortex-M7 DSP.",
+        }
+    if plan.arm_sites:
+        manifest["arm_convolutions"] = {
+            "candidates": {str(i): site for i, site in plan.arm_sites.items()},
+            "input": "int8, zero point 0 after encoding",
+            "control": "NN_GRAPH_SPECIALIZE",
+            "scope": "Compile-time candidates. Check compiler ISA, options and measured stack.",
+        }
+    if saved_bytes:
+        manifest["coefficient_storage"] = {
+            "planned_parameter_bytes": memory["parameter_array_bytes"],
+            "saved_bytes": saved_bytes,
+            "columns": ["multiplier_bits", "bias_bits"],
+            "layers": {str(i): list(pair) for i, pair in plan.coefficient_bits.items()},
+        }
+    if parameters.reduction is not None:
+        manifest["neon_pointwise"] = parameters.reduction.describe()
+    if parameters.bounds:
+        manifest["int8_dot_bounds"] = {
+            key: proof.describe() for key, proof in parameters.bounds.items()
+        }
+    if parameters.panels:
+        manifest["dense_layout"] = {
+            "condition": "GRAPH_NEON_PANEL8", "fallback": "row_major",
+            "tile": [8, 16], "additional_weight_bytes": 0,
+            "nodes": [i for i, node in enumerate(nodes)
+                      if node.get("params", {}).get("weight") in parameters.panels],
+        }
     if plan.unsigned_head is not None:
         manifest["unsigned_relu"] = dict(
             producer=plan.unsigned_head, consumer=plan.q28[plan.unsigned_head].consumer,
             logical_range=[0, 255], stored_zero_point=-128, rounding="ties_to_even")
+        if plan.head_offset_bytes:
+            manifest["unsigned_relu"].update(
+                correction_bytes=plan.head_offset_bytes, condition="GRAPH_HEAD_CORRECTION")
         manifest["q28"] = dict(manifest["q28"], range_exception=manifest["unsigned_relu"])
     if row_methods:
         choices = set(row_methods.values())

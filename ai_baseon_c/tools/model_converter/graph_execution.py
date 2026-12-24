@@ -14,6 +14,7 @@ from .graph_ops import (
     PROBABILITIES, RECURRENT, REDUCTIONS,
     SILU_TABLE_MIN_ELEMENTS, VIEWS, tensor_elements, tensor_shape, weight_fields,
 )
+from .graph_specialization import dispatch
 from .model_types import ConversionError, GRAPH_INT8_POINTWISE, RECURRENT_CELLS
 from .quantization import INT8, INT16
 
@@ -221,6 +222,9 @@ def _affine_stage(spec, index, node, params, src, dst, quantized, plan, names, o
         codes = graph_q28.codes(offsets[node["inputs"][0]])
         step = (f"activation_step_{index}[0]" if plan.scales else
                 f"workspace->q28_step[{plan.scale_slots[plan.encoded_inputs[index]]}]")
+    elif plan.direct_planes and index == plan.input_consumer:
+        # The entry has already written both codes and channel_steps.
+        step = "1.0f"
     elif index in plan.channel_readers:
         shape = tensor_shape(spec, node["inputs"][0])
         plane = elements // math.prod(shape[:2])
@@ -290,7 +294,11 @@ def _affine_stage(spec, index, node, params, src, dst, quantized, plan, names, o
                 f"    {output}, activation_step_{reader}\n}};\n\n"
                 f"return graph_write_planes({config}, {codes}, &filter_{index},\n"
                 f"                          {step}, planes);")
-    return setup + f"{kernel}_{kind}({config}, {codes}, &filter_{index}, {step}, {dst});"
+    args = f"{config}, {codes}, &filter_{index}, {step}, {dst}"
+    fallback = f"{kernel}_{kind}({args});"
+    if plan.arm_sites.get(index) == "panel_post":
+        return setup + dispatch("panel_post", index, args, fallback)
+    return setup + fallback
 
 
 def _norm_stage(index, node, params, src, dst):
@@ -485,7 +493,7 @@ def _stages(spec, index, node, offsets, names, quantized, plan, *, streaming=Fal
     if quantized and index in plan.integer_units:
         addresses = {i: graph_q28.codes(offsets[i]) for i in (*inputs, index)}
         return [graph_integer.stage(spec.metadata["nodes"], index, plan.integer_units[index],
-                                    addresses)]
+                                    addresses, gate=plan.arm_gates.get(index))]
     if quantized and index in plan.dynamic_units:
         return [graph_q28.join_stage(spec.metadata["nodes"], index, plan, offsets)]
     if op in POOL:
@@ -759,11 +767,49 @@ const graph_s16_input_t reader = {{input, NULL, step, 0.0f, 0, 0}};"""
                     "    return CNN_DATA_EXCEPTION;\n}")
 
 
+def _plane_entry(plan, is_byte, input_scale, zero_point):
+    """Expose the same per-plane codes and scales to both public entries."""
+    codes = plan.buffer(plan.input_consumer)
+    check = ""
+    if is_byte:
+        encode = f"""const float step = graph_encode_bytes(input + offset, plane, codes + offset,
+                                      {float_literal(input_scale)}, {zero_point});
+
+if (step == 0.0f) {{
+    return CNN_DATA_EXCEPTION;
+}}"""
+    else:
+        check = """if ((uintptr_t)input % MODEL_FLOAT_ALIGNMENT != 0u) {
+    return CNN_DATA_EXCEPTION;
+}
+
+"""
+        encode = """float step;
+
+if (graph_check_scale(input + offset, plane, &step) != CNN_NORMAL) {
+    return CNN_DATA_EXCEPTION;
+}
+
+graph_encode_dynamic(input + offset, plane, codes + offset, step);"""
+    return f"""{check}const size_t plane = input_elements / {plan.direct_planes}u;
+int8_t *const codes = {codes};
+
+for (size_t c = 0; c < {plan.direct_planes}u; ++c) {{
+    const size_t offset = c * plane;
+
+{indent(encode, "    ")}
+
+    workspace->channel_steps[c] = step;
+}}"""
+
+
 def emit_entry(prefix, suffix, mode, input_offset, input_scale, zero_point, plan, stream=None):
     is_byte = suffix == "run_int8"
     input_type = "uint8_t" if is_byte else "float"
     dst = _pointer(input_offset)
-    if (plan.direct_input and mode == "int16" and
+    if plan.direct_planes:
+        prepare = _plane_entry(plan, is_byte, input_scale, zero_point)
+    elif (plan.direct_input and mode == "int16" and
             (plan.input_consumer in plan.dense_rows or (is_byte and not plan.scales))):
         prepare = _s16_entry(prefix, is_byte, input_scale, zero_point, plan)
     elif plan.direct_input:
@@ -844,6 +890,8 @@ if ({prefix}_advance_{mode}(workspace, &chunk) != CNN_NORMAL) {{
     return CNN_DATA_EXCEPTION;
 }}"""
         ingress = "按时间顺序更新循环状态，再执行输出分支。"
+    elif plan.direct_planes:
+        ingress = "逐通道检查并编码输入。首层直接使用各通道的步长，无需浮点副本。"
     elif plan.direct_input:
         ingress = "首层直接读取输入或其编码，后续层复用工作区。"
     else:

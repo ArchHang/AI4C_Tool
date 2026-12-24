@@ -10,6 +10,7 @@ from .graph_memory import Scratch
 from .graph_ops import ADAPTIVE_MAX, AFFINE, CONVOLUTIONS, VIEWS, tensor_shape
 from .graph_plan import GraphPlan, make_plan
 from .graph_replay import Projection
+from .graph_specialization import dispatch
 from .schema import ConversionError, ModelSpec
 
 
@@ -289,7 +290,17 @@ def select(spec: ModelSpec, plan: GraphPlan, enabled: bool, precision: str,
     bridges = _static_boundaries(spec, plan, skipped, units, precision) if units else {}
     selected = replace(plan, q28=edges, q28_skips=skipped, peaks=peaks, plane_outputs=bridges,
                        integer_units=units, dynamic_units=dynamic, reused=reused)
-    return _place_channel_steps(nodes, selected)
+    selected = _place_channel_steps(nodes, selected)
+    # The ingress may encode a private input only after dynamic lowering
+    # has committed to the depthwise reader and allocated its step vector.
+    first = selected.input_consumer
+    if precision == "int8" and first in selected.channel_readers:
+        node = nodes[first]
+        shape = tensor_shape(spec, node["inputs"][0])
+        if (shape[0] == 1 and shape[1] == node["attrs"]["groups"] == node["shape"][1]
+                and selected.channel_offsets[first] == 0):
+            return replace(selected, direct_planes=shape[1])
+    return selected
 
 
 def spatial_tiles(spec: ModelSpec, plan: GraphPlan) -> dict[str, list[str]]:
@@ -809,6 +820,11 @@ def join_stage(nodes: list, index: int, plan: GraphPlan, offsets: dict) -> str:
 
 def _static_call(plan, index, src, dst, fallback):
     """Generate the same output target for the DSP and scalar implementations."""
+    site = plan.arm_sites.get(index)
+    if site in ("patch", "patch_m7", "rows", "rows_m7", "panel"):
+        args = f"&graph_cfg_{index}, {src}, &fixed_{index}, {dst}"
+        return dispatch(site, index, args, fallback)
+
     block = plan.static_strips.get(index)
     if block is None:
         return fallback
@@ -836,7 +852,11 @@ def stage(spec, index, plan, names, weights, src, offsets, step) -> str:
         if any(u.lookup is not None for u in plan.integer_units.values()):
             name = f"q28_lut_{index}" if activation is not None else "NULL"
             lookup = f", {name}"
-        fields = f"{weights}, q28_rows_{index}{lookup}, {relu}"
+        layout = ""
+        if plan.coefficient_bits:
+            gain_bits, bias_bits = plan.coefficient_bits[index]
+            layout = f", GRAPH_ROW_I{gain_bits}_I{bias_bits}"
+        fields = f"{weights}, q28_rows_{index}{layout}{lookup}, {relu}"
         if lookup and graph_integer.common_parity(nodes, plan) is None:
             op = nodes[activation]["op"] if activation is not None else ""
             fields += f", {graph_integer.LOOKUP_PARITY.get(op, 0)}"

@@ -1,10 +1,13 @@
 """Check standalone pooling, pointwise, grouped and signed dot-product paths."""
 
+from dataclasses import replace
+import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -13,7 +16,7 @@ from torch import nn
 from test_model_converter import ExportedModel, LIBRARY, TEST_BUILD_DIR
 from test_model_general_graph import _q
 from test_platform_matrix import can_execute_avx2
-from model_converter import convert_checkpoint, save_graph_checkpoint
+from model_converter import convert_checkpoint, graph_emit, graph_q28, save_graph_checkpoint
 from model_converter.graph_ir import parse_graph
 from model_converter.loaders import load_checkpoint
 
@@ -224,6 +227,75 @@ class PoolingBackendTests(unittest.TestCase):
 
 class DepthwiseBackendTests(unittest.TestCase):
     @torch.no_grad()
+    def test_plane_entries_match_materialized_input(self):
+        """Drop only the new plan decision to get a full-copy reference."""
+        torch.manual_seed(3407)
+        select = graph_q28.select
+
+        def materialized(*args, **kwargs):
+            return replace(select(*args, **kwargs), direct_planes=0)
+
+        for shape, conv in (((1, 3, 17), nn.Conv1d), ((1, 3, 7, 9), nn.Conv2d)):
+            with self.subTest(shape=shape), tempfile.TemporaryDirectory(dir=TEST_BUILD_DIR) as tmp:
+                source = Path(tmp) / "depthwise.pth"
+                net = nn.Sequential(
+                    conv(3, 3, 3, padding=1, groups=3), nn.ReLU(), conv(3, 2, 1),
+                )
+                x = torch.randn(shape)
+                x[:, 0].zero_()
+                x[:, 1].mul_(1e-13)
+                save_graph_checkpoint(net.eval(), x, source)
+                spec = parse_graph(*load_checkpoint(source)[:2])
+                options = dict(precision="int8", q28=True, input_scale=0.013, input_zero_point=127,
+                               depthwise_per_channel=True)
+                ref, direct = Path(tmp) / "ref", Path(tmp) / "direct"
+                with patch.object(graph_q28, "select", materialized):
+                    convert_checkpoint(source, ref, **options)
+                convert_checkpoint(source, direct, **options)
+                codes = np.arange(x.numel(), dtype=np.uint8).reshape(shape)
+                codes.ravel()[-1] = 255
+                frames = ((codes, "run_int8"), (np.full(shape, 127, np.uint8), "run_int8"),
+                          (x.numpy(), "run_quantized"), (x.numpy() * 31, "run_quantized"))
+                outputs = []
+                sizes = []
+                for folder, planes in ((ref, 0), (direct, 3)):
+                    meta = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+                    self.assertEqual(meta["graph_optimizations"]["direct_input_planes"], planes)
+                    sizes.append(meta["workspace_bytes_lower_bound"])
+                    binary = ExportedModel(folder, spec, "int8")
+                    try:
+                        for value in (np.nan, np.inf, -np.inf):
+                            invalid = x.numpy().copy()
+                            invalid.ravel()[-1] = value
+                            with self.assertRaisesRegex(AssertionError, "returned status"):
+                                binary.run(invalid, "run_quantized")
+                        outputs.append([binary.run(data, entry) for data, entry in frames])
+                    finally:
+                        binary.close()
+                self.assertLess(sizes[1], sizes[0])
+                for expected, actual in zip(*outputs):
+                    np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+
+    def test_shared_input_and_multiplier_keep_their_buffer(self):
+        class Shared(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.first = nn.Conv1d(3, 3, 3, padding=1, groups=3)
+                self.head = nn.Conv1d(3, 3, 1)
+
+            def forward(self, x):
+                return self.head(self.first(x).relu()) + x
+
+        multiple = nn.Sequential(nn.Conv1d(3, 6, 3, groups=3), nn.ReLU(), nn.Conv1d(6, 2, 1))
+        for net in (Shared(), multiple):
+            with self.subTest(net=type(net)), tempfile.TemporaryDirectory(dir=TEST_BUILD_DIR) as tmp:
+                path, out = Path(tmp) / "model.pth", Path(tmp) / "out"
+                save_graph_checkpoint(net.eval(), torch.rand(1, 3, 11), path)
+                convert_checkpoint(path, out, precision="int8", q28=True, depthwise_per_channel=True)
+                meta = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(meta["graph_optimizations"]["direct_input_planes"], 0)
+
+    @torch.no_grad()
     def test_clipped_borders_and_channel_multipliers(self):
         # -Os selects the generic window. Both precisions must be bit-exact
         # with odd widths, multipliers, empty windows and per-plane scales.
@@ -254,7 +326,125 @@ class DepthwiseBackendTests(unittest.TestCase):
 
 
 class ArmDispatchTests(unittest.TestCase):
-    """Compare portable outputs with the host mirror of Cortex-M kernels."""
+    """Verify Arm kernel eligibility and compare Cortex-M paths on the host."""
+
+    def test_dense_panel_layout_and_partial_rows(self):
+        """Reconstruct each panel as an independent kernel reader would."""
+        rng = np.random.default_rng(1406)
+        for rows, width in ((8, 64), (15, 80), (24, 128), (31, 256), (1000, 1280)):
+            original = rng.integers(-127, 128, (rows, width), dtype=np.int8)
+            packed = graph_emit._pack_dense8(original)
+            self.assertEqual(packed.nbytes, original.nbytes)
+            self.assertFalse(np.shares_memory(packed, original))
+            end = rows - rows % 8
+            for row in range(0, end, 8):
+                block = packed[row:row + 8].reshape(-1, 128)
+                for lane in range(8):
+                    values = block[:, 16 * lane:16 * (lane + 1)].ravel()
+                    np.testing.assert_array_equal(values, original[row + lane])
+            np.testing.assert_array_equal(packed[end:], original[end:])
+
+    @torch.no_grad()
+    def test_neon_dense_plan_follows_final_codes_and_target(self):
+        """One unsafe row disables the layout for its matrix without affecting other layers."""
+        torch.manual_seed(1406)
+        quantize = graph_emit.quantize_rows
+
+        def encode(array, *args, **kwargs):
+            codes, scales, sums, metrics = quantize(array, *args, **kwargs)
+            if array.shape == (80, 128):
+                codes[0, 0] = -128
+                sums = codes.sum(axis=1)
+            return codes, scales, sums, metrics
+
+        with tempfile.TemporaryDirectory(dir=TEST_BUILD_DIR) as tmp:
+            path = Path(tmp)
+            model = nn.Sequential(nn.Linear(128, 80), nn.ReLU(), nn.Linear(80, 9)).eval()
+            checkpoint = save_graph_checkpoint(model, torch.randn(1, 128), path / "dense.pth")
+            np.save(path / "cal.npy", torch.randn(8, 128).numpy())
+            for target, goal, encoder, expected in (
+                ("auto", "balanced", quantize, [0, 2]),
+                ("auto", "balanced", encode, [2]),
+                ("auto", "flash", quantize, []),
+                ("portable", "balanced", quantize, []),
+            ):
+                out = path / f"{target}-{goal}-{encoder.__name__}"
+                with patch.object(graph_emit, "quantize_rows", encoder):
+                    report = convert_checkpoint(
+                        checkpoint, out, precision="int8", runtime_target=target, optimize=goal,
+                        q28=True, activation_policy="static", calibration_data=path / "cal.npy",
+                    )
+                self.assertEqual(report.get("dense_layout", {}).get("nodes", []), expected)
+                source = (out / "model.c").read_text(encoding="utf-8")
+                self.assertEqual("void graph_neon_panel8(" in source, bool(expected))
+
+    @torch.no_grad()
+    def test_neon_patch_eligibility(self):
+        """Narrow tails, channel multipliers and dilation must not enter the padded kernel."""
+        torch.manual_seed(20261223)
+        for width, dilation, multiplier, target, static, allowed in (
+            (7, 1, 1, "auto", True, True),
+            (8, 1, 1, "auto", True, True),
+            (6, 1, 1, "auto", True, False),
+            (9, 2, 1, "auto", True, False),
+            (9, 1, 2, "auto", True, False),
+            (9, 1, 1, "auto", False, False),
+            (9, 1, 1, "portable", True, False),
+        ):
+            with self.subTest(width=width, dilation=dilation, multiplier=multiplier,
+                              target=target, static=static), tempfile.TemporaryDirectory(
+                dir=TEST_BUILD_DIR
+            ) as tmp:
+                model = nn.Sequential(
+                    nn.Conv2d(8, 8 * multiplier, 3, padding=dilation, dilation=dilation, groups=8),
+                    nn.ReLU(), nn.Conv2d(8 * multiplier, 8, 1), nn.Flatten(),
+                ).eval()
+                folder = Path(tmp)
+                inputs = torch.randn(8, 8, 9, width)
+                source = save_graph_checkpoint(model, inputs[:1], folder / "graph.pth")
+                options = {}
+                if static:
+                    np.save(folder / "cal.npy", inputs.numpy())
+                    options.update(activation_policy="static", calibration_data=folder / "cal.npy")
+                convert_checkpoint(source, folder / "c", precision="int8", q28=True,
+                                   runtime_target=target, **options)
+                code = (folder / "c/model.c").read_text(encoding="utf-8")
+                self.assertEqual("#define GRAPH_NEON_DEPTH_PATCH 1" in code, allowed)
+                self.assertEqual("void graph_depth_patches(" in code, allowed)
+                self.assertFalse("#define GRAPH_NEON_PLANE_PATCH 1" in code)
+                self.assertFalse("void graph_plane_gather(" in code)
+
+    @torch.no_grad()
+    def test_neon_pair_proof_and_postprocessor_eligibility(self):
+        """Reject unsafe packed sums and omit unreachable postprocessing code."""
+        torch.manual_seed(438)
+        quantize = graph_emit.quantize_rows
+
+        def full_range(*args, **kwargs):
+            codes, scales, _, metrics = quantize(*args, **kwargs)
+            codes.flat[0] = -128
+            sums = codes.reshape(len(codes), -1).sum(axis=1)
+            return codes, scales, sums, metrics
+
+        for width, encoder, affine in (
+            (17, quantize, True), (17, full_range, True), (7, quantize, True),
+            (8, quantize, False), (9, quantize, True), (16, quantize, False),
+        ):
+            post = [nn.BatchNorm2d(8), nn.Hardswish()] if affine else [nn.ReLU()]
+            model = nn.Sequential(nn.Conv2d(16, 8, 1), *post, nn.Flatten()).eval()
+            with self.subTest(width=width, encoder=encoder.__name__), tempfile.TemporaryDirectory(
+                dir=TEST_BUILD_DIR
+            ) as tmp:
+                source, package = Path(tmp) / "test.pth", Path(tmp) / "package"
+                save_graph_checkpoint(model, torch.randn(1, 16, 1, width), source)
+                with patch.object(graph_emit, "quantize_rows", encoder):
+                    convert_checkpoint(source, package, precision="int8", optimize="manual")
+                code = (package / "model.c").read_text(encoding="utf-8")
+                writeback = affine and width >= 8
+                pair = encoder is quantize and (width >= 16 or writeback)
+                self.assertEqual("#define GRAPH_NEON_PAIR_SAFE 1" in code, pair)
+                self.assertEqual("#define GRAPH_NEON_AFFINE_HSWISH 1" in code, writeback)
+                self.assertEqual("void graph_neon_store_hardswish(" in code, writeback)
 
     @torch.no_grad()
     def test_clipped_rows_preserve_borders_and_accumulation_order(self):
@@ -493,6 +683,115 @@ class ArmDispatchTests(unittest.TestCase):
         self.assertNotEqual(invalid.returncode, 0)
         self.assertIn(b"NN_GRAPH_NEON_TUNE must be 0 or 1", invalid.stderr)
 
+    def test_word_store_full_lookup_and_signed_limits(self):
+        """Check Cortex-M word rounding against exact half steps, including negative ties."""
+        probe = r"""
+#include <stdint.h>
+#include <stddef.h>
+#define GRAPH_ARM_M_TARGET 1
+#define GRAPH_USE_ARM_DSP 1
+#define GRAPH_Q28_STATIC 1
+#define GRAPH_Q28_LUT 1
+#define GRAPH_Q28_MIXED_LUT 0
+#define GRAPH_Q28_LUT_PARITY 0
+#define GRAPH_Q28_RADIUS 511
+#define GRAPH_AFFINE_BITS 28
+#include "graph_q28.h"
+#define GRAPH_SPECIAL_M7 1
+#define GRAPH_SHARED_CONV
+#include "graph_channel_gate.h"
+
+/* 覆盖全部有符号字节组合，倍率含半码、两侧邻值及 INT32 两端。 */
+static int check_channel_gate(void)
+{
+    static const int32_t gains[] = {
+        INT32_MIN, -134217728, 0, 134217727, 134217728, 134217729, INT32_MAX
+    };
+    int8_t input[2 * 257 + 2];
+
+    for (size_t k = 0; k < sizeof(gains) / sizeof(gains[0]); k++) {
+        const graph_gate_t cfg = {2, 257, gains[k]};
+
+        for (int g = -128; g <= 127; g++) {
+            const int8_t gates[] = {(int8_t)g, (int8_t)(-1 - g)};
+
+            input[0] = 65;
+            input[515] = -67;
+            for (int i = 0; i < 514; i++) {
+                input[i + 1] = (int8_t)(i % 256 - 128);
+            }
+
+            graph_channel_gate(&cfg, gates, input + 1, input + 1);
+            if (input[0] != 65 || input[515] != -67) {
+                return 1;
+            }
+
+            for (int i = 0; i < 514; i++) {
+                const int64_t value = (int64_t)cfg.gain * gates[i / 257] * (i % 256 - 128);
+
+                if (input[i + 1] != graph_q28_code(value, 0)) {
+                    return 2;
+                }
+            }
+        }
+    }
+
+    return 0;
+}
+
+int main(void)
+{
+    const int64_t unit = INT64_C(1) << GRAPH_AFFINE_BITS;
+    int8_t codes[2 * GRAPH_Q28_RADIUS + 1];
+    graph_q28_filter_t filter = {0};
+
+    if (check_channel_gate() != 0) {
+        return 3;
+    }
+
+    for (int i = 0; i <= 2 * GRAPH_Q28_RADIUS; i++) {
+        codes[i] = (int8_t)(i % 251 - 125);
+    }
+
+    /* 覆盖跨字进位、全部表项、半码两侧及高字提前饱和的交界。 */
+    for (int i = -1050; i <= 1050; i++) {
+        for (int d = -1; d <= 1; d++) {
+            const int64_t value = i * unit + unit / 2 + d;
+            const int rounded = i + (d > 0 || (d == 0 && i % 2 != 0));
+            const int index = rounded < -511 ? -511 : (rounded > 511 ? 511 : rounded);
+
+            filter.lookup = codes;
+            if (graph_q28_store(&filter, value) != codes[511 + index]) {
+                return 1;
+            }
+
+            filter.lookup = NULL;
+            for (int relu = 0; relu <= 1; relu++) {
+                const int low = relu ? 0 : -127;
+                const int clipped = rounded < low ? low : (rounded > 127 ? 127 : rounded);
+
+                filter.relu = (uint8_t)relu;
+                if (graph_q28_store(&filter, value) != clipped) {
+                    return 2;
+                }
+            }
+        }
+    }
+
+    filter.lookup = codes;
+
+    return graph_q28_store(&filter, INT64_MIN) != codes[0]
+           || graph_q28_store(&filter, INT64_MAX) != codes[1022];
+}
+"""
+        with tempfile.TemporaryDirectory(dir=TEST_BUILD_DIR) as tmp:
+            executable = Path(tmp) / "word_rounding.exe"
+            subprocess.run([
+                "gcc", "-std=c99", "-O3", "-Wall", "-Wextra", "-Werror", "-pedantic-errors",
+                "-I", str(LIBRARY / "tools" / "model_converter"), "-x", "c", "-", "-o", str(executable),
+            ], input=probe, text=True, check=True)
+            subprocess.run([str(executable)], check=True)
+
     def test_high_word_rounding_matches_signed_fixed_point(self):
         """Check exact ties and both adjacent codes with positive and negative inputs."""
         probe = r"""
@@ -542,6 +841,81 @@ int main(void)
                 "-fno-fast-math", "-I", str(root / "int8"), "-x", "c", "-", "-lm", "-o", str(binary),
             ], input=probe, text=True, check=True)
             subprocess.run([str(binary)], check=True)
+
+    def test_dynamic_gate_tables_match_each_signed_code(self):
+        """Exercise the generated scalar lookup, including ties and frame changes."""
+        probe = r"""
+#define GRAPH_DEFER_GATE 1
+#include "model.c"
+
+static int compare(int activation, uint32_t slope, size_t count)
+{
+    graph_q28_filter_t filter = {0};
+    graph_q28_scale_t scale = {0};
+    int8_t buffer[1 + 527 + 256 + 1];
+    int8_t *codes = buffer + 1;
+
+    filter.activation = activation;
+    scale.slope = slope;
+    scale.silu_key = nn_silu_scale_q48((float)slope / 268435456.0f);
+    buffer[0] = 17;
+    codes[count + 256] = 19;
+    for (size_t i = 0; i < count; ++i) {
+        codes[i] = (int8_t)((int32_t)(i % 256u) - 128);
+    }
+
+    graph_apply_gate(&filter, &scale, codes, count);
+    for (size_t i = 0; i < count; ++i) {
+        const int8_t code = (int8_t)((int32_t)(i % 256u) - 128);
+
+        if (codes[i] != graph_q28_gate(&filter, &scale, code)) {
+            return 1;
+        }
+    }
+
+    return buffer[0] != 17 || codes[count + 256] != 19;
+}
+
+int main(void)
+{
+    const uint32_t half = UINT32_C(1) << 27;
+
+    for (uint32_t n = 1; n <= 128; ++n) {
+        const uint32_t edge = half / n;
+
+        for (uint32_t s = edge - 1; s <= edge + 1; ++s) {
+            if (compare(GRAPH_DYN_HARDSWISH, s, 527u)
+                || compare(GRAPH_DYN_SILU, s, 257u)) {
+                return 1;
+            }
+        }
+    }
+
+    for (uint32_t s = 0; s <= half; s += 8192u) {
+        if (compare(GRAPH_DYN_HARDSWISH, s, 256u)) {
+            return 2;
+        }
+    }
+
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory(dir=TEST_BUILD_DIR) as tmp:
+            source, package = Path(tmp) / "gate.pth", Path(tmp) / "out"
+            net = nn.Sequential(nn.Conv1d(1, 2, 1), nn.SiLU(), nn.Conv1d(2, 2, 1),
+                                nn.Hardswish(), nn.Conv1d(2, 1, 1)).eval()
+            save_graph_checkpoint(net, torch.rand(1, 1, 129), source)
+            convert_checkpoint(source, package, precision="int8", q28=True)
+            binary = Path(tmp) / "gate.exe"
+            subprocess.run([
+                "gcc", "-std=c99", "-pedantic-errors", "-O3", "-Wall", "-Wextra", "-Werror",
+                "-fno-fast-math", "-I", str(package), "-x", "c", "-", "-lm", "-o", str(binary),
+            ], input=probe, text=True, check=True)
+            subprocess.run([str(binary)], check=True)
+            save_graph_checkpoint(net, torch.rand(1, 1, 127), source)
+            small = Path(tmp) / "small"
+            convert_checkpoint(source, small, precision="int8", q28=True)
+            self.assertNotIn("graph_hardswish_table", (small / "model.c").read_text(encoding="utf-8"))
 
     def test_gate_rounding_matches_wide_reference(self):
         """Cross the whole Q16 domain with tie, clipping and limit cases."""

@@ -9,7 +9,10 @@ import sys
 
 import numpy as np
 
+from library_sources import ARM_TARGETS
+
 from . import host_check
+from .deployment import with_layout
 from .feedback_fit import ProjectionFit
 from .graph_emit import emit_graph
 from .graph_ops import tensor_shape
@@ -41,7 +44,37 @@ def full_range_head(plan: DeploymentPlan) -> DeploymentPlan | None:
     if width * 255 * 127 > np.iinfo(np.int32).max:
         return None
     updated = replace(graph, unsigned_head=producer)
-    return replace(plan, layout=replace(plan.layout, plan=updated))
+    baseline = replace(plan, layout=replace(plan.layout, plan=updated))
+    return _with_head_offsets(baseline, head)
+
+
+def _with_head_offsets(plan: DeploymentPlan, head: int) -> DeploymentPlan:
+    """Reserve one correction per output, keeping the original decoder on a tight budget."""
+    options = plan.options
+    arm = ARM_TARGETS.get(options.runtime_target)
+    if (options.optimize == "flash" or plan.layout.plan.head_offset_bytes
+            or (options.runtime_target != "auto"
+                and not (arm and arm.architecture == "__aarch64__" and arm.backend == "neon"))):
+        return plan
+
+    key = plan.spec.metadata["nodes"][head]["params"]["weight"]
+    rows, width = plan.spec.arrays[key].shape
+    # Small heads seldom amortize the added constants and instruction footprint.
+    if width < 64 or rows * width < 1536:
+        return plan
+
+    extra = int(rows) * 4
+    total = plan.budget["parameter_bytes"] + extra
+    if total >= 2**31 or (options.flash_budget_bytes is not None
+                          and total > options.flash_budget_bytes):
+        return plan
+
+    graph = replace(plan.layout.plan, head_offset_bytes=extra)
+    payload = {**plan.payload, f"head_offset:{head}": extra}
+    memory = dict(plan.layout.memory, parameter_array_bytes=total)
+    layout = replace(plan.layout, plan=graph, payload=payload, memory=memory)
+    candidate = with_layout(plan, layout, options)
+    return candidate if candidate.fits_budget else plan
 
 
 def _targets(plan, matrices, bank):

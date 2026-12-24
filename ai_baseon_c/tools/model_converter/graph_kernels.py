@@ -11,62 +11,31 @@ from .c_graph import float_literal
 from .c_layout import embedded_source
 from .graph_ops import (
     ADAPTIVE, ADAPTIVE_AVG, ADAPTIVE_MAX, AFFINE, EXTRA_ACTIVATIONS,
-    OBJECT_LIMIT, POOL, PROBABILITIES,
+    POOL, PROBABILITIES,
     RECURRENT, tensor_shape,
 )
-from .model_types import ConversionError, GRAPH_QUANTIZABLE_OPS, RECURRENT_CELLS
-from .quantization import INT16
+from .graph_plan import GraphPlan
+from .graph_specialization import spatial_config, specialization_flags
+from .model_types import GRAPH_QUANTIZABLE_OPS, ModelSpec, RECURRENT_CELLS
+from .quantization import INT8, INT16
 
 
 _TEMPLATES = Path(__file__).parent
 
 
-def _as_hw(values, default):
-    if len(values) == 1:
-        return default, values[0]
-    if len(values) != 2:
-        raise ConversionError(f"Expected one or two spatial dimensions, got {values}")
-    return tuple(values)
-
-
-def _spatial_config(spec, node):
-    """Lower 1-D tensors to height 1 and keep all offsets within signed 32-bit indices."""
-    op, attrs = node["op"], node["attrs"]
-    src = tensor_shape(spec, node["inputs"][0])
-    dst = node["shape"]
-    ih, iw = _as_hw(src[2:], 1)
-    oh, ow = _as_hw(dst[2:], 1)
-    if op in ADAPTIVE:
-        return "adaptive", [ih, iw, oh, ow] + [0] * 8, [src[0] * src[1]]
-    if op in AFFINE:
-        kernel = spec.arrays[node["params"]["weight"]].shape[2:]
-        kind, other = "conv", [src[0], src[1], dst[1], attrs["groups"]]
-    else:
-        kernel = attrs["kernel_size"]
-        kind = "pool"
-        other = [src[0] * src[1], int(op.startswith("avg")),
-                 int(attrs.get("count_include_pad", False)), attrs.get("divisor_override") or 0]
-    kh, kw = _as_hw(kernel, 1)
-    sy, sx = _as_hw(attrs["stride"], 1)
-    py, px = _as_hw(attrs["padding"], 0)
-    dy, dx = _as_hw(attrs.get("dilation", [1] * len(kernel)), 1)
-    spatial = [ih, iw, oh, ow, kh, kw, sy, sx, py, px, dy, dx]
-    if (max(*spatial, ih + py, iw + px, kh * kw,
-            (oh - 1) * sy + (kh - 1) * dy, (ow - 1) * sx + (kw - 1) * dx) > OBJECT_LIMIT
-            or min(spatial) < 0):
-        raise ConversionError(f"Spatial indexing at {node['name']} exceeds signed 32-bit bounds")
-    return kind, spatial, other
-
-
-def config_decl(spec, index, node, plan, pair=False):
+def config_decl(spec, index, node, plan, pair=False, panels=None):
     if node["op"] == "linear":
         shape = tensor_shape(spec, node["inputs"][0])
         rows = 1 if index in plan.dense_rows else math.prod(shape[:-1])
         dims = f"{rows}, {shape[-1]}, {node['shape'][-1]}"
         if plan.q28 and not plan.scales:
             dims += f" GRAPH_DENSE_HINT({index}, {int(pair)})"
+        if panels:
+            matrix = panels.get(node["params"]["weight"])
+            end = 0 if matrix is None else matrix.shape[0] // 8 * 8
+            dims += f" GRAPH_PANEL_END({end})"
         return f"static const graph_dense_t graph_cfg_{index} = {{{dims}}};"
-    kind, spatial, other = _spatial_config(spec, node)
+    kind, spatial, other = spatial_config(spec, node)
     if kind == "conv" and plan.resizes:
         graph_resize.conv_geometry(index, plan, spatial, other)
     dimensions = ", ".join(map(str, spatial))
@@ -84,13 +53,50 @@ def config_decl(spec, index, node, plan, pair=False):
     return f"static const graph_{kind}_t graph_cfg_{index} = {{{{{dimensions}}}, {fields}}};"
 
 
-def _conv_source(numeric, operators, graph_ops, static_planes=False, regular=None, *, quad=False):
+def _neon_pointwise_tiles(spec: ModelSpec, plan: GraphPlan):
+    """Mirror graph_neon_prefix and identify the exact postprocessing chain."""
+    nodes = spec.metadata["nodes"]
+    for index, node in enumerate(nodes):
+        if node["op"] not in ("conv1d", "conv2d") or index in plan.floating:
+            continue
+
+        _, spatial, (_, inputs, outputs, groups) = spatial_config(spec, node)
+        height, width, _, _, kh, kw, sy, sx, py, px, _, _ = spatial
+        plane = height * width
+        channels = inputs // groups
+        if (kh != 1 or kw != 1 or sy != 1 or sx != 1 or py or px
+                or plane < 8 or channels % 8 or (outputs // groups) % 4):
+            continue
+
+        chain = plan.fused.get(index, ())
+        post = (index not in plan.q28 and index not in plan.deferred and len(chain) == 2
+                and nodes[chain[0]]["op"] == "batchnorm" and nodes[chain[1]]["op"] == "hardswish")
+        yield node["params"]["weight"], channels, plane, post
+
+
+def has_neon_pair_work(spec: ModelSpec, plan: GraphPlan) -> bool:
+    """Avoid a larger shared stack frame for one-tile graphs without vector writeback."""
+    return any(channels >= 16 and (plane >= 16 or post)
+               for _, channels, plane, post in _neon_pointwise_tiles(spec, plan))
+
+
+def pointwise_work(spec: ModelSpec, plan: GraphPlan) -> dict[str, int]:
+    """Count full spatial blocks, including repeated consumers of a shared matrix."""
+    work = {}
+    for key, _, plane, _ in _neon_pointwise_tiles(spec, plan):
+        work[key] = work.get(key, 0) + plane // 8
+    return work
+
+
+def _conv_source(numeric, operators, graph_ops, static_planes=False, regular=None, *,
+                 quad=False, neon_post=False):
     quantized = numeric is not None
     kind = numeric.name if quantized else "fp32"
     source = embedded_source(_TEMPLATES / "graph_conv.c.in")
     if quad and "conv2d" in operators:
         source = embedded_source(_TEMPLATES / "graph_quad.c.in") + "\n" + source
-    values = {"KIND": kind, "TYPE": kind + "_t" if quantized else "float",
+    values = {"NEON_POST": embedded_source(_TEMPLATES / "graph_neon_post.h") if neon_post else "",
+              "KIND": kind, "TYPE": kind + "_t" if quantized else "float",
               "ACC": f"int{numeric.accumulator_bits}_t" if quantized else "float",
               "QUANT": "1" if quantized else "0", "KIND_UPPER": kind.upper(),
               "SCALE_MEMBER": "\n    const float *scales;" if quantized else "",
@@ -112,7 +118,7 @@ def _conv_source(numeric, operators, graph_ops, static_planes=False, regular=Non
     return source
 
 
-def _arm_conv_source(spec, plan):
+def _arm_conv_source(spec, plan, partitions):
     """Test each distinct eligible geometry at compile time using the kernel's own rule."""
     shapes = set()
     pointwise = False
@@ -121,7 +127,7 @@ def _arm_conv_source(spec, plan):
     for index, node in enumerate(spec.metadata["nodes"]):
         if index in plan.floating or node["op"] not in {"conv1d", "conv2d"}:
             continue
-        _, spatial, _ = _spatial_config(spec, node)
+        _, spatial, _ = spatial_config(spec, node)
         _, iw, _, ow, kh, kw, sy, sx, py, px, _, dx = spatial
         pointwise |= kh == kw == sy == sx == 1 and py == px == 0
         if kh == kw == 3 and sx == dx == px == 1 and 4 <= iw <= 9:
@@ -140,6 +146,9 @@ def _arm_conv_source(spec, plan):
                        "#define GRAPH_HAS_DSP_TAPS 1", "#else",
                        "#define GRAPH_HAS_SCALAR_TAPS 1", "#endif"))
     source = embedded_source(_TEMPLATES / "graph_arm_conv.h")
+    if partitions:
+        partitions += "\n\n" + embedded_source(_TEMPLATES / "graph_neon_groups.h")
+    source = source.replace("/* GRAPH_INT16_PARTITIONS */", partitions)
     source = source.replace("/* GRAPH_MODEL_WINDOWS */", "\n".join(guards))
     return source.replace("/* GRAPH_PADDED_THREE */",
                           f"#define GRAPH_PADDED_THREE {int(padded_three)}")
@@ -154,7 +163,7 @@ def _compact_q28_windows(spec, indices):
         node = spec.metadata["nodes"][index]
         if node["op"] != "conv2d":
             return False
-        _, spatial, channels = _spatial_config(spec, node)
+        _, spatial, channels = spatial_config(spec, node)
         ih, iw, _, _, kh, kw, sy, sx, py, px, dy, dx = spatial
         # Do not duplicate the fallback loops for irregular windows or large planes.
         if not (4 <= iw <= 9 and 4 <= ih <= 9 and sy == sx == dy == dx == 1):
@@ -183,7 +192,7 @@ def _row_width(spec, indices, *, separable=False):
     for pos, i in enumerate(indices):
         if nodes[i]["op"] != "conv2d":
             return 0
-        _, spatial, channels = _spatial_config(spec, nodes[i])
+        _, spatial, channels = spatial_config(spec, nodes[i])
         h, w, oh, ow, kh, kw, sy, sx, py, px, dy, dx = spatial
         batch, inputs, outputs, groups = channels
         if (batch != 1 or max(inputs, outputs) > 32 or w not in (4, 8)
@@ -210,7 +219,7 @@ def _centered_windows(spec, plan, goal):
     for i, node in enumerate(spec.metadata["nodes"]):
         if node["op"] != "conv2d":
             continue
-        _, shape, _ = _spatial_config(spec, node)
+        _, shape, _ = spatial_config(spec, node)
         width, k, stride = shape[1], shape[4], shape[7]
         if (k, stride) not in ((3, 1), (5, 1), (5, 2)) or width < 4 * stride:
             continue
@@ -302,6 +311,45 @@ def _schedule_rows(spec, plan, flags, indices, target):
         flags["VECTOR_ROWS"] = True
 
 
+def _schedule_neon_patches(spec, plan, flags, regular_convs):
+    """Select small NCHW patches only for static, materialized input planes."""
+    if not (plan.scales and flags.get("NEON_CANDIDATE")) or plan.has_resize_window:
+        return
+
+    nodes = spec.metadata["nodes"]
+    for index in (*plan.plane_outputs, *regular_convs):
+        if nodes[index]["op"] != "conv2d":
+            continue
+        _, spatial, channels = spatial_config(spec, nodes[index])
+        _, _, oh, ow, kh, kw, sy, sx, py, px, dy, dx = spatial
+        batch, inputs, outputs, groups = channels
+        if (batch == groups == 1 and inputs <= 4 and outputs >= 8 and ow >= 7
+                and kh == kw == 3 and sx == 2 and dy == dx == 1):
+            flags["NEON_PLANE_PATCH"] = True
+            if index not in plan.plane_outputs:
+                flags["NEON_INPUT_PATCH"] = True
+        if (batch == 1 and inputs == outputs == groups and groups > 1
+                and kh == kw and kw in (3, 5) and sx == sy and sx in (1, 2)
+                and px == py == kw // 2 and dx == dy == 1 and min(oh, ow) >= 7):
+            flags["NEON_DEPTH_PATCH"] = True
+
+
+def _schedule_gate_tables(flags, plan, nodes):
+    """Emit tables only for a possible full-sized dynamic gate.
+
+    The C guard also checks the actual retained prefix after recomputation.
+    Pool relocation can consume the spare bytes and must stay on the scalar path.
+    """
+    minimum = 256
+    if plan.direct_pool is not None:
+        return
+    for index, edge in plan.q28.items():
+        if (edge.activation in ("silu", "hardswish")
+                and math.prod(nodes[index]["shape"]) >= minimum):
+            flags["GATE_TABLE_MIN"] = minimum
+            return
+
+
 def _schedule_dense(flags, candidates):
     """Omit the mixed dispatch and its constant field on uniform graphs."""
     layers = candidates["kernel_candidates"].get("dense_layers", ())
@@ -312,7 +360,8 @@ def _schedule_dense(flags, candidates):
         flags["M7_MIXED_PAIR" if False in choices else "M7_DENSE_PAIR"] = True
 
 
-def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
+def kernel_source(spec, precision, wide_rescale, plan, target, *, goal, dense_panels=False,
+                  partitions=""):
     nodes = spec.metadata["nodes"]
     ops = {node["op"] for node in nodes}
     float_nodes = plan.floating
@@ -352,6 +401,9 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
     if (goal != "flash" and precision in ("int8", "both")
             and (target == "auto" or (arm and arm.backend == "neon"))):
         flags["NEON_CANDIDATE"] = True
+        if (not wide_rescale and flags["HARDSWISH"]
+                and any(post for _, _, _, post in _neon_pointwise_tiles(spec, plan))):
+            flags["NEON_AFFINE_HSWISH"] = True
         if goal == "speed":
             flags["NEON_SPEED"] = True
     if plan.unsigned_head is not None:
@@ -432,6 +484,14 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
         regular_convs = [i for i, edge in plan.q28.items()
                          if nodes[i]["op"] != "linear" and not (plan.scales and edge.pool is not None)]
         flags["Q28_POINTWISE"] = bool(families["pointwise"])
+        _schedule_neon_patches(spec, plan, flags, regular_convs)
+        # An unused window epilogue can push a pointwise-only graph past GCC's
+        # inlining threshold. Keep the scalar edge path for every geometry.
+        if plan.scales and flags.get("NEON_CANDIDATE"):
+            pointwise = set(families["pointwise"])
+            if any(nodes[i]["name"] not in pointwise and nodes[i]["shape"][-1] >= 8
+                   for i in regular_convs):
+                flags["NEON_WINDOW_WRITE"] = True
         for i in plan.q28:
             node = nodes[i]
             if node["op"] == "linear" or node["shape"][-1] < 4:
@@ -469,6 +529,9 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
                 flags["NEON_SPATIAL_PACK"] = True
             flags["Q28_REPLAY"] = bool(plan.recompute)
             flags["Q28_GATES"] = bool(graph_q28.gate_nodes(plan))
+            if goal != "flash" and (flags.get("NEON_CANDIDATE")
+                                    or (dsp and (target == "auto" or (arm and arm.schedule == 7)))):
+                _schedule_gate_tables(flags, plan, nodes)
             for op in ("silu", "hardswish", "hardsigmoid", "abs", "relu6", "tanh", "sigmoid"):
                 flags["Q28_" + op.upper()] = any(e.activation == op for e in plan.q28.values())
         flags.update(Q28_STATIC=bool(plan.scales),
@@ -515,6 +578,7 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
             for node in nodes if node["op"] in ADAPTIVE_AVG
             for src, dst in zip(tensor_shape(spec, node["inputs"][0])[2:], node["shape"][2:])
         )
+    specialization_flags(spec, plan, flags)
     code = ["\n".join(f"#define GRAPH_{name} {int(value)}" for name, value in flags.items())]
     if plan.scratch or plan.q28:
         code.append(
@@ -546,6 +610,8 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
             ))
         dot = embedded_source(_TEMPLATES / "graph_dot.h")
         code.append(dot.replace('#include "graph_arm.h"', ""))
+        if dense_panels:
+            code.append(embedded_source(_TEMPLATES / "graph_dense_panel.h"))
     if flags.get("MIXED"):
         code.append(embedded_source(_TEMPLATES / "graph_mixed.h"))
     code.append(embedded_source(_TEMPLATES / "graph_spatial.h"))
@@ -586,7 +652,7 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
     quad = bool(windows)
     if (precision != "fp32" and integer & {"conv1d", "conv2d"}
             and (arm_simd or flags.get("COMPACT_POOL_ROWS"))):
-        code.append(_arm_conv_source(spec, plan))
+        code.append(_arm_conv_source(spec, plan, partitions))
     if flags.get("FIVE_WINDOWS"):
         code.append(embedded_source(_TEMPLATES / "graph_five.h"))
     if quad and "conv2d" in floating:
@@ -603,26 +669,46 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal):
                    if i not in float_nodes and i not in plan.q28 and i not in plan.plane_outputs
                    and node["params"].get("weight") not in promoted}
         code.append(_conv_source(plan.numeric, integer, ops, flags["STATIC_PLANES"], regular,
-                                 quad=quad))
+                                 quad=quad, neon_post=flags.get("NEON_AFFINE_HSWISH", False)))
+    if flags.get("NEON_PLANE_PATCH"):
+        code.append(embedded_source(_TEMPLATES / "graph_neon_patch.h"))
+    if "PATCH_TAPS" in flags:
+        code.append(embedded_source(_TEMPLATES / "graph_arm_patch.h"))
     if plan.plane_outputs:
         code.append(embedded_source(_TEMPLATES / "graph_planes.c.in"))
     if plan.per_channel - plan.q28.keys():
         depthwise = embedded_source(_TEMPLATES / "graph_depthwise.h")
         code.append(depthwise.replace("@KIND@", plan.numeric.name))
     if plan.q28:
+        patches = flags.get("NEON_DEPTH_PATCH") or flags.get("NEON_INPUT_PATCH")
         if flags["Q28_TILES"]:
             code.append(embedded_source(_TEMPLATES / "graph_int8_tile.h"))
+        elif patches:
+            # A seven-column plane has no complete interior tile. Only the
+            # padded AArch64 path can use the existing row dot product here.
+            code.extend(("#if defined(GRAPH_NEON_A64)",
+                         embedded_source(_TEMPLATES / "graph_int8_tile.h"), "#endif"))
         row_paths = ("VECTOR_ROWS", "NEON_ROWS", "NEON_SEPARABLE_ROWS", "NEON_STRIPS", "FIVE_POOL")
         if any(flags.get(key) for key in row_paths):
             code.append(embedded_source(_TEMPLATES / "graph_vector_rows.h"))
         fixed = embedded_source(_TEMPLATES / "graph_q28.h")
+        spatial = embedded_source(_TEMPLATES / "graph_neon_spatial.h") if patches else ""
+        fixed = fixed.replace("/* GRAPH_NEON_SPATIAL */", spatial)
+        if flags.get("SITE_PATCH") or flags.get("SITE_PATCH_M7") or flags.get("RING_BYTES"):
+            fixed = fixed.replace("/* GRAPH_ARM_SPATIAL */",
+                                  embedded_source(_TEMPLATES / "graph_arm_spatial.h"))
         panel = "#define GRAPH_PANEL_ENABLED 0"
         if "dsp_panel" in candidates["kernel_candidates"] and dsp:
             panel = embedded_source(_TEMPLATES / "graph_pointwise.h").rstrip()
         code.append(fixed.replace("/* GRAPH_POINTWISE_PANEL */", panel))
+        if plan.arm_gates:
+            code.append(embedded_source(_TEMPLATES / "graph_channel_gate.h"))
         if not plan.scales:
             code.append(embedded_source(LIBRARY / "src/kernels/nn_requant.h"))
-            code.append(embedded_source(_TEMPLATES / "graph_dynamic.h"))
+            dynamic = embedded_source(_TEMPLATES / "graph_dynamic.h")
+            gates = (embedded_source(_TEMPLATES / "graph_gate_table.h").rstrip()
+                     if "GATE_TABLE_MIN" in flags else "")
+            code.append(dynamic.replace("/* GRAPH_GATE_TABLE */", gates))
             if any(graph_q28.pool3_eligible(spec, plan, i) for i in plan.q28):
                 code.append(embedded_source(_TEMPLATES / "graph_pool3.h"))
         if plan.static_strips and not dsp:

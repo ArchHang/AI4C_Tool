@@ -7,8 +7,9 @@
 #define AI4C_GRAPH_QUANTIZATION_H_
 
 /* 是否可按位比较、是否能执行浮点指令和是否有整数 DSP 是三个独立条件。 */
-#if GRAPH_ALLOW_M_CORE && (defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_7M__)                  \
-                          || defined(__ARM_ARCH_8M_MAIN__) || defined(__ARM_ARCH_8_1M_MAIN__))     \
+#if GRAPH_ALLOW_M_CORE                                                                             \
+    && (defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_7M__) || defined(__ARM_ARCH_8M_MAIN__)     \
+        || defined(__ARM_ARCH_8_1M_MAIN__))                                                        \
     && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE)                                         \
     && (!defined(NN_FORCE_SCALAR) || !NN_FORCE_SCALAR)
 #define GRAPH_ARM_M_TARGET 1
@@ -43,11 +44,10 @@ typedef int32_t graph_acc_t;
 /* M 核和 AArch32 共用无符号峰值扫描。前者可以省去软件浮点比较，后者允许 GCC 向量化。
  * 显式开启时要求 binary32 和整数的存储顺序相同，舍入模式为就近取偶。 */
 #ifndef NN_GRAPH_FAST_DYNAMIC
-#if (GRAPH_ARM_M_TARGET || (defined(GRAPH_ARM_WIDE) && !defined(__aarch64__)))                    \
-    && defined(__SIZEOF_FLOAT__) && __SIZEOF_FLOAT__ == 4                                         \
-    && defined(__FLT_MANT_DIG__) && __FLT_MANT_DIG__ == 24 && defined(__FLT_MAX_EXP__)             \
-    && __FLT_MAX_EXP__ == 128 && defined(__BYTE_ORDER__)                                           \
-    && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__                                                   \
+#if (GRAPH_ARM_M_TARGET || (defined(GRAPH_ARM_WIDE) && !defined(__aarch64__)))                     \
+    && defined(__SIZEOF_FLOAT__) && __SIZEOF_FLOAT__ == 4 && defined(__FLT_MANT_DIG__)             \
+    && __FLT_MANT_DIG__ == 24 && defined(__FLT_MAX_EXP__) && __FLT_MAX_EXP__ == 128                \
+    && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__                        \
     && (!defined(__FLOAT_WORD_ORDER__) || __FLOAT_WORD_ORDER__ == __BYTE_ORDER__)
 #define NN_GRAPH_FAST_DYNAMIC 1
 #else
@@ -205,6 +205,27 @@ static inline graph_code_t graph_symmetric_code(float input, float scale)
 
 static inline void graph_encode(const float *input, size_t count, graph_code_t *codes, float scale)
 {
+#if defined(GRAPH_LIMIT_ENCODING_UNROLL) && defined(GRAPH_ARM_NEON) && GRAPH_ARM_NEON             \
+    && defined(GRAPH_Q28_STATIC) && GRAPH_Q28_STATIC && !GRAPH_INT16                              \
+    && (!defined(NN_GRAPH_NEON_TUNE) || NN_GRAPH_NEON_TUNE)
+    const float32x4_t upper = vdupq_n_f32(GRAPH_CODE_LIMIT);
+    const float32x4_t lower = vnegq_f32(upper);
+    const float32x4_t step = vdupq_n_f32(scale);
+
+    /* 浮点边界保留逐元素除法、限幅和就近取偶。只对完整块执行向量读写。 */
+    while (count >= 8u) {
+        const float32x4_t a = vdivq_f32(vld1q_f32(input), step);
+        const float32x4_t b = vdivq_f32(vld1q_f32(input + 4), step);
+        const int32x4_t x = vcvtnq_s32_f32(vmaxq_f32(lower, vminq_f32(upper, a)));
+        const int32x4_t y = vcvtnq_s32_f32(vmaxq_f32(lower, vminq_f32(upper, b)));
+
+        vst1_s8(codes, vmovn_s16(vmovn_high_s32(vmovn_s32(x), y)));
+        input += 8;
+        codes += 8;
+        count -= 8u;
+    }
+
+#endif
 #if defined(GRAPH_LIMIT_ENCODING_UNROLL)
 #pragma GCC unroll 2
 #endif
@@ -213,11 +234,10 @@ static inline void graph_encode(const float *input, size_t count, graph_code_t *
     }
 }
 
-static inline float graph_quantize_limit(const float *input, size_t count, graph_code_t *codes,
-                                         float limit)
+/* 仅供使用同一平面实测峰值的动态编码调用。输入已检查，步长有正下限。 */
+static inline void graph_encode_dynamic(const float *input, size_t count, graph_code_t *codes,
+                                        float scale)
 {
-    const float scale = graph_scale_for_limit(input, count, limit);
-
 #if NN_GRAPH_FAST_DYNAMIC
     /* 步长来自同一向量且有正下限。两次除法的最坏舍入偏差远低于半个码，
      * 所以无需逐项限幅。静态步长和其他来源的步长仍由 graph_encode 限幅。 */
@@ -231,6 +251,14 @@ static inline float graph_quantize_limit(const float *input, size_t count, graph
 #else
     graph_encode(input, count, codes, scale);
 #endif
+}
+
+static inline float graph_quantize_limit(const float *input, size_t count, graph_code_t *codes,
+                                         float limit)
+{
+    const float scale = graph_scale_for_limit(input, count, limit);
+
+    graph_encode_dynamic(input, count, codes, scale);
 
     return scale;
 }

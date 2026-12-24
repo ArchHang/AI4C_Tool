@@ -31,7 +31,9 @@ class GraphPlan:
     reused: dict
     peaks: dict
     numeric: QuantizationFormat = INT8
-    input_consumer: int = 0
+    # -1 means a branched input or no private consumer, never node zero.
+    input_consumer: int = -1
+    direct_planes: int = 0
     sequence_input: bool = False
     state_only: bool = False
     recurrent: dict = field(default_factory=dict)
@@ -62,6 +64,14 @@ class GraphPlan:
     stage_observer: StageObserver | None = field(default=None, repr=False, compare=False)
     # Private ReLU producer using all 256 byte codes for the final Linear.
     unsigned_head: int | None = None
+    # Optional, budgeted table for the single full-range ReLU reader.
+    head_offset_bytes: int = 0
+    # Filled only on an export copy after the final fixed-point coefficients exist.
+    coefficient_bits: dict[int, tuple[int, int]] = field(default_factory=dict)
+    # Fixed, materialized convolutions eligible for a direct Arm kernel at export.
+    arm_sites: dict[int, str] = field(default_factory=dict)
+    # Broadcast multiplies keyed by output node, with the small input as value.
+    arm_gates: dict[int, int] = field(default_factory=dict)
 
     @cached_property
     def resize_convs(self):
@@ -157,14 +167,20 @@ class GraphPlan:
     def shared_producers(self):
         return frozenset(self.reused.values())
 
+    @property
+    def reads_external_input(self) -> bool:
+        """Only private readers can omit the floating input allocation."""
+        return self.direct_input or self.sequence_input or self.direct_planes > 0
+
     def describe(self, nodes):
         def names(indices):
             return [nodes[i]["name"] for i in indices]
 
         return {
-            "direct_input": self.direct_input or self.sequence_input,
+            "direct_input": self.reads_external_input,
+            "direct_input_planes": self.direct_planes,
             "input_consumer": (nodes[self.input_consumer]["name"]
-                               if self.direct_input or self.sequence_input else None),
+                               if self.reads_external_input else None),
             "sequence_input": self.sequence_input,
             "state_only": self.state_only,
             "conv_epilogues": [names([i, *tail]) for i, tail in self.fused.items()
@@ -290,7 +306,8 @@ def make_plan(spec, precision, fp32_depthwise=False, depthwise_per_channel=None)
             if rows > 1:
                 dense_rows[index] = (rows, shape[-1])
     return GraphPlan(floating, per_channel, direct, fused, deferred, reused, peaks,
-                     numeric=numeric, input_consumer=consumer or 0, sequence_input=sequence,
+                     numeric=numeric, input_consumer=consumer if consumer is not None else -1,
+                     sequence_input=sequence,
                      state_only=sequence and graph_stream.state_only(spec), dense_rows=dense_rows)
 
 

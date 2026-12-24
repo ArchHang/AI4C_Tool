@@ -677,6 +677,17 @@ typedef struct graph_pack_span {
 #define GRAPH_NEON_PACK 1
 #endif
 
+/* 累加区全部消费后才允许建表。直接池化布局不保证有连续的空闲尾区。 */
+#if defined(GRAPH_GATE_TABLE_MIN) && !GRAPH_Q28_DIRECT_POOL
+#if GRAPH_USE_ARM_DSP && NN_GRAPH_M_CORE == 7 && !defined(__OPTIMIZE_SIZE__)                       \
+    && !defined(GRAPH_U8_HEAD)
+#define GRAPH_M7_GATE_PACK 1
+#endif
+#if defined(GRAPH_M7_GATE_PACK) || defined(GRAPH_NEON_A64)
+#define GRAPH_DEFER_GATE 1
+#endif
+#endif
+
 #if GRAPH_USE_ARM_DSP || GRAPH_PACK_REFERENCE
 /* 半步已经加进偏置。低字为零表示恰好在中点，只有高字为奇数
  * 时才减一，正负值都舍入到偶数。通过无符号移位提取高字。 */
@@ -733,8 +744,8 @@ static inline int32x4_t graph_neon_round4(const int8_t *source, int32_t gain, in
 /* 允许在累加区原位压缩。读完八个点积再写八个字节，尾部交给通用编码。
  * 在收窄前显式限幅，避免改变处理器的累积饱和标志。 */
 static GRAPH_PACK_INLINE void graph_neon_pack(const graph_pack_span_t *span,
-                                               const graph_q28_filter_t *filter,
-                                               int32_t gain, int64_t bias)
+                                              const graph_q28_filter_t *filter, int32_t gain,
+                                              int64_t bias)
 {
 #if defined(GRAPH_U8_HEAD)
     const int32_t offset = filter->activation == GRAPH_DYN_RELU_U8 ? 128 : 0;
@@ -843,7 +854,8 @@ static GRAPH_DYNAMIC_PACK void graph_q28_pack_channel(const graph_q28_filter_t *
 #if defined(GRAPH_U8_HEAD)
             || filter->activation == GRAPH_DYN_RELU_U8
 #endif
-#if defined(GRAPH_M4_SIGNED_PACK) || (defined(GRAPH_NEON_PACK) && !GRAPH_Q28_RELU)
+#if defined(GRAPH_M4_SIGNED_PACK) || defined(GRAPH_M7_GATE_PACK)                                   \
+    || (defined(GRAPH_NEON_PACK) && !GRAPH_Q28_RELU)
             || filter->activation == GRAPH_DYN_IDENTITY
 #endif
 #if defined(GRAPH_NEON_A64) && GRAPH_Q28_ABS && defined(GRAPH_NEON_PACK)
@@ -883,7 +895,7 @@ static GRAPH_DYNAMIC_PACK void graph_q28_pack_channel(const graph_q28_filter_t *
             *buffer++ = filter->activation == GRAPH_DYN_RELU_U8
                             ? (int8_t)((int32_t)__usat(code, 8) - 128)
                             : (int8_t)__usat(code, 7);
-#elif defined(GRAPH_M4_SIGNED_PACK)
+#elif defined(GRAPH_M4_SIGNED_PACK) || defined(GRAPH_M7_GATE_PACK)
             *buffer++ = filter->relu ? (int8_t)__usat(code, 7)
                                      : (int8_t)__ssat(code < -127 ? -127 : code, 8);
 #else
@@ -913,35 +925,7 @@ static GRAPH_DYNAMIC_PACK void graph_q28_pack_channel(const graph_q28_filter_t *
     }
 }
 
-#if defined(GRAPH_NEON_A64) && (GRAPH_Q28_SILU || GRAPH_Q28_HARDSWISH) && !GRAPH_Q28_DIRECT_POOL
-#define GRAPH_DEFER_GATE 1
-
-/* 每层仅建一次门控表。输入是该层已完成取整的有符号码，正负两侧都按原算法处理。 */
-static inline void graph_neon_apply_gate(const graph_q28_filter_t *filter,
-                                         const graph_q28_scale_t *scale, int8_t *codes,
-                                         size_t count)
-{
-    int8_t *table = codes + count;
-
-#if GRAPH_Q28_SILU
-    if (filter->activation == GRAPH_DYN_SILU) {
-        nn_build_silu_s8_table(scale->silu_key, table);
-    }
-
-#endif
-#if GRAPH_Q28_HARDSWISH
-    if (filter->activation == GRAPH_DYN_HARDSWISH) {
-        for (int32_t k = -128; k <= 127; k++) {
-            table[k + 128] = graph_q28_gate(filter, scale, (int8_t)k);
-        }
-    }
-
-#endif
-    for (size_t i = 0; i < count; i++) {
-        codes[i] = table[128 + (int32_t)codes[i]];
-    }
-}
-#endif
+/* GRAPH_GATE_TABLE */
 
 static void graph_q28_pack(const graph_q28_filter_t *filter, graph_q28_scale_t *scale,
                            int8_t *buffer, graph_q28_layout_t layout, float peak)
@@ -963,8 +947,9 @@ static void graph_q28_pack(const graph_q28_filter_t *filter, graph_q28_scale_t *
     /* 大平面先生成有符号编码。等全部累加值都已消费后，再复用空出的
      * 3 × count 字节建表。表以本次输出步长生成，不跨层、跨帧共享。 */
     const size_t count = (size_t)layout.batches * layout.channels * layout.plane;
-    const int32_t use_table = (filter->activation == GRAPH_DYN_SILU && count >= 256u)
-                              || (filter->activation == GRAPH_DYN_HARDSWISH && count >= 512u);
+    const int32_t use_table =
+        count >= GRAPH_GATE_TABLE_MIN
+        && (filter->activation == GRAPH_DYN_SILU || filter->activation == GRAPH_DYN_HARDSWISH);
     int8_t *codes = buffer;
     const graph_q28_filter_t *original = filter;
     graph_q28_filter_t linear;
@@ -994,7 +979,7 @@ static void graph_q28_pack(const graph_q28_filter_t *filter, graph_q28_scale_t *
 
 #if defined(GRAPH_DEFER_GATE)
     if (use_table) {
-        graph_neon_apply_gate(original, scale, codes, count);
+        graph_apply_gate(original, scale, codes, count);
     }
 #endif
 }

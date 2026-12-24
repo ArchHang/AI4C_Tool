@@ -385,6 +385,25 @@ def preferred_shift(bound: int) -> int:
     return min(48, max(32, required))
 
 
+def compact_coefficients(rows: np.ndarray) -> tuple[np.ndarray, tuple[int, int]]:
+    """Pack signed columns losslessly, keeping the low word first regardless of host ABI."""
+    table = np.asarray(rows, dtype=np.int64).reshape(-1, 2)
+    gain, bias = table.T
+
+    def width(column):
+        return 32 if int(column.min()) >= -(1 << 31) and int(column.max()) < 1 << 31 else 64
+
+    bits = width(gain), width(bias)
+    if bits == (64, 64):
+        return table, bits
+    words = []
+    for column, size in zip((gain, bias), bits):
+        words.append(column.astype(np.int32))
+        if size == 64:
+            words.append((column >> 32).astype(np.int32))
+    return np.column_stack(words), bits
+
+
 def constants(spec, plan, weights, calibration, peaks, samples, affine_rows, *,
               adaptive=False, fraction_bits=None, preferred=28):
     """Emit tables in graph order, propagating adjusted scales to all readers."""
@@ -482,7 +501,8 @@ def constants(spec, plan, weights, calibration, peaks, samples, affine_rows, *,
                 yield f"q28_mix_{unit.readers[0]}", np.array([skip], dtype=np.int64)
 
 
-def stage(nodes: list, i: int, unit: Unit, buffers: dict[int, str]) -> str:
+def stage(nodes: list, i: int, unit: Unit, buffers: dict[int, str], *,
+          gate: int | None = None) -> str:
     """Emit a byte-domain merge or nonoverlapping average with one rounding."""
     node = nodes[i]
     dst = buffers[i]
@@ -509,6 +529,22 @@ def stage(nodes: list, i: int, unit: Unit, buffers: dict[int, str]) -> str:
                  f"                        + q28_mix_{i}[1] * {right}")
     else:
         value = f"q28_mix_{i}[0] * ({left} * {right})"
-    return (f"for (size_t i = 0; i < {prod(node['shape'])}u; i++) {{\n"
-            f"    const int64_t value = {value};\n\n"
-            f"    {dst}[i] = graph_q28_code(value, {relu});\n}}")
+    scalar = (f"for (size_t i = 0; i < {prod(node['shape'])}u; i++) {{\n"
+              f"    const int64_t value = {value};\n\n"
+              f"    {dst}[i] = graph_q28_code(value, {relu});\n}}")
+    if gate is None:
+        return scalar
+
+    data = next(source for source in sources if source != gate)
+    planes, area = prod(node["shape"][:2]), prod(node["shape"][2:])
+    # The coefficient is a constant array entry. Leave wider gains on the
+    # original INT64 path, even when other gates in this graph fit in INT32.
+    return (
+        "#if defined(GRAPH_CHANNEL_GATE)\n"
+        f"if (GRAPH_LAYER_AUTO({i}) && q28_mix_{i}[0] >= INT32_MIN "
+        f"&& q28_mix_{i}[0] <= INT32_MAX) {{\n"
+        f"    const graph_gate_t gate = {{{planes}u, {area}u, (int32_t)q28_mix_{i}[0]}};\n\n"
+        f"    graph_channel_gate(&gate, {buffers[gate]}, {buffers[data]}, {dst});\n"
+        "} else\n#endif\n{\n"
+        + "\n".join("    " + line if line else "" for line in scalar.splitlines()) + "\n}"
+    )

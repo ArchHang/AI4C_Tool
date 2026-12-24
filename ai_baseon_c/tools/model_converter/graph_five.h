@@ -8,19 +8,29 @@
 #if !defined(__OPTIMIZE_SIZE__) && NN_GRAPH_USE_WINDOW == 2                                        \
     && (!defined(NN_GRAPH_USE_Q28_TILES) || NN_GRAPH_USE_Q28_TILES)                                \
     && (defined(GRAPH_NEON_WINDOWS)                                                                \
-        || (GRAPH_USE_ARM_DSP && !GRAPH_LAYER_MIX && GRAPH_FIVE_STEP != 1))
+        || (GRAPH_USE_ARM_DSP && !GRAPH_LAYER_MIX                                                  \
+            && (GRAPH_FIVE_STEP != 1 || defined(__ARM_ARCH_7EM__))))
 #define GRAPH_USE_FIVE 1
 
 #if !GRAPH_FIVE_ONLY || !defined(GRAPH_NEON_WINDOWS) || defined(GRAPH_FIVE_OUTPUT)
-/* 混合图保留通用窗口。只有导出器证明整图卷积都匹配时，才省去逐层判断。 */
-static inline int32_t graph_five_matches(const graph_spatial_t *s)
+/**
+ * @brief 检查当前层的分组、几何和尾列能否使用四列或八列窗口。
+ * @param[in] cfg 已验证的卷积配置，含每组输入通道数的计算参数。
+ * @return 满足当前编译后端的适用条件时返回非零值。
+ */
+static inline int32_t graph_five_matches(const graph_conv_t *cfg)
 {
-    const int32_t stride_two = s->stride_x == 2 && s->width >= 16;
+    const graph_spatial_t *s = &cfg->spatial;
+
 #if defined(GRAPH_NEON_WINDOWS)
-    const int32_t valid = stride_two || (s->stride_x == 1 && s->width >= 4);
+    const int32_t valid = (s->stride_x == 2 && s->width >= 16)
+                          || (s->stride_x == 1 && s->width >= 4);
+#elif GRAPH_FIVE_STEP == 1
+    /* 首层或逐通道卷积每组只有一个输入平面时，通用窗口开销更低。 */
+    const int32_t valid = cfg->inputs > cfg->groups && s->stride_x == 1 && s->width >= 4;
 #else
-    /* DSP 只在完整四列上使用步长 2 的双半字乘加，避免重复计算短尾。 */
-    const int32_t valid = stride_two && s->output_width % 4 == 0;
+    /* 双步 DSP 窗口只处理完整的四列。 */
+    const int32_t valid = s->stride_x == 2 && s->width >= 16 && s->output_width % 4 == 0;
 #endif
 
     return valid && (GRAPH_FIVE_STEP == 0 || GRAPH_FIVE_STEP == s->stride_x)
@@ -126,7 +136,61 @@ typedef struct graph_five_sum {
     int32_t val[4];
 } graph_five_sum_t;
 
-#if GRAPH_FIVE_STEP != 1
+#if GRAPH_FIVE_STEP == 1
+/**
+ * @brief 复用八个相邻输入，更新四个步长为一的输出位置。
+ *
+ * 左右最多各补两个零。每次四字节读取都在当前行内，避免将下一行数据带入尾部。
+ * @param[in] acc 当前四列的累加值。
+ * @param[in] row 第一列输出对应的输入中心，指向当前行的有效位置。
+ * @param[in] tap 当前行的五个有符号权重。
+ * @param[in] x 中心列号，范围为 0 至 width - 4。
+ * @param[in] width 输入行宽，至少四列。
+ * @return 累加当前核行后的四个点积。
+ */
+static inline graph_five_sum_t graph_five_row(graph_five_sum_t acc, const int8_t *row,
+                                              const int8_t *tap, int32_t x, int32_t width)
+{
+    const int32_t remaining = width - x;
+    const uint32_t left = x >= 2 ? graph_load_four(row - 2)
+                                  : graph_load_four(row - x) << (8u * (uint32_t)(2 - x));
+    const uint32_t right = remaining >= 6
+                               ? graph_load_four(row + 2)
+                               : graph_load_four(row + (remaining - 4))
+                                     >> (8u * (uint32_t)(6 - remaining));
+    const uint32_t middle = (left >> 16u) | (right << 16u);
+    const uint32_t weights = graph_load_four(tap);
+    const int16x2_t w02 = __sxtb16((int8x4_t)weights);
+    const int16x2_t w13 = graph_extend_odd(weights);
+    const uint32_t last = (uint16_t)tap[4];
+
+    /* 相邻输出共享同一对输入，依次覆盖 (0,2) 至 (5,7)。 */
+    const int16x2_t p02 = __sxtb16((int8x4_t)left);
+    const int16x2_t p13 = graph_extend_odd(left);
+    const int16x2_t p24 = __sxtb16((int8x4_t)middle);
+    const int16x2_t p35 = graph_extend_odd(middle);
+    const int16x2_t p46 = __sxtb16((int8x4_t)right);
+    const int16x2_t p57 = graph_extend_odd(right);
+
+    acc.val[0] = __smlad(w02, p02, acc.val[0]);
+    acc.val[1] = __smlad(w02, p13, acc.val[1]);
+    acc.val[2] = __smlad(w02, p24, acc.val[2]);
+    acc.val[3] = __smlad(w02, p35, acc.val[3]);
+
+    acc.val[0] = __smlad(w13, p13, acc.val[0]);
+    acc.val[1] = __smlad(w13, p24, acc.val[1]);
+    acc.val[2] = __smlad(w13, p35, acc.val[2]);
+    acc.val[3] = __smlad(w13, p46, acc.val[3]);
+
+    /* 第五项只占一个半字，另一半为零。高低半字分别选中后四个输入之一。 */
+    acc.val[0] = __smlad((int16x2_t)last, p46, acc.val[0]);
+    acc.val[1] = __smlad((int16x2_t)last, p57, acc.val[1]);
+    acc.val[2] = __smlad((int16x2_t)(last << 16u), p46, acc.val[2]);
+    acc.val[3] = __smlad((int16x2_t)(last << 16u), p57, acc.val[3]);
+
+    return acc;
+}
+#else
 /* 四个窗口相隔两个字节。最后一列缺失的输入贡献严格为零。 */
 static inline graph_five_sum_t graph_five_stride2(graph_five_sum_t acc, const int8_t *row,
                                                   const int8_t *tap, int32_t x, int32_t width)
@@ -164,7 +228,7 @@ static inline int32_t graph_five_scan(const graph_conv_t *cfg, const int8_t *inp
     const int32_t channels = cfg->inputs / cfg->groups;
     const int32_t first = win.y < 0 ? -win.y : 0;
     const int32_t last = s->height - win.y < 5 ? s->height - win.y : 5;
-#if defined(GRAPH_NEON_WINDOWS)
+#if defined(GRAPH_NEON_WINDOWS) || GRAPH_FIVE_STEP == 1
     const int32_t step = GRAPH_FIVE_STEP ? GRAPH_FIVE_STEP : s->stride_x;
 #else
     const int32_t step = 2;
@@ -188,10 +252,10 @@ static inline int32_t graph_five_scan(const graph_conv_t *cfg, const int8_t *inp
             const int8_t *row = plane + (win.y + k) * s->width + x;
             const int8_t *tap = weights + ic * 25 + k * 5;
 
-#if !defined(GRAPH_NEON_WINDOWS)
-            acc = graph_five_stride2(acc, row, tap, x, s->width);
-#elif GRAPH_FIVE_STEP == 1
+#if GRAPH_FIVE_STEP == 1
             acc = graph_five_row(acc, row, tap, x, s->width);
+#elif !defined(GRAPH_NEON_WINDOWS)
+            acc = graph_five_stride2(acc, row, tap, x, s->width);
 #else
             if (step == 2) {
                 acc = graph_five_stride2(acc, row, tap, x, s->width);

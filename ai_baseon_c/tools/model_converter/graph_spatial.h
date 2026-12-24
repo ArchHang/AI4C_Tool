@@ -161,6 +161,9 @@ static inline float graph_postprocess(float value, const graph_post_t *post, int
 #endif
 typedef struct graph_dense {
     int32_t rows, inputs, outputs;
+#if defined(GRAPH_NEON_PANEL8)
+    int32_t panel_end; /* 完整的八行块覆盖的输出数。零表示按行存储。 */
+#endif
 #if defined(GRAPH_DENSE_DISPATCH) || defined(GRAPH_DENSE_TRIAL)
     int32_t wide;
 #endif

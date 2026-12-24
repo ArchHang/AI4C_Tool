@@ -350,15 +350,15 @@ static inline int32_t graph_quad_@KIND@(const graph_conv_t *cfg, const @TYPE@ *i
 #else
             const @TYPE@ left = x ? row[-1] : 0;
             const @TYPE@ right = n >= 5 ? row[4] : 0;
-            const @TYPE@ *center = w + k / 2;
+            const @TYPE@ *middle = k == 5 ? w + 1 : w;
 
             if (k == 5) {
                 graph_tap_@KIND@(acc, w[0], x >= 2 ? row[-2] : 0, left, row[0], row[1]);
             }
 
-            graph_tap_@KIND@(acc, center[-1], left, row[0], row[1], row[2]);
-            graph_tap_@KIND@(acc, center[0], row[0], row[1], row[2], row[3]);
-            graph_tap_@KIND@(acc, center[1], row[1], row[2], row[3], right);
+            graph_tap_@KIND@(acc, middle[0], left, row[0], row[1], row[2]);
+            graph_tap_@KIND@(acc, middle[1], row[0], row[1], row[2], row[3]);
+            graph_tap_@KIND@(acc, middle[2], row[1], row[2], row[3], right);
 
             if (k == 5) {
                 graph_tap_@KIND@(acc, w[4], row[2], row[3], right, n >= 6 ? row[5] : 0);

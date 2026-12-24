@@ -15,6 +15,7 @@ from torch import nn
 from test_model_converter import ExportedModel, TEST_BUILD_DIR
 from model_converter import ConversionError, convert_checkpoint, save_graph_checkpoint
 from model_converter.budget import aligned_workspace
+from model_converter.device import DeviceBudget
 from model_converter.graph_memory import Scratch, place_scratch
 from model_studio.analysis import analyze_session, load_session
 from model_studio.services import export_session
@@ -38,6 +39,116 @@ class DeploymentTests(unittest.TestCase):
         native = ExportedModel(folder, session.spec, precision, (opt,))
         self.addCleanup(native.close)
         return native
+
+    def test_static_arm_sites_use_encoded_planes_and_honor_constraints(self):
+        """A nonzero external zero point must not leak into signed convolution taps."""
+        samples = np.random.default_rng(18).normal(size=(6, 3, 8, 8)).astype(np.float32)
+        model = nn.Sequential(
+            nn.Conv2d(3, 8, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(8, 8, 5, padding=2, groups=8), nn.ReLU(),
+            nn.Conv2d(8, 12, 1), nn.ReLU(), nn.Flatten(), nn.Linear(12 * 64, 5),
+        )
+        session = self.capture(model, torch.from_numpy(samples[:1]))
+        np.save(self.data, samples)
+        opts = dict(precision="int8", q28=True, activation_policy="static",
+                    calibration_data=self.data, input_zero_point=73, input_scale=1 / 64)
+        info = convert_checkpoint(self.file, self.package, **opts)
+        self.assertEqual(info["arm_convolutions"]["candidates"],
+                         {"0": "patch", "2": "rows", "4": "panel"})
+        source = (self.package / "model.c").read_text(encoding="utf-8")
+        self.assertIn("#define GRAPH_PATCH_TAPS 27", source)
+        self.assertIn("#define GRAPH_RING_PITCH5 32", source)
+        self.assertIn("#define GRAPH_RING_BYTES 160", source)
+        self.assertIn("GRAPH_LAYER_AUTO(2)", source)
+        for key, policy in (
+            ("portable", {"runtime_target": "portable"}),
+            ("size", {"optimize": "flash"}),
+            ("stack", {"device": DeviceBudget(device_ram_bytes=65536, stack_bytes=512)}),
+            ("m4", {"runtime_target": "cortex-m4-no-dsp"}),
+        ):
+            with self.subTest(key=key):
+                result = convert_checkpoint(self.file, self.root / key, **opts, **policy)
+                self.assertNotIn("arm_convolutions", result)
+                self.assertEqual(result["parameter_bytes"], info["parameter_bytes"])
+
+        native = self.native(self.package, session)
+        portable = self.native(self.root / "portable", session)
+        zero_path = self.root / "zero"
+        convert_checkpoint(self.file, zero_path, **{**opts, "input_zero_point": 0})
+        zero = self.native(zero_path, session)
+        for value in range(256):
+            frame = np.full(samples[0].size, value, dtype=np.uint8)
+            decoded = frame.astype(np.float32) / 64
+            result = native.run(frame, "run_int8")
+            np.testing.assert_array_equal(result, portable.run(frame, "run_int8"))
+            np.testing.assert_array_equal(result, native.run(decoded - 73 / 64, "run_quantized"))
+            np.testing.assert_array_equal(zero.run(frame, "run_int8"), zero.run(decoded, "run_quantized"))
+
+        # Shift the interface bytes, keeping the decoded pixels and padded edges identical.
+        pixels = np.arange(samples[0].size, dtype=np.uint8) % 183
+        np.testing.assert_array_equal(zero.run(pixels, "run_int8"),
+                                      native.run(pixels + 73, "run_int8"))
+
+    def test_static_channel_gate_uses_only_complete_planes(self):
+        """An odd seven-column tail must not read the next channel or change the layout."""
+        class Gate(nn.Module):
+            def __init__(self, reverse):
+                super().__init__()
+                self.reverse = reverse
+                self.features = nn.Conv2d(3, 8, 1)
+                self.gate = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Conv2d(8, 8, 1),
+                                          nn.Hardsigmoid())
+                self.project = nn.Conv2d(8, 4, 1)
+
+            def forward(self, x):
+                y = self.features(x)
+                g = self.gate(y)
+                return self.project(y * g if self.reverse else g * y)
+
+        samples = torch.randn(4, 3, 7, 7)
+        np.save(self.data, samples.numpy())
+        opts = dict(precision="int8", activation_policy="static", q28=True,
+                    calibration_data=self.data)
+        for reverse in (False, True):
+            session = self.capture(Gate(reverse), samples[:1])
+            path = self.root / f"gate-{reverse}"
+            plain = self.root / f"plain-{reverse}"
+            info = convert_checkpoint(self.file, path, **opts)
+            portable = convert_checkpoint(self.file, plain, runtime_target="portable", **opts)
+            gates = info["arm_channel_gates"]["broadcast_input"]
+            self.assertEqual(len(gates), 1)
+            index, source = next(iter(gates.items()))
+            self.assertEqual(info["nodes"][int(index)]["op"], "mul")
+            self.assertEqual(info["nodes"][source]["shape"], [1, 8, 1, 1])
+            self.assertNotIn("arm_channel_gates", portable)
+            self.assertIn("graph_channel_gate(&gate", (path / "model.c").read_text("utf-8"))
+            self.assertNotIn("graph_channel_gate", (plain / "model.c").read_text("utf-8"))
+            a, b = self.native(path, session), self.native(plain, session)
+            for frame in samples.numpy():
+                np.testing.assert_array_equal(a.run(frame, "run_quantized"),
+                                              b.run(frame, "run_quantized"))
+
+    def test_static_arm_sites_reject_unproved_shapes(self):
+        """Check the width limit, a channel multiplier, dilation and odd edges."""
+        for width, stride, dilation, multiplier, route in (
+            (8, 1, 1, 1, "rows"), (9, 2, 1, 1, "rows_m7"),
+            (56, 2, 1, 1, "rows_m7"), (57, 2, 1, 1, None),
+            (8, 1, 2, 1, None), (8, 1, 1, 2, None),
+        ):
+            with self.subTest(width=width, dilation=dilation, multiplier=multiplier):
+                inputs = torch.randn(4, 8, 7, width)
+                model = nn.Sequential(
+                    nn.Conv2d(8, 8 * multiplier, 5, stride=stride, padding=2 * dilation,
+                              dilation=dilation, groups=8),
+                    nn.ReLU(), nn.Conv2d(8 * multiplier, 8, 1), nn.ReLU(), nn.Flatten(),
+                )
+                self.capture(model, inputs[:1])
+                np.save(self.data, inputs.numpy())
+                dest = self.root / f"w{width}_d{dilation}_m{multiplier}"
+                info = convert_checkpoint(self.file, dest, precision="int8", q28=True,
+                                          activation_policy="static", calibration_data=self.data)
+                sites = info.get("arm_convolutions", {}).get("candidates", {})
+                self.assertEqual(sites.get("0"), route)
 
     def test_lp3_range_search_is_bounded_and_repeatable(self):
         x = torch.randn(1, 12, 5, 7)
@@ -77,6 +188,30 @@ class DeploymentTests(unittest.TestCase):
             first = a.run(frame.ravel(), "run_quantized")
             self.assertTrue(np.isfinite(first).all())
             np.testing.assert_array_equal(first, b.run(frame.ravel(), "run_quantized"))
+
+    def test_compact_static_rows_match_wide_package_and_flash_accounting(self):
+        model = nn.Sequential(nn.Conv2d(4, 1024, 1), nn.ReLU(), nn.Conv2d(1024, 3, 1))
+        samples = torch.randn(5, 4, 2, 3)
+        session = self.capture(model, samples[:1])
+        np.save(self.data, samples.numpy())
+        options = dict(precision="int8", activation_policy="static", q28=True,
+                       calibration_data=self.data, flash_budget_bytes=500000)
+        fitted = convert_checkpoint(self.file, self.package, **options)
+        other = self.root / "wide"
+        with patch("model_converter.graph_integer.compact_coefficients",
+                   side_effect=lambda rows: (rows, (64, 64))):
+            wide = convert_checkpoint(self.file, other, **options)
+
+        savings = fitted["coefficient_storage"]["saved_bytes"]
+        self.assertGreaterEqual(savings, 4096)
+        self.assertEqual(wide["parameter_bytes"] - fitted["parameter_bytes"], savings)
+        for field in ("deployment_budget", "resources", "model_budget"):
+            self.assertEqual(fitted[field]["parameter_bytes"], fitted["parameter_bytes"])
+        compact = self.native(self.package, session)
+        original = self.native(other, session)
+        for x in (*samples.numpy(), samples[0].numpy() * 100):
+            np.testing.assert_array_equal(compact.run(x.ravel(), "run_quantized"),
+                                          original.run(x.ravel(), "run_quantized"))
 
     def test_pointwise_full_blocks_without_a_tail(self):
         # GCC 15 checks the bounds of the inlined scalar tail with -O3 -Werror.
@@ -301,6 +436,143 @@ class DeploymentTests(unittest.TestCase):
                     activation_policy="static", calibration_data=self.data,
                 )
                 self.assertNotIn("static_conv1d", report["q28"]["kernel_candidates"])
+
+    def test_neon_triples_prove_extrema_and_group_boundaries(self):
+        from itertools import product
+        from model_converter import graph_groups
+
+        # The negative INT16 endpoint is representable. Its positive mirror is not.
+        rows = np.zeros((12, 16, 1), dtype=np.int8)
+        rows[3, 8:11, 0] = [127, 127, 2]
+        rows[7, 8:11, 0] = [-127, -127, -2]
+        rows[11, :3, 0] = [127, 127, 3]
+        safe = graph_groups._safe_triples(rows)
+        np.testing.assert_array_equal(safe[0], [True, False, False])
+
+        # Independent corner enumeration checks all four rows and both input blocks.
+        corners = np.array(list(product((-128, 127), repeat=3)), dtype=np.int64)
+        rng = np.random.default_rng(246)
+        rows = rng.integers(-127, 128, size=(20, 16, 1, 1), dtype=np.int8)
+        blocks = rows.reshape(5, -1, 8)
+        safe = graph_groups._safe_triples(rows)
+        for triple, actual in zip(graph_groups._TRIPLES, safe, strict=True):
+            dots = blocks[:, :, triple] @ corners.T
+            expected = np.all((dots >= -32768) & (dots <= 32767), axis=(1, 2))
+            np.testing.assert_array_equal(actual, expected)
+
+    def test_neon_triples_search_falls_back_per_quartet(self):
+        from model_converter import graph_groups
+
+        rows = np.zeros((36, 16, 1, 1), dtype=np.int8)
+        rows[:, :3] = 127
+        rows[7, 8:] = -127
+        work = {"p": 1024}
+        plan = graph_groups.select({"p": rows}, work)
+        self.assertEqual(plan.describe()["partitions"], 280)
+        self.assertEqual(plan.describe()["mask_bytes"], 2)
+        self.assertEqual(sorted(plan.order), list(range(8)))
+        self.assertEqual(plan.contiguous, 0)
+        self.assertEqual(plan.hits, 8 * 2 * 1024)
+        np.testing.assert_array_equal(plan.masks["p"], [True, False] + [True] * 7)
+        self.assertEqual(plan.order, graph_groups.select({"p": rows}, work).order)
+
+        self.assertIsNone(graph_groups.select({"p": rows}, {"p": 1}))
+        for invalid in (rows[:-1], rows[:, :-1], rows.astype(np.int16),
+                        np.full_like(rows, -128), np.full_like(rows, 127)):
+            self.assertIsNone(graph_groups.select({"p": invalid}, work))
+
+    def test_neon_pointwise_schedule_is_optional_and_budget_aware(self):
+        model = nn.Sequential(nn.Conv2d(64, 64, 1, groups=2), nn.ReLU(),
+                              nn.Conv2d(64, 64, 1), nn.AdaptiveAvgPool2d(1), nn.Flatten())
+        with torch.no_grad():
+            for layer in (model[0], model[2]):
+                layer.weight.zero_()
+                layer.weight[:, :3] = 0.5
+                layer.weight[4:8] = -0.5
+
+        frames = torch.randn(4, 64, 15, 19)
+        self.capture(model, frames[:1])
+        np.save(self.data, frames.numpy())
+        common = dict(precision="int8", activation_policy="static",
+                      q28=True, calibration_data=self.data)
+        report = convert_checkpoint(self.file, self.package, **common)
+        self.assertGreater(report["neon_pointwise"]["selected_tiles"], 0)
+        self.assertEqual(report["neon_pointwise"]["mask_bytes"], 4)
+        source = (self.package / "model.c").read_text(encoding="utf-8")
+        self.assertIn("static void graph_neon_grouped4(", source)
+        self.assertIn("graph_can_merge(", source)
+
+        for i, setting in enumerate((dict(optimize="flash"), dict(flash_budget_bytes=1000000))):
+            dest = self.root / f"limited{i}"
+            constrained = convert_checkpoint(self.file, dest, **common, **setting)
+            self.assertNotIn("neon_pointwise", constrained)
+            self.assertNotIn("static void graph_neon_grouped4(",
+                             (dest / "model.c").read_text(encoding="utf-8"))
+
+    def test_int8_dot_bounds_cover_partial_sums_and_zero_correction(self):
+        """Check the interval proof independently at every corner of a short dot."""
+        import itertools
+
+        from model_converter import graph_bounds
+
+        rows = np.array([[127, -127, -7], [-127, -127, -127], [127, 0, 127]], dtype=np.int8)
+        proof, correction = graph_bounds.prove(rows, unsigned=True)
+        corners = np.array(list(itertools.product((-128, 0, 127), repeat=3)), dtype=np.int64)
+        raw = corners @ rows.T
+        actual = (corners + 128) @ rows.T
+        np.testing.assert_array_equal(raw + correction, actual)
+        self.assertEqual(proof.raw, (raw.min(), raw.max()))
+        self.assertEqual(proof.centered, (actual.min(), actual.max()))
+        self.assertEqual(proof.pair, (-32512, 32512))
+        self.assertTrue(proof.pair_safe)
+        self.assertEqual(correction.dtype, np.int32)
+
+        # The halfword proof must reject two (-128)*(-128) products.
+        unsafe, _ = graph_bounds.prove(np.array([[-128, -128]], dtype=np.int8))
+        self.assertEqual(unsafe.pair[1], 32768)
+        self.assertFalse(unsafe.pair_safe)
+        limit = (2**31 - 1) // (255 * 127)
+        boundary = np.full((1, limit + 1), 127, dtype=np.int8)
+        graph_bounds.prove(boundary[:, :limit], unsigned=True)
+        with self.assertRaisesRegex(ConversionError, "INT32"):
+            graph_bounds.prove(boundary, unsigned=True)
+
+    def test_unsigned_readout_respects_budget_and_compilation_target(self):
+        """Only a profitable AArch64 candidate may reserve the correction array."""
+        from model_converter import api, deployment, dynamic_trace, graph_emit, graph_resources
+
+        model = nn.Sequential(nn.Linear(7, 135), nn.ReLU(), nn.Linear(135, 17)).eval()
+        save_graph_checkpoint(model, torch.randn(1, 7), self.file)
+
+        def prepare(**settings):
+            options = deployment.DeploymentOptions(
+                precision="int8", q28=True, activation_policy="dynamic", **settings)
+            base, _ = api._prepare(self.file, "auto", None, None, False, options)
+            return base, dynamic_trace.full_range_head(base)
+
+        base, candidate = prepare(runtime_target="auto")
+        extra = 4 * 17
+        size = base.budget["parameter_bytes"]
+        self.assertEqual(candidate.budget["parameter_bytes"], size + extra)
+        self.assertEqual(sum(candidate.payload.values()), size + extra)
+        self.assertEqual(candidate.budget["ram_required_bytes"], base.budget["ram_required_bytes"])
+        self.assertEqual(candidate.layout.memory["parameter_array_bytes"], size + extra)
+        self.assertIsNone(base.layout.plan.unsigned_head)
+        for layout in graph_resources.joint_layouts(
+                candidate.spec, candidate.layout, candidate.budget["workspace_bytes_aligned"]):
+            self.assertEqual(layout.memory["parameter_array_bytes"], size + extra)
+            self.assertEqual(sum(layout.payload.values()), size + extra)
+
+        report = graph_emit.emit_graph(candidate, self.package)
+        self.assertEqual(report["unsigned_relu"]["correction_bytes"], extra)
+        self.assertEqual(report["parameter_bytes"], size + extra)
+        self.assertTrue(report["int8_dot_bounds"])
+        for settings in (dict(flash_budget_bytes=size + extra - 1), dict(optimize="flash"),
+                         dict(runtime_target="portable")):
+            _, compact = prepare(**settings)
+            self.assertEqual(compact.layout.plan.head_offset_bytes, 0)
+            self.assertEqual(compact.budget["parameter_bytes"], size)
+            self.assertIsNotNone(compact.layout.plan.unsigned_head)
 
     @torch.no_grad()
     def test_integer_shift_policy_uses_fitted_weights_and_preserves_replay(self):
@@ -840,6 +1112,7 @@ int32_t check_split(int64_t gain, int64_t bias, int32_t sum, int32_t limit)
                                     activation_policy="static", calibration_data=self.data)
             m = bundle["manifest"]
             self.assertEqual(len(m["q28"]["fused_residuals"]), 1)
+            self.assertNotIn("arm_channel_gates", m)  # A 2×2 plane has no full vector.
             self.assertEqual(list(m["q28"]["lookup_entries"].values()), [1023])
             self.assertEqual(len(m["q28"]["integer_operators"]), len(m["nodes"]) - 1)
             self.assertEqual(bundle["analysis"]["summary"]["deployed_parameter_bytes"],

@@ -9,8 +9,133 @@ typedef struct graph_plane_output {
     const float *steps;
 } graph_plane_output_t;
 
-/* 仅处理单批次、非分组、横向步幅大于一的卷积。沿用原窗口与后处理的顺序，
- * 每完成一次标量激活即编码，避免写回整张浮点图后再扫描一次。 */
+#if defined(GRAPH_SITE_PLANES) && defined(GRAPH_PATCH4_ACTIVE) && GRAPH_SPECIAL_M7
+#define GRAPH_PLANE_DSP4 1
+#endif
+
+#if defined(GRAPH_USE_PLANE_PATCH) || defined(GRAPH_PLANE_DSP4)
+#if GRAPH_SPECIAL_A64 && defined(GRAPH_NEON_POST_INCLUDED) && defined(GRAPH_SITE_PLANES)
+#define GRAPH_PLANE_HARDSWISH8 1
+/**
+ * @brief 将八个已完成仿射和 HardSwish 的值直接量化，保持除法与最近偶数舍入。
+ * @param[in] values 同一输出通道的八个值。
+ * @param[in] step 下游深度卷积该通道的正步长。
+ * @param[out] dst 八个连续的有符号编码。
+ * @return 非有限输入在限幅前返回数据异常。
+ */
+static inline int32_t graph_plane_encode8(const float values[8], float step, int8_t *dst)
+{
+    const float32x4_t scale = vdupq_n_f32(step);
+    const float32x4_t lower = vdupq_n_f32(-127.0f);
+    const float32x4_t upper = vdupq_n_f32(127.0f);
+    int32x4_t codes[2];
+
+    for (int32_t j = 0; j < 2; j++) {
+        const float32x4_t x = vld1q_f32(values + 4 * j);
+        const uint32x4_t bits = vreinterpretq_u32_f32(vabsq_f32(x));
+
+        if (vmaxvq_u32(bits) >= 0x7f800000u) {
+            return CNN_DATA_EXCEPTION;
+        }
+
+        const float32x4_t ratio = vdivq_f32(x, scale);
+
+        codes[j] = vcvtnq_s32_f32(vminq_f32(vmaxq_f32(ratio, lower), upper));
+    }
+
+    const int16x8_t both = vmovn_high_s32(vmovn_s32(codes[0]), codes[1]);
+
+    vst1_s8(dst, vmovn_s16(both));
+
+    return CNN_NORMAL;
+}
+#endif
+
+/**
+ * @brief 先沿空间位置分块，再在通道内沿用浮点后处理和逐通道编码。
+ * @param[in] cfg 已通过面板形状和容量检查的卷积。
+ * @param[in] input 首个输入平面。
+ * @param[in] params 权重、偏置和后处理参数。
+ * @param[in] input_step 输入量化步长。
+ * @param[out] output 含各通道步长的目标平面。
+ * @return 成功返回 CNN_NORMAL，非有限值返回 CNN_DATA_EXCEPTION。
+ */
+static int32_t graph_write_plane_patches(const graph_conv_t *cfg, const int8_t *input,
+                                        const graph_filter_int8_t *params, float input_step,
+                                        graph_plane_output_t output)
+{
+    const graph_spatial_t *s = &cfg->spatial;
+    const size_t plane = (size_t)s->output_height * s->output_width;
+    const int32_t count = cfg->inputs * 9;
+#if defined(GRAPH_PLANE_DSP4)
+    enum { block = 4 };
+    graph_patch4_t patch;
+#else
+    enum { block = 8 };
+    graph_plane_patch_t patch;
+#endif
+
+    for (int32_t y = 0; y < s->output_height; y++) {
+        const int32_t top = y * s->stride_y - s->pad_y;
+
+        for (int32_t x = 0; x < s->output_width;) {
+            const int32_t remaining = s->output_width - x;
+            const int32_t lanes = remaining < block ? remaining : block;
+            const graph_window_t window = {top, x * 2 - s->pad_x, lanes};
+
+#if defined(GRAPH_PLANE_DSP4)
+            graph_patch4_fill(&patch, cfg, input, window);
+#else
+            graph_plane_gather(cfg, input, window, &patch);
+#endif
+
+            for (int32_t oc = 0; oc < cfg->outputs; oc++) {
+                const float bias = params->bias == NULL ? 0.0f : params->bias[oc];
+                int8_t *dst = output.codes + oc * plane + (size_t)y * s->output_width + x;
+                int32_t sums[block] = {0};
+
+#if defined(GRAPH_PLANE_DSP4)
+                graph_patch4_dot(&patch, params->weights + oc * count, count, sums);
+#else
+                graph_plane_dot8(&patch, params->weights + oc * count, count, sums);
+#endif
+
+#if defined(GRAPH_PLANE_HARDSWISH8)
+                if (lanes == 8 && params->post != NULL && params->post->scale != NULL
+                    && params->post->activation == GRAPH_ACT_HARDSWISH) {
+                    float results[8];
+
+                    graph_neon_store_hardswish(params, oc, sums, input_step, results);
+                    if (graph_plane_encode8(results, output.steps[oc], dst) != CNN_NORMAL) {
+                        return CNN_DATA_EXCEPTION;
+                    }
+
+                    continue;
+                }
+
+#endif
+                /* 末块只提交有效列，不改变缩放、激活、有限性检查和舍入的次序。 */
+                for (int32_t i = 0; i < lanes; i++) {
+                    const float scaled = graph_rescale(sums[i], params->scales[oc], input_step);
+                    const float result = graph_postprocess(scaled + bias, params->post, oc);
+
+                    if (!isfinite(result)) {
+                        return CNN_DATA_EXCEPTION;
+                    }
+
+                    dst[i] = graph_symmetric_code(result, output.steps[oc]);
+                }
+            }
+
+            x += lanes;
+        }
+    }
+
+    return CNN_NORMAL;
+}
+#endif
+
+/* 仅处理单批次、非分组、横向步幅大于一的卷积。编码后直接写下游的输入平面。 */
 static int32_t graph_write_planes(const graph_conv_t *cfg, const int8_t *input,
                                   const graph_filter_int8_t *params, float input_step,
                                   graph_plane_output_t output)
@@ -18,6 +143,19 @@ static int32_t graph_write_planes(const graph_conv_t *cfg, const int8_t *input,
     const graph_spatial_t *s = &cfg->spatial;
     const int32_t width = cfg->inputs * s->kernel_height * s->kernel_width;
 
+#if defined(GRAPH_PLANE_DSP4)
+    if (width <= GRAPH_PATCH_TAPS && s->kernel_height == 3 && s->kernel_width == 3
+        && s->stride_x == 2 && s->stride_y == 2 && s->pad_x == 1 && s->pad_y == 1
+        && s->dilation_x == 1 && s->dilation_y == 1 && s->output_width % 4 == 0) {
+        return graph_write_plane_patches(cfg, input, params, input_step, output);
+    }
+
+#elif defined(GRAPH_USE_PLANE_PATCH)
+    if (graph_plane_patch_matches(cfg)) {
+        return graph_write_plane_patches(cfg, input, params, input_step, output);
+    }
+
+#endif
     for (int32_t channel = 0; channel < cfg->outputs; channel++) {
         const int8_t *filter = params->weights + channel * width;
         const float bias = params->bias == NULL ? 0.0f : params->bias[channel];

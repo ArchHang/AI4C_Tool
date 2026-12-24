@@ -31,12 +31,13 @@ SHORT_ROWS = ("rnn-short", "gru-short", "lstm-short", "gru-float")
 RECURRENT = ("rnn", "lstm", "rnn-fixed", "lstm-fixed", "gru-tail", *SHORT_ROWS)
 EIGHT_COLUMNS = ("rows-pool", "rows-depthwise", "rows-odd")
 FIVE_CASES = ("five-mixed", "five-eight", "five-pool", "five-short")
-VECTOR_CASES = ("rows-wide", "point-join", "linear-four", "activations", *FIVE_CASES)
+STATIC_NEON = ("linear-panel", "affine-window", "image-patch", "depth-patch", "input-patch")
+VECTOR_CASES = ("rows-wide", "point-join", "linear-four", "activations", *STATIC_NEON, *FIVE_CASES)
 M4_DYNAMIC = ("unpooled", "projection", "signed")
 TARGETS = ("m3", "m4", "m4-soft", "m7", "m55", "m33-on-m55", "f407-no-dsp", "virt-a7", "zynq-a9",
            "zynqmp-a53", "versal-a72", "a35-on-a53", "a64-dot", "m4-forced",
            "m4-size", "a53-size", "a53-scalar", "a64-no-dot")
-CASES = ("spatial", "dynamic", "static", "wide", "linear-tail-i16", *RECURRENT, "tails", "both", "packed",
+CASES = ("spatial", "dynamic", "static", "wide", "linear-tail-i16", "point-post", *RECURRENT, "tails", "both", "packed",
          "separable", "partial", "chain", "resize", "resize-static", "resize-tables",
          "adaptive", "reconstruct", "auto-ram", "planes-static", "tile-static", "norm-select",
          "panel-static", "strip-static", "pool-dynamic", "pool-mixed", "narrow",
@@ -44,7 +45,8 @@ CASES = ("spatial", "dynamic", "static", "wide", "linear-tail-i16", *RECURRENT, 
 M_VARIANTS = {
     "m4": ("-DNN_GRAPH_M_CORE=4",),
     "m4-soft": ("-DNN_GRAPH_M_CORE=4", "-mno-unaligned-access"),
-    "m4-forced": ("-DNN_GRAPH_USE_WINDOW=1", "-DNN_GRAPH_DUAL_ROW=0"),
+    # -mcpu sets the instruction set, but no CMSIS header supplies the core ID here.
+    "m4-forced": ("-DNN_GRAPH_M_CORE=4", "-DNN_GRAPH_USE_WINDOW=1", "-DNN_GRAPH_DUAL_ROW=0"),
     "m4-size": ("-Os",),
     # AN547 executes the M33 instruction subset. It does not emulate an M33 pipeline.
     "m33-on-m55": ("-mcpu=cortex-m33",),
@@ -204,6 +206,16 @@ def fixture(case):
         ), (1, 4, 5, 19)
     if case == "point-join":
         return SpatialJoin(), (1, 3, 5, 11)
+    if case == "point-post":
+        # Two groups, two full spatial tiles, one tail and both signs of BN scale.
+        norm = nn.BatchNorm2d(16)
+        with torch.no_grad():
+            norm.weight.copy_(torch.linspace(-4, 4, 16))
+            norm.bias.copy_(torch.linspace(3, -3, 16))
+        return nn.Sequential(
+            nn.Conv2d(32, 16, 1, groups=2), norm, nn.Hardswish(),
+            nn.Flatten(), nn.Linear(16 * 17, 5),
+        ), (1, 32, 1, 17)
     if case == "activations":
         return SignedGates(), (1, 3, 5, 13)
     if case == "linear-tail-i16":
@@ -211,6 +223,38 @@ def fixture(case):
         return nn.Sequential(nn.Linear(100, 9), nn.ReLU(), nn.Linear(9, 5)), (1, 100)
     if case == "linear-four":
         return nn.Sequential(nn.Linear(80, 19), nn.ReLU(), nn.Linear(19, 5)), (1, 80)
+    if case == "linear-panel":
+        # Packed, unaligned, packed again. Exercise both INT8 and FP32 destinations.
+        return nn.Sequential(
+            nn.Linear(128, 79), nn.ReLU(), nn.Linear(79, 64, bias=False), nn.ReLU(),
+            nn.Linear(64, 17),
+        ), (1, 128)
+    if case == "input-patch":
+        # Four input channels give an even number of taps. Exercise the fixed-point writer.
+        # The dense head also exercises the generic NEON dot path under -Os.
+        return nn.Sequential(
+            nn.Conv2d(4, 13, 3, 2, 1), nn.ReLU(), nn.Conv2d(13, 8, 1),
+            nn.Flatten(), nn.Linear(8 * 8 * 10, 5),
+        ), (1, 4, 16, 19)
+    if case == "image-patch":
+        # Horizontal tail and an odd filter count, followed by 5x5 halo reuse.
+        return nn.Sequential(
+            nn.Conv2d(3, 15, 3, 2, 1), nn.Hardswish(),
+            nn.Conv2d(15, 15, 5, 1, 2, groups=15), nn.ReLU(),
+            nn.Conv2d(15, 8, 1), nn.Flatten(), nn.Linear(8 * 9 * 11, 5),
+        ), (1, 3, 17, 21)
+    if case == "depth-patch":
+        # Exactly seven valid columns after stride two. No full eight-lane write is safe.
+        return nn.Sequential(
+            nn.Conv2d(16, 16, 3, 2, 1, groups=16), nn.ReLU(),
+            nn.Conv2d(16, 16, 5, 1, 2, groups=16), nn.ReLU(),
+            nn.Conv2d(16, 8, 1), nn.Flatten(), nn.Linear(8 * 7 * 7, 5),
+        ), (1, 16, 14, 13)
+    if case == "affine-window":
+        return nn.Sequential(
+            nn.Conv2d(16, 16, 1), nn.ReLU(), nn.Conv2d(16, 16, 3, padding=1, groups=16),
+            nn.ReLU(), nn.Conv2d(16, 12, 1), nn.ReLU(), nn.Flatten(), nn.Linear(12 * 51, 5),
+        ), (1, 16, 3, 17)
     if case in EIGHT_COLUMNS:
         # The odd case must keep single-plane pooling. The even cases exercise
         # paired 3x3 or 1x1 filters, with both signs of the BN multiplier.
@@ -380,7 +424,7 @@ def prepare(work, case, profile):
     frames[1].fill(255)
     frames[2, 0::2], frames[2, 1::2] = 0, 255
     # Prevent automatic linking from bypassing the direct FP32-output path.
-    opts = {"optimize": "manual"} if case == "output-dual" else {}
+    opts = {"optimize": "manual"} if case in ("output-dual", "point-post") else {}
     if case == "gru-float":
         opts["fixed_gates"] = False
     if case == "pool-dynamic":
@@ -401,7 +445,7 @@ def prepare(work, case, profile):
         probe = DeploymentOptions(activation_policy="static", q28=True, ram_budget_bytes=0)
         opts["ram_budget_bytes"] = plan_checkpoint(file, options=probe)["budget"]["context_bytes"]
     if case in ("static", "resize-static", "adaptive", "reconstruct", "planes-static",
-                "tile-static", "panel-static", "strip-static", "narrow-static"):
+                "tile-static", "panel-static", "strip-static", "narrow-static", *STATIC_NEON):
         calibration = rng.random((16, *shape[1:]), dtype=np.float32)
         np.save(path / "calibration.npy", calibration)
         opts.update(activation_policy="static", calibration_data=path / "calibration.npy")
@@ -432,6 +476,11 @@ def prepare(work, case, profile):
             "point-join": ("#define GRAPH_Q28_POINTWISE 1", "#define GRAPH_Q28_SILU 1",
                            ", GRAPH_JOIN_ADD,", ", GRAPH_JOIN_MUL,", ", GRAPH_JOIN_MEAN,"),
             "linear-four": ("#define GRAPH_Q28_LINEAR 1",),
+            "linear-panel": ("GRAPH_PANEL_END(72)", "GRAPH_PANEL_END(0)", "GRAPH_PANEL_END(16)"),
+            "affine-window": ("#define GRAPH_Q28_POINTWISE 1", "graph_neon_write8("),
+            "image-patch": ("#define GRAPH_NEON_PLANE_PATCH 1", "#define GRAPH_NEON_DEPTH_PATCH 1"),
+            "depth-patch": ("#define GRAPH_NEON_DEPTH_PATCH 1",),
+            "input-patch": ("#define GRAPH_NEON_INPUT_PATCH 1",),
             "activations": ("#define GRAPH_Q28_HARDSWISH 1", "#define GRAPH_Q28_ABS 1"),
         }
         source = (folder / "model.c").read_text(encoding="utf8")
@@ -501,6 +550,25 @@ def prepare(work, case, profile):
 
 def check_static_dispatch(case, name, compiler, flags, folder, directory):
     """Check selected calls before inlining can remove their symbols from the ELF."""
+    if case in ("image-patch", "depth-patch", "input-patch"):
+        macros = run_command([compiler, *flags, "-I", folder, "-I", folder / "runtime",
+                              "-E", "-dM", folder / "model.c"], cwd=directory, timeout=60)
+        a64 = name in ("zynqmp-a53", "a35-on-a53", "versal-a72", "a64-dot", "a64-no-dot")
+        depth = "#define GRAPH_USE_DEPTH_PATCH 1" in macros.splitlines()
+        plane = "#define GRAPH_USE_PLANE_PATCH 1" in macros.splitlines()
+        fixed = "#define GRAPH_USE_INPUT_PATCH 1" in macros.splitlines()
+        if (depth != (a64 and case != "input-patch")
+                or plane != (a64 and case != "depth-patch")
+                or fixed != (a64 and case == "input-patch")):
+            raise ValueError(f"{name}/{case}: unexpected AArch64 patch selection")
+        return {"depth_patch": depth, "plane_patch": plane, "input_patch": fixed}
+    if case == "linear-panel":
+        macros = run_command([compiler, *flags, "-I", folder, "-I", folder / "runtime",
+                              "-E", "-dM", folder / "model.c"], cwd=directory, timeout=60)
+        active = "#define GRAPH_NEON_PANEL8 1" in macros.splitlines()
+        if active != (name in ("zynqmp-a53", "a35-on-a53", "versal-a72", "a64-no-dot")):
+            raise ValueError(f"{name}: incorrect offline panel selection")
+        return {"neon_panel8": active}
     if case == "linear-four" and name == "m7":
         macros = run_command([compiler, *flags, "-I", folder, "-I", folder / "runtime",
                               "-E", "-dM", folder / "model.c"], cwd=directory, timeout=60)
@@ -514,7 +582,10 @@ def check_static_dispatch(case, name, compiler, flags, folder, directory):
         enabled = "#define GRAPH_USE_FIVE 1" in macros.splitlines()
         paired = "#define GRAPH_USE_FIVE_POOL 1" in macros.splitlines()
         neon = a64 or name in ("virt-a7", "zynq-a9")
-        dsp = name in ("m4", "m4-soft", "m7", "m55", "m33-on-m55") and case == "five-mixed"
+        # Armv7E-M 额外编译步长 1 的四列窗口。单平面回退在运行时按组判断。
+        dsp = name in ("m4", "m4-soft", "m7") or (
+            name in ("m55", "m33-on-m55") and case == "five-mixed"
+        )
         if case == "output-dual" and neon and "#define GRAPH_FIVE_OUTPUT 1" not in macros.splitlines():
             raise ValueError(f"{name}/{case}: missing terminal convolution marker")
         if case == "five-eight" and ("#define GRAPH_USE_NEON_STRIPS 1" in macros.splitlines()) != neon:
@@ -534,7 +605,12 @@ def check_static_dispatch(case, name, compiler, flags, folder, directory):
         macros = run_command([compiler, *flags, "-I", folder, "-I", folder / "runtime",
                               "-E", "-dM", folder / "model.c"], cwd=directory, timeout=60)
         selected = f"#define {feature} 1" in macros.splitlines()
-        if selected != (name in ("m4", "m4-soft")):
+        # A forced DSP window disables automatic column selection only.
+        # The core-specific projection and signed packing still apply on M4.
+        expected_m4 = name in ("m4", "m4-soft") or (
+            name == "m4-forced" and case in ("projection", "signed")
+        )
+        if selected != expected_m4:
             raise ValueError(f"{name}: unexpected {feature} selection")
         dispatch = {feature: selected}
         check_neon = name in arm_targets.TARGETS or name in A_VARIANTS
@@ -605,16 +681,20 @@ def run(name, directory, folder, reference, vitis, compiler, case):
         if "LINEAR_OK" not in probe["stdout"].splitlines():
             raise ValueError(f"{name}: incomplete projection and rounding checks")
         dispatch["linear_boundaries_verified"] = True
-    if case == "five-mixed" and name in ("m4", "m4-soft", "m7", "m55", "m33-on-m55", "virt-a7", "zynq-a9",
-                                          "a35-on-a53", "zynqmp-a53"):
+    check_mixed = case == "five-mixed" and name in (
+        "m4", "m4-soft", "m7", "m55", "m33-on-m55", "virt-a7", "zynq-a9", "a35-on-a53", "zynqmp-a53",
+    )
+    check_stride_one = case == "five-pool" and name in ("m4", "m4-soft", "m7")
+    if check_mixed or check_stride_one:
         probe = runner.run_target(target, directory / "five", folder, HERE / "five_windows.c",
                                   vitis=vitis, harness_includes_model=True, **options,
                                   extra_cflags=flags)
         if "FIVE_OK" not in probe["stdout"].splitlines():
             raise ValueError(f"{name}: incomplete 5x5 window checks")
         dispatch["five_boundaries_verified"] = True
-    if case in ("gru-short", "point-join") and name in ("a35-on-a53", "zynqmp-a53"):
-        kind = "gates" if case == "gru-short" else "pointwise"
+    probes = {"gru-short": "gates", "point-join": "pointwise", "point-post": "post"}
+    if case in probes and name in ("a35-on-a53", "zynqmp-a53"):
+        kind = probes[case]
         probe = runner.run_target(target, directory / kind, folder, HERE / f"neon_{kind}.c",
                                   vitis=vitis, harness_includes_model=True, **options,
                                   extra_cflags=flags)
@@ -636,7 +716,7 @@ def run(name, directory, folder, reference, vitis, compiler, case):
     exact = reference
     paired = ("panel-static", "strip-static", "pool-dynamic", "pool-mixed")
     if (case in (*RECURRENT, *M4_DYNAMIC, *EIGHT_COLUMNS, *VECTOR_CASES, *QUAD_CASES,
-                 "linear-tail-i16", "narrow", "narrow-static")
+                 "linear-tail-i16", "point-post", "narrow", "narrow-static")
             or (case in paired and name in ("m4", "m7", "m4-soft"))):
         scalar_flags = [*flags, "-DNN_FORCE_PORTABLE=1", "-fno-tree-vectorize"]
         if name in ("virt-a7", "zynq-a9") and case in (*FIVE_CASES, "linear-four", "linear-tail-i16"):

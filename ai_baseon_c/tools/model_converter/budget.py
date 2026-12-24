@@ -103,6 +103,8 @@ def record_budget(directory: Path, manifest: dict, budget: dict) -> None:
             and budget["usage"] == "once" and budget["instances"] == 1):
         return
     manifest["deployment_budget"] = {k: v for k, v in budget.items() if not k.endswith("_shortfall_bytes")}
+    if "coefficient_storage" in manifest:
+        manifest["deployment_budget"]["parameter_bytes"] = manifest["parameter_bytes"]
     limit = budget["context_limit_bytes"]
     if limit is not None:
         kind = "stream" if budget["usage"] == "stream" else "workspace"

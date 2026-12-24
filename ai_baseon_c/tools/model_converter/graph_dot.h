@@ -1,7 +1,7 @@
 /**
  * @file graph_dot.h
  * @brief 量化点积。按目标能力选择指令，尾部无需补零或额外对齐。
- * 转换器以项数乘最大单项绝对值校验累加范围，任意部分和均可表示。
+ * 规划阶段按最大项数检查累加器。导出时再按最终权重核验部分和及双乘积边界。
  */
 
 #ifndef AI4C_GRAPH_DOT_H_
@@ -88,6 +88,46 @@
 #endif
 
 #define GRAPH_PACK_WINDOW (GRAPH_USE_ARM_DSP || GRAPH_PACK_REFERENCE)
+
+/* 每层的配置都是常量。限制大内核被复制到每个调用点，保留内层点积的内联机会。 */
+#if defined(GRAPH_ARM_SITES) && defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
+#define GRAPH_SHARED_CONV __attribute__((noinline, noclone))
+#elif defined(GRAPH_ARM_SITES) && defined(__clang__)
+#define GRAPH_SHARED_CONV __attribute__((noinline))
+#else
+#define GRAPH_SHARED_CONV
+#endif
+
+#if defined(GRAPH_ARM_SITES)
+#ifndef NN_GRAPH_SPECIALIZE
+#define NN_GRAPH_SPECIALIZE 1
+#endif
+#if NN_GRAPH_SPECIALIZE != 0 && NN_GRAPH_SPECIALIZE != 1
+#error "NN_GRAPH_SPECIALIZE must be 0 or 1"
+#endif
+#if NN_GRAPH_SPECIALIZE && !defined(__OPTIMIZE_SIZE__)
+#if defined(GRAPH_NEON_A64)
+#define GRAPH_SPECIAL_A64 1
+#endif
+#if GRAPH_USE_ARM_DSP && defined(__ARM_ARCH_7EM__)
+/* 单独编译 model.c 时可能没有 CMSIS。仅对 ARMv7E-M 的双精度配置推断 M7 调度。
+ * 不根据单精度推断型号，显式选择和工程定义优先。 */
+#if !defined(NN_GRAPH_M_CORE) && !defined(__CORTEX_M) && defined(__ARM_FP) && (__ARM_FP & 8)
+#define GRAPH_SPECIAL_M7 1
+#else
+#define GRAPH_SPECIAL_M7 (NN_GRAPH_M_CORE == 7)
+#endif
+#endif
+#endif
+#endif
+
+/* 严格预处理器也必须能编译未启用特化的图。 */
+#ifndef GRAPH_SPECIAL_A64
+#define GRAPH_SPECIAL_A64 0
+#endif
+#ifndef GRAPH_SPECIAL_M7
+#define GRAPH_SPECIAL_M7 0
+#endif
 
 /* 整数 DSP 与浮点调用约定相互独立。内核型号只影响调度，不授予指令集能力。
  * 优先采用工程指定的内核，再读 CMSIS 宏。浮点精度无法区分 M4 与单精度 M7。 */
@@ -363,6 +403,23 @@ static inline int16x2_t graph_extend_odd(uint32_t word)
 }
 #endif
 
+#if defined(GRAPH_DOT_PAIR_SAFE) && defined(GRAPH_NEON_A64) && !GRAPH_USE_DOTPROD
+#define GRAPH_USE_DOT_PAIR 1
+/**
+ * @brief 合并低八列和高八列的对应乘积，然后扩宽到四个 INT32 累加器。
+ * @param[in] sum 既有的部分和。
+ * @param[in] x 十六个原始有符号输入编码，允许 -128。
+ * @param[in] weights 已通过离线双乘积范围检查的一行权重片段。
+ * @return 加入十六项的部分和。第三项不在 INT16 内累加。
+ */
+static inline int32x4_t graph_neon_dot_pair(int32x4_t sum, int8x16_t x, int8x16_t weights)
+{
+    const int16x8_t low = vmull_s8(vget_low_s8(x), vget_low_s8(weights));
+
+    return vpadalq_s16(sum, vmlal_high_s8(low, x, weights));
+}
+#endif
+
 /* 全连接、循环层以及单空间位置的 1×1 卷积都可以逐行读取连续字节。 */
 static inline int32_t graph_dot_s8(const int8_t *input, const int8_t *weights, size_t count)
 {
@@ -424,7 +481,7 @@ static inline int32_t graph_dot_s8(const int8_t *input, const int8_t *weights, s
         sum = __rv__smaqa(sum, x, w);
     }
 #elif GRAPH_USE_NEON
-    /* 长行交错更新两组累加器，行尾和尺寸优先构建复用短循环。 */
+    /* 支持点积指令时优先使用。其余目标按导出器的范围证明选择累加方式。 */
     int32x4_t partial = vdupq_n_s32(0);
 
 #if !defined(__OPTIMIZE_SIZE__)
@@ -441,11 +498,15 @@ static inline int32_t graph_dot_s8(const int8_t *input, const int8_t *weights, s
         const int8x16_t x = vld1q_s8(input + i);
         const int8x16_t w = vld1q_s8(weights + i);
 
+#if defined(GRAPH_USE_DOT_PAIR)
+        partial = graph_neon_dot_pair(partial, x, w);
+#else
         partial = vpadalq_s16(partial, vmull_s8(vget_low_s8(x), vget_low_s8(w)));
 #if defined(__aarch64__) && defined(GRAPH_NEON_FAST)
         high = vpadalq_s16(high, vmull_high_s8(x, w));
 #else
         high = vpadalq_s16(high, vmull_s8(vget_high_s8(x), vget_high_s8(w)));
+#endif
 #endif
     }
 
@@ -590,7 +651,7 @@ static inline void graph_dense_pair(const int8_t *input, const int8_t *weights, 
 
 #endif
 #elif defined(GRAPH_NEON_FAST) && NN_GRAPH_DUAL_ROW
-    /* 两行共享输入，高低半向量分别累加。每个乘积在相加前扩展到 INT32。 */
+    /* 两行共享输入。缺少范围证明时，高低半向量分别扩宽后累加。 */
     int32x4_t high_first = first;
     int32x4_t high_second = second;
 
@@ -603,6 +664,10 @@ static inline void graph_dense_pair(const int8_t *input, const int8_t *weights, 
         const int8x16_t u = vld1q_s8(weights + i);
         const int8x16_t v = vld1q_s8(next + i);
 
+#if defined(GRAPH_USE_DOT_PAIR)
+        first = graph_neon_dot_pair(first, x, u);
+        second = graph_neon_dot_pair(second, x, v);
+#else
         first = vpadalq_s16(first, vmull_s8(vget_low_s8(x), vget_low_s8(u)));
         second = vpadalq_s16(second, vmull_s8(vget_low_s8(x), vget_low_s8(v)));
 #if defined(__aarch64__)
@@ -611,6 +676,7 @@ static inline void graph_dense_pair(const int8_t *input, const int8_t *weights, 
 #else
         high_first = vpadalq_s16(high_first, vmull_s8(vget_high_s8(x), vget_high_s8(u)));
         high_second = vpadalq_s16(high_second, vmull_s8(vget_high_s8(x), vget_high_s8(v)));
+#endif
 #endif
     }
 

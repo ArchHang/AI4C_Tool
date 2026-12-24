@@ -385,19 +385,32 @@ def emit_cnn(spec, prefix, precision, scale, zero_point, cache=(), calibration=N
         copy_layers = {layer["layer"] for layer in cache if layer["policy"] == "copy"}
         for i in range(3):
             target = "q_a" if i % 2 == 0 else "q_b"
+            input_setup = "    config.in_act = activation;"
             if calibration:
-                out_scale = float_literal(calibration["layers"][f"conv{i}"]["scale"])
+                info = calibration["layers"][f"conv{i}"]
+                out_scale = float_literal(info["scale"])
+                if "folded_input_zero_point" in info:
+                    input_setup += ("\n    /* 输入码保持不变。零点修正已并入各输出通道的偏置。 */"
+                                    "\n    config.in_act.zp = 0;")
                 packed = (f"NN_HAS_ARM_DSP ? workspace->conv{i}_packed : NULL, "
                           f"NN_HAS_ARM_DSP ? sizeof(workspace->conv{i}_packed) : 0u"
                           if i in packed_layers else "NULL, 0u")
+                invoke = f'''    status = conv2d_int8_maxpool2_run_static(&feature, &config, &output,
+                                            sizeof(workspace->{target}), &params{i});'''
+                if "weight_layout" in info:
+                    invoke = f'''#if CNN_HAS_POOL5_INTERLEAVED
+    status = conv2d_int8_maxpool2_run_interleaved(&feature, &config, &output,
+                                                 sizeof(workspace->{target}), &params{i});
+#else
+{invoke}
+#endif /* CNN_HAS_POOL5_INTERLEAVED */'''
                 call = f'''    const cnn_static_conv_params_t params{i} =
         {{{p}_conv{i}_q28, {d['conv_shapes'][i][0]}u, {packed}}};
 
     activation.scale = {out_scale};
     activation.zp = 0;
 
-    status = conv2d_int8_maxpool2_run_static(&feature, &config, &output,
-                                            sizeof(workspace->{target}), &params{i});'''
+{invoke}'''
             elif i in packed_layers:
                 call = f'''    {{
         const conv2d_packed_context_t packed = {{workspace->conv{i}_packed,
@@ -419,7 +432,7 @@ def emit_cnn(spec, prefix, precision, scale, zero_point, cache=(), calibration=N
                 filter_setup = f"    config.filter = &{p}_conv{i};"
             code.append(f'''{_conv_note(d, i, target)}
 {filter_setup}
-    config.in_act = activation;
+{input_setup}
     output.data = workspace->{target};
 
 {call}
@@ -682,9 +695,28 @@ def emit_entry_points(prefix, precision, scale, zero_point):
     code = []
     if precision in ("int8", "both"):
         code.append(f'''
+#if defined(AI4C_NEON_INPUT)
+/**
+ * @brief 并行量化四个有限输入。除法与舍入均遵循当前浮点环境。
+ * @param[in] values 一组输入，允许大于量化范围。
+ * @return 加入零点后位于 [0, 255] 的四个整数码。
+ */
+static inline uint16x4_t {p}_encode_four(float32x4_t values)
+{{
+    const float32x4_t scaled = vdivq_f32(values, vdupq_n_f32({float_literal(scale)}));
+    const float32x4_t low = vmaxq_f32(scaled, vdupq_n_f32({float_literal(-zero_point)}));
+    const float32x4_t clipped = vminq_f32(low, vdupq_n_f32({float_literal(255 - zero_point)}));
+    const int32x4_t rounded = vcvtq_s32_f32(vrndxq_f32(clipped));
+    const int32x4_t codes = vaddq_s32(rounded, vdupq_n_s32({zero_point}));
+
+    return vmovn_u32(vreinterpretq_u32_s32(codes));
+}}
+#endif
+
 {entry_signature(p, "run_quantized")}
 {{
     int32_t status;
+    size_t index = 0u;
 
     if (input_elements != {p.upper()}_INPUT_ELEMENTS) {{
         return CNN_DATA_EXCEPTION;
@@ -699,9 +731,26 @@ def emit_entry_points(prefix, precision, scale, zero_point):
         return CNN_DATA_EXCEPTION;
     }}
 
-    /* 在一次扫描中检查并量化。与 quantize_u8 一样先做浮点除法再舍入，
-     * 改成乘倒数可能改变恰好位于中点的结果。 */
-    for (size_t index = 0; index < input_elements; index++) {{
+#if defined(AI4C_NEON_INPUT)
+    /* 先检查两个向量的绝对值位模式，再做限幅。这样不会把 NaN 或无穷大当作饱和值。 */
+    for (; input_elements - index >= 8u; index += 8u) {{
+        const float32x4_t a = vld1q_f32(input + index);
+        const float32x4_t b = vld1q_f32(input + index + 4u);
+        const uint32x4_t x = vreinterpretq_u32_f32(vabsq_f32(a));
+        const uint32x4_t y = vreinterpretq_u32_f32(vabsq_f32(b));
+
+        if (vmaxvq_u32(vmaxq_u32(x, y)) >= UINT32_C(0x7f800000)) {{
+            return CNN_DATA_EXCEPTION;
+        }}
+
+        const uint16x8_t codes = vcombine_u16({p}_encode_four(a), {p}_encode_four(b));
+
+        vst1_u8(workspace->input_q + index, vmovn_u16(codes));
+    }}
+
+#endif
+    /* 通用路径也负责不足八项的尾部。保留浮点除法，避免乘倒数改变中点舍入。 */
+    for (; index < input_elements; index++) {{
         const float value = input[index];
 
         if (!isfinite(value)) {{

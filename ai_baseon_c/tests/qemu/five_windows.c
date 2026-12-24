@@ -8,8 +8,8 @@
 #define GRAPH_U8_HEAD 1
 #include "model.c"
 
-#if !defined(GRAPH_USE_FIVE) || GRAPH_FIVE_STEP != 0 || GRAPH_FIVE_ONLY
-#error "The test requires both strides and the mixed-graph dispatcher"
+#if !defined(GRAPH_USE_FIVE) || GRAPH_FIVE_STEP == 2
+#error "This probe requires the mixed-stride or the unit-stride window"
 #endif
 
 extern void qemu_write(const char *text);
@@ -45,16 +45,18 @@ static int check_width(int32_t width, int32_t stride, int32_t height, int32_t gr
     const int32_t rows = (height + stride - 1) / stride;
     const graph_conv_t cfg = {
         .spatial = {height, width, rows, cols, 5, 5, stride, stride, 2, 2, 1, 1},
-        .inputs = PLANES, .groups = groups
+        .inputs = groups == 2 ? 2 * PLANES : PLANES, .groups = groups
     };
 
 #if defined(GRAPH_NEON_WINDOWS)
     const int32_t selected = 1;
+#elif GRAPH_FIVE_STEP == 1
+    const int32_t selected = cfg.inputs > cfg.groups;
 #else
     const int32_t selected = stride == 2 && cols % 4 == 0;
 #endif
 
-    if (graph_five_matches(&cfg.spatial) != selected) {
+    if (graph_five_matches(&cfg) != selected) {
         return 1;
     }
 
@@ -69,7 +71,8 @@ static int check_width(int32_t width, int32_t stride, int32_t height, int32_t gr
                 sums[i] = INT32_MIN;
             }
 
-#if defined(GRAPH_NEON_WINDOWS)
+#if defined(GRAPH_NEON_WINDOWS) || GRAPH_FIVE_STEP == 1
+            /* 单平面也直接核对内核，自动调度的选择在上方独立检查。 */
             const int32_t n = graph_five_scan(&cfg, pixels + 1, kernel + 1, win, sums);
 #else
             const int32_t n = stride == 2
@@ -104,9 +107,12 @@ int run_models(void)
         kernel[i] = (i / 5) % 2 ? 127 : -127;
     }
 
-    for (int32_t stride = 1; stride <= 2; stride++) {
+    const int32_t max_stride = GRAPH_FIVE_STEP == 1 ? 1 : 2;
+
+    for (int32_t stride = 1; stride <= max_stride; stride++) {
         for (int32_t w = stride == 1 ? 4 : 16; w <= MAX_WIDTH; w++) {
-            if (check_width(w, stride, HEIGHT, 1) || check_width(w, stride, 1, PLANES)) {
+            if (check_width(w, stride, HEIGHT, 1) || check_width(w, stride, 1, PLANES)
+                || check_width(w, stride, HEIGHT - 1, 2)) {
                 return 1;
             }
         }
