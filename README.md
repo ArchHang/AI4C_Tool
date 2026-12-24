@@ -11,6 +11,7 @@ AI4C Tool 在电脑上将 PyTorch 模型和受支持的 ONNX 模型转换为可�
 | [桌面工作台](docs/guide.md#gui) | 模型文件、可选的样本 | 图结构、逐层开销、压缩比较和部署包 |
 | [命令行与自动化](docs/guide.md#ai-agent) | 模型、部署参数和资源预算 | 可重复的规划、导出与主机校验结果 |
 | [Arm 联合规划](docs/guide.md#joint-plan) | 可调度的 INT8 图、交叉编译器、RAM 和 Flash 额度 | 经过预算筛选的目标文件、调度理由和可选的测速候选 |
+| [Arm 静态 INT8 部署](docs/guide.md#arm-static) | 固定输入形状和有代表性的校准样本 | 按层选择卷积、激活写回和通道门控，保留 C99 通用实现 |
 | [独立 C99 库](ai_baseon_c/README.md) | 已有的 C 或 C++ 工程 | 可直接链接的算子、平台探测和状态接口 |
 
 ## 运行第一个示例

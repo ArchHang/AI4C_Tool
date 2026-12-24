@@ -1065,6 +1065,16 @@ python -m model_converter.elf_memory firmware.elf --region FLASH 0x08000000 1048
 | 无匹配扩展、主动禁用加速，或导出时选择 `portable` | 使用通用 C。边界、尾部和不连续窗口也有对应的通用实现。 |
 
 
+<a id="arm-static"></a>
+### 检查静态 INT8 的 Arm 加速路径
+
+1. 在 **量化与导出** 中选择 INT8 和静态激活量化，提供与实际输入分布相近的校准样本。校准与验证请分开取样。已有部署可以保留原来的输入类型、零点和步长。
+2. 导出后打开 `manifest.json`。`arm_convolutions.candidates` 给出卷积节点编号和候选内核。`arm_channel_gates.broadcast_input` 把逐通道乘法节点映射到提供门值的输入节点。比如键为 11、值为 10，表示第 11 个节点使用节点 10 提供的逐通道系数。没有相应字段时，图仍可以使用其他内核。
+3. 用目标编译器构建整个部署包。候选能否启用还取决于指令集、编译选项和定点范围。若要比较，保留同一份 `model.c`，只在对照组增加 `-DNN_GRAPH_SPECIALIZE=0`。这个开关关闭本组按层特化，基础 DSP 和 NEON 仍可使用。
+4. 固定输入、时钟和缓存设置，对照全部输出分数、整网耗时、链接体积和任务栈水位。工作区大小不包括调用栈。若资源更紧，导出时填写栈预算或选择优先减小 Flash。具体条件见[内核选择规则](algorithms.md#static-arm-conv)。
+
+**需要逐字节复现时**，请归档整个导出目录。重新校准还要固定校准样本顺序、预处理、PyTorch 版本、设备和线程配置。CPU 并行归约次序变化会影响浮点统计值，进而改变整数倍率。使用 MKL 时，可在启动应用或调用命令行前把 `MKL_NUM_THREADS` 和 `OMP_NUM_THREADS` 设为同一个正整数，并记录程序中显式设置的线程数。跨机器重新导出后，比较 `model.c` 的 SHA-256 和验证集逐样本输出。总正确率相同也可能有个别预测互换。
+
 <a id="arm-targets"></a>
 ### 如何指定 Arm 目标
 
@@ -1124,7 +1134,9 @@ python ai_baseon_c/tools/convert_model.py model.pth --runtime-target cortex-m4-n
 | `-DNN_GRAPH_DSP_PANEL=0` | 关闭静态整数重定标的 1×1 输入复用。默认 `2` 在识别为 M4 或 M7 且启用 DSP 时自动选择。设为 `1` 允许在其他满足条件的 M 系列 DSP 上试用。 |
 | `-DNN_GRAPH_STATIC_PACK=0` | 关闭静态整数重定标的一维卷积打包，省去打包数组。M4 仍可直接用 DSP 计算符合条件的卷积与最大池化。默认 `2` 在 M4 启用 DSP 时自动选择打包。`1` 允许在其他具备 DSP 的 M 系列上试用。此开关不影响动态整数重定标。 |
 | `-DNN_GRAPH_DUAL_ROW=0` | 关闭量化全连接及循环投影中可选的双行输入复用。INT8 下 M4 与 NEON 默认允许双行，M7 通常用单行，小型循环层启用专用内联时也允许双行。INT16 下 M4、M7 的 DSP 路径默认从 32、96 项起尝试双行，输入宽度需为 4 的倍数且输出至少 4 项。`=1` 可让 M7 从 32 项起尝试。以体积为优先的 `-Os` 关闭 INT16 双行展开。 |
+| AArch64 静态 INT8 的栈预算 | 符合条件的 3×3 降采样层用 288 B 输入面板，3×3 和 5×5 深度卷积用 400 B 局部数组。两者均在栈上，工作区数字不含它们。请测量完整调用链的峰值栈。栈紧张时可关闭下方的 NEON 调度。 |
 | `-DNN_GRAPH_NEON_TUNE=0` | 在同一导出图中关闭[NEON 的新调度](algorithms.md#neon-kernels)，保留基础向量运算。适合检查动态 INT8 重定标、无池化整行卷积、1×1 卷积和全连接的实际收益。`--optimize flash` 或 `-Os` 已关闭这组调度。 |
+| `-DNN_GRAPH_NEON_TRIPLES=0` | 仅关闭静态 INT8 逐点卷积的[三项合并](algorithms.md#pointwise-reduction)。如果清单有 `neon_pointwise`，可保留其他 NEON 调度，对照目标程序的速度与大小。此开关不改变权重、量化步长或输出值。 |
 | `-DNN_GRAPH_USE_DOTPROD=0` | 仅关闭图内显式 `SDOT`，保留基础 NEON。要同时关闭随包运行库的显式点积扩展，给所有相关源文件加 `-DNN_USE_DOTPROD=0`。只有实际处理器支持点积扩展时才能使用 `+dotprod` 编译。 |
 | `-DNN_GRAPH_USE_ARM_DSP=0` 或 `-DNN_GRAPH_USE_NEON=0` | 禁用相应的显式图内核。只要目标指令集允许，编译器仍可能将普通 C 表达式编译成 DSP 或向量指令，例如将两个半字的乘加编译为 `SMLABB`。严格禁用时还要约束目标指令集，检查最终反汇编并核对链接库。硬件浮点可独立配置。 |
 

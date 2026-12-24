@@ -4,6 +4,8 @@
 
 本目录下的 `include/` 和 `src/` 提供可单独链接的 C99 算子。`tools/` 负责在电脑上生成部署包，`packaging/` 和 `tests/` 用于打包和验证。嵌入式工程只需引入实际链接的库或部署包。
 
+**更新已有部署时**，先看工程编译的是独立库还是生成的 `model.c`。静态图的专用内核随模型一起生成。要采用新的[按层调度](../docs/guide.md#arm-static)，用相同的模型、输入约定和校准设置重新导出整个部署包，再重新编译。单独替换库文件不会改写已经导出的执行路径。
+
 | 当前材料 | 集成方式 |
 |---|---|
 | 已生成普通 C 部署包 | 先读包内的 `README.txt` 和 `manifest.json`，按[整网调用方法](../docs/guide.md#c-api)接入 |
@@ -29,7 +31,9 @@ target_link_libraries(my_app PRIVATE ai_baseon_c::ai_baseon_c)
 
 ## 选择接口
 
-可直接包含 `<ai_baseon_c/nn.h>`，也可按需选择头文件。接口声明旁列出了布局、允许的重叠方式和错误码。
+可直接包含 `<ai_baseon_c/nn.h>`，也可按需选择头文件。头文件按用途列出接口，并在类型定义中标明张量布局、缓冲区单位和有效范围。各函数的输入输出、原地操作限制和返回值见对应实现上方的 Doxygen 注释。
+
+阅读源码时，可从 [CNN 算子](src/cnn.c)、[RNN](src/rnn.c) 或 [LSTM](src/lstm.c) 的公开入口开始。各实现文件与头文件使用相同的接口顺序。循环网络共用的状态缓冲、投影和容量检查集中在 [recurrent_internal.h](src/recurrent_internal.h)，整数点积从 [nn_dot.h](src/kernels/nn_dot.h) 选择目标后端。
 
 | 任务 | 入口 |
 |---|---|

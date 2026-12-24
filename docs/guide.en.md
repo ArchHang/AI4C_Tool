@@ -508,6 +508,16 @@ Enable C99 in Keil or use `-std=c99` in GCC. Start with strict floating-point be
 
 `auto` selects kernels **at compile time**. Build for the processor that will run the binary. For host verification of an INT8 operator graph, enable `-mavx2` only on a compatible host. Use `-DNN_GRAPH_USE_AVX2=0` to turn off the graph's explicit AVX2 dot products for comparison. To support older x86 processors, also remove compiler options that enable AVX2, such as `-march=native` on an AVX2 build host. For Arm and RISC-V, use the cross-compiler options listed in the package.
 
+<a id="arm-static"></a>
+### Check the Arm paths for a static INT8 graph
+
+1. Select INT8 and static activation quantization. Supply representative calibration inputs and reserve separate samples for verification. Keep the input type, scale and zero point unchanged when comparing two builds.
+2. In `manifest.json`, `arm_convolutions.candidates` maps node IDs to candidate kernels. `arm_channel_gates.broadcast_input` maps each channel-wise multiply to the node supplying one gate value per plane. Absent entries leave other kernels available.
+3. Build the exported package with the target compiler. The instruction set, build options and arithmetic bounds determine which candidates run. For a controlled comparison, rebuild the same `model.c` with `-DNN_GRAPH_SPECIALIZE=0`. This switch leaves basic DSP and NEON kernels available.
+4. Compare every output score, total latency, linked size and stack high-water mark with identical data, clock and cache settings. The workspace excludes the call stack. For a smaller footprint, specify a stack budget or prioritize Flash at export. See the [selection criteria](algorithms.md#static-arm-conv).
+
+**For byte-for-byte reproduction**, archive the entire export directory. If you calibrate again, keep the sample order, preprocessing, PyTorch version, device and thread settings fixed. Parallel floating-point reductions can change the integer multipliers. With MKL, set `MKL_NUM_THREADS` and `OMP_NUM_THREADS` to the same positive integer before starting the app or CLI. Record any explicit thread settings in code as well. Compare the SHA-256 of `model.c` and per-sample outputs across machines. The same accuracy can hide changes in individual predictions.
+
 <a id="arm-targets"></a>
 ### Arm CPU, integer backend and floating-point ABI
 
@@ -517,6 +527,9 @@ Use automatic selection if the target project supplies suitable architecture fla
   To benchmark [dynamic INT8 convolution and requantization on M4](algorithms.md#m4-dynamic), export an INT8 graph for Cortex-M4 with DSP. Build `model.c` with Arm GCC 8 or later and the project's floating-point ABI. Rebuild with `-DNN_GRAPH_M4_DYNAMIC=0` for a baseline that keeps other DSP kernels. Use identical inputs, clock, memory placement and optimization level. Both `--optimize flash` and `-Os` already disable this optimization.
 - On Cortex-A7 and A9, check NEON and floating-point support. Cortex-A35 and A53 profiles target AArch64.
   For INT8 graphs, the converter selects [NEON kernels](algorithms.md#neon-kernels) from the layer shapes and the compiler checks the target instruction set. To compare on the same device, rebuild `model.c` with `-DNN_GRAPH_NEON_TUNE=0`. This keeps basic NEON while disabling the extra scheduling for requantization, convolution and dense layers. `--optimize flash` and `-Os` already disable this scheduling.
+
+  If the manifest contains `neon_pointwise`, eligible static INT8 pointwise layers can reduce three products at a time on little-endian AArch64 NEON. The converter checks the final weights against the full signed byte input range. Rebuild with `-DNN_GRAPH_NEON_TRIPLES=0` to compare speed and size with just this feature disabled. Weights, quantization scales and output values stay the same.
+  On little-endian AArch64, eligible static INT8 stride-two 3×3 convolutions reuse a 288-byte input panel across output channels. Eligible 3×3 and 5×5 depthwise layers use a 400-byte tile. These are local stack arrays. Check the full call chain and the target stack high-water mark separately from the workspace size. Rebuild with `-DNN_GRAPH_NEON_TUNE=0` if the extra stack use is unsuitable.
   Only build with `+dotprod` if every target CPU supports that extension. `-DNN_GRAPH_USE_DOTPROD=0` disables explicit dot products in the graph. Apply `-DNN_USE_DOTPROD=0` to all sources to cover the bundled runtime as well. Compiler auto-vectorization still follows the target flags.
 - `hard` and `softfp` can both use hardware floating-point instructions. The calling conventions differ. `soft` uses software floating point. Match all linked objects and libraries to the project ABI.
 

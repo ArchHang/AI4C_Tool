@@ -2,8 +2,14 @@
 
 ## 未发布 / Unreleased
 
+## 1.0.0-rc.4 · 本地候选版 / Local candidate
+
+- 静态 INT8 按输入形状、内存约束和目标指令集选择卷积及通道门控。AArch64 优化 1×1 系数复用、深度卷积尾块和激活表写回。Cortex-M7 优化 5×5 相邻窗口复用和 1×1 四列写回。保留通用 C99 接口，已有部署需重新导出。详见[使用手册](docs/guide.md#arm-static)及[对照结果](results/README.md#mobilenet-bottleneck)。
+- Static INT8 graphs share one Arm specialization policy. The exporter records channel gates and convolution candidates. Re-export to use the updated AArch64 and Cortex-M7 paths. See the [English guide](docs/guide.en.md#arm-static).
+
 ### 部署与调度
 
+- 动态 INT8 的首层深度卷积支持逐平面直读，导出清单记录 `direct_input_planes`。Cortex-M7 DSP 与 AArch64 NEON 的 SiLU、Hardswish 可以复用已消费的累加区建表。沿用 C99 接口，重新导出后生效。见[适用条件](docs/algorithms.md#plane-input)和[双板对照](results/README.md#plane-gate)。
 - Arm 联合规划与固定布局编译共用[离线性能预测](docs/algorithms.md#arm-predictor)。先检查预算，再对已校准的 M7、A35 全连接网络推荐内核。导入合格实测记录后按实测选择。适用范围和盲测误差见[实板报告](results/README.md#arm-first-choice)。
 - `--schedule` 的默认目标改为 `auto`。需要固定原内核的脚本请显式使用 `--goal default`。联合规划用 `--no-prediction` 生成未预测的对照。固定布局的工作区报告现计入成员对齐和尾部填充。
 - 新增按层缩小并行度的编译候选，扩展 FP32、整数卷积和 5×5 行窗口的标量、DSP、NEON 路径。加入[指令集代理验证](results/README.md#arm-proxy)和 FS01 的独立测试入口。
