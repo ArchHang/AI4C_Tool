@@ -2,8 +2,7 @@
  * @file graph_channel_gate.h
  * @brief 静态 INT8 逐通道门控。一个门值对应一个连续平面，乘后只舍入一次。
  */
-#if (GRAPH_SPECIAL_M7 || (GRAPH_SPECIAL_A64 && GRAPH_Q28_CONV && defined(GRAPH_NEON_POINTWISE4))) \
-    && ((-3 >> 1) == -2)
+#if (!defined(NN_GRAPH_SPECIALIZE) || NN_GRAPH_SPECIALIZE) && ((-3 >> 1) == -2)
 #define GRAPH_CHANNEL_GATE 1
 
 typedef struct graph_gate {
@@ -27,7 +26,7 @@ static void graph_channel_gate(const graph_gate_t *cfg, const int8_t *gates,
         const int32_t code = gates[c];
         size_t i = 0;
 
-#if GRAPH_SPECIAL_A64 && defined(GRAPH_NEON_POINTWISE4)
+#if GRAPH_SPECIAL_A64 && GRAPH_Q28_CONV && defined(GRAPH_NEON_POINTWISE4)
         /* 门控的倍率固定为 Q28。卷积使用其他小数位时不能借用其移位常量。 */
         if (GRAPH_AFFINE_BITS == 28u) {
             const int8x8_t gate = vdup_n_s8((int8_t)code);

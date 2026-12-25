@@ -121,12 +121,89 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(info["nodes"][int(index)]["op"], "mul")
             self.assertEqual(info["nodes"][source]["shape"], [1, 8, 1, 1])
             self.assertNotIn("arm_channel_gates", portable)
+            self.assertEqual(portable["channel_gates"]["broadcast_input"], gates)
             self.assertIn("graph_channel_gate(&gate", (path / "model.c").read_text("utf-8"))
-            self.assertNotIn("graph_channel_gate", (plain / "model.c").read_text("utf-8"))
-            a, b = self.native(path, session), self.native(plain, session)
+            self.assertIn("graph_channel_gate(&gate", (plain / "model.c").read_text("utf-8"))
+            a = self.native(path, session, opt="-DNN_GRAPH_SPECIALIZE=0")
+            b = self.native(plain, session)
             for frame in samples.numpy():
                 np.testing.assert_array_equal(a.run(frame, "run_quantized"),
                                               b.run(frame, "run_quantized"))
+
+    def test_portable_window_edges(self):
+        """Compare C99 column blocks and size builds against the original traversal."""
+        for width, kernel, step, dilation, groups in (
+            (4, 3, 1, 1, 1), (7, 5, 2, 1, 4), (9, 5, 2, 1, 2),
+            (13, 3, 1, 2, 4), (17, 3, 3, 1, 1), (3, 1, 1, 1, 2),
+        ):
+            with self.subTest(width=width, kernel=kernel, step=step):
+                samples = torch.randn(4, 4, 5, width)
+                model = nn.Sequential(
+                    nn.Conv2d(4, 8, kernel, stride=step, padding=dilation * (kernel // 2),
+                              dilation=dilation, groups=groups),
+                    nn.Hardswish(), nn.Conv2d(8, 3, 1),
+                )
+                session = self.capture(model, samples[:1])
+                np.save(self.data, samples.numpy())
+                paths = []
+                for mode, flag in (("reference", "-DNN_GRAPH_USE_Q28_TILES=0"),
+                                   ("speed", "-O3"), ("size", "-Os")):
+                    dest = self.root / f"{mode}-{width}"
+                    convert_checkpoint(self.file, dest, precision="int8", q28=True,
+                                       runtime_target="portable", calibration_data=self.data,
+                                       activation_policy="static", input_zero_point=137)
+                    paths.append(self.native(dest, session, opt=flag))
+                ramp = np.arange(samples[0].numel(), dtype=np.uint8)
+                for frame in (ramp, 255 - ramp, np.full_like(ramp, 0), np.full_like(ramp, 255)):
+                    expected = paths[0].run(frame, "run_int8").tobytes()
+                    for candidate in paths[1:]:
+                        self.assertEqual(candidate.run(frame, "run_int8").tobytes(), expected)
+
+    def test_portable_projection_respects_stack_and_tail_cost(self):
+        """Long rows can use sixteen columns unless the stack or the tail rules them out."""
+        for width, limited, wide in ((16, False, True), (16, True, False), (15, False, False)):
+            with self.subTest(width=width, limited=limited):
+                samples = torch.randn(4, 64, 1, width)
+                session = self.capture(nn.Sequential(nn.Conv2d(64, 32, 1), nn.ReLU(),
+                                                      nn.Conv2d(32, 2, 1)), samples[:1])
+                np.save(self.data, samples.numpy())
+                destination = self.root / f"plane-{width}-{limited}"
+                device = DeviceBudget(device_ram_bytes=65536, stack_bytes=512) if limited else None
+                options = dict(precision="int8", q28=True, activation_policy="static",
+                               calibration_data=self.data, device=device)
+                info = convert_checkpoint(self.file, destination, runtime_target="portable",
+                                          **options)
+                source = (destination / "model.c").read_text("utf-8")
+                self.assertEqual("#define GRAPH_SCALAR_WIDE 1" in source, wide)
+                self.assertGreater(info["coefficient_storage"]["saved_bytes"], 0)
+                native = self.native(destination, session)
+                reference = self.root / f"auto-{width}-{limited}"
+                convert_checkpoint(self.file, reference, **options)
+                oracle = self.native(reference, session, opt="-DNN_GRAPH_USE_POINTWISE=0")
+                for frame in samples.numpy():
+                    self.assertEqual(native.run(frame, "run_quantized").tobytes(),
+                                     oracle.run(frame, "run_quantized").tobytes())
+
+    def test_compact_scalar_rows_require_contiguous_taps_in_every_layer(self):
+        """A single dilated reader must keep the checked indexing for the shared kernel."""
+        for dilation in (1, 2):
+            samples = torch.randn(4, 2, 6, 7)
+            model = nn.Sequential(nn.Conv2d(2, 8, 5, padding=2), nn.ReLU(),
+                                  nn.Conv2d(8, 4, 3, padding=dilation, dilation=dilation, groups=2))
+            session = self.capture(model, samples[:1])
+            np.save(self.data, samples.numpy())
+            packages = []
+            for flag in ("-O3", "-Os"):
+                path = self.root / f"clip-{dilation}-{flag}"
+                convert_checkpoint(self.file, path, precision="int8", q28=True,
+                                   runtime_target="portable", calibration_data=self.data,
+                                   activation_policy="static")
+                source = (path / "model.c").read_text("utf-8")
+                self.assertEqual("#define GRAPH_SCALAR_CLIP 1" in source, dilation == 1)
+                packages.append(self.native(path, session, opt=flag))
+            for frame in samples.numpy():
+                self.assertEqual(packages[0].run(frame, "run_quantized").tobytes(),
+                                 packages[1].run(frame, "run_quantized").tobytes())
 
     def test_static_arm_sites_reject_unproved_shapes(self):
         """Check the width limit, a channel multiplier, dilation and odd edges."""

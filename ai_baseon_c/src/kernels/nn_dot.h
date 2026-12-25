@@ -15,6 +15,7 @@
 #define AI_BASEON_C_NN_DOT_H_
 
 #include "../../include/ai_baseon_c/nn_platform.h"
+#include "backends/portable.h"
 
 /**
  * @brief 计算点积中需减去的输入零点修正量，零点为 0 时跳过整行读取。
@@ -47,7 +48,20 @@ static inline int32_t nn_dot_correction(const int8_t *weights, uint32_t count, i
 #elif NN_HAS_RVV || NN_HAS_NUCLEI_DSP
 #include "backends/riscv.h"
 #else
-#include "backends/portable.h"
+/**
+ * @brief 标量后端与向量后端的短行路径共用相同的累加逻辑。
+ * @param[in] input 无符号激活向量。
+ * @param[in] weights 四个权重行的首地址。
+ * @param[in] count 每行元素数，满足本文件开头的范围约束。
+ * @param[in] zero_point 激活的零点，范围为 [0, 255]。
+ * @param[out] sums 四个去除零点影响的点积。
+ * @return 无。
+ */
+static inline void nn_dot4_u8_s8_centered(const uint8_t *input, const int8_t *const weights[4],
+                                          uint32_t count, int32_t zero_point, int32_t sums[4])
+{
+    nn_scalar_dot4_u8_s8(input, weights, count, zero_point, sums);
+}
 #endif /* NN_HAS_NEON */
 
 /**

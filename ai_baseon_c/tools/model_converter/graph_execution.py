@@ -493,7 +493,7 @@ def _stages(spec, index, node, offsets, names, quantized, plan, *, streaming=Fal
     if quantized and index in plan.integer_units:
         addresses = {i: graph_q28.codes(offsets[i]) for i in (*inputs, index)}
         return [graph_integer.stage(spec.metadata["nodes"], index, plan.integer_units[index],
-                                    addresses, gate=plan.arm_gates.get(index))]
+                                    addresses, gate=plan.channel_gates.get(index))]
     if quantized and index in plan.dynamic_units:
         return [graph_q28.join_stage(spec.metadata["nodes"], index, plan, offsets)]
     if op in POOL:

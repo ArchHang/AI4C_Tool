@@ -98,6 +98,7 @@ static inline int8_t graph_q28_code(int64_t value, int32_t relu)
 }
 
 #if GRAPH_Q28_CONV || GRAPH_Q28_FUSED_MAX
+#if !defined(GRAPH_SCALAR_WINDOW)
 #if defined(GRAPH_Q28_PAD4) && !defined(__OPTIMIZE_SIZE__) && !GRAPH_USE_NEON && !GRAPH_USE_RVV
 typedef char graph_padding_requires_four_columns_t[GRAPH_TILE_WIDTH == 4 ? 1 : -1];
 #endif
@@ -117,6 +118,7 @@ static inline int32_t graph_q28_columns(const graph_spatial_t *s, int32_t left, 
 
     return full ? GRAPH_TILE_WIDTH : 1;
 }
+#endif /* !GRAPH_SCALAR_WINDOW */
 
 /* 调用方传入当前行剩余输出数，返回实际完成列数。池化的下行使用相同
  * 水平起点与列数，因而即使上行包含补零，两行的分块边界也保持一致。 */
@@ -179,6 +181,24 @@ static GRAPH_SCAN_INLINE int32_t graph_q28_scan(const graph_conv_t *cfg, const i
     return 4;
 #endif
 #endif
+#if defined(GRAPH_SCALAR_INT8) && defined(__OPTIMIZE_SIZE__) && GRAPH_Q28_POINTWISE \
+    && NN_GRAPH_USE_POINTWISE && defined(GRAPH_SCALAR_EDGES) && !defined(GRAPH_SCALAR_WIDE)
+    /* 短投影只保留单列循环。无补零的 1×1 采样点一定在平面内，不用逐通道裁剪。 */
+    if (s->kernel_height == 1 && s->kernel_width == 1 && s->pad_y == 0 && s->pad_x == 0) {
+        const int32_t channels = cfg->inputs / cfg->groups;
+        const int32_t plane = s->height * s->width;
+        const int32_t offset = win.y * s->width + win.x;
+        int32_t sum = 0;
+
+        for (int32_t ic = 0; ic < channels; ic++) {
+            sum += (int32_t)input[ic * plane + offset] * weights[ic];
+        }
+
+        sums[0] = sum;
+        return 1;
+    }
+
+#endif
 #if defined(GRAPH_USE_Q28_TILES) && GRAPH_USE_Q28_TILES
     const int32_t depthwise = cfg->groups == cfg->inputs && cfg->groups > 1;
 
@@ -194,7 +214,11 @@ static GRAPH_SCAN_INLINE int32_t graph_q28_scan(const graph_conv_t *cfg, const i
     }
 
 #endif
+#if defined(GRAPH_SCALAR_WINDOW)
+    win.outputs = graph_scalar_columns(s, win.x, win.outputs);
+#else
     win.outputs = graph_q28_columns(s, win.x, win.outputs);
+#endif
     graph_window_int8(cfg, input, weights, win, sums);
 
     return win.outputs;
@@ -206,7 +230,12 @@ static GRAPH_SCAN_INLINE int32_t graph_q28_scan(const graph_conv_t *cfg, const i
 #if GRAPH_Q28_POINTWISE && NN_GRAPH_USE_POINTWISE && !defined(__OPTIMIZE_SIZE__)
 #if GRAPH_USE_NEON
 enum { GRAPH_Q28_LANES = GRAPH_TILE_WIDTH };
-#elif GRAPH_DSP_POINTWISE || defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_7M__)
+#elif GRAPH_DSP_POINTWISE
+enum { GRAPH_Q28_LANES = 4 };
+#elif defined(GRAPH_SCALAR_INT8) && defined(GRAPH_SCALAR_WIDE)
+/* 仅对长通道且尾列代价较小的投影扩宽。保持相同的 INT32 点积和写回顺序。 */
+enum { GRAPH_Q28_LANES = 16 };
+#elif defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_7M__)
 enum { GRAPH_Q28_LANES = 4 };
 #elif defined(__SSE2__) && !defined(__AVX2__)
 /* 128 位向量可容纳八个扩展后的半字，减少短平面上的寄存器压力。 */
@@ -331,12 +360,13 @@ static inline int8_t graph_affine_code(int64_t value, int32_t relu)
 #endif
 }
 
-#if GRAPH_ARM_M_TARGET && GRAPH_USE_ARM_DSP && GRAPH_Q28_LUT && !GRAPH_Q28_MIXED_LUT \
+#if ((GRAPH_ARM_M_TARGET && GRAPH_USE_ARM_DSP) || defined(GRAPH_SCALAR_INT8)) \
+    && GRAPH_Q28_LUT && !GRAPH_Q28_MIXED_LUT \
     && GRAPH_Q28_LUT_PARITY == 0 && GRAPH_Q28_RADIUS <= 1024 && ((-3 >> 1) == -2)
 #define GRAPH_Q28_WORD_STORE 1
 
 /**
- * @brief 在 Cortex-M 上用低 32 位完成舍入，保留乘加和残差的全部有效位。
+ * @brief 用低 32 位完成舍入，保留乘加和残差的全部有效位。
  * @param[in] value 带 28 位小数的有符号定点和。
  * @return 最近偶数舍入后的编码，超出 [-1024, 1024] 时允许提前限幅。
  *
@@ -857,46 +887,22 @@ static void graph_q28_pointwise(const graph_conv_t *cfg, const int8_t *input,
 
 /* GRAPH_ARM_SPATIAL */
 
-/* 与常规 INT8 卷积共用边界处理及多列点积。静态版本直接写码，不保存累加张量。 */
-static inline void graph_q28_conv(const graph_conv_t *cfg, const int8_t *input,
-                                  const graph_q28_filter_t *filter, graph_q28_target_t output)
+/* 普通窗口和逐点投影分别编译。标量路径只内联入口的形状判断，避免把
+ * 两个卷积循环的临时量挤在同一栈帧里。内联决策仍由目标编译器完成。 */
+#if defined(GRAPH_SCALAR_INT8)
+#define GRAPH_SPATIAL_INLINE
+#else
+#define GRAPH_SPATIAL_INLINE inline
+#endif
+static GRAPH_SPATIAL_INLINE void graph_q28_windows(const graph_conv_t *cfg, const int8_t *input,
+                                                   const graph_q28_filter_t *filter,
+                                                   graph_q28_target_t output)
 {
     const graph_spatial_t *s = &cfg->spatial;
     const int32_t inputs = cfg->inputs / cfg->groups;
     const int32_t outputs = cfg->outputs / cfg->groups;
     const int32_t plane = graph_input_plane(cfg);
     const int32_t kernel = s->kernel_height * s->kernel_width;
-
-#if defined(GRAPH_USE_INPUT_PATCH)
-    if (graph_plane_patch_matches(cfg)) {
-        graph_input_patches(cfg, input, filter, output);
-        return;
-    }
-
-#endif
-#if defined(GRAPH_USE_DEPTH_PATCH)
-    if (graph_depth_patch_matches(cfg)) {
-        graph_depth_patches(cfg, input, filter, output);
-        return;
-    }
-
-#endif
-#if GRAPH_Q28_POINTWISE && NN_GRAPH_USE_POINTWISE && !defined(__OPTIMIZE_SIZE__)
-    if (kernel == 1 && s->stride_x == 1 && s->stride_y == 1 && s->pad_x == 0 && s->pad_y == 0) {
-#if GRAPH_PANEL_ENABLED
-        /* 规划后分块可能改变实际输出数，执行前再检查一次。 */
-        if (cfg->batches == 1 && cfg->groups == 1 && inputs >= 8 && inputs % 4 == 0
-            && cfg->outputs >= 8 && plane >= 4) {
-            graph_panel_conv(cfg, input, filter, output);
-            return;
-        }
-
-#endif
-        graph_q28_pointwise(cfg, input, filter, output);
-        return;
-    }
-
-#endif
 
     for (int32_t batch = 0; batch < cfg->batches; batch++) {
         for (int32_t oc = 0; oc < cfg->outputs; oc++) {
@@ -939,6 +945,50 @@ static inline void graph_q28_conv(const graph_conv_t *cfg, const int8_t *input,
             }
         }
     }
+}
+#undef GRAPH_SPATIAL_INLINE
+
+/* 静态卷积只分派一次。逐点投影无须计算空间窗口，也不暂存累加张量。 */
+static inline void graph_q28_conv(const graph_conv_t *cfg, const int8_t *input,
+                                  const graph_q28_filter_t *filter, graph_q28_target_t output)
+{
+#if defined(GRAPH_USE_INPUT_PATCH)
+    if (graph_plane_patch_matches(cfg)) {
+        graph_input_patches(cfg, input, filter, output);
+        return;
+    }
+
+#endif
+#if defined(GRAPH_USE_DEPTH_PATCH)
+    if (graph_depth_patch_matches(cfg)) {
+        graph_depth_patches(cfg, input, filter, output);
+        return;
+    }
+
+#endif
+#if GRAPH_Q28_POINTWISE && NN_GRAPH_USE_POINTWISE && !defined(__OPTIMIZE_SIZE__)
+    const graph_spatial_t *s = &cfg->spatial;
+
+    if (s->kernel_height == 1 && s->kernel_width == 1 && s->stride_x == 1
+        && s->stride_y == 1 && s->pad_x == 0 && s->pad_y == 0) {
+#if GRAPH_PANEL_ENABLED
+        const int32_t inputs = cfg->inputs / cfg->groups;
+        const int32_t plane = graph_input_plane(cfg);
+
+        /* 规划后分块可能改变实际输出数，执行前再检查一次。 */
+        if (cfg->batches == 1 && cfg->groups == 1 && inputs >= 8 && inputs % 4 == 0
+            && cfg->outputs >= 8 && plane >= 4) {
+            graph_panel_conv(cfg, input, filter, output);
+            return;
+        }
+
+#endif
+        graph_q28_pointwise(cfg, input, filter, output);
+        return;
+    }
+
+#endif
+    graph_q28_windows(cfg, input, filter, output);
 }
 #endif
 

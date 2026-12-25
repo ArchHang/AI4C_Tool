@@ -1,4 +1,4 @@
-"""Decide Arm candidates once, before rendering C or the deployment manifest.
+"""Prove tensor geometry once, before rendering C or the deployment manifest.
 
 A candidate must preserve the input encoding, tensor lifetime and output type.
 The C preprocessor verifies the actual ISA. A disabled or unavailable kernel
@@ -68,6 +68,14 @@ def _channel_gate(nodes, node, unit):
     return None
 
 
+def arm_paths(target: str) -> tuple[bool, bool]:
+    """Return the optional M7 and AArch64 paths for this bundle."""
+    arm = ARM_TARGETS.get(target)
+    dsp = supports_arm_dsp(target) and (target == "auto" or bool(arm and arm.schedule == 7))
+    neon = target == "auto" or bool(arm and arm.cpu in ("cortex-a35", "cortex-a53"))
+    return dsp, neon
+
+
 def specialize(spec: ModelSpec, plan: GraphPlan, options) -> GraphPlan:
     """Identify whole signed INT8 planes with geometry known at conversion time.
 
@@ -75,13 +83,22 @@ def specialize(spec: ModelSpec, plan: GraphPlan, options) -> GraphPlan:
     These kernels consume signed, zero-centred planes. Cropped windows, aliased
     operators and partial projections keep the original traversal.
     """
-    target = options.runtime_target
-    arm = ARM_TARGETS.get(target)
-    dsp = supports_arm_dsp(target) and (target == "auto" or bool(arm and arm.schedule == 7))
-    neon = target == "auto" or bool(arm and arm.cpu in ("cortex-a35", "cortex-a53"))
-    if (not (dsp or neon) or not plan.scales or not plan.q28 or plan.numeric != INT8
+    if (not plan.scales or not plan.q28 or plan.numeric != INT8
             or options.optimize == "flash" or plan.has_resize_window or plan.channel_tiles
             or plan.recompute or plan.direct_pool is not None):
+        return plan
+
+    # A channel gate only needs a contiguous plane. No ISA-specific scratch.
+    nodes = spec.metadata["nodes"]
+    gates = {}
+    for index, unit in plan.integer_units.items():
+        if nodes[index]["op"] == "mul":
+            gate = _channel_gate(nodes, nodes[index], unit)
+            if gate is not None:
+                gates[index] = gate
+    plan = replace(plan, channel_gates=gates)
+    dsp, neon = arm_paths(options.runtime_target)
+    if not (dsp or neon):
         return plan
 
     # A reservation is not proof of a compiled stack bound. Avoid extra local
@@ -91,13 +108,7 @@ def specialize(spec: ModelSpec, plan: GraphPlan, options) -> GraphPlan:
         return plan
 
     sites = {}
-    gates = {}
-    for index, node in enumerate(spec.metadata["nodes"]):
-        if node["op"] == "mul" and index in plan.integer_units:
-            gate = _channel_gate(spec.metadata["nodes"], node, plan.integer_units[index])
-            if gate is not None:
-                gates[index] = gate
-            continue
+    for index, node in enumerate(nodes):
         if node["op"] != "conv2d" or index in plan.floating or index in plan.resize_convs:
             continue
         _, shape, (batch, inputs, outputs, groups) = spatial_config(spec, node)
@@ -137,12 +148,14 @@ def specialize(spec: ModelSpec, plan: GraphPlan, options) -> GraphPlan:
     # Both output types reuse the same four-column DSP panel.
     if "panel" not in sites.values():
         sites = {i: kind for i, kind in sites.items() if kind != "panel_post"}
-    return replace(plan, arm_sites=sites, arm_gates=gates)
+    return replace(plan, arm_sites=sites)
 
 
 def specialization_flags(spec, plan, flags):
     """Size local arrays from all eligible layers, never from a runtime tensor."""
-    if not plan.arm_sites and not plan.arm_gates:
+    if plan.channel_gates:
+        flags["CHANNEL_GATES"] = True
+    if not plan.arm_sites:
         return
 
     flags["ARM_SITES"] = True

@@ -12,7 +12,7 @@
 #error "NN_GRAPH_USE_Q28_TILES must be 0 or 1"
 #endif
 
-#if NN_GRAPH_USE_Q28_TILES && !defined(__OPTIMIZE_SIZE__) \
+#if NN_GRAPH_USE_Q28_TILES && !defined(__OPTIMIZE_SIZE__) && !defined(GRAPH_SCALAR_WINDOW) \
     && (!defined(NN_GRAPH_USE_WINDOW) || NN_GRAPH_USE_WINDOW)
 #define GRAPH_USE_Q28_TILES 1
 

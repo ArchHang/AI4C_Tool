@@ -453,8 +453,23 @@ static inline void graph_four_columns_@KIND@(const graph_conv_t *cfg, const @TYP
 }
 #endif
 
-/* 步幅为 1 时，相邻窗口共用卷积核。每个输出仍按通道、行、列的顺序累加。
- * Q28 可在首尾各补一列零。其他边界或行尾不足一组时逐点处理。 */
+#if @QUANT@ && defined(GRAPH_SCALAR_WINDOW)
+typedef char graph_scalar_tile_width_t[GRAPH_TILE_WIDTH == 4 ? 1 : -1];
+
+/* 四个输出相隔 step 列。只要第二个窗口的首列和第三个窗口的末列在行内，
+ * 就能共享核系数，仅对最外侧两列补零。余下的单列继续按膨胀率读取。 */
+static inline int32_t graph_scalar_columns(const graph_spatial_t *s, int32_t left,
+                                           int32_t remaining)
+{
+    const int32_t step = s->stride_x;
+    const int32_t full = remaining >= 4 && step <= 2 && s->dilation_x == 1 && left >= -step
+                         && s->width - left - s->kernel_width >= 2 * step;
+
+    return full ? 4 : 1;
+}
+#endif
+
+/* 每次写回一个窗口或一个完整块。浮点路径始终保持通道、行、列的求和顺序。 */
 #if @QUANT@ && defined(GRAPH_INLINE_POOL_ROWS)
 __attribute__((always_inline))
 #endif
@@ -492,6 +507,52 @@ static inline void graph_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *gr
     }
 
 #endif
+#if @QUANT@ && defined(GRAPH_SCALAR_INT8) && defined(__OPTIMIZE_SIZE__)
+    /* 单列窗口按整张图的核宽和膨胀率选择循环次序。整数累加已在导出时
+     * 按绝对值上界验证，可以改变求和顺序。 */
+    int32_t sum = 0;
+#if defined(GRAPH_SCALAR_CLIP)
+    const int32_t begin = window.x < 0 ? -window.x : 0;
+    const int32_t columns = s->width - window.x;
+    const int32_t end = columns < s->kernel_width ? columns : s->kernel_width;
+#endif
+
+    for (int32_t y = 0; y < s->kernel_height; y++) {
+        const int32_t iy = window.y + y * s->dilation_y;
+
+        if ((uint32_t)iy >= (uint32_t)s->height) {
+            continue;
+        }
+
+#if defined(GRAPH_SCALAR_CLIP)
+        /* 核行连续，复用上下行和不同通道的有效列区间。空区间不读取输入。 */
+        for (int32_t ic = 0; ic < channels; ic++) {
+            const int8_t *row = group + ic * plane + iy * s->width;
+            const int8_t *weights = filter + ic * kernel + y * s->kernel_width;
+
+            for (int32_t x = begin; x < end; x++) {
+                sum += (int32_t)row[window.x + x] * weights[x];
+            }
+        }
+#else
+        /* 逐点投影和膨胀卷积按有效坐标遍历通道，边界只检查一次。 */
+        for (int32_t x = 0; x < s->kernel_width; x++) {
+            const int32_t ix = window.x + x * s->dilation_x;
+
+            if ((uint32_t)ix < (uint32_t)s->width) {
+                const int32_t offset = iy * s->width + ix;
+                const int32_t tap = y * s->kernel_width + x;
+
+                for (int32_t ic = 0; ic < channels; ic++) {
+                    sum += (int32_t)group[ic * plane + offset] * filter[ic * kernel + tap];
+                }
+            }
+        }
+#endif /* GRAPH_SCALAR_CLIP */
+    }
+
+    sums[0] = sum;
+#else
 #if @QUANT@ && defined(GRAPH_INLINE_Q28) && GRAPH_INLINE_Q28
     /* 四列窗口已有并行累加器，保留通道循环以免复制整段卷积体。 */
     #pragma clang loop unroll(disable)
@@ -508,6 +569,27 @@ static inline void graph_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *gr
             const @TYPE@ *weights = filter + ic * kernel + y * s->kernel_width;
 
             if (GRAPH_TILE_WIDTH > 1 && window.outputs == GRAPH_TILE_WIDTH) {
+#if @QUANT@ && defined(GRAPH_SCALAR_WINDOW)
+                /* 在当前循环内复用行指针与步幅，方便标量编译器展开卷积核。
+                 * 中间两次读取已经过检查。首尾补零时不要构造越界指针。 */
+                const int32_t step = s->stride_x;
+
+                for (int32_t x = 0; x < s->kernel_width; x++) {
+                    const int32_t pos = window.x + x;
+                    const int32_t weight = weights[x];
+
+                    if (pos >= 0) {
+                        sums[0] += row[pos] * weight;
+                    }
+
+                    sums[1] += row[pos + step] * weight;
+                    sums[2] += row[pos + 2 * step] * weight;
+
+                    if (pos + 3 * step < s->width) {
+                        sums[3] += row[pos + 3 * step] * weight;
+                    }
+                }
+#else
 #if @QUANT@ && defined(GRAPH_ROW3_WINDOW)
                 if (graph_row3_allowed(s)) {
                     graph_row3_mac(row, weights, window.x + 1, s->width, sums);
@@ -560,6 +642,7 @@ static inline void graph_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *gr
                     }
                 }
 #endif
+#endif /* GRAPH_SCALAR_WINDOW */
             } else {
                 for (int32_t x = 0; x < s->kernel_width; x++) {
                     const int32_t ix = window.x + x * s->dilation_x;
@@ -571,6 +654,7 @@ static inline void graph_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *gr
             }
         }
     }
+#endif /* 体积优先的单列窗口 */
 #endif
 }
 
@@ -605,6 +689,10 @@ static inline int32_t graph_scan_@KIND@(const graph_conv_t *cfg, const @TYPE@ *g
     }
 
 #endif
+#if @QUANT@ && defined(GRAPH_SCALAR_WINDOW)
+    win.outputs = !NN_GRAPH_USE_POINTWISE && s->kernel_width == 1
+                      ? 1 : graph_scalar_columns(s, win.x, win.outputs);
+#else
 #if GRAPH_RESIZE_WINDOW
     const int32_t border = cfg->source_width != 0;
 #elif @QUANT@ && defined(GRAPH_ROW3_WINDOW)
@@ -621,6 +709,7 @@ static inline int32_t graph_scan_@KIND@(const graph_conv_t *cfg, const @TYPE@ *g
                          && s->width - win.x - s->kernel_width >= GRAPH_TILE_WIDTH - 1 - border;
 
     win.outputs = full ? GRAPH_TILE_WIDTH : 1;
+#endif
     graph_window_@KIND@(cfg, group, filter, win, sums);
 
     return win.outputs;

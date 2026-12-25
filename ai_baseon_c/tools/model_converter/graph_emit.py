@@ -18,7 +18,7 @@ from .c_graph import (
 from .c_layout import render_c
 from .deployment import DeploymentPlan
 from .graph_execution import emit_entry, emit_execution
-from .graph_specialization import specialize
+from .graph_specialization import arm_paths, specialize
 from .graph_kernels import config_decl, has_neon_pair_work, kernel_source, pointwise_work
 from .graph_ops import ADAPTIVE, AFFINE, POOL, needs_step
 from .model_types import ConversionError, GRAPH_INT8_POINTWISE, depthwise_indices
@@ -94,6 +94,7 @@ def _execution_sections(deployment, plan, names, wide_rescale, parameters):
         "/* 图内核。生成器在 graph_kernels.py 中按执行计划选择实现。 */",
         kernel_source(spec, precision, wide_rescale, plan, options.runtime_target,
                       goal=options.optimize, dense_panels=bool(parameters.panels),
+                      stack_limit=options.device.stack_bytes if options.device else None,
                       partitions=graph_groups.emit(parameters.reduction, names)),
     ]
     source = []
@@ -510,9 +511,11 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
                 table = graph_integer.encode_bytes(input_scale, input_zero_point, step)
                 _write_c_array(stream, "q28_input_codes", table)
             # Strips and channel slices take direct row pointers. Leave their layout intact.
-            # On small graphs the reader can cost more Flash than the columns save.
+            # The scalar reader reconstructs a wide value from two 32-bit words.
+            # Leave tiny graphs and target-specific schedules on their usual layouts.
             row_count = sum(spec.arrays[nodes[i]["params"]["weight"]].shape[0] for i in plan.q28)
-            compact = row_count >= 1024 and not plan.channel_tiles and not plan.static_strips
+            min_rows = 32 if o.runtime_target == "portable" else 1024
+            compact = row_count >= min_rows and not plan.channel_tiles and not plan.static_strips
             widths = {}
             for name, array in graph_integer.constants(spec, plan, parameters.row_scales, calibration,
                                                         output_peaks, lookup_inputs,
@@ -586,12 +589,15 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
                 "weight_cache": memory["weight_cache"],
                 "parameter_bytes": memory["parameter_array_bytes"] - saved_bytes,
                 "bundled_runtime": runtime}
-    if plan.arm_gates:
-        manifest["arm_channel_gates"] = {
-            "broadcast_input": {str(i): gate for i, gate in plan.arm_gates.items()},
+    if plan.channel_gates:
+        manifest["channel_gates"] = {
+            "broadcast_input": {str(i): gate for i, gate in plan.channel_gates.items()},
             "control": "NN_GRAPH_SPECIALIZE",
-            "scope": "Static INT8, signed 32-bit gain, AArch64 NEON or Cortex-M7 DSP.",
+            "scope": "Static INT8, complete planes, signed 32-bit gain, arithmetic right shift.",
         }
+        # Keep the existing Arm manifest field for deployment scripts.
+        if any(arm_paths(o.runtime_target)):
+            manifest["arm_channel_gates"] = manifest["channel_gates"]
     if plan.arm_sites:
         manifest["arm_convolutions"] = {
             "candidates": {str(i): site for i, site in plan.arm_sites.items()},

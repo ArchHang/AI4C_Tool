@@ -71,7 +71,7 @@ class GraphPlan:
     # Fixed, materialized convolutions eligible for a direct Arm kernel at export.
     arm_sites: dict[int, str] = field(default_factory=dict)
     # Broadcast multiplies keyed by output node, with the small input as value.
-    arm_gates: dict[int, int] = field(default_factory=dict)
+    channel_gates: dict[int, int] = field(default_factory=dict)
 
     @cached_property
     def resize_convs(self):

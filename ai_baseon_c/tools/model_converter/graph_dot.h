@@ -89,6 +89,17 @@
 
 #define GRAPH_PACK_WINDOW (GRAPH_USE_ARM_DSP || GRAPH_PACK_REFERENCE)
 
+/* 只替换标量 INT8 窗口。向量、打包对照和虚拟上采样各有自己的读数边界。 */
+#if !GRAPH_INT16 && !GRAPH_PACK_WINDOW && !GRAPH_USE_NEON && !GRAPH_USE_RVV \
+    && !GRAPH_USE_NUCLEI && !GRAPH_USE_AVX2 && !GRAPH_RESIZE_WINDOW
+#define GRAPH_SCALAR_INT8 1
+#if defined(GRAPH_SCALAR_EDGES) && !defined(__OPTIMIZE_SIZE__) \
+    && (!defined(NN_GRAPH_USE_WINDOW) || NN_GRAPH_USE_WINDOW) \
+    && (!defined(NN_GRAPH_USE_Q28_TILES) || NN_GRAPH_USE_Q28_TILES)
+#define GRAPH_SCALAR_WINDOW 1
+#endif
+#endif
+
 /* 每层的配置都是常量。限制大内核被复制到每个调用点，保留内层点积的内联机会。 */
 #if defined(GRAPH_ARM_SITES) && defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
 #define GRAPH_SHARED_CONV __attribute__((noinline, noclone))
@@ -98,7 +109,7 @@
 #define GRAPH_SHARED_CONV
 #endif
 
-#if defined(GRAPH_ARM_SITES)
+#if defined(GRAPH_ARM_SITES) || defined(GRAPH_CHANNEL_GATES)
 #ifndef NN_GRAPH_SPECIALIZE
 #define NN_GRAPH_SPECIALIZE 1
 #endif

@@ -1,6 +1,6 @@
 /**
  * @file portable.h
- * @brief 整数点积的通用标量实现，支持原始输入和减去零点后的输入。
+ * @brief 标量点积。向量后端也可调用四行标量内核处理短输入。
  */
 
 #ifndef AI_BASEON_C_SRC_KERNELS_BACKENDS_PORTABLE_H_
@@ -8,6 +8,9 @@
 
 #include <stdint.h>
 
+#include "../../../include/ai_baseon_c/nn_platform.h"
+
+#if !NN_HAS_VECTOR_DOT
 /**
  * @brief 计算输入与单行权重的原始点积。
  * @param[in] input 含 count 个无符号激活值的数组，空行可传 NULL。
@@ -25,6 +28,7 @@ static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights, 
 
     return sum;
 }
+#endif /* !NN_HAS_VECTOR_DOT */
 
 /**
  * @brief 将输入减去零点，再分别与四行权重做点积。
@@ -35,8 +39,8 @@ static inline int32_t nn_dot_u8_s8(const uint8_t *input, const int8_t *weights, 
  * @param[out] sums 按权重行顺序写入四个 int32_t 点积，空行时全部写 0。
  * @return 无。
  */
-static inline void nn_dot4_u8_s8_centered(const uint8_t *input, const int8_t *const weights[4],
-                                          uint32_t count, int32_t zero_point, int32_t sums[4])
+static inline void nn_scalar_dot4_u8_s8(const uint8_t *input, const int8_t *const weights[4],
+                                        uint32_t count, int32_t zero_point, int32_t sums[4])
 {
     int32_t sum0 = 0;
     int32_t sum1 = 0;

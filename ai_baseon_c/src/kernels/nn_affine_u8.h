@@ -82,27 +82,16 @@ static inline void nn_affine_dot_four(const nn_vector_u8_t *input, const int8_t 
         return;
     }
 
-#else
+#elif !defined(__OPTIMIZE_SIZE__)
+    /* 零点为零时编译器可消去减法。体积优先时只保留一份四行循环。 */
     if (input->zero_point == 0) {
         nn_dot4_u8_s8(input->data, rows, width, sums);
         return;
     }
 
 #endif /* NN_HAS_VECTOR_DOT */
-    /* 标量路径每个输入只扣一次零点，四个输出共用校正后的输入。 */
-    sums[0] = 0;
-    sums[1] = 0;
-    sums[2] = 0;
-    sums[3] = 0;
-
-    for (uint32_t index = 0u; index < width; index++) {
-        const int32_t value = (int32_t)input->data[index] - input->zero_point;
-
-        sums[0] += value * (int32_t)rows[0][index];
-        sums[1] += value * (int32_t)rows[1][index];
-        sums[2] += value * (int32_t)rows[2][index];
-        sums[3] += value * (int32_t)rows[3][index];
-    }
+    /* 输入字节允许与任意对象别名。先在局部变量累加，最后才写回目标。 */
+    nn_scalar_dot4_u8_s8(input->data, rows, width, input->zero_point, sums);
 }
 
 /**

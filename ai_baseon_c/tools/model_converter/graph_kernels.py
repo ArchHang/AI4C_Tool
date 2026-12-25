@@ -154,6 +154,55 @@ def _arm_conv_source(spec, plan, partitions):
                           f"#define GRAPH_PADDED_THREE {int(padded_three)}")
 
 
+def _wide_scalar_projection(spec, plan, pointwise):
+    """Require long dot products and at least a twofold drop in input row visits."""
+    visits4 = visits16 = 0
+    long_rows = False
+    for index in plan.q28:
+        node = spec.metadata["nodes"][index]
+        if node["name"] not in pointwise:
+            continue
+        outputs, inputs = spec.arrays[node["params"]["weight"]].shape[:2]
+        plane = math.prod(node["shape"][2:])
+        rows = node["shape"][0] * inputs * outputs
+        # Each tail element still needs an independent dot product.
+        visits4 += rows * (plane // 4 + plane % 4)
+        visits16 += rows * (plane // 16 + plane % 16)
+        long_rows |= inputs >= 64 and plane >= 16
+    return long_rows and 2 * visits16 <= visits4
+
+
+def _prefer_scalar_edges(spec, indices):
+    """Estimate border work in O(layers), independent of the image dimensions.
+
+    Four outputs share a weight. The second and third must be inside the
+    input. Only the first and last blocks can touch a padded column. Favor
+    guarded loads when they cover at least half the grouped spatial MACs.
+    """
+    guarded = total = 0
+    for index in indices:
+        node = spec.metadata["nodes"][index]
+        if node["op"] == "linear":
+            continue
+        _, shape, (batch, inputs, outputs, groups) = spatial_config(spec, node)
+        _, width, height, columns, kh, kw, _, step, _, pad, _, dx = shape
+        if kw == 1 or dx != 1 or step > 2 or columns < 4:
+            continue
+        # Bounds are in output coordinates. An unaligned prefix runs one column at a time.
+        left = (pad + step - 1) // step
+        right = (width + pad - kw) // step
+        first = max(0, left - 1)
+        last = min(columns - 4, right - 2)
+        count = max(0, (last - first) // 4 + 1)
+        if count:
+            end = first + 4 * (count - 1)
+            touched = int(first < left) + int(end + 3 > right)
+            cost = batch * height * outputs * (inputs // groups) * kh * kw
+            guarded += cost * min(count, touched)
+            total += cost * count
+    return total > 0 and 2 * guarded >= total
+
+
 def _compact_q28_windows(spec, indices):
     """Bound inlining to short, fixed-size 2-D convolution chains."""
     if not 1 <= len(indices) <= 3:
@@ -361,7 +410,7 @@ def _schedule_dense(flags, candidates):
 
 
 def kernel_source(spec, precision, wide_rescale, plan, target, *, goal, dense_panels=False,
-                  partitions=""):
+                  partitions="", stack_limit=None):
     nodes = spec.metadata["nodes"]
     ops = {node["op"] for node in nodes}
     float_nodes = plan.floating
@@ -484,6 +533,19 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal, dense_pa
         regular_convs = [i for i, edge in plan.q28.items()
                          if nodes[i]["op"] != "linear" and not (plan.scales and edge.pool is not None)]
         flags["Q28_POINTWISE"] = bool(families["pointwise"])
+        if (plan.scales and goal not in ("flash", "ram") and stack_limit is None
+                and _wide_scalar_projection(spec, plan, set(families["pointwise"]))):
+            flags["SCALAR_WIDE"] = True
+        if _prefer_scalar_edges(spec, plan.q28):
+            flags["SCALAR_EDGES"] = True
+        # The compact reader can omit the horizontal dilation multiply only if
+        # every call sharing this C function reads consecutive taps.
+        scalar_convs = [node for i, node in enumerate(nodes)
+                        if i not in float_nodes and node["op"] in ("conv1d", "conv2d")]
+        if scalar_convs and all(node["attrs"].get("dilation", (1,))[-1] == 1
+                                and spec.arrays[node["params"]["weight"]].shape[-1] > 1
+                                for node in scalar_convs):
+            flags["SCALAR_CLIP"] = True
         _schedule_neon_patches(spec, plan, flags, regular_convs)
         # An unused window epilogue can push a pointwise-only graph past GCC's
         # inlining threshold. Keep the scalar edge path for every geometry.
@@ -701,7 +763,7 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal, dense_pa
         if "dsp_panel" in candidates["kernel_candidates"] and dsp:
             panel = embedded_source(_TEMPLATES / "graph_pointwise.h").rstrip()
         code.append(fixed.replace("/* GRAPH_POINTWISE_PANEL */", panel))
-        if plan.arm_gates:
+        if plan.channel_gates:
             code.append(embedded_source(_TEMPLATES / "graph_channel_gate.h"))
         if not plan.scales:
             code.append(embedded_source(LIBRARY / "src/kernels/nn_requant.h"))
