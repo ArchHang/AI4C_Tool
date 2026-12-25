@@ -508,11 +508,24 @@ Enable C99 in Keil or use `-std=c99` in GCC. Start with strict floating-point be
 
 `auto` selects kernels **at compile time**. Build for the processor that will run the binary. For host verification of an INT8 operator graph, enable `-mavx2` only on a compatible host. Use `-DNN_GRAPH_USE_AVX2=0` to turn off the graph's explicit AVX2 dot products for comparison. To support older x86 processors, also remove compiler options that enable AVX2, such as `-march=native` on an AVX2 build host. For Arm and RISC-V, use the cross-compiler options listed in the package.
 
+<a id="portable-c99"></a>
+### Use the same C99 source on different processors
+
+Under **Quantize and export → CPU core or ISA**, choose **Portable C · Scalar** or add `--runtime-target portable` to the export command. Compile the same package in C99 mode for each processor. Choose **Auto-select backend** to let the library enable DSP or NEON kernels based on target compiler flags.
+
+Keep your current package when upgrading. Export to a new directory using the same model, input contract and calibration data. Compare outputs on the same independent samples, then replace `model.c`, `model.h` and any bundled `runtime/` together. The input format, quantization settings and workspace API stay the same.
+
+- For speed, try `-O3`. Scalar INT8 convolutions can share weights across adjacent windows. For long static 1×1 projections the converter may request blocks of 16 positions. It skips this request when you specify a stack budget.
+- For small Flash budgets, build the same package with `-Os`. Compilers that define `__OPTIMIZE_SIZE__` select a compact single-column loop. Compare linked code and constants, then measure stack use. Loop expansion may outweigh the savings from smaller parameter tables.
+- `portable` disables explicit ISA acceleration in the library. Set the target compiler flags to match the actual FPU, DSP and vector capabilities. Leave compiler-provided macros unchanged.
+
+For a static INT8 channel multiply, one gate value may be reused across an entire plane. The optional `channel_gates.broadcast_input` field in `manifest.json` maps each multiply to its gate source. For example, a key of 11 and a value of 10 mean that node 11 reads its gates from node 10.
+
 <a id="arm-static"></a>
 ### Check the Arm paths for a static INT8 graph
 
 1. Select INT8 and static activation quantization. Supply representative calibration inputs and reserve separate samples for verification. Keep the input type, scale and zero point unchanged when comparing two builds.
-2. In `manifest.json`, `arm_convolutions.candidates` maps node IDs to candidate kernels. `arm_channel_gates.broadcast_input` maps each channel-wise multiply to the node supplying one gate value per plane. Absent entries leave other kernels available.
+2. In `manifest.json`, `arm_convolutions.candidates` maps node IDs to candidate kernels. Bundles with Arm specialization also keep `arm_channel_gates` for existing deployment scripts.
 3. Build the exported package with the target compiler. The instruction set, build options and arithmetic bounds determine which candidates run. For a controlled comparison, rebuild the same `model.c` with `-DNN_GRAPH_SPECIALIZE=0`. This switch leaves basic DSP and NEON kernels available.
 4. Compare every output score, total latency, linked size and stack high-water mark with identical data, clock and cache settings. The workspace excludes the call stack. For a smaller footprint, specify a stack budget or prioritize Flash at export. See the [selection criteria](algorithms.md#static-arm-conv).
 

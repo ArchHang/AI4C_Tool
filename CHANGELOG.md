@@ -2,6 +2,12 @@
 
 ## 未发布 / Unreleased
 
+## 1.0.0-rc.5 · 本地候选版 / Local candidate
+
+- 选择[通用 C · 标量内核](docs/guide.md#portable-c99)时，转换器按卷积形状选择窗口复用方式。静态 INT8 支持逐通道门控、长通道 1×1 投影和更紧凑的定点系数。独立 C99 库也更新了标量点积。C 接口保持兼容。
+- 桌面版同步内置和外部 Python 环境使用的代码，更新中英文目标选择提示。请将已有项目重新导出到新目录，验证后整体替换。详见[桌面版验收](results/README.md#studio-c99)与[计算和存储开销](results/README.md#scalar-c99)。
+- [Portable C · Scalar](docs/guide.en.md#portable-c99) now selects reusable convolution windows and compact integer coefficients for eligible graphs. Both Windows execution modes include the updated kernels. Re-export the complete package and verify it before replacing a previous deployment.
+
 ## 1.0.0-rc.4 · 本地候选版 / Local candidate
 
 - 静态 INT8 按输入形状、内存约束和目标指令集选择卷积及通道门控。AArch64 优化 1×1 系数复用、深度卷积尾块和激活表写回。Cortex-M7 优化 5×5 相邻窗口复用和 1×1 四列写回。保留通用 C99 接口，已有部署需重新导出。详见[使用手册](docs/guide.md#arm-static)及[对照结果](results/README.md#mobilenet-bottleneck)。

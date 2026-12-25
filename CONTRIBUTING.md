@@ -223,6 +223,7 @@ $files = git ls-files 'ai_baseon_c/src/*.[ch]' 'ai_baseon_c/include/*.h' 'ai_bas
 clang-format --dry-run --Werror $files
 ```
 
+<a id="desktop-package"></a>
 ## Windows 单文件打包
 
 在 Windows x64 构建机上准备带 Tcl/Tk 的 Python 3.10 和 MSVC v14 x64 运行库。以下命令使用隔离的 CPU 环境，最后一步还需要本机 GCC 和图形桌面。
@@ -237,8 +238,10 @@ $py = (Resolve-Path -LiteralPath 'ai_baseon_c/build/studio-venv/Scripts/python.e
 & $py -m pip install -r ai_baseon_c/requirements-onnx.txt
 & $py -m PyInstaller --noconfirm --distpath ai_baseon_c/build/windows-x64 --workpath ai_baseon_c/build/studio-work ai_baseon_c/packaging/windows/model_studio.spec
 & $py -B -m unittest discover -s ai_baseon_c/tests/python -p test_model_studio_windows_cpu_kernel.py
-& $py -B ai_baseon_c/tests/validation/verify_windows_exe.py ai_baseon_c/build/windows-x64/AI4C-Model-Studio.exe
+& $py -B ai_baseon_c/tests/validation/verify_windows_exe.py ai_baseon_c/build/windows-x64/AI4C-Model-Studio.exe --report ai_baseon_c/build/windows-x64/verification.json
 ```
+
+验收会复制 EXE 到独立目录，检查中英文窗口和无 GCC 时的示例行为。内置分类器逐文件核对原始源码与导出内容的摘要。静态 INT8 用含 7×7 通道门控的合成图覆盖尾块，要求 EXE 与同版本源码生成的 `model.c`、`model.h` 逐字节一致。4 帧校准后，另取 8 帧与关闭特化的 C 实现核对输出。若不一致，先检查构建目录是否混入旧模板，以及验收运行时的源码版本与换行符。
 
 <a id="desktop-performance"></a>
 ### 复测桌面性能
@@ -279,7 +282,7 @@ $py = (Resolve-Path -LiteralPath 'ai_baseon_c/build/studio-venv/Scripts/python.e
 ```powershell
 $version = & $py -B -c "import runpy; print(runpy.run_path('ai_baseon_c/tools/ai4c_version.py')['VERSION'])"
 if ($LASTEXITCODE -ne 0 -or !$version) { throw "无法读取工具版本" }
-& $py -B ai_baseon_c/packaging/local_release.py ai_baseon_c/build/windows-x64/AI4C-Model-Studio.exe "ai_baseon_c/build/releases/AI4C-Tool-$version" --onnx-check ai_baseon_c/build/onnx.json
+& $py -B ai_baseon_c/packaging/local_release.py ai_baseon_c/build/windows-x64/AI4C-Model-Studio.exe "ai_baseon_c/build/releases/AI4C-Tool-$version" --windows-check ai_baseon_c/build/windows-x64/verification.json --onnx-check ai_baseon_c/build/onnx.json
 ```
 
 脚本复查 EXE 的版本和两个离线示例，保存源码 ZIP、SHA-256 校验值、离线入门页、变更记录及原有授权声明。可以在运行 `verify_windows_exe.py` 时用 `--report` 保存验收 JSON，再将同一文件用 `--windows-check` 传给组装脚本。脚本会先比对 EXE 摘要。可另用 `--suite-check` 传入同一工作区的 `check_repository.py` 结果，记录 Python 回归统计。核对 `RELEASE.json` 的基线、未提交改动标志和逐文件摘要。该流程仅在本机组装，未自动签名、打标签或上传。授权范围确认前保留本地评估用途。

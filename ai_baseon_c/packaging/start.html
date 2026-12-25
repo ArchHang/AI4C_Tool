@@ -22,6 +22,7 @@ section{background:white;padding:1em 1.6em;margin:1.5em 0;border-radius:12px}cod
 <li>没有 GCC 时只显示预期结果。要验证 C，请安装能在本机运行的 GCC，添加其 bin 目录到 PATH，重新启动应用。再次生成示例时程序会运行两个入口，分别核对 4 条样本。查看 <code>demo.json</code> 中的 preview 或 host_verified。</li>
 <li>打开示例模型，在「量化与导出」中展开「导出前验证 C 代码」。启用 GCC，选择 <code>wrong_order.npz</code>，最低准确率填 0.9。预期导出被拦截。改回 <code>samples.npz</code> 再试。核对正确的布局、单位和预处理后再导入自己的模型。</li>
 </ol>
+<p>同一模型要部署到多种处理器时，在「量化与导出」的「处理器核心或指令集」中选择「通用 C · 标量内核」。升级后导出到新目录，核对结果后再整体替换原部署包。</p>
 </section>
 <h2>复现和比较</h2>
 <p>选择「文件 → 另存为部署项目」，换电脑请复制整个项目目录并用相同版本打开。项目可能包含完整的样本文件。「工具 → 比较部署方案」无需训练集即可估算资源。配好 GCC 后可以加入验证输入，再用「逐层误差与耗时」检查量化差异。主机计时不代表芯片速度。</p>
@@ -39,6 +40,7 @@ section{background:white;padding:1em 1.6em;margin:1.5em 0;border-radius:12px}cod
 <li>Without a host GCC, <code>demo.json</code> says preview. Put the native compiler on PATH and restart to test FP32 and INT8 on all four samples.</li>
 <li>Try <code>wrong_order.npz</code> with minimum accuracy 0.9. This should block export. Restore <code>samples.npz</code> and inspect the checks in <code>c99/manifest.json</code>.</li>
 </ol>
+<p>To use one source package on different processors, choose Quantize and export → CPU core or ISA → Portable C · Scalar. After upgrading, export to a new folder and compare outputs before replacing the entire package.</p>
 <p>Unpack the source ZIP for <code>docs/guide.en.md</code>. For CLI and MCP, provision Python 3.10+, PyTorch 2.6+ and NumPy 1.23+ separately. The source GUI also needs Tk. Check the linked firmware and peak stack usage before deployment.</p>
 </section>
 <small>AI4C Tool © 2026 Bytecoin。请勿公开分发此候选版。See <a href="LICENSE">LICENSE</a> and <a href="NOTICE.md">NOTICE</a> for scope.</small>
