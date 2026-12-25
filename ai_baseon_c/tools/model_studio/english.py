@@ -64,12 +64,14 @@ MESSAGES = {
         "It changes class scores. Export stops if settings such as weight scaling do not match."
     ),
     (
-        "不确定芯片型号时先选自动，由目标工程的编译选项决定可用指令。需要标量代码时选通用 C。\n"
-        "指定内核前请核对芯片支持的指令集，再按部署包 README.txt 编译。"
+        "选自动时，库会根据编译选项启用加速内核。指定处理器前请核对芯片支持的指令集。\n"
+        "要在多种芯片上复用同一份源码，选通用 C。导出时会按模型形状优化标量计算，无需手动改代码。\n"
+        "通用 C 仍可使用硬件浮点。请按部署包 README.txt 编译。"
     ): (
-        "Start with Auto to follow the target compiler settings. Choose portable C for scalar code.\n"
-        "Before selecting a specific core, check the chip instruction set and follow README.txt in the "
-        "export."
+        "Auto enables kernels based on compiler flags. Check the instruction set before selecting a core.\n"
+        "Choose Portable C to use the same source on different chips. The exporter optimizes scalar "
+        "operations for the model shapes automatically.\n"
+        "Portable C can still use hardware floating point. Follow README.txt in the export."
     ),
     (
         "芯片支持 DSP 或 NEON 时，开启后可一次处理多个数据。选错可能导致程序无法运行。\n"

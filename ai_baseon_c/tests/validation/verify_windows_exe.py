@@ -172,6 +172,8 @@ def check_bundle(directory, kind, checkpoint, graph_model):
     for name, identities in runtime["hashes"].items():
         if file_digest(directory / "runtime" / name) != identities["exported_sha256"]:
             raise AssertionError(f"Runtime checksum mismatch for {name}")
+        if file_digest(LIBRARY / identities["canonical"]) != identities["canonical_sha256"]:
+            raise AssertionError(f"Packaged runtime differs from the checkout for {name}")
     expected = [kind + ".c", "platform.c"] if kind != "graph" else []
     if runtime["sources"] != expected:
         raise AssertionError(f"Runtime sources incomplete for {kind}")
@@ -202,6 +204,68 @@ def check_bundle(directory, kind, checkpoint, graph_model):
             max_int8 = max(max_int8, float(np.max(np.abs(int8 - int8_reference))))
     return {"frames": len(vectors), "runtime_files": len(runtime["hashes"]),
             "max_fp32_pytorch_error": max_fp32, "max_int8_numpy_error": max_int8}
+
+
+def check_portable_gate(convert: list[str], project: Path, cwd: Path,
+                        env: dict[str, str]) -> dict[str, int | str]:
+    """Check a static INT8 export against the checkout, including the C templates."""
+    import numpy as np
+    import torch
+    from torch import nn
+
+    from model_converter import convert_checkpoint, save_graph_checkpoint
+    from model_studio.analysis import load_session
+    from test_model_converter import ExportedModel
+    from test_model_studio_system import BundledExportedModel
+
+    class ChannelGate(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.features = nn.Conv2d(3, 8, 1)
+            self.gate = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Conv2d(8, 8, 1), nn.Hardsigmoid())
+            self.head = nn.Sequential(nn.Conv2d(8, 4, 1), nn.AdaptiveAvgPool2d(1), nn.Flatten())
+
+        def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+            features = self.features(inputs)
+            return self.head(features * self.gate(features))
+
+    # Each channel has a partial final block. Keep calibration and test frames separate.
+    samples = np.random.default_rng(418).random((12, 3, 7, 7), dtype=np.float32)
+    checkpoint = project / "gate.pth"
+    calibration = project / "gate.npy"
+    np.save(calibration, samples[:4])
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(797)
+        save_graph_checkpoint(ChannelGate().eval(), torch.from_numpy(samples[:1]), checkpoint)
+
+    reference = project / "gate-source"
+    packaged = project / "gate-exe"
+    expected = convert_checkpoint(checkpoint, reference, precision="int8", runtime_target="portable",
+                                  bundle_runtime=True, activation_policy="static", q28=True,
+                                  calibration_data=calibration)
+    command = [*convert, str(checkpoint), "--output-dir", str(packaged), "--precision", "int8",
+               "--runtime-target", "portable", "--bundle-runtime", "--activation-policy", "static",
+               "--integer-rescale", "--calibration-data", str(calibration)]
+    subprocess.run(command, cwd=cwd, env=env, check=True, timeout=180)
+    actual = json.loads((packaged / "manifest.json").read_text(encoding="utf-8"))
+    gates = actual["channel_gates"]["broadcast_input"]
+    if len(gates) != 1 or gates != expected["channel_gates"]["broadcast_input"]:
+        raise AssertionError("Portable channel gate selection differs from the checkout")
+    for name in ("model.c", "model.h"):
+        if file_digest(packaged / name) != file_digest(reference / name):
+            raise AssertionError(f"Packaged static INT8 {name} differs from the checkout")
+
+    spec = load_session(checkpoint, allow_inventory=False).spec
+    with (
+        closing(BundledExportedModel(packaged, spec, actual)) as native,
+        closing(ExportedModel(reference, spec, "int8", ("-DNN_GRAPH_SPECIALIZE=0",))) as baseline,
+    ):
+        for frame in samples[4:]:
+            scores = native.run(frame, "run_quantized")
+            if not np.isfinite(scores).all():
+                raise AssertionError("Non-finite portable INT8 output")
+            np.testing.assert_array_equal(scores, baseline.run(frame, "run_quantized"))
+    return {"frames": len(samples[4:]), "gates": len(gates), "model_sha256": file_digest(packaged / "model.c")}
 
 
 def check_rejected_exports(convert, checkpoint, destination, cwd, env):
@@ -335,6 +399,7 @@ def run_check(prepare, convert, directory, cwd, env, frozen=True):
         else:
             path = project / "examples" / (name + ".pth")
         bundles[name] = check_bundle(project / name, kind, path, model)
+    bundles["portable_gate"] = check_portable_gate(convert, project, cwd, env)
     recovery = check_rejected_exports(convert, staged, project / "cli", cwd, env)
     return {**result, "bundles": bundles, "conversion_recovery": recovery}
 
