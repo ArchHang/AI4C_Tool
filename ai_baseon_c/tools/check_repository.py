@@ -24,13 +24,14 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 CORE_TEST_MODULES = (
     "test_model_graph_ir", "test_model_general_graph", "test_model_graph_layout", "test_model_pointwise",
-    "test_model_conv_pruning", "test_model_joint_pruning",
+    "test_model_conv_pruning", "test_model_joint_pruning", "test_model_arm_routes",
     "test_model_graph_backends", "test_model_graph_schedule", "test_model_graph_deployment",
     "test_model_deployment_plan", "test_model_auto_compiler", "test_model_graph_resize",
     "test_model_graph_continuation", "test_model_graph_operators", "test_model_graph_algebra",
     "test_model_branch_fusion", "test_model_graph_admission", "test_model_graph_handoff",
     "test_model_graph_order", "test_model_lite_int8", "test_model_replay_cost",
-    "test_model_weight_stream",
+    "test_model_weight_stream", "test_model_kernel_reloads", "test_model_graph_recipes",
+    "test_model_graph_regions", "test_model_graph_pipeline", "test_model_activation_precision",
     "test_model_integer_segments", "test_benchmark_protocol",
     "test_model_acceptance", "test_model_ports", "test_model_agent", "test_model_product",
     "test_model_workflow",

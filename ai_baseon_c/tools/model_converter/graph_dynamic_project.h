@@ -16,7 +16,26 @@
 static inline void graph_project_transpose(const int8_t *input, int32_t terms, int32_t area,
                                            int8_t *pack)
 {
-    for (int32_t i = 0; i < area; i++) {
+    int32_t i = 0;
+
+#if defined(NN_GRAPH_BLOCK_TRANSPOSE)
+    /* 每次访问一个通道的连续四字节，同时推进四条写入流。
+     * 只改变访问次序，末尾不足四个位置沿用单点路径。 */
+    for (; i <= area - 4; i += 4) {
+        int8_t *dst = pack + (size_t)i * terms;
+
+        for (int32_t k = 0; k < terms; k++) {
+            const int8_t *src = input + (size_t)k * area + i;
+
+            dst[k] = src[0];
+            dst[terms + k] = src[1];
+            dst[2 * terms + k] = src[2];
+            dst[3 * terms + k] = src[3];
+        }
+    }
+
+#endif
+    for (; i < area; i++) {
         for (int32_t k = 0; k < terms; k++) {
             pack[(size_t)i * terms + k] = input[(size_t)k * area + i];
         }

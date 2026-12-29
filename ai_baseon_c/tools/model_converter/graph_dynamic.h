@@ -1820,6 +1820,76 @@ static inline int32_t graph_neon_plane16(const graph_q28_plane_t *plane, int32_t
 }
 #endif
 
+#if defined(NN_GRAPH_SHORT_DOT)
+/**
+ * @brief 对四列或九列的短平面完成一次点积，省去通用短尾的变长循环。
+ * @pre 列数为 4 或 9，点积的绝对和上界已通过 INT32 检查。
+ * @param[in] plane 单个输出通道的连续输入和权重。
+ * @param[in] terms 有效输入通道数。
+ * @param[out] sums 按空间顺序返回完整点积，不读取平面以外的填充。
+ */
+static inline void graph_short_dot(const graph_q28_plane_t *plane, int32_t terms, int32_t sums[9])
+{
+    const int8_t *input = plane->input;
+    const int8_t *weights = plane->weights;
+    const int32_t size = plane->elements;
+    int32_t k = 0;
+
+#if defined(GRAPH_NEON_A64) && NN_GRAPH_SHORT_DOT == 2
+    if (size == 4) {
+        int32x4_t acc[4] = {0};
+
+        /* 八个通道的四列同时解交错。两项乘积在扩展后求和，保留完整符号。 */
+        for (; k <= terms - 8; k += 8) {
+            const int8x8x4_t x = vld4_s8(input + (size_t)k * 4u);
+            const int8x8_t w = vld1_s8(weights + k);
+
+            for (int32_t j = 0; j < 4; j++) {
+                acc[j] = vpadalq_s16(acc[j], vmull_s8(x.val[j], w));
+            }
+        }
+
+        for (int32_t j = 0; j < 4; j++) {
+            sums[j] = vaddvq_s32(acc[j]);
+        }
+    } else {
+        int32x4_t left = vdupq_n_s32(0);
+        int32x4_t right = left;
+
+        /* 第九列随同一权重标量计算，避免为单列尾部重新扫描权重。 */
+        for (; k < terms; k++) {
+            const int8_t *src = input + (size_t)k * 9u;
+            const int16x8_t x = vmovl_s8(vld1_s8(src));
+            const int16_t w = weights[k];
+
+            left = vmlal_n_s16(left, vget_low_s16(x), w);
+            right = vmlal_high_n_s16(right, x, w);
+            sums[8] += w * src[8];
+        }
+
+        vst1q_s32(sums, left);
+        vst1q_s32(sums + 4, right);
+    }
+
+#endif
+    /* 固定长度的 C 点积也负责四列向量路径余下的零至七个通道。 */
+    for (; k < terms; k++) {
+        const int8_t *src = input + (size_t)k * size;
+        const int32_t weight = weights[k];
+
+        for (int32_t j = 0; j < 4; j++) {
+            sums[j] += src[j] * weight;
+        }
+
+        if (size == 9) {
+            for (int32_t j = 4; j < 9; j++) {
+                sums[j] += src[j] * weight;
+            }
+        }
+    }
+}
+#endif
+
 /* 标量 M7 与无 SIMD 的 AArch64 共用独立的平面点积函数，避免在两个调用点
  * 同时展开点积、动态定标和空间窗口。其余目标由编译器决定是否内联。 */
 #if defined(GRAPH_CHANNEL_PIPE) && defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8       \
@@ -1848,6 +1918,26 @@ static GRAPH_PLANE_RUN int32_t graph_q28_plane_run(const graph_q28_plane_t *plan
         row = graph_q28_prepare(filter, channel, scale);
     }
 
+#if defined(NN_GRAPH_SHORT_DOT)
+    if ((size == 4 || size == 9) && terms >= 16) {
+        int32_t sums[9] = {0};
+
+        graph_short_dot(plane, terms, sums);
+        for (; pos < size; pos++) {
+            if (plane->second_pass) {
+                plane->output[pos] = graph_q28_encode(filter, scale, &row, channel, sums[pos]);
+            } else {
+                low = sums[pos] < low ? sums[pos] : low;
+                high = sums[pos] > high ? sums[pos] : high;
+            }
+        }
+
+        if (!plane->second_pass && plane->output != NULL) {
+            memcpy(plane->output, sums, (size_t)size * sizeof(int32_t));
+        }
+    }
+
+#endif
 #if defined(GRAPH_NEON_A64)
     if (!plane->second_pass && size >= 16) {
         pos = graph_neon_plane16(plane, terms, &low, &high);
@@ -2436,7 +2526,8 @@ static GRAPH_DYNAMIC_CONV int32_t graph_q28_conv(const graph_conv_t *cfg, const 
 #endif
                             if (rows == 4 && terms % 4 == 0 && !replay
                                 && (int64_t)remaining * units >= terms + 16
-                                && saved - terms / units >= 16) {
+                                && saved - terms / units >= 16
+                                && graph_panel_reuses(plane, saved - terms / units, units)) {
                                 const size_t offset = ((size_t)saved * units - terms) * plane;
                                 int8_t *packed = output + offset;
 

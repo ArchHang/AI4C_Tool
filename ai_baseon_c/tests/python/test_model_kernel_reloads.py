@@ -74,6 +74,21 @@ class KernelReloadTests(unittest.TestCase):
         self.data["runs"][2]["loads"][1][0]["cycles"] = [[110] * 3] * 4
         self.assertEqual(self._decision(), "default")
 
+    def test_disclose_why_a_faster_mean_is_not_enough(self) -> None:
+        """A small repeatable lead can still miss the independent median gate."""
+        for step, item in zip((1000, 989, 900), self.data["runs"]):
+            for group in item["loads"]:
+                for sample in group:
+                    sample["cycles"] = [[step] * 3 for _ in range(4)]
+        self.data["runs"][2]["image_bytes"] = 1001
+        self.data["limits"]["image_bytes"] = 1000
+        report = kernel_reloads.select(self.study, self.data, self.study["candidates"])
+        self.assertEqual(report["selected"], "default")
+        misses = {row["id"]: row["rejected_by"] for row in report["candidates"]}
+        self.assertEqual(misses["default"], [])
+        self.assertEqual(misses["scalar"], ["median"])
+        self.assertEqual(misses[self.data["runs"][2]["id"]], ["image_bytes"])
+
     def test_timer_frequency_is_separate_from_cpu_clock(self) -> None:
         """The ranking uses raw ticks. Only presentation changes with frequency."""
         self.data.update(clock_hz=480000000, counter_hz=1000000)

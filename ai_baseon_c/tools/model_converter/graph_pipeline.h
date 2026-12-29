@@ -375,7 +375,8 @@ static int32_t graph_pipe_run(const graph_pipe_t *job, float *step)
 #endif
     /* 只借尚未生产的完整深度点积。首个相交的四通道组开始前停止读取。 */
     const int32_t available = retained - terms / 4;
-    const int32_t until = terms % 4 == 0 && available >= 16 ? available : 0;
+    const int32_t can_pack = terms % 4 == 0 && available >= 16;
+    const int32_t until = can_pack && graph_panel_reuses(plane, available, 4) ? available : 0;
 
     if (until != 0) {
         graph_panel_interleave(job->input, plane, terms,

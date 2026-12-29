@@ -2,6 +2,9 @@
 
 ## 未发布 / Unreleased
 
+- Arm 实测优化支持逐层混合调度。按形状与访存特征尝试短平面点积、分块转置、3×3 输入窗口复用及局部拆分流水线。实测记录给出逐项淘汰原因。桌面端默认勾选，命令行两步均添加 `--mix-layers`。既有整网计时可关闭此选项后重放。
+- Arm measured mode can compare shape-aware layer plans for short projections, tiled transposes, packed 3×3 windows and optional pipeline splits. Results list failed checks per candidate. Studio enables these trials by default. Add `--mix-layers` to both CLI steps, or omit it to replay a global-only study.
+
 - 动态 INT8 图新增可选的空间 SiLU 混合精度，支持无样本选层、查看选择依据、项目重放和方案比较。默认精度与部署接口保持不变。
 - Dynamic INT8 graphs can protect selected spatial SiLU nodes with INT16 codes. Selection, planning, project replay and comparison work without calibration data. Existing exports keep their default precision and ABI.
 

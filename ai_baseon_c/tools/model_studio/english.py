@@ -617,9 +617,6 @@ MESSAGES = {
         "Link trial objects individually. Keep inputs, clock and memory placement fixed. "
         "Load in forward and reverse order and time each frame three times."
     ),
-    "选择填好的计时 JSON。沿用第一步的部署包、处理器、编译器和预算，另选新目录。": (
-        "Select the completed timing JSON and a new folder. Reuse the package, CPU, compiler and limits from step 1."
-    ),
     "请选择实际用于测试的处理器。": "Select the processor used for the measurements.",
     "编译后端 {0}。各算子的可用路径见 schedule.json。": (
         "Compiled backend {0}. See schedule.json for available kernel paths."
@@ -1567,6 +1564,10 @@ MESSAGES = {
     "单函数栈帧上限 B": "Stack frame limit (B)",
     "留空表示不限": "Blank means unlimited",
     "比较逐层混合调度（会增加编译时间）": "Compare per-layer schedules (longer compilation time)",
+    "所选方案含 {0} 个逐层调度点。可在 schedule.json 查看各层和编译开关。":
+        "The selected plan covers {0} layer sites. See schedule.json for layers and compiler flags.",
+    "选择填好的计时 JSON。部署包、核心、编译器、预算和逐层选项须与第一步一致。另选新目录。":
+        "Choose the completed JSON. Match step 1's package, core, compiler, limits and per-layer option. Use a new folder.",
     "开始编译": "Compile",
     "默认方案超限时，请改选按预算生成测速文件。程序不会访问开发板。": (
         "If the default exceeds the limits, generate timing files under budget. No board "

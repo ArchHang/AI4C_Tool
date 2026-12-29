@@ -146,6 +146,7 @@
 /results/*
 !/results/README.md
 !/results/benchmarks.csv
+!/results/arm_layer_trials.json
 !/results/optimization-map.html
 /docs/*
 !/docs/guide.md

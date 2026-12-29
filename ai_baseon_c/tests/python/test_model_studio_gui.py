@@ -430,6 +430,7 @@ assert controller() is None and tracked() is None
                     dialog.submit()
                     self.wait_idle()
                     self.assertTrue(run.call_args.kwargs["compare_kernels"])
+                    self.assertTrue(run.call_args.kwargs["mix_layers"])
                     self.assertEqual(run.call_args.kwargs["goal"], goal)
                     self.assertEqual(run.call_args.kwargs["emit_trials"], not step)
                     self.assertIn("1.5000 ms" if step else "尚未", info.call_args.args[1])

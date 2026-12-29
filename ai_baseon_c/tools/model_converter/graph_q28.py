@@ -1381,7 +1381,7 @@ if ({kernel}(&pipe_{index}, &{out}) != CNN_NORMAL) {{
 }}"""
     if pair.compact:
         return second + paired
-    return second + f"""#if defined(GRAPH_CHANNEL_PIPE)
+    return second + f"""#if defined(GRAPH_CHANNEL_PIPE) && !defined(NN_GRAPH_SPLIT_{index})
 {paired}
 #else
 {out} = {step};
@@ -1483,7 +1483,8 @@ def stage(spec, index, plan, names, weights, src, offsets, step) -> str:
         )
     if transpose:
         packed = codes(plan.transpose_slots[index])
-        config += (f"#if defined(GRAPH_PROJECT_ENABLED) && GRAPH_LAYER_AUTO({index})\n"
+        config += (f"#if defined(GRAPH_PROJECT_ENABLED) && GRAPH_LAYER_AUTO({index})"
+                   f" && !defined(NN_GRAPH_PLANAR_{index})\n"
                    f"if (graph_m7_project({args}, {packed}) != CNN_NORMAL) {{\n"
                    "    return CNN_DATA_EXCEPTION;\n}\n#else\n")
     elif pool3:

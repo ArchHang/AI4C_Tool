@@ -24,6 +24,7 @@ from .graph_plan import GraphPlan
 from .graph_specialization import (
     a64_input_reuse,
     m7_output_panels,
+    patch_terms,
     spatial_config,
     specialization_flags,
 )
@@ -939,6 +940,8 @@ def kernel_source(spec, precision, wide_rescale, plan, target, *, goal, dense_pa
                    and node["params"].get("weight") not in promoted}
         code.append(_conv_source(plan.numeric, integer, ops, flags["STATIC_PLANES"], regular,
                                  quad=quad, neon_post=flags.get("NEON_AFFINE_HSWISH", False)))
+        if "conv2d" in regular and any(patch_terms(spec, plan, i) for i in range(len(nodes))):
+            code.append(embedded_source(_TEMPLATES / "graph_patch_reuse.h"))
     if flags.get("NEON_PLANE_PATCH"):
         code.append(embedded_source(_TEMPLATES / "graph_neon_patch.h"))
     if "PATCH_TAPS" in flags:

@@ -466,7 +466,7 @@ python ai_baseon_c/tools/convert_model.py model.pth --plan --optimize balanced -
 1. **检查是否放得下。** 自动模式优先选择同时满足两项预算的候选。全部超限时，规划只展示两项缺口之和最小的方案，正式导出会停止。可调整预留量、重新选精度或缩小模型。
 2. **看选中了什么。** 在规划 JSON 中取 `memory.optimization.candidates[memory.optimization.selected]`。下标从 0 开始。`workspace_bytes` 含对齐填充，`replay_macs` 是每次推理额外重算的乘加数。`saved_resize_macs` 是提前卷积节省的乘加数。导出后的清单将同一记录放在顶层 `optimization`。
 3. **看内存为何够用。** 通用图的 `memory.arena` 只描述复用区。`capacity_bytes` 是该区的容量，`peak_live_bytes` 是同一时刻需保留的最大字节数，`peak_live_index` 是首次达到该值的节点。两者之差可能来自连续空间要求。放在区外的步长等数组另占工作区，判断能否部署请用完整的 `budget.workspace_bytes_aligned`。
-   动态 INT8 会自动检查相邻卷积能否共用暂存和最终编码区。导出清单的 `dynamic_pipeline.channel_pairs` 列出分块交接，`head_gap_bytes` 表示首层临时借用的空闲空间。它们已计入规划结果，无需手动再减。比较方案时还应检查栈水位和固件链接体积。详见[分块共享原理](algorithms.md#如何让点积暂存与最终编码共享同一块内存)。
+   动态 INT8 会自动检查相邻卷积能否共用暂存和最终编码区。导出清单的 `dynamic_pipeline.channel_pairs` 列出分块交接，`head_gap_bytes` 表示首层临时借用的空闲空间。它们已计入规划结果，无需手动再减。比较方案时还应检查栈水位和固件链接体积。详见[分块共享原理](algorithms.md#shared-sums)。
 4. **确认层间格式。** 通用图的 `memory.optimization.projection_outputs` 按节点名列出卷积和全连接的输出。标记 `q28` 表示定点重定标，`channel_encoded` 表示逐通道编码，`fp32` 表示浮点输出。输出为浮点的层仍可使用 INT8 权重和整数点积。模型最终输出为浮点分数。
 5. **按相同选项导出并验证。** `--plan` 返回的 `memory.optimization.decision` 解释了选择。常见的 `integer` 表示采用可用的定点连接，`without_tables` 表示去掉需要查表的连接，`no_integer_path` 表示未找到兼容连接，`integer_over_budget` 表示整数候选均超出预算。未强制使用整数重定标时，后两种情况可以保留浮点衔接。
 
@@ -1489,17 +1489,30 @@ python ai_baseon_c/tools/convert_model.py --schedule build/image-int8 --core m4 
 
 桌面端打开 **实测优化 · Arm…**，选择同一份自动导出的部署包、实际处理器与匹配的 GCC。第一步生成候选，第二步读取计时文件。两步使用相同配置、预算和不同的输出目录。支持 Cortex-M4、M7、A7、A9、A35 和 A53 的预设编译配置。请先检查 `flags.rsp` 和工程的指令集、FPU、ABI 是否一致。需要其他配置时保留 C 包，在自己的工程中测量。
 
-网络较小、通道数较少时，输入打包和水平求和的代价可能抵消并行计算的收益。命令行选项 `--compare-kernels` 可以在同一个部署包上比较不同实现。它适用于已导出的通用动态 INT8 整数重定标图，运行库随包提供，目标选 `auto`，使用 `O2` 或 `O3`。与 `--mix-layers` 分开使用。以下示例用 M7，AArch64 的 A35 改用 `--core a35`。交叉编译器不在搜索路径时，两条命令都加 `--compiler` 指向相同的 GCC。
+网络较小、通道数较少时，输入打包和水平求和的代价可能抵消并行计算的收益。命令行选项 `--compare-kernels` 可以在同一个部署包上比较不同实现。它适用于已导出的通用动态 INT8 整数重定标图，运行库随包提供，目标选 `auto`，使用 `O2` 或 `O3`。桌面端默认勾选**比较逐层混合调度**。命令行需在生成候选与读取计时的两步都加 `--mix-layers`。关闭它可节约编译和测量时间，只比较整网开关。以下示例用 M7，AArch64 的 A35 改用 `--core a35`。交叉编译器不在搜索路径时，两条命令都加 `--compiler` 指向相同的 GCC。
 
 ```sh
-python ai_baseon_c/tools/convert_model.py --schedule build/net --core m7 --compare-kernels --emit-trials --output-dir build/trials
-python ai_baseon_c/tools/convert_model.py --schedule build/net --core m7 --compare-kernels --timings build/trials/timings.json --output-dir build/chosen
+python ai_baseon_c/tools/convert_model.py --schedule build/net --core m7 --compare-kernels --mix-layers --emit-trials --output-dir build/trials
+python ai_baseon_c/tools/convert_model.py --schedule build/net --core m7 --compare-kernels --mix-layers --timings build/trials/timings.json --output-dir build/chosen
 ```
 
 1. 先执行第一条命令。没有计时数据时，`auto` 保留默认实现。若想对比的默认目标超过编译预算，请先核对限制。逐个链接 `trials/` 内的目标文件，每次只用一个。`scalar` 在 M4、M7、A35、A53 上限制编译目标并关闭自动向量化，保留浮点 ABI。`portable` 禁用显式加速内核，编译器仍可产生向量指令。`separate` 只拆开可选流水线，`planar` 关闭适用的输入交错或直接供数。`panel` 在默认保留平面布局时单独试用交错打包。以模板中实际存在的候选为准。
 2. 将 `timings.template.json` 复制为 `timings.json`，保留 `ai4c_arm_reloads_v1` 格式和编译摘要。固定时钟、内存位置、工具链和输入顺序，第一轮正序、第二轮逆序重载候选。`cores` 填实际测试核数，`loads[轮次][核序号]` 填独立回读对象。每份包含原始回读的 `sha256`、实测 `stack_bytes` 和 `cycles`。`clock_hz` 填 CPU 主频。若计时单位是外设计时器的计数，`counter_hz` 填每秒计数，留空或 `null` 表示每个 CPU 周期计一次。`cycles` 每行填写同一帧三次完整推理的原始计数，不计预热。同一轮比较只能使用一种计时单位。每个候选两轮合计至少五个帧中位数，建议用更多不同输入。
 3. 填写模型独立链接的 `image_bytes`（含参数的 `text+data`）、ELF、输入及输出摘要。逐帧核对主机与设备输出的原始字节，验证重复执行和保护区后再填写验证标记。采集方负责确认计数器未回绕、摘要与原始回读相符。`limits` 可限制链接字节数、实测栈或工作区加栈，不限制的字段保留 `null`。另给中断、调用方和输入输出预留空间。
 4. 执行第二条命令。在 `schedule.json` 查看 `measurement.shortlist` 和 `selected`。若默认实现合规，切换要求各轮各核的均值范围完全分离、平均时延下降超过 1%、中位数至少降低 2%、P95 最多增加 1%，且配对胜率不低于 60%。若默认超出实测预算，优先选择满足预算的候选。最终链接 `build/chosen/model.o` 并使用同目录的 `model.h`，换一批输入复核。更改编译器、时钟或存储布局后重新测量。
+
+**为什么仍然选择默认内核？** 在 `measurement.candidates` 的 `rejected_by` 查看每个方案没有通过的条件。`compile_budget` 或字节数相关字段表示超出资源上限。`load_order` 表示没有在所有装载和核上稳定领先。`mean`、`median`、`p95`、`paired_wins` 分别表示平均值、中位数、尾部时延或配对胜率未达标。若多个方案都通过，查看 [整网排序规则](algorithms.md#layer-trials)。
+
+**怎样读逐层方案？** 先看 `schedule.json` 中的 `selected`，再到同名候选下查看 `layer_overrides`。其中 `index` 对应导出图中的节点序号，`kernel` 表示该节点可尝试的路径。相同条件的多个节点可能共用一个开关。只有部分节点具备安全替代路径。清单列出候选作用范围，不能据此判断某一帧实际执行了多少次该内核。
+
+| 场景 | 应检查的选项与代价 |
+|---|---|
+| 空间点很少的 1×1 投影 | `shortc` 试用固定长度 C 循环，AArch64 可增加 `shortvec`。观察向量归约是否抵消收益 |
+| 输入是否值得重新排列 | M7 的 `block` 每次转置四个位置，`direct` 在部分层跳过转置。AArch64 的 `reuse` 只在输出组能复用输入时尝试打包 |
+| 常规 3×3 卷积恢复浮点输出 | `patch` 将一个邻域复制到栈上供各输出通道共用，`patchlite` 限制暂存，`shared` 限制 GCC 复制函数，`localc` 仅替换该窗口的点积。查看**实测栈**和链接体积 |
+| 跨算子流水线 | `partial` 只拆开有完整回退缓冲的部分算子对。`joint` 测试多项改动叠加后的效果 |
+
+个别配置可能生成相同的机器码，工具会按目标文件摘要去重。若只有原有选项，请确认部署包由新版导出、任务形状满足条件、预算允许。更换图或编译开关后，已有计时文件不能复用。即使某一层在微基准中提速，最终决策仍以整网测量为准。
 
 #### 什么时候启用逐层混合调度
 

@@ -175,7 +175,7 @@ LayerNorm 和 GroupNorm 用当前输入计算总体方差，`eps` 必须为有�
 | `nn.Tanh` | `torch.tanh`、`F.tanh`、`x.tanh()` | FP32 | 双曲正切 |
 | `nn.Hardsigmoid` | `F.hardsigmoid` | FP32 | 分段线性门控 |
 | `nn.Hardswish` | `F.hardswish` | FP32 | 输入乘以分段线性门值 |
-| `nn.SiLU` | `F.silu` | 默认 INT8 编码，可选[局部 INT16](guide.md#mixed-activations) | 输入和输出共用当前步长，支持条件见手册 |
+| `nn.SiLU` | `F.silu` | 默认 **INT8** 编码，可选[局部 INT16](guide.md#mixed-activations) | 输入和输出共用当前步长，支持条件见手册 |
 | `nn.GELU` | `F.gelu` | FP32 | `approximate="none"` 或 `"tanh"` |
 | `nn.Softplus` | `F.softplus` | FP32 | `beta` 为正，`beta` 和 `threshold` 都是有限常数 |
 | `nn.Mish` | `F.mish` | FP32 | 输入乘以 Softplus 的双曲正切 |

@@ -34,6 +34,9 @@ def _receipt(report, destination):
         dispatch = report["compiled_dispatch"]
         backend = {"neon": "NEON", "arm_dsp": "DSP", "c": "C99"}[dispatch["backend"]]
         summary.append(tr("编译后端 {0}。各算子的可用路径见 schedule.json。", backend))
+    if row.get("layer_overrides") and "measurement" in report:
+        count = len({item["index"] for item in row["layer_overrides"]})
+        summary.append(tr("所选方案含 {0} 个逐层调度点。可在 schedule.json 查看各层和编译开关。", count))
     if "measurement" in report:
         timing = report["measurement"]
         metric = next(m for m in timing["candidates"] if m["id"] == row["id"])
@@ -84,7 +87,7 @@ class ScheduleDialog(tk.Toplevel):
         cores = bind_arm_compiler(self, self.core, self.compiler)
         self.goal = tk.StringVar(self, next(iter(self.goals)))
         self.timings = tk.StringVar(self)
-        self.mix_layers = tk.BooleanVar(self, False)
+        self.mix_layers = tk.BooleanVar(self, measured)
         self.load_limit = tk.StringVar(self)
         self.frame_limit = tk.StringVar(self)
         intro = (tr("选择以自动适配导出的动态 INT8 图和目标 GCC。此处不会连接或烧录设备。")
@@ -118,10 +121,9 @@ class ScheduleDialog(tk.Toplevel):
         ttk.Label(limits, text=tr("单函数栈帧上限 B")).pack(side="left")
         ttk.Entry(limits, textvariable=self.frame_limit, width=9).pack(side="left", padx=10)
         ttk.Label(limits, text=tr("留空表示不限")).pack(side="left")
-        if not measured:
-            ttk.Checkbutton(panel, variable=self.mix_layers,
-                            text=tr("比较逐层混合调度（会增加编译时间）")
-                            ).grid(row=8, columnspan=3, sticky="w", pady=(8, 0))
+        ttk.Checkbutton(panel, variable=self.mix_layers,
+                        text=tr("比较逐层混合调度（会增加编译时间）")
+                        ).grid(row=8, columnspan=3, sticky="w", pady=(8, 0))
         ttk.Label(panel, textvariable=self.hint, wraplength=550).grid(
             row=9, columnspan=3, sticky="w", pady=8)
         actions = ttk.Frame(panel)
@@ -142,7 +144,7 @@ class ScheduleDialog(tk.Toplevel):
             self.hint.set(
                 tr("逐个链接 trials 中的目标文件，保持同一输入、时钟和存储位置。按正序和逆序各装载一次，每帧计时三次。")
                 if mode == "trials" else
-                tr("选择填好的计时 JSON。沿用第一步的部署包、处理器、编译器和预算，另选新目录。")
+                tr("选择填好的计时 JSON。部署包、核心、编译器、预算和逐层选项须与第一步一致。另选新目录。")
             )
             return
         hints = {"auto": tr("预算内优先参考已校准的全连接网络。证据不足时沿用可用的基准方案。"),

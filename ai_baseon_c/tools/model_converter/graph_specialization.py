@@ -16,6 +16,22 @@ from .model_types import ConversionError, ModelSpec
 from .quantization import INT8
 
 
+def patch_terms(spec: ModelSpec, plan: GraphPlan, index: int) -> int:
+    """Admit ordinary signed INT8 to FP32 windows with a bounded local copy."""
+    node = spec.metadata["nodes"][index]
+    if (node["op"] != "conv2d" or plan.numeric != INT8 or plan.scales or not plan.q28
+            or index in plan.q28 or index in plan.floating or index in plan.per_channel
+            or index in plan.resize_convs or index in plan.plane_outputs
+            or index in plan.pool_bands or index in plan.channel_readers
+            or index in plan.arm_sites or index in plan.projection_panels):
+        return 0
+    _, shape, (batch, inputs, outputs, groups) = spatial_config(spec, node)
+    if (batch != 1 or groups != 1 or not 4 <= inputs <= 64 or outputs < 16
+            or shape[4:] != [3, 3, 1, 1, 1, 1, 1, 1] or shape[:2] != shape[2:4]):
+        return 0
+    return 9 * inputs
+
+
 def _as_hw(values, default):
     if len(values) == 1:
         return default, values[0]

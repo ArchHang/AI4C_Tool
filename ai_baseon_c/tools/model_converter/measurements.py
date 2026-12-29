@@ -101,12 +101,21 @@ def timing_template(study: dict, *, eligible: set[str] | None = None) -> dict:
             **dict.fromkeys(_SHARED), "runs": runs}
 
 
+def speed_rejections(row: dict, reference: dict, wins: int, samples: int) -> list[str]:
+    """Identify all missed paired-test gates using the same exact comparisons as ranking."""
+    reasons = []
+    if row["median_cycles"] * 100 > reference["median_cycles"] * 98:
+        reasons.append("median")
+    if row["p95_cycles_nearest_rank"] * 100 > reference["p95_cycles_nearest_rank"] * 101:
+        reasons.append("p95")
+    if wins * 5 < samples * 3:
+        reasons.append("paired_wins")
+    return reasons
+
+
 def _faster(row: dict, reference: dict, wins: int, samples: int) -> bool:
     """Protect both typical latency and the tail on paired inputs."""
-    return (row["median_cycles"] * 100 <= reference["median_cycles"] * 98
-            and row["p95_cycles_nearest_rank"] * 100
-            <= reference["p95_cycles_nearest_rank"] * 101
-            and wins * 5 >= samples * 3)
+    return not speed_rejections(row, reference, wins, samples)
 
 
 def _paired_wins(values: list[int], reference: list[int]) -> int:

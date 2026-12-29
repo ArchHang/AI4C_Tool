@@ -927,17 +927,30 @@ Once you supply valid timings, joint planning selects the fastest eligible media
 
 In **Tune on Arm measurements…**, use the same auto package, compiler, core and budgets for both steps, with separate output directories. Check `flags.rsp` against your hardware and ABI. Presets cover Cortex-M4, M7, A7, A9, A35 and A53. For other combinations, compile the C package with your project flags and measure it in your own build.
 
-Packing and reduction can outweigh parallel arithmetic on small layers. Use `--compare-kernels` on a bundled, auto-target dynamic INT8 graph with integer rescaling. Choose `O2` or `O3` and run this comparison separately from `--mix-layers`. Replace `m7` with `a35` for an AArch64 Cortex-A35. If needed, pass the same `--compiler` path to both commands.
+Packing and reduction can outweigh parallel arithmetic on small layers. Use `--compare-kernels` on a bundled, auto-target dynamic INT8 graph with integer rescaling. Choose `O2` or `O3`. Studio enables layer comparisons by default in measured mode. Pass `--mix-layers` to both steps below for the same search. Omit it from both to compare only global switches and reduce build and test time. Replace `m7` with `a35` for an AArch64 Cortex-A35. If needed, pass the same `--compiler` path to both commands.
 
 ```sh
-python ai_baseon_c/tools/convert_model.py --schedule build/net --core m7 --compare-kernels --emit-trials --output-dir build/trials
-python ai_baseon_c/tools/convert_model.py --schedule build/net --core m7 --compare-kernels --timings build/trials/timings.json --output-dir build/chosen
+python ai_baseon_c/tools/convert_model.py --schedule build/net --core m7 --compare-kernels --mix-layers --emit-trials --output-dir build/trials
+python ai_baseon_c/tools/convert_model.py --schedule build/net --core m7 --compare-kernels --mix-layers --timings build/trials/timings.json --output-dir build/chosen
 ```
 
 1. Run the first command. Without timings, `auto` keeps the default in this mode. Link each distinct trial object separately. On M4, M7, A35 and A53, `scalar` restricts the instruction set and disables automatic vectorization while retaining the floating-point ABI. `portable` allows compiler vectorization. `separate` splits only optional pipelines. `planar` disables applicable input panels or direct feeds. `panel` tests interleaved packing when the default retains planar input. The template lists the available alternatives.
 2. Copy `timings.template.json` to `timings.json`. Keep the `ai4c_arm_reloads_v1` format and compilation identities. Fix the clock, memory placement, compiler and ordered inputs. Reload candidates once in forward order and once in reverse. Set `cores` and fill `loads[reload][core]` with an independent capture containing its raw `sha256`, measured `stack_bytes` and `cycles`. Set `clock_hz` to the CPU frequency. For a peripheral timer, set `counter_hz` to the number of ticks per second. A missing or null value means one tick per CPU cycle. Enter raw ticks in `cycles`, using the same counter throughout. Each row contains three timed calls on one frame after warm-up. Provide at least five frame medians across both loads per candidate and use a diverse input set.
 3. Record `image_bytes` as separately linked model `text+data` including parameters. Supply ELF, input and output hashes. Check every output byte against host C, verify repeatability and guard bytes, and confirm that cycle counts did not wrap. The collector is responsible for matching hashes to raw data. Optional `limits` cap linked bytes, observed stack or workspace plus stack. Leave unused fields `null` and reserve extra space for interrupts, callers and I/O.
 4. Run the second command. Inspect `measurement.shortlist` and `selected` in `schedule.json`. A feasible default is replaced only if all per-load and per-core means beat its best mean, the average falls by more than 1%, the median falls by at least 2%, p95 rises by at most 1% and at least 60% of paired observations improve. If the default exceeds the measured limits, selection is restricted to feasible objects. Link `build/chosen/model.o` with the matching header and recheck on separate inputs. Remeasure after changing clocks, toolchain or memory layout.
+
+**Why keep the default?** In `measurement.candidates`, check `rejected_by`. Resource fields and `compile_budget` report size or stack constraints. `load_order` means the alternative did not consistently beat the reference across loads and cores. `mean`, `median`, `p95` and `paired_wins` identify missed speed or consistency thresholds. Multiple plans can pass, in which case the fastest mean wins with p95 and resources as tie-breakers.
+
+**Read the layer plan** by finding `selected` in `schedule.json` and looking up its entry in `candidates`. Each `layer_overrides` item names a graph node by zero-based `index` and an eligible `kernel`. Similar nodes can share a switch. Runtime capacity checks still apply.
+
+| Case | Options to compare |
+|---|---|
+| Short 1×1 projections | `shortc` uses fixed-length C loops. `shortvec` also tests a NEON reduction on AArch64 |
+| Input layout | On M7, `block` transposes four positions at a time and `direct` skips selected transposes. AArch64 `reuse` checks whether enough output groups can share the packed input |
+| Dense 3×3 with FP32 output | `patch` reuses one neighborhood across outputs. `patchlite` bounds the copy, `shared` limits GCC cloning, and `localc` changes only the patch dot product. Check measured stack use and linked size |
+| Producer and consumer | `partial` splits selected pipelines only where a full buffer exists. `joint` tests interactions |
+
+The tool deduplicates identical objects. If a plan is missing, check the export version, node shapes and budgets. A different graph or switch set requires fresh timing records. Full-model timings decide which object ships.
 
 <a id="c-api"></a>
 ## 9. Call the model from C

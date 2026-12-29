@@ -12,6 +12,7 @@ AI4C Tool 在电脑上将 PyTorch 模型和受支持的 ONNX 模型转换为可�
 | [命令行与自动化](docs/guide.md#ai-agent) | 模型、部署参数和资源预算 | 可重复的规划、导出与主机校验结果 |
 | [已有 INT8 的 TFLite 图](docs/guide.md#lite-int8) | 受支持的单文件量化图，可限制工作区字节数 | 源码 CLI 保留原量化参数，按通道分块生成独立 C99 代码 |
 | [通用 C99 部署](docs/guide.md#portable-c99) | 需要在多种处理器上复用的模型 | 按模型形状优化的标量内核，可用同一份源码分别编译速度和体积优先的版本 |
+| [Arm 实测优化](docs/guide.md#arm-targets) | 自动导出的动态 INT8 图、Arm GCC、用户设备计时 | 根据算子形状尝试局部标量、DSP、NEON、打包与跨层流水线，按[整网测量和资源上限](docs/algorithms.md#layer-trials)选择目标文件 |
 | [Arm 联合规划](docs/guide.md#joint-plan) | 可调度的 INT8 图、交叉编译器、RAM 和 Flash 额度 | 经过预算筛选的目标文件、调度理由和可选的测速候选 |
 | [无样本合并相邻投影](docs/guide.md#graph-algebra) | 动态 INT8 前馈图和权重 | 比较原图与合并图的参数、工作区和乘加量。需手动开启，结果可能改变 |
 | [局部提高 SiLU 精度](docs/guide.md#mixed-activations) | 含空间 SiLU 的动态 INT8 图 | 无需校准即可保护部分小信号。私有连接可向逐通道深度卷积直接传递编码，导出清单列出实际命中位置 |

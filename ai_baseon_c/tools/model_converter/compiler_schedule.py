@@ -16,6 +16,7 @@ from . import (
     arm_cost,
     arm_layers,
     arm_object,
+    arm_routes,
     kernel_reloads,
     measurements,
     publication,
@@ -207,11 +208,20 @@ def _compile(folder, toolchain, meta, source, header, core, level, mix_layers,
         dense.pop("pair8", None)  # Same NEON switch, including any convolutions.
     candidates.update(dense)
     windows = meta["q28"]["kernel_candidates"].get("layer_windows")
-    if profile.schedule and windows and (joint or mix_layers):
+    if not compare_kernels and profile.schedule and windows and (joint or mix_layers):
         expand = arm_layers.joint_variants if joint else arm_layers.variants
         candidates.update(expand(meta, source, core, level))
     if compare_kernels:
         candidates = _kernel_trials(meta, source, core)
+        if mix_layers:
+            local = arm_routes.variants(meta, source, core)
+            for name, item in {**dense, **local}.items():
+                if item.get("layer_overrides") and name not in candidates:
+                    candidates[name] = item
+            if profile.schedule and windows and not local:
+                for name, item in arm_layers.variants(meta, source, core, level).items():
+                    if item.get("layer_overrides"):
+                        candidates.setdefault(name, item)
     for name, candidate in candidates.items():
         flags = _build_flags(common, candidate)
         if joint:
@@ -291,8 +301,8 @@ def schedule(package: Path, destination: Path, *, compiler: str | None, core: st
     if type(compare_kernels) is not bool:
         raise ConversionError("compare_kernels must be a boolean")
     if compare_kernels:
-        if mix_layers or level == "Os":
-            raise ConversionError("Compare kernels separately from layer mixing at -O2 or -O3")
+        if level == "Os":
+            raise ConversionError("Compare kernels at -O2 or -O3")
         if goal == "auto":
             goal = "measured" if timings is not None else "default"
     if type(mix_layers) is not bool:
@@ -362,9 +372,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--emit-trials", action="store_true",
                         help="Save distinct objects within the limits and a timing template")
     parser.add_argument("--mix-layers", action="store_true",
-                        help="Compare up to six additional layer and fused-pooling schedules")
+                        help="Add shape-aware layer trials, including in measured kernel mode")
     parser.add_argument("--compare-kernels", action="store_true",
-                        help="Compare whole-graph dynamic INT8 kernels. Auto uses paired board "
+                        help="Compare dynamic INT8 implementations on the whole graph. Auto uses paired board "
                              "timings when supplied and keeps the default otherwise.")
     args = parser.parse_args(argv)
     try:

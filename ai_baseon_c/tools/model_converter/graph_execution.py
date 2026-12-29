@@ -26,7 +26,7 @@ from .graph_ops import (
     tensor_shape,
     weight_fields,
 )
-from .graph_specialization import dispatch
+from .graph_specialization import dispatch, patch_terms
 from .model_types import GRAPH_INT8_POINTWISE, RECURRENT_CELLS, ConversionError
 from .quantization import INT8, INT16
 
@@ -334,6 +334,18 @@ def _affine_stage(spec, index, node, params, src, dst, quantized, plan, names, o
                 f"#else\n{fallback}\n#endif")
     if plan.arm_sites.get(index) == "panel_post":
         return setup + dispatch("panel_post", index, args, fallback)
+    terms = patch_terms(spec, plan, index)
+    if terms:
+        # A change in traversal order requires distinct read and write regions.
+        source = (offsets[node["inputs"][0]] if index in plan.encoded_inputs
+                  else plan.scratch.get(plan.reused.get(index, index)))
+        if source is not None and index in offsets:
+            start = source * 4
+            end = offsets[index] * 4
+            if (start < end + 4 * math.prod(node["shape"]) and end < start + elements):
+                return setup + fallback
+        return (setup + f"#if defined(NN_GRAPH_PATCH_TERMS) && NN_GRAPH_PATCH_TERMS >= {terms}\n"
+                f"graph_patch_reuse({args});\n#else\n{fallback}\n#endif")
     return setup + fallback
 
 

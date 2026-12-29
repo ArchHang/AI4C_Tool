@@ -112,9 +112,14 @@ def select(study: dict, timings: dict, allowed: list[dict]) -> dict:
     for key, row in metrics.items():
         row.update(costs[key])
         row["mean_ms"] = 1000 * row["mean_cycles"] / counter
-    valid = sorted(
-        key for key in feasible if all(costs[key][field] <= cap for field, cap in caps.items())
-    )
+    valid = []
+    for key in sorted(metrics):
+        rejected = [field for field, cap in caps.items() if costs[key][field] > cap]
+        if key not in feasible:
+            rejected.append("compile_budget")
+        metrics[key]["rejected_by"] = rejected
+        if not rejected:
+            valid.append(key)
     if not valid:
         raise ConversionError("No measured kernel fits the supplied limits")
 
@@ -134,9 +139,13 @@ def select(study: dict, timings: dict, allowed: list[dict]) -> dict:
         item = metrics[key]
         wins = measurements._paired_wins(series[key], series[anchor])
         item["paired_wins"] = wins
-        if (item["load_max_cycles"] < reference["load_min_cycles"]
-                and item["mean_cycles"] * 100 < reference["mean_cycles"] * 99
-                and measurements._faster(item, reference, wins, count)):
+        rejected = item["rejected_by"]
+        if item["load_max_cycles"] >= reference["load_min_cycles"]:
+            rejected.append("load_order")
+        if item["mean_cycles"] * 100 >= reference["mean_cycles"] * 99:
+            rejected.append("mean")
+        rejected.extend(measurements.speed_rejections(item, reference, wins, count))
+        if not rejected:
             shortlist.append(key)
     return {
         "selected": min(shortlist, key=rank),

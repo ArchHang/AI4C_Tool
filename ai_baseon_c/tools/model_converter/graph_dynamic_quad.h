@@ -331,6 +331,24 @@ static inline void graph_neon_panel(graph_panel_t *block, int32_t rows, int32_t 
 #define NN_GRAPH_USE_INPUT_PANEL GRAPH_INPUT_REUSE
 #endif
 
+#if NN_GRAPH_USE_INPUT_PANEL && defined(NN_GRAPH_COST_PANEL)
+/**
+ * @brief 预排输入先付出一次读写。完整输出组太少或短尾占比高时直接读取。
+ * @param[in] plane 单通道位置数。
+ * @param[in] spare 扣除输入面板后剩余的输出平面数。
+ * @param[in] units 每个保留平面占一或四个字节平面。
+ * @return 本层是否值得尝试预排。实际写入仍须通过逐组容量检查。
+ */
+static inline int32_t graph_panel_reuses(int32_t plane, int32_t spare, int32_t units)
+{
+    const int32_t groups = plane < 64 && plane % 16 != 0 ? 8 : 4;
+
+    return plane >= 16 && spare >= 16 / units + 4 * (groups - 1);
+}
+#else
+#define graph_panel_reuses(plane, spare, units) 1
+#endif
+
 #if NN_GRAPH_USE_INPUT_PANEL || (defined(GRAPH_DIRECT_LAYOUT) && defined(GRAPH_DYNAMIC_PAIRED_GATE))
 /**
  * @brief 将完整十六列按四通道一组交错，缩短后续连续输出组的取数路径。
