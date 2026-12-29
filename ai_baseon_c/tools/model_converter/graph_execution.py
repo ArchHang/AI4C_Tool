@@ -1,7 +1,8 @@
 """Lower planned data dependencies to C stages and checked inference entry points."""
 
-from collections import Counter
 import math
+from collections import Counter
+from dataclasses import replace
 from textwrap import indent
 
 import numpy as np
@@ -10,12 +11,23 @@ from . import graph_integer, graph_q28, graph_resize, graph_stream
 from .c_graph import entry_signature, float_literal
 from .graph_comments import stage_comment
 from .graph_ops import (
-    ADAPTIVE, ADAPTIVE_MAX, AFFINE, BINARY, CHECK_FINITE, POOL,
-    PROBABILITIES, RECURRENT, REDUCTIONS,
-    SILU_TABLE_MIN_ELEMENTS, VIEWS, tensor_elements, tensor_shape, weight_fields,
+    ADAPTIVE,
+    ADAPTIVE_MAX,
+    AFFINE,
+    BINARY,
+    CHECK_FINITE,
+    POOL,
+    PROBABILITIES,
+    RECURRENT,
+    REDUCTIONS,
+    SILU_TABLE_MIN_ELEMENTS,
+    VIEWS,
+    tensor_elements,
+    tensor_shape,
+    weight_fields,
 )
 from .graph_specialization import dispatch
-from .model_types import ConversionError, GRAPH_INT8_POINTWISE, RECURRENT_CELLS
+from .model_types import GRAPH_INT8_POINTWISE, RECURRENT_CELLS, ConversionError
 from .quantization import INT8, INT16
 
 
@@ -79,6 +91,8 @@ def _concat(sources, destination, shapes, axis):
 
 
 def _pointwise_int8(op, index, src, dst, count, plan):
+    if plan.wide_activations and index in plan.wide_activations:
+        return [f"graph_silu16({src}, {dst}, {count}u);"]
     scale = f"scale_{index}"
     step = f"activation_step_{index}[0]" if plan.scales else f"graph_symmetric_scale({src}, {count}u)"
     setup = f"const float {scale} = {step};"
@@ -94,10 +108,10 @@ def _pointwise_int8(op, index, src, dst, count, plan):
         else:
             expression = f"nn_silu_s8_code(input_code, {key})"
     # The largest finite FP32 input can round its scale upward. Saturate the reconstruction.
-    return [f"{setup}\n\nfor (size_t i = 0; i < {count}u; i++) {{\n"
+    return [(f"{setup}\n\nfor (size_t i = 0; i < {count}u; i++) {{\n"
             f"    const int8_t input_code = graph_symmetric_code({src}[i], {scale});\n"
             f"    const int8_t code = {expression};\n    const float value = (float)code * {scale};\n\n"
-            f"    {dst}[i] = value > FLT_MAX ? FLT_MAX : value;\n}}"]
+            f"    {dst}[i] = value > FLT_MAX ? FLT_MAX : value;\n}}")]
 
 
 def _broadcast_stage(left, right, destination, left_shape, right_shape, shape, symbol):
@@ -184,7 +198,7 @@ for (size_t row = 0; row < {rows}u; row++) {{
 }}"""
 
 
-def _affine_stage(spec, index, node, params, src, dst, quantized, plan, names, offsets):
+def _affine_stage(spec, index, node, params, src, dst, quantized, plan, names, offsets, prefix):
     weight, bias = params["weight"], params.get("bias", "NULL")
     config = f"&graph_cfg_{index}"
     kernel = "graph_linear" if node["op"] == "linear" else "graph_conv"
@@ -208,8 +222,18 @@ def _affine_stage(spec, index, node, params, src, dst, quantized, plan, names, o
         return setup + _dense_rows(index, node, src, dst, plan)
     codes = plan.buffer(index)
     if index in plan.per_channel and not fixed:
+        if any(plan.silu_planes[act] == index for act in plan.packed_silu.values()):
+            area = math.prod(nodes[node["inputs"][0]]["shape"][2:])
+            return (setup + f"graph_depthwise_{kind}({config}, {src}, &filter_{index}, "
+                    f"NULL, {dst}, {area // 4 + 1}u);")
+        if index in plan.silu_planes.values():
+            # A diagnostic run still has the FP32 output. It can consume its
+            # private planes in place after the observer has read the values.
+            codes = (graph_q28.codes(offsets[node["inputs"][0]])
+                     if plan.stage_observer is not None or plan.trace_inputs else "NULL")
+        stride = ", 0u" if plan.packed_silu else ""
         return (setup + f"graph_depthwise_{kind}({config}, {src}, &filter_{index}, "
-                f"{codes}, {dst});")
+                f"{codes}, {dst}{stride});")
     elements = tensor_elements(tensor_shape(spec, node["inputs"][0]))
     if node["op"] == "linear" and node["params"]["weight"] in plan.recurrent.get("int16_activations", ()):
         width = spec.arrays[node["params"]["weight"]].shape[1]
@@ -294,8 +318,20 @@ def _affine_stage(spec, index, node, params, src, dst, quantized, plan, names, o
                 f"    {output}, activation_step_{reader}\n}};\n\n"
                 f"return graph_write_planes({config}, {codes}, &filter_{index},\n"
                 f"                          {step}, planes);")
+    if index in plan.pool_bands:
+        from .pool_bands import stage
+
+        return setup + stage(plan.pool_bands[index], index, codes, step, dst, prefix)
     args = f"{config}, {codes}, &filter_{index}, {step}, {dst}"
+    if index in plan.packed_silu:
+        return (setup + f"if (graph_project_silu({args}) != CNN_NORMAL) {{\n"
+                "    return CNN_DATA_EXCEPTION;\n}")
     fallback = f"{kernel}_{kind}({args});"
+    if index in plan.projection_panels:
+        panel = graph_q28.codes(plan.projection_panels[index])
+        return (setup + f"#if defined(GRAPH_SILU_PANEL)\n"
+                f"graph_projection_panel({args}, {panel});\n"
+                f"#else\n{fallback}\n#endif")
     if plan.arm_sites.get(index) == "panel_post":
         return setup + dispatch("panel_post", index, args, fallback)
     return setup + fallback
@@ -427,7 +463,7 @@ def _scalar_stage(steps_in_order, src, dst):
     return f"for (size_t i = 0u; i < {count}u; i++) {{\n{body}\n}}"
 
 
-def _stages(spec, index, node, offsets, names, quantized, plan, *, streaming=False):
+def _stages(spec, index, node, offsets, names, quantized, plan, *, prefix, streaming=False):
     """Each returned block may be moved to a helper with only workspace as input."""
     op, inputs = node["op"], node["inputs"]
     sources = [_pointer(offsets[item]) for item in inputs]
@@ -461,9 +497,9 @@ def _stages(spec, index, node, offsets, names, quantized, plan, *, streaming=Fal
         groups = math.prod(shape[:axis])
         stride = math.prod(shape[axis + 1:])
         logarithmic = int(op == "log_softmax")
-        return [f"static const graph_softmax_t softmax_{index} = {{\n"
+        return [(f"static const graph_softmax_t softmax_{index} = {{\n"
                 f"    {groups}u, {shape[axis]}u, {stride}u, {logarithmic}\n}};\n\n"
-                f"graph_softmax(&softmax_{index}, {src}, {dst});"]
+                f"graph_softmax(&softmax_{index}, {src}, {dst});")]
     if op in REDUCTIONS:
         return [_reduce_stage(node, tensor_shape(spec, inputs[0]), src, dst)]
     if op in ("layernorm", "groupnorm"):
@@ -474,27 +510,35 @@ def _stages(spec, index, node, offsets, names, quantized, plan, *, streaming=Fal
             src, dst = (graph_q28.codes(offsets[i]) for i in (inputs[0], index))
         return [graph_resize.stage(index, node["shape"], src, dst, encoded, plan)]
     if quantized and plan.numeric == INT8 and op in GRAPH_INT8_POINTWISE:
+        if index in plan.silu_planes and plan.stage_observer is None and not plan.trace_inputs:
+            channels = node["shape"][1]
+            return [f"graph_silu16_planes({src}, {dst}, {channels}u, {count // channels}u);"]
         return _pointwise_int8(op, index, src, dst, count, plan)
     if op in AFFINE:
         final = plan.fused.get(index, (index,))[-1]
         return [_affine_stage(spec, index, node, params, src, _pointer(offsets[final]),
-                              quantized, plan, names, offsets)]
+                              quantized, plan, names, offsets, prefix)]
     if quantized and index in plan.fused_max_pools:
         # In a dual package the original FP32 input can share the future
         # pool slot. Transfer the reduced bytes only at the pool's own turn.
         source = offsets[plan.fused_max_pools[index]]
-        return [f"memcpy({graph_q28.codes(offsets[index])}, "
-                f"{graph_q28.codes(source)}, {count}u);"]
+        return [(f"memcpy({graph_q28.codes(offsets[index])}, "
+                f"{graph_q28.codes(source)}, {count}u);")]
     if quantized and index in plan.encoded_pools:
         # A redirected producer has already written the final codes here.
         source = index if plan.direct_pool == index else inputs[0]
-        return [f"graph_q28_pool(&graph_cfg_{index}, {graph_q28.codes(offsets[source])}, "
-                f"{graph_q28.codes(offsets[index])});"]
+        return [(f"graph_q28_pool(&graph_cfg_{index}, {graph_q28.codes(offsets[source])}, "
+                f"{graph_q28.codes(offsets[index])});")]
     if quantized and index in plan.integer_units:
         addresses = {i: graph_q28.codes(offsets[i]) for i in (*inputs, index)}
         return [graph_integer.stage(spec.metadata["nodes"], index, plan.integer_units[index],
                                     addresses, gate=plan.channel_gates.get(index))]
     if quantized and index in plan.dynamic_units:
+        if op == "concat":
+            from .branch_fusion import encode_concat
+
+            return [encode_concat(spec.metadata["nodes"], index, sources,
+                                  graph_q28.codes(offsets[index]), plan.scale_slots[index])]
         return [graph_q28.join_stage(spec.metadata["nodes"], index, plan, offsets)]
     if op in POOL:
         return [f"graph_pool(&graph_cfg_{index}, {src}, {dst});"]
@@ -503,6 +547,10 @@ def _stages(spec, index, node, offsets, names, quantized, plan, *, streaming=Fal
         kernel = "graph_adaptive_max" if op in ADAPTIVE_MAX else "graph_adaptive"
         return [f"{kernel}(&graph_cfg_{index}, {planes}, {src}, {dst});"]
     if op == "concat":
+        if index in plan.pool_bands:
+            from .pool_bands import slices
+
+            return [slices(spec.metadata["nodes"], index, sources, dst, plan.pool_bands[index].pool)]
         return _concat(sources, dst, [tensor_shape(spec, item) for item in inputs], node["attrs"]["dim"])
     if op in RECURRENT:
         from .recurrent_graph_c import recurrent_stages
@@ -557,6 +605,17 @@ def _stages(spec, index, node, offsets, names, quantized, plan, *, streaming=Fal
     elif op == "gelu":
         kernel = "nn_math_gelu_tanh" if node["attrs"]["approximate"] == "tanh" else "nn_math_gelu"
         expr = f"{kernel}({src}[i])"
+    elif op == "mish":
+        expr = f"{src}[i] * nn_math_tanh(nn_math_softplus({src}[i], 1.0f, 20.0f))"
+    elif op == "softsign":
+        expr = f"{src}[i] / (1.0f + fabsf({src}[i]))"
+    elif op == "logsigmoid":
+        expr = f"-nn_math_softplus(-{src}[i], 1.0f, 20.0f)"
+    elif op == "elu":
+        alpha = float_literal(node["attrs"]["alpha"])
+        expr = f"nn_math_elu({src}[i], {alpha})"
+    elif op == "selu":
+        expr = f"1.0507009873554805f * nn_math_elu({src}[i], 1.6732632423543772f)"
     elif op == "softplus":
         beta = float_literal(node["attrs"]["beta"])
         threshold = float_literal(node["attrs"]["threshold"])
@@ -570,12 +629,16 @@ def _stages(spec, index, node, offsets, names, quantized, plan, *, streaming=Fal
     return [f"for (size_t i = 0; i < {count}u; i++) {{\n    {dst}[i] = {expr};\n}}"]
 
 
+def _stage_lines(stage: str) -> int:
+    """Budget non-comment source lines before target-only alternatives."""
+    return sum(1 for line in stage.splitlines() if line and not line.lstrip().startswith("/*"))
+
+
 def _group_stages(stages: list[tuple[str, int]]) -> list[str]:
     """Budget three lines per folded loop so fusion does not crowd later kernels."""
     groups, current, used = [], [], 0
-    for stage, folded in stages:
-        lines = sum(1 for line in stage.splitlines() if line and not line.lstrip().startswith("/*"))
-        lines += 3 * folded
+    for stage, adjustment in stages:
+        lines = _stage_lines(stage) + adjustment
         if current and used + lines > 80:
             groups.append("\n\n".join(current))
             current, used = [], 0
@@ -622,7 +685,9 @@ def _covered_nodes(plan, offsets, quantized):
     skipped = {index for chain in plan.fused.values() for index in chain}
     if quantized:
         skipped.update(plan.encoded_tail)
+        skipped.update(pair.reader for pair in plan.channel_pairs.values())
         skipped.update(tile.reader for tile in plan.channel_tiles.values())
+        skipped.update(band.pool for band in plan.pool_bands.values())
         skipped.update(i for i, src in plan.fused_max_pools.items() if offsets[i] == offsets[src])
         for i, projection in plan.merged_sums.items():
             if offsets[i] != offsets[projection]:
@@ -637,7 +702,19 @@ def emit_execution(spec, prefix, offsets, names, quantized, plan, stream=None):
     body = []
     recurrent = []
     nodes = graph_stream.state_nodes(spec) if plan.state_only else spec.metadata["nodes"]
+    # Target-only variants must not move helper boundaries on unrelated CPUs.
+    # Count their portable alternatives before adding guards or annotations.
+    alternatives = set()
+    common = plan
+    if quantized and plan.m7_transpose:
+        extended = {i for i in plan.transpose_slots if math.prod(nodes[i]["shape"][2:]) > 256}
+        alternatives = extended | set(plan.m7_feeds) | {i + 1 for i in plan.m7_feeds}
+        common = replace(plan, m7_feeds={}, transpose_slots={
+            i: slot for i, slot in plan.transpose_slots.items() if i not in extended
+        })
     skipped = _covered_nodes(plan, offsets, quantized)
+    if quantized:
+        skipped.update(plan.packed_silu.values())
     # A byte negation may be in-place, but cannot join a floating scalar chain.
     excluded = skipped.union(plan.integer_units or plan.dynamic_units) if quantized else skipped
     scalar_chains = _scalar_chains(nodes, spec.metadata["output"], offsets, excluded, plan.peaks)
@@ -656,14 +733,30 @@ def emit_execution(spec, prefix, offsets, names, quantized, plan, stream=None):
             chain = plan.fused.get(index, ())
             stages = _stages(spec, index, node, offsets, names,
                              quantized and index not in plan.floating, plan,
-                             streaming=advance and stream is not None)
+                             prefix=prefix, streaming=advance and stream is not None)
             checked_op = node["op"]
+        adjustment = 0
+        if index in alternatives and index not in scalar_chains:
+            basic = _stages(spec, index, node, offsets, names,
+                            quantized and index not in plan.floating, common,
+                            prefix=prefix, streaming=advance and stream is not None)
+            if len(basic) == len(stages) == 1:
+                adjustment = _stage_lines(basic[0]) - _stage_lines(stages[0])
         final = chain[-1] if chain else index
-        pointer = _pointer(offsets[final])
+        if quantized and index in plan.packed_silu:
+            final = plan.packed_silu[index]
         count = tensor_elements(node["shape"])
+        if quantized and index in plan.pool_bands:
+            final = plan.pool_bands[index].pool
+            checked_op = nodes[final]["op"]
+            count = tensor_elements(nodes[final]["shape"])
+        pointer = _pointer(offsets[final])
         encoded = quantized and (index in plan.q28 or index in plan.encoded_pools
+                                 or index in plan.packed_silu
                                  or index in plan.plane_outputs
-                                 or index in plan.integer_units or index in plan.dynamic_units)
+                                 or index in plan.integer_units or index in plan.dynamic_units
+                                 or (index in plan.silu_planes and plan.stage_observer is None
+                                     and not plan.trace_inputs))
         if index in plan.resizes and plan.resizes[index].virtual:
             if stages[0]:
                 body.append((indent(stages[0], "    "), 0))
@@ -689,14 +782,16 @@ def emit_execution(spec, prefix, offsets, names, quantized, plan, stream=None):
                                     encoded=encoded or byte_resize)
         destination = recurrent if advance else body
         if plan.stage_observer is not None and not (quantized and index in plan.plane_outputs):
+            # A compact pair exposes only the consumer's final activation.
+            probe = plan.channel_pairs[index].reader if index in plan.channel_pairs else index
             before, after = plan.stage_observer(
-                nodes, plan, offsets, index, final, quantized, encoded or byte_resize)
+                nodes, plan, offsets, probe, final, quantized, encoded or byte_resize)
             stages[0] = before + stages[0]
             stages[-1] += after
         folded = len(scalar_chains.get(index, ()))
         for part, stage in enumerate(stages, 1):
             label = description if part == 1 else f"/* 节点 {index}，第 {part}/{len(stages)} 段。 */"
-            destination.append((indent(label + "\n" + stage, "    "), folded))
+            destination.append((indent(label + "\n" + stage, "    "), 3 * folded + adjustment))
 
     result = _pointer(offsets[spec.metadata["output"]])
     first = ""
@@ -850,11 +945,13 @@ for (size_t i = 0; i < input_elements; i++) {{
                        f"{float_literal(input_scale)}, {zero_point});\n\n"
                        "if (step == 0.0f) {\n    return CNN_DATA_EXCEPTION;\n}")
         elif mode != "fp32":
+            first = plan.channel_pairs.get(plan.input_consumer)
+            encode = "graph_front_encode" if first and first.stride_two else "graph_encode"
             prepare = ("float step;\n\n"
                        "if ((uintptr_t)input % MODEL_FLOAT_ALIGNMENT != 0u\n"
                        "    || graph_check_scale(input, input_elements, &step) != CNN_NORMAL) {\n"
                        "    return CNN_DATA_EXCEPTION;\n}\n\n"
-                       f"graph_encode(input, input_elements, {codes}, step);")
+                       f"{encode}(input, input_elements, {codes}, step);")
         else:
             prepare = (f"if ({prefix}_finite(input, input_elements) != CNN_NORMAL) {{\n"
                        "    return CNN_DATA_EXCEPTION;\n}")

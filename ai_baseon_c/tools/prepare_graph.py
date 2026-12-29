@@ -14,7 +14,7 @@ import torch
 from model_converter import ConversionError, save_graph_checkpoint
 from model_converter.graph_ir import _input_shape
 from model_converter.graph_origin import ForwardPath
-from model_converter.loaders import tensor_state, unwrap_state
+from model_converter.loaders import load_weights, tensor_state, unwrap_state
 from model_studio.factories import inspect_source
 
 
@@ -138,7 +138,7 @@ def _source_review(factory: str):
 
 
 def prepare(checkpoint, factory, input_shape, output, example_input=None, *,
-            report=None, factory_file=None):
+            report=None, factory_file=None, graph_json=None):
     """Instantiate a trusted factory, match its state and verify one fixed input."""
     checkpoint, output = Path(checkpoint), Path(output)
     if checkpoint.resolve() == output.resolve():
@@ -153,16 +153,44 @@ def prepare(checkpoint, factory, input_shape, output, example_input=None, *,
     report.update(file=checkpoint.name, factory=factory, checks=[
         {"name": name, "status": "not_run", "detail": ""} for name, _ in _CHECKS])
     with _check(report, 0) as item:
+        if graph_json is not None or (factory and factory.startswith("@vision:")):
+            from model_converter.graph_recipe import read_recipe, vision_recipe
+
+            recipe = (read_recipe(graph_json) if graph_json is not None
+                      else vision_recipe(factory.split(":", 1)[1]))
+            if input_shape is None and example_input is None:
+                input_shape = recipe.get("input_shape")
+        else:
+            recipe = None
         example = _example(input_shape, example_input)
         item["detail"] = f"{'全零输入' if example_input is None else '真实样例'} · float32 {list(example.shape)}"
     with _check(report, 1) as item:
         try:
-            raw = torch.load(checkpoint, map_location="cpu", weights_only=True)
+            raw = load_weights(checkpoint)
         except Exception as exc:
             raise ConversionError(f"Unable to load tensor checkpoint {checkpoint}: {exc}") from exc
         state = tensor_state(raw)
         del raw
         item["detail"] = f"读取到 {len(state):,} 个张量。"
+    if recipe is not None:
+        from model_converter.graph_ir import _save_graph
+        from model_converter.graph_recipe import bind_recipe
+
+        with _check(report, 2) as item:
+            if graph_json is not None and graph_json.resolve() == output.resolve():
+                raise ConversionError("Preserve the original graph description")
+            if recipe.get("input_shape") != list(example.shape):
+                raise ConversionError(f"Graph expects input_shape={recipe.get('input_shape')}")
+            item["detail"] = "读取声明式计算图，不执行训练代码。"
+        with _check(report, 3) as item:
+            weights, metadata = bind_recipe(state if graph_json is not None else unwrap_state(state), recipe)
+            item["detail"] = f"已匹配 {len(state)} 个张量。"
+        with _check(report, 4) as item:
+            destination = _save_graph(weights, metadata, output)
+            item["detail"] = "图连接和张量形状已验证，未执行训练模型。请对比原模型输出。"
+        report.update(title="已检查手动指定的计算图", action="请用独立样例核对原模型与 C 的输出。")
+        return destination
+
     with _check(report, 2) as item:
         model = _construct(factory, factory_file)
         item["detail"] = f"{factory} → {type(model).__name__}"
@@ -187,10 +215,13 @@ def prepare(checkpoint, factory, input_shape, output, example_input=None, *,
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
-    parser.add_argument("--factory", required=True, help="Trusted importable training module:factory. "
+    graph = parser.add_mutually_exclusive_group(required=True)
+    graph.add_argument("--graph-json", type=Path, help="Data-only graph with named weight bindings")
+    graph.add_argument("--vision-model", help="Explicit built-in TorchVision architecture, 1 3 224 224")
+    graph.add_argument("--factory", help="Trusted importable training module:factory. "
                         "This executes the named factory. It must take no arguments and return your model.")
     parser.add_argument("--project-dir", type=Path, help="Optional trusted training project import directory")
-    sample = parser.add_mutually_exclusive_group(required=True)
+    sample = parser.add_mutually_exclusive_group()
     sample.add_argument("--input-shape", type=int, nargs="+", help="Check an all-zero sample of this fixed shape")
     sample.add_argument("--example-input", type=Path, help="Representative float32 .npy tensor including batch")
     parser.add_argument("--output", required=True, type=Path, help="Destination graph checkpoint")
@@ -198,6 +229,9 @@ def main(argv=None):
                         help="Write import checks to a new JSON file, including failed checks")
     parser.add_argument("--factory-file", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.vision_model:
+        args.factory = "@vision:" + args.vision_model
+    del args.vision_model
     report_path = args.compatibility_report
     del args.compatibility_report
     report = {}

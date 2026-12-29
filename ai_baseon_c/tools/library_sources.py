@@ -98,6 +98,17 @@ def bundled_build_notes(runtime):
         sources = " " + sources
     target = runtime["target"]
     notes = f"Build from the export directory. Target: {target}.\n"
+    if target == "auto":
+        notes += (
+            "Compile for the deployment CPU with its actual ISA, FPU and ABI flags. "
+            "No runtime CPU detection is required. Unsupported extensions use C kernels.\n"
+        )
+        if not sources:
+            notes += (
+                "For integer graphs, NN_GRAPH_M_CORE=4 or 7 overrides CMSIS __CORTEX_M. "
+                "Armv7E-M DSP with double precision can select M7 scheduling in speed builds. "
+                "A single-precision FPU alone does not identify the core.\n"
+            )
     if target in ARM_TARGETS:
         notes += arm_profiles.build_notes(ARM_TARGETS[target], common, sources)
 

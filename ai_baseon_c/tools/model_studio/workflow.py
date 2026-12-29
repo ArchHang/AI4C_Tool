@@ -113,16 +113,25 @@ def _restore(app, result):
     app._accept_import((session, analysis, settings), app._identity())
     app.io_contract = settings.get("io_contract") or None
     method = p.calibration_method
+    # Leave an unspecified mode at the imported graph's own default. A
+    # transient invalid depthwise setting would clear other Tk fields.
+    depthwise = app.depthwise_mode.get()
+    if p.fp32_depthwise:
+        depthwise = "fp32"
+    elif p.depthwise_per_channel is not None:
+        depthwise = "channel" if p.depthwise_per_channel else "tensor"
     values = dict(
         runtime_target=p.runtime_target, prefix=p.prefix, scale=str(p.input_scale),
         zero_point=p.input_zero_point, scaling=p.weight_scaling, deployment_goal=p.optimize,
         cache_budget=p.cache_budget_bytes, recurrent_policy=p.recurrent_policy,
         recurrent_block=p.recurrent_block or "auto",
         gate_mode="auto" if p.fixed_gates is None else ("q20" if p.fixed_gates else "float"),
-        depthwise_mode="fp32" if p.fp32_depthwise else ("tensor" if p.depthwise_per_channel is False else "channel"),
+        depthwise_mode=depthwise,
         affine_bits="adaptive" if p.adaptive_q28 else ("manual" if p.fraction_bits else "standard"),
         manual_bits=p.fraction_bits or 28, calibration_method=method if p.activation_policy == "static" else "minmax",
-        match_weights=method in ("match", "sensitivity", "dynamic_fit", "joint"),
+        match_weights=method in ("match", "sensitivity", "dynamic_fit", "joint", "algebra"),
+        algebra=method == "algebra", projection_fusion=p.projection_fusion, peak_policy=p.peak_policy,
+        mixed_activations=p.mixed_activations,
         joint_search=method in ("dynamic_fit", "joint"), sensitivity=method == "sensitivity",
         allow_static=method == "joint", protect_decisions=settings.get("protect_decisions", False),
         profile_candidates=False, device_profile="", static_head_profile="", calibration="",

@@ -16,7 +16,7 @@ from test_model_converter import ExportedModel, TEST_BUILD_DIR
 from model_converter import ConversionError, convert_checkpoint, save_graph_checkpoint
 from model_converter.budget import aligned_workspace
 from model_converter.device import DeviceBudget
-from model_converter.graph_memory import Scratch, place_scratch
+from model_converter.graph_memory import ArenaTrace, Scratch, place_scratch
 from model_studio.analysis import analyze_session, load_session
 from model_studio.services import export_session
 
@@ -39,6 +39,286 @@ class DeploymentTests(unittest.TestCase):
         native = ExportedModel(folder, session.spec, precision, (opt,))
         self.addCleanup(native.close)
         return native
+
+    def test_dynamic_specialization_respects_target_and_resources(self) -> None:
+        """Keep dynamic quantization and arena placement identical across ISA choices."""
+        torch.manual_seed(941)
+        model = nn.Sequential(
+            nn.Conv2d(3, 19, 3, stride=2, padding=1), nn.Hardswish(),
+            nn.Conv2d(19, 19, 5, groups=19, padding=2), nn.ReLU(),
+            nn.Conv2d(19, 23, 1), nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(23, 5),
+        )
+        session = self.capture(model, torch.randn(1, 3, 33, 27))
+        settings = dict(precision="int8", q28=True, input_zero_point=113)
+        info = convert_checkpoint(self.file, self.package, **settings)
+        paths = info["dynamic_neon"]["candidates"]
+        self.assertEqual(paths, {"spatial": [0, 2], "pointwise": [4], "hswish": [0]})
+
+        for key, policy in (
+            ("portable", {"runtime_target": "portable"}),
+            ("m7", {"runtime_target": "cortex-m7"}),
+            ("size", {"optimize": "flash"}),
+            ("budget", {"flash_budget_bytes": 1000000}),
+            ("stack", {"device": DeviceBudget(device_ram_bytes=65536, stack_bytes=512)}),
+        ):
+            with self.subTest(profile=key):
+                limited = convert_checkpoint(self.file, self.root / key, **settings, **policy)
+                self.assertNotIn("dynamic_neon", limited)
+                self.assertEqual(limited["parameter_bytes"], info["parameter_bytes"])
+
+        for target in ("cortex-a35", "cortex-a53"):
+            arm = convert_checkpoint(self.file, self.root / target, runtime_target=target,
+                                     **settings)
+            self.assertEqual(arm["dynamic_neon"], info["dynamic_neon"])
+            self.assertEqual(arm["workspace_members"], info["workspace_members"])
+
+        auto = self.native(self.package, session)
+        portable = self.native(self.root / "portable", session)
+        for code in (0, 1, 112, 113, 114, 254, 255):
+            frame = np.full(3 * 33 * 27, code, dtype=np.uint8)
+            self.assertEqual(auto.run(frame).tobytes(), portable.run(frame).tobytes())
+
+    def test_borrow_respects_aliases_wide_writes_and_inclusive_last_use(self) -> None:
+        """A temporary row must fit a verified hole without moving a single tensor."""
+        trace = ArenaTrace(
+            aliases={0: 0, 1: 0, 2: 2}, ends={0: 1, 1: 2, 2: 3},
+            counts={0: 2, 1: 2, 2: 2}, writes={2: 4},
+            requests=[Scratch("codes", 1, 2, 8)], scratch={1: 6},
+        )
+        offsets = {0: 0, 1: 0, 2: 2}
+        request = Scratch("transpose", 2, 2, 5, optional=True)
+        self.assertEqual(trace.borrow(offsets, 9, [request]), {})
+        self.assertEqual(trace.borrow(offsets, 10, [request]), {2: 8})
+        self.assertEqual(trace.scratch, {1: 6})
+        with self.assertRaises(ConversionError):
+            trace.borrow(offsets, 10, [request, request])
+
+    def test_micro_planes_and_seven_tap_tiles_are_shape_driven(self):
+        """No checkpoint names or architecture templates enter the site decision."""
+        model = nn.Sequential(
+            nn.Conv2d(19, 32, 1), nn.ReLU6(), nn.Conv2d(32, 32, 7, padding=3, groups=32),
+            nn.ReLU(), nn.Conv2d(32, 16, 1), nn.Flatten(), nn.Linear(144, 7),
+        )
+        self.capture(model, torch.randn(1, 19, 3, 3))
+        settings = dict(precision="int8", q28=True)
+        info = convert_checkpoint(self.file, self.package, **settings)
+        candidates = info["dynamic_neon"]["candidates"]
+        self.assertEqual(candidates["fringe"], [2])
+        self.assertIn(0, candidates["micro"])
+        limited = convert_checkpoint(self.file, self.root / "portable", runtime_target="portable",
+                                     **settings)
+        self.assertNotIn("dynamic_neon", limited)
+        self.assertEqual(info["arena"], limited["arena"])
+
+    def test_m7_projection_uses_only_verified_holes_and_respects_device_limits(self) -> None:
+        """An eligible panel needs a free range and a compatible target."""
+        model = nn.Sequential(
+            nn.Conv2d(3, 16, 3, stride=2, padding=1), nn.ReLU(), nn.MaxPool2d(4),
+            nn.Conv2d(16, 96, 1), nn.ReLU(), nn.Conv2d(96, 96, 1), nn.ReLU(),
+            nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(96, 7),
+        )
+        self.capture(model, torch.randn(1, 3, 64, 64))
+        settings = {"precision": "int8", "q28": True}
+        auto = convert_checkpoint(self.file, self.package, **settings)
+        slots = auto["dynamic_m7"]["transpose_offsets_bytes"]
+        self.assertEqual(set(slots), {"3", "5"})
+        for index, channels in (("3", 16), ("5", 96)):
+            self.assertEqual(slots[index] % 4, 0)
+            self.assertLessEqual(slots[index] + 64 * channels, auto["workspace_bytes_lower_bound"])
+
+        for label, options in (
+            ("m4", {"runtime_target": "cortex-m4"}),
+            ("scalar", {"runtime_target": "portable"}),
+            ("limited", {"device": DeviceBudget(device_ram_bytes=131072, stack_bytes=2048)}),
+            ("flash", {"flash_budget_bytes": 100000}),
+        ):
+            with self.subTest(profile=label):
+                other = convert_checkpoint(self.file, self.root / label, **settings, **options)
+                self.assertNotIn("dynamic_m7", other)
+                self.assertEqual(auto["workspace_members"], other["workspace_members"])
+                self.assertEqual(auto["parameter_bytes"], other["parameter_bytes"])
+
+    def test_dynamic_quad_is_optional_and_keeps_the_memory_plan(self) -> None:
+        """Only even, ungrouped inputs can share four accumulator planes."""
+        model = nn.Sequential(
+            nn.Conv2d(3, 16, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(16, 21, 1), nn.Hardswish(),
+            nn.Conv2d(21, 21, 3, padding=1, groups=21), nn.ReLU(),
+            nn.Conv2d(21, 32, 1), nn.ReLU(),
+            nn.Conv2d(32, 16, 1, groups=2), nn.ReLU(),
+            nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(16, 7),
+        )
+        self.capture(model, torch.randn(1, 3, 13, 21))
+        settings = dict(precision="int8", activation_policy="dynamic", q28=True)
+        arm = convert_checkpoint(self.file, self.package, runtime_target="cortex-a35", **settings)
+        candidates = arm["dynamic_neon"]["candidates"]
+        self.assertEqual(candidates["quad"], [2])
+        self.assertNotIn("residual", candidates)
+        name = arm["nodes"][2]["name"]
+        groups = arm["dynamic_pointwise"]["planned_groups"]
+        self.assertEqual(groups["a64"][name], {"4": 3, "3": 1, "2": 1, "1": 4})
+        self.assertEqual(groups["m7"], {})
+        panel = arm["dynamic_neon"]["quad_panel_bytes"][name]
+        self.assertEqual(panel, 4 * 4 * 13 * 21)
+        self.assertFalse(arm["dynamic_neon"]["input_reuse"]["candidates"])
+        self.assertLessEqual(panel, arm["q28"]["dynamic_buffers"][name]["peak_write_bytes"])
+        self.assertIn("#define GRAPH_DYNAMIC_QUAD 1", (self.package / "model.c").read_text("utf8"))
+
+        for target in ("portable", "cortex-m7"):
+            with self.subTest(target=target):
+                folder = self.root / target
+                other = convert_checkpoint(self.file, folder, runtime_target=target, **settings)
+                self.assertNotIn("static void graph_neon_project(", (folder / "model.c").read_text("utf8"))
+                for key in ("parameter_bytes", "workspace_members", "q28"):
+                    self.assertEqual(arm[key], other[key])
+
+    def test_neon_input_panel_lifetime(self) -> None:
+        """A four-row projection must stop before touching the borrowed input."""
+        for terms, outputs, groups in ((16, 31, 0), (16, 32, 1), (16, 36, 2), (18, 40, 0)):
+            with self.subTest(terms=terms, outputs=outputs):
+                model = nn.Sequential(
+                    nn.Conv2d(3, terms, 3, padding=1), nn.ReLU(),
+                    nn.Conv2d(terms, outputs, 1), nn.Hardswish(),
+                    nn.Conv2d(outputs, outputs, 3, padding=1, groups=outputs), nn.ReLU(),
+                    nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(outputs, 7),
+                )
+                self.capture(model, torch.randn(1, 3, 13, 21))
+                meta = convert_checkpoint(
+                    self.file, self.package, runtime_target="cortex-a35", precision="int8",
+                    activation_policy="dynamic", q28=True,
+                )
+                reuse = meta["dynamic_neon"]["input_reuse"]
+                self.assertFalse(reuse["enabled_by_default"])
+                panels = reuse["candidates"]
+                if not groups:
+                    self.assertFalse(panels)
+                    continue
+
+                item = panels[meta["nodes"][2]["name"]]
+                self.assertEqual(item["owner"], "projection")
+                self.assertEqual(item["four_row_groups"], groups)
+                plane = 13 * 21
+                offset = item["offset_in_output_bytes"]
+                self.assertEqual(offset, ((groups - 1) * 4 + 16) * plane)
+                self.assertEqual(item["packed_bytes"], terms * (plane // 16 * 16))
+                self.assertLessEqual(offset + item["packed_bytes"], outputs * plane)
+
+    def test_partial_panel_on_shared_projection(self) -> None:
+        """Test the spatial threshold on an unrelated graph with two candidate projections."""
+        model = nn.Sequential(
+            nn.Conv2d(3, 128, 1), nn.ReLU(), nn.Conv2d(128, 1024, 1), nn.ReLU(),
+            nn.Conv2d(1024, 96, 1), nn.ReLU(), nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(), nn.Linear(96, 6),
+        )
+        for height, width, deferred in ((7, 7, True), (7, 9, True), (5, 13, False)):
+            self.capture(model, torch.ones(1, 3, height, width))
+            meta = convert_checkpoint(self.file, self.package, precision="int8", q28=True,
+                                      optimize="manual")
+            reuse = meta["dynamic_neon"]["input_reuse"]
+            self.assertGreater(reuse["repeated_interleave_bytes"], reuse["threshold_bytes"])
+            self.assertEqual(reuse["prefer_planar"], deferred)
+            self.assertEqual(reuse["enabled_by_default"], not deferred)
+            self.assertEqual(meta["backend_schedule"]["measured_arm"], "compare-kernels")
+            code = (self.package / "model.c").read_text("utf8")
+            self.assertEqual("#define GRAPH_INPUT_REUSE_TRIAL 1" in code, deferred)
+
+    def test_neon_large_shared_scale_uses_the_unwritten_sum_planes(self) -> None:
+        """A shared step keeps a full INT32 plane for every completed output."""
+        model = nn.Sequential(
+            nn.Conv2d(3, 32, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(32, 224, 1), nn.Hardswish(),
+            nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(224, 7),
+        )
+        self.capture(model, torch.randn(1, 3, 30, 30))
+        meta = convert_checkpoint(
+            self.file, self.package, runtime_target="cortex-a35", precision="int8", q28=True,
+        )
+        reuse = meta["dynamic_neon"]["input_reuse"]
+        panel = reuse["candidates"][meta["nodes"][2]["name"]]
+        groups = (224 - 32 // 4) // 4
+        self.assertEqual(panel["four_row_groups"], groups)
+        self.assertEqual(panel["offset_in_output_bytes"], groups * 16 * 900)
+        self.assertEqual(reuse["repeated_interleave_bytes"], (groups - 1) * 32 * 896)
+        self.assertTrue(reuse["enabled_by_default"])
+        self.assertIn("#define GRAPH_INPUT_REUSE 1", (self.package / "model.c").read_text("utf8"))
+
+    def test_dynamic_pair_requires_eligible_work_and_a_compatible_budget(self) -> None:
+        """The largest retained projection controls the cost of adding a second kernel."""
+        model = nn.Sequential(
+            nn.Conv2d(3, 32, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(32, 64, 1), nn.ReLU(),
+            nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(64, 3),
+        )
+        settings = dict(precision="int8", activation_policy="dynamic", q28=True)
+        self.capture(model, torch.randn(1, 3, 15, 16))
+        small = convert_checkpoint(self.file, self.package, runtime_target="cortex-m7", **settings)
+        self.assertNotIn("dynamic_pointwise", small)
+
+        self.capture(model, torch.randn(1, 3, 16, 16))
+        for target, policy, enabled in (
+            ("cortex-m7", {}, True),
+            ("auto", {}, True),
+            ("cortex-m4", {}, False),
+            ("portable", {}, False),
+            ("auto", {"optimize": "ram"}, False),
+            ("auto", {"flash_budget_bytes": 1000000}, False),
+            ("auto", {"device": DeviceBudget(device_ram_bytes=262144, stack_bytes=2048)}, False),
+            ("auto", {"optimize": "speed", "flash_budget_bytes": 1000000,
+                      "device": DeviceBudget(device_ram_bytes=262144, stack_bytes=8192)}, True),
+            ("auto", {"optimize": "speed",
+                      "device": DeviceBudget(device_ram_bytes=262144, stack_bytes=8191)}, False),
+            ("auto", {"optimize": "speed", "device": DeviceBudget(device_flash_bytes=1000000)}, False),
+            ("portable", {"optimize": "speed", "flash_budget_bytes": 1000000}, False),
+        ):
+            with self.subTest(target=target, policy=policy):
+                dest = self.root / target
+                info = convert_checkpoint(self.file, dest, runtime_target=target, **settings, **policy)
+                code = (dest / "model.c").read_text("utf8")
+                self.assertEqual("graph_dsp_project_pair(graph_panel_t" in code, enabled)
+                if enabled:
+                    meta = info["dynamic_pointwise"]
+                    self.assertEqual(meta["m7_pair"], [2])
+                    self.assertEqual(meta["workspace_extra_bytes"], 0)
+                    counts = meta["planned_groups"]["m7"][info["nodes"][2]["name"]]
+                    self.assertEqual(sum(int(k) * n for k, n in counts.items()), 64)
+                    self.assertIn("2", counts)
+                else:
+                    self.assertNotIn("dynamic_pointwise", info)
+
+    def test_dynamic_output_panel_stops_before_unwritten_bytes_are_consumed(self) -> None:
+        """The last legal pair can end at the transpose, never inside it."""
+        settings = dict(precision="int8", activation_policy="dynamic", q28=True)
+        for inputs, outputs, side, expected in (
+            (32, 48, 19, 10), (32, 49, 19, 10), (32, 50, 19, 12),
+            (32, 47, 19, 0), (34, 50, 19, 0), (32, 64, 16, 0),
+        ):
+            with self.subTest(inputs=inputs, outputs=outputs, side=side):
+                model = nn.Sequential(
+                    nn.Conv2d(3, inputs, 3, padding=1), nn.ReLU(),
+                    nn.Conv2d(inputs, outputs, 1), nn.Hardswish(),
+                    nn.Conv2d(outputs, outputs, 3, padding=1, groups=outputs), nn.ReLU(),
+                    nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(outputs, 3),
+                )
+                self.capture(model, torch.randn(1, 3, side, side))
+                arm = convert_checkpoint(self.file, self.package, runtime_target="cortex-m7", **settings)
+                ref = convert_checkpoint(self.file, self.root / "ref", runtime_target="portable", **settings)
+                self.assertEqual(arm["workspace_members"], ref["workspace_members"])
+                self.assertEqual(arm["q28"]["dynamic_buffers"], ref["q28"]["dynamic_buffers"])
+                panels = arm["dynamic_pointwise"]["m7_output_panels"]
+                code = (self.package / "model.c").read_text("utf8")
+                self.assertEqual("#define GRAPH_M7_OUTPUT_PANEL 1" in code, bool(expected))
+                if not expected:
+                    self.assertEqual(panels, {})
+                    continue
+
+                entry = panels[arm["nodes"][2]["name"]]
+                area = side * side
+                self.assertEqual(entry["paired_channels"], expected)
+                self.assertEqual(entry["transpose_bytes"], inputs * area)
+                start = entry["offset_in_output_bytes"]
+                self.assertEqual(start + entry["transpose_bytes"], outputs * area)
+                self.assertLessEqual((expected - 2 + 8) * area, start)
+                self.assertGreater((expected + 8) * area, start)
 
     def test_static_arm_sites_use_encoded_planes_and_honor_constraints(self):
         """A nonzero external zero point must not leak into signed convolution taps."""
@@ -320,6 +600,25 @@ class DeploymentTests(unittest.TestCase):
             np.save(self.data, np.full((5, 7), fill, dtype=np.float32))
             with self.subTest(fill=fill), self.assertRaises(ConversionError):
                 convert_checkpoint(self.file, self.package, calibration_data=self.data, **opts)
+
+    def test_reclaim_transient_suffixes_at_the_live_bound(self):
+        """Leave space for a later wide producer and respect extra alias readers."""
+        from model_converter.graph_memory import ArenaTrace, place_at_live_peak
+
+        aliases = {0: 0, 1: 0, 2: 2, 3: 2, 4: 4}
+        ends = {0: 2, 1: 1, 2: 4, 3: 3, 4: 5}
+        live = {0: 1024, 1: 1024, 2: 1920, 3: 1920, 4: 480}
+        writes = {0: 4096, 2: 2112, 4: 1920}
+        offsets, bound = place_at_live_peak(aliases, ends, live, writes, 4864)
+        report = ArenaTrace(aliases, ends, live, writes, [], {}).verify(offsets, bound)
+        self.assertEqual(report["capacity_bytes"], 16384)
+        self.assertEqual(report["peak_live_bytes"], 16384)
+        self.assertIsNone(place_at_live_peak(aliases, ends, live, writes, bound))
+
+        # An alias keeping the first result alive through node 4 closes the gap.
+        ends[1] = 4
+        self.assertIsNone(place_at_live_peak(aliases, ends, live, writes, 4864))
+        self.assertIsNone(place_at_live_peak(aliases, ends, live, {**writes, 1: 1300}, 5000))
 
     def test_scratch_respects_inclusive_lifetimes_and_shared_branches(self):
         members = [("float", "arena", 32), ("int8_t", "codes", 24),
@@ -1026,7 +1325,7 @@ int32_t check_split(int64_t gain, int64_t bias, int32_t sum, int32_t limit)
         session = self.capture(Branch(), x)
         base = self.root / "base"
         with patch("model_converter.graph_resources.place_scratch",
-                   side_effect=lambda members, *args: (members, {})):
+                   side_effect=lambda members, *args, writes=None, keep_packed=False: (members, {})):
             old = convert_checkpoint(self.file, base, precision="both", optimize="manual")
         new = convert_checkpoint(self.file, self.package, precision="both", optimize="manual")
         self.assertTrue(new["graph_optimizations"]["shared_input_codes"])
@@ -1371,6 +1670,740 @@ int32_t read_table(int32_t layer, int64_t accumulator)
             native = self.native(dest, session)
             np.testing.assert_allclose(native.run(x.numpy(), "run_quantized"),
                                        model(x).numpy().ravel(), rtol=.02, atol=.04)
+
+    def test_pooled_sum_width_uses_the_final_encoder(self):
+        """A 320-term bound needs the actual coefficients to fit a 24-bit slot."""
+        from model_converter import graph_q28, quantization
+
+        torch.manual_seed(43062)
+        net = nn.Sequential(
+            nn.Conv1d(64, 24, 5, bias=False), nn.BatchNorm1d(24), nn.ReLU(), nn.MaxPool1d(2),
+            nn.Conv1d(24, 32, 5, bias=False), nn.BatchNorm1d(32), nn.ReLU(), nn.MaxPool1d(2),
+            nn.Conv1d(32, 48, 5, bias=False), nn.BatchNorm1d(48), nn.ReLU(), nn.MaxPool1d(2),
+            nn.Flatten(), nn.Linear(192, 48), nn.Linear(48, 4),
+        )
+        sample = self.capture(net, torch.zeros(1, 64, 64))
+        self.assertGreaterEqual(320 * 255 * 128, 1 << 23)
+        for method in ("mse", "refine"):
+            with self.subTest(method=method):
+                info = convert_checkpoint(self.file, self.root / method, precision="int8", q28=True,
+                                          weight_scaling=method, mse_steps=21, mse_min_ratio=0.75,
+                                          optimize="speed", ram_budget_bytes=6260)
+                q = info["q28"]
+                first = next(iter(q["dynamic_buffers"].values()))
+                weight = sample.spec.arrays[sample.spec.metadata["nodes"][0]["params"]["weight"]]
+                codes = quantization.quantize_rows(weight, method, 0.75, 21)[0]
+                self.assertEqual(first["sum_magnitude_bound"], graph_q28.retained_bound(codes))
+                self.assertEqual(first["sum_storage_bits"], 24)
+                self.assertEqual(q["planning"]["extra_macs"], 0)
+
+    @torch.no_grad()
+    def test_pooled_tiles_match_generic_scan_with_negative_bn(self):
+        """The offset-binary prefix and adaptive plane must preserve every output bit."""
+        net = nn.Sequential(
+            nn.Conv2d(16, 32, 3, bias=False), nn.BatchNorm2d(32), nn.ReLU(),
+            nn.MaxPool2d(2), nn.Flatten(), nn.Linear(32 * 12 * 12, 4),
+        )
+        net[1].weight[::3].neg_()
+        net[0].weight[0].zero_()
+        net[0].weight[1].fill_(-0.03125)
+        session = self.capture(net, torch.zeros(1, 16, 26, 26))
+        source = np.random.default_rng(7519).integers(256, size=(8, 16 * 26 * 26), dtype=np.uint8)
+        for row, value in zip(source, (0, 128, 255)):
+            row.fill(value)
+
+        expected = None
+        for budget in (24827, 21508):
+            with self.subTest(budget=budget):
+                folder = self.root / str(budget)
+                info = convert_checkpoint(
+                    self.file, folder, precision="int8", q28=True, optimize="manual",
+                    input_scale=1 / 255, input_zero_point=0, ram_budget_bytes=budget,
+                )
+                first = next(iter(info["q28"]["dynamic_buffers"].values()))
+                self.assertEqual(first["sum_storage_bits"], 24)
+                self.assertEqual("adaptive_rows" in first, budget == 21508)
+                code = (folder / "model.c").read_text(encoding="utf-8")
+                self.assertIn("#define GRAPH_POOL_PH 2", code)
+                for enabled in (0, 1):
+                    flags = (f"-DNN_GRAPH_POOL_TILES={enabled}",)
+                    native = ExportedModel(folder, session.spec, "int8", flags)
+                    try:
+                        actual = np.stack([native.run(row) for row in source]).tobytes()
+                        if expected is None:
+                            expected = actual
+                        self.assertEqual(actual, expected)
+                        self.assertLessEqual(native.library.ai_model_workspace_size(), budget)
+                    finally:
+                        native.close()
+
+    @torch.no_grad()
+    def test_pooled_sum_width_preserves_logits_and_limits(self):
+        """The temporary width changes retention, never the arithmetic or public ABI."""
+        from model_converter import graph_q28, graph_resources
+
+        model = nn.Sequential(
+            nn.Conv1d(32, 24, 5, bias=False), nn.BatchNorm1d(24), nn.ReLU(), nn.MaxPool1d(2),
+            nn.Conv1d(24, 32, 5, bias=False), nn.BatchNorm1d(32), nn.ReLU(), nn.MaxPool1d(2),
+            nn.Conv1d(32, 48, 5, bias=False), nn.BatchNorm1d(48), nn.ReLU(), nn.MaxPool1d(2),
+            nn.Flatten(), nn.Linear(192, 48), nn.Linear(48, 4),
+        )
+        model[1].weight[::2] = -1.0
+        session = self.capture(model, torch.randn(1, 32, 64))
+        source = np.random.default_rng(53).integers(256, size=(9, 2048), dtype=np.uint8)
+        for row, value in zip(source, (0, 128, 255)):
+            row.fill(value)
+
+        expected = None
+        for limit, tail in ((None, 0), (3852, 4), (4332, 0), (3584, 12)):
+            folder = self.root / str(limit)
+            opts = dict(precision="int8", q28=True, optimize="manual", input_zero_point=128,
+                        input_scale=1 / 128, ram_budget_bytes=limit)
+            result = export_session(session, folder, **opts)
+            q = result["manifest"]["q28"]
+            self.assertEqual(q, result["analysis"]["deployment"]["q28"])
+            layer = next(iter(q["dynamic_buffers"].values()))
+            self.assertEqual(layer["recomputed_channels"], tail)
+            code = (folder / "model.c").read_text(encoding="utf-8")
+            self.assertEqual("#define GRAPH_POOL_PH 1" in code, limit in (3852, 4332))
+            native = self.native(folder, session)
+            actual = np.stack([native.run(row) for row in source]).tobytes()
+            if limit is None:
+                expected = actual
+                self.assertNotIn("sum_storage_bits", layer)
+                continue
+            self.assertEqual(actual, expected)
+            self.assertLessEqual(native.library.ai_model_workspace_size(), limit)
+            if limit == 3584:
+                policy = layer["adaptive_rows"]
+                self.assertEqual(policy["band_bytes"], 24)
+                self.assertEqual(policy["narrow_bytes"], 60)
+                self.assertEqual(policy["exact_base_bytes"], 64)
+                self.assertEqual(layer["admission"]["min_replay"], 0)
+                self.assertEqual(layer["accumulator_bytes"], 1440)
+                continue
+            self.assertEqual(layer["sum_storage_bits"], 24)
+            self.assertLessEqual(layer["sum_magnitude_bound"], 160 * 255 * 128)
+            self.assertGreater(layer["sum_magnitude_bound"], 32767)
+            self.assertEqual(layer["accumulator_bytes"], 3 * 30 * (24 - tail))
+            if tail:
+                self.assertEqual(layer["adaptive_rows"], {
+                    "narrow_bytes": 64, "wide_bytes": 90, "max_retained": 24, "max_replay": 4,
+                })
+            else:
+                self.assertNotIn("adaptive_rows", layer)
+            stats = q["planning"]
+            self.assertLess(stats["extra_macs"], stats["int32_extra_macs"])
+            charge = 32 if tail else 12
+            self.assertEqual(stats["codec_mac_equivalent"], charge * 30 * (24 - tail))
+            self.assertGreater(stats["estimated_net_saved_macs"], 0)
+            self.assertLessEqual(stats["retained_sum_io_bytes"], stats["int32_sum_io_bytes"])
+
+        # One more term would exceed the signed 24-bit proof. Exercise the
+        # boundary independently of the speed heuristic or the RAM ceiling.
+        for terms in (257, 258):
+            network = nn.Sequential(nn.Conv1d(terms, 8, 1), nn.ReLU(), nn.MaxPool1d(2),
+                                    nn.Flatten(), nn.Linear(128, 2))
+            graph = self.capture(network, torch.randn(1, terms, 32)).spec
+            layout = graph_resources.plan_layout(graph, "int8", q28=True)
+            bound = graph_q28.compact_sum_bound(graph, layout.plan, 0)
+            self.assertEqual(bound, terms * 255 * 128 if terms == 257 else None)
+
+    @torch.no_grad()
+    def test_adaptive_rows_match_fixed_rows_on_signed_odd_windows(self):
+        """Change row widths between calls, including negative BN and discarded tails."""
+        from model_converter import graph_q28
+
+        net = nn.Sequential(
+            nn.Conv1d(24, 28, 7), nn.BatchNorm1d(28), nn.ReLU(), nn.MaxPool1d(2),
+            nn.Conv1d(28, 10, 3), nn.ReLU(), nn.MaxPool1d(2), nn.Flatten(), nn.Linear(140, 5),
+        )
+        net[1].weight[::2] = -1
+        session = self.capture(net, torch.randn(1, 24, 69))
+        options = dict(precision="int8", q28=True, optimize="manual", ram_budget_bytes=3768)
+        fixed = self.root / "fixed"
+        with patch.object(graph_q28, "adaptive_rows", return_value={}):
+            baseline = export_session(session, fixed, **options)["manifest"]
+        candidate = export_session(session, self.package, **options)["manifest"]
+        self.assertEqual(baseline["workspace_members"], candidate["workspace_members"])
+        head = next(iter(candidate["q28"]["dynamic_buffers"].values()))
+        self.assertEqual(head["adaptive_rows"], {
+            "narrow_bytes": 66, "wide_bytes": 93, "max_retained": 28, "max_replay": 6,
+        })
+
+        reference = self.native(fixed, session)
+        trial = self.native(self.package, session)
+        values = np.random.default_rng(561).normal(size=(24, 24 * 69)).astype(np.float32)
+        values[::4, 0] = 128
+        values[1::6] = 0
+        for sample in values:
+            expected = reference.run(sample, "run_quantized")
+            actual = trial.run(sample, "run_quantized")
+            self.assertEqual(actual.tobytes(), expected.tobytes())
+
+    def _check_adaptive_projection(self, model, shape, budget, index, key):
+        """Compile the old and adaptive paths with identical weights and allocation."""
+        from model_converter import graph_q28
+
+        session = self.capture(model, torch.randn(*shape))
+        options = dict(precision="int8", q28=True, optimize="manual", ram_budget_bytes=budget)
+        fixed = self.root / "reference"
+        with patch.object(graph_q28, "adaptive_rows", return_value={}), \
+                patch.object(graph_q28, "adaptive_matrix", return_value={}):
+            baseline = export_session(session, fixed, **options)["manifest"]
+        trial = export_session(session, self.package, **options)["manifest"]
+        for field in ("workspace_members", "parameter_bytes", "weight_quantization"):
+            self.assertEqual(trial[field], baseline[field])
+        name = session.spec.metadata["nodes"][index]["name"]
+        record = trial["q28"]["dynamic_buffers"][name]
+        self.assertIn(key, record)
+        self.assertEqual(record["peak_write_bytes"],
+                         baseline["q28"]["dynamic_buffers"][name]["peak_write_bytes"])
+
+        old = self.native(fixed, session)
+        new = self.native(self.package, session)
+        count = int(np.prod(shape))
+        values = np.random.default_rng(981).normal(size=(16, count)).astype(np.float32)
+        values[0] = 0
+        values[1] = 1
+        values[2] = -1
+        values[3, ::2] = 127
+        values[3, 1::2] = -128
+        values[4:8] *= 1e-5
+        for sample in values:
+            expected = old.run(sample, "run_quantized")
+            actual = new.run(sample, "run_quantized")
+            self.assertEqual(actual.tobytes(), expected.tobytes())
+        return record[key]
+
+    @torch.no_grad()
+    def test_retained_conv2d_odd_pool_and_negative_batchnorm(self):
+        """Pool both axes, discard odd tails and reverse comparisons for negative gain."""
+        model = nn.Sequential(
+            nn.Conv2d(2, 17, 3, padding=1), nn.BatchNorm2d(17), nn.ReLU(), nn.MaxPool2d(2),
+            nn.Flatten(), nn.Linear(17 * 7 * 6, 4),
+        )
+        model[1].weight[::2] = -1
+        policy = self._check_adaptive_projection(model, (1, 2, 15, 13), 1600, 0, "adaptive_rows")
+        self.assertEqual((policy["narrow_bytes"], policy["wide_bytes"]), (88, 126))
+
+    @torch.no_grad()
+    def test_neon_input_requires_large_dynamic_graph(self) -> None:
+        """Keep small inputs, size-first exports and portable builds on the scalar path."""
+        for label, count, target, goal, vector in (
+            ("large", 257, "auto", "manual", True),
+            ("edge", 256, "auto", "manual", True),
+            ("small", 255, "auto", "manual", False),
+            ("portable", 256, "portable", "manual", False),
+            ("size", 256, "auto", "flash", False),
+        ):
+            with self.subTest(case=label):
+                net = nn.Sequential(
+                    nn.Conv1d(8, 8, 3), nn.ReLU(), nn.AdaptiveAvgPool1d(1),
+                    nn.Flatten(), nn.Linear(8, 4),
+                )
+                self.capture(net, torch.randn(1, 8, count))
+                folder = self.root / label
+                convert_checkpoint(self.file, folder, precision="int8", q28=True,
+                                   optimize=goal, runtime_target=target)
+                code = (folder / "model.c").read_text(encoding="utf-8")
+                self.assertEqual("#define GRAPH_NEON_INPUT 1" in code, vector)
+
+    @torch.no_grad()
+    def test_fused_conv1d_uses_an_existing_word_reservation(self) -> None:
+        """A narrow row need not require the planner to select a 24-bit layout."""
+        model = nn.Sequential(
+            nn.Conv1d(8, 24, 5), nn.BatchNorm1d(24), nn.ReLU(), nn.MaxPool1d(2),
+            nn.Flatten(), nn.Linear(24 * 30, 4),
+        )
+        model[1].weight[::2] = -1
+        policy = self._check_adaptive_projection(
+            model, (1, 8, 65), 1244, 0, "adaptive_rows",
+        )
+        self.assertEqual(policy["narrow_bytes"], 64)
+        self.assertEqual(policy["wide_bytes"], 90)
+        self.assertEqual(policy["max_replay"], 18)
+
+    @torch.no_grad()
+    def test_depthwise_output_only_tail(self) -> None:
+        """Last three channels have room for codes, not for another INT32 plane."""
+        model = nn.Sequential(
+            nn.Conv2d(1, 36, 1), nn.ReLU(),
+            nn.Conv2d(36, 36, 3, padding=1, groups=36), nn.BatchNorm2d(36), nn.ReLU(),
+            nn.Conv2d(36, 4, 1), nn.AdaptiveAvgPool2d(1), nn.Flatten(),
+        )
+        model[3].weight[::2] = -1
+        policy = self._check_adaptive_projection(
+            model, (1, 1, 9, 9), 5984, 2, "adaptive_rows",
+        )
+        self.assertTrue(policy["direct_tail"])
+        self.assertEqual(policy["max_replay"], 27)
+
+    @torch.no_grad()
+    def test_retained_depthwise_odd_plane_and_step_selection(self):
+        """Exercise multiple mask words, per-input scales and the odd scalar tail."""
+        model = nn.Sequential(
+            nn.Conv2d(1, 35, 1), nn.ReLU(),
+            nn.Conv2d(35, 35, 3, padding=1, groups=35), nn.BatchNorm2d(35), nn.ReLU(),
+            nn.Conv2d(35, 5, 1), nn.AdaptiveAvgPool2d(1), nn.Flatten(),
+        )
+        model[3].weight[::2] = -1
+        policy = self._check_adaptive_projection(model, (1, 1, 9, 7), 7200, 2, "adaptive_rows")
+        self.assertTrue(policy["plane_scan"])
+        self.assertEqual(policy["max_retained"], 34)
+
+    @torch.no_grad()
+    def test_retained_matrix_odd_bytes_and_partial_row(self):
+        """A three-row projection can end its retained prefix inside a row."""
+        model = nn.Sequential(nn.Linear(73, 65), nn.ReLU(), nn.Flatten(), nn.Linear(195, 5))
+        policy = self._check_adaptive_projection(model, (1, 3, 73), 620, 0, "adaptive_matrix")
+        self.assertEqual(policy, {"capacity_bytes": 195, "min_retained": 48,
+                                  "max_retained": 97, "terms": 73})
+
+    @torch.no_grad()
+    def test_costed_prefix_keeps_logits_and_verifies_the_larger_write(self):
+        """Every trial stays inside its arena, including partial records at odd row ends."""
+        from model_converter import graph_resources
+        from model_converter.graph_retention import matrix_costs
+
+        # Two signed -128 operands yield +16384. Exactly 512 products do not fit.
+        for terms in (511, 512):
+            for target in ("m7", "a35", "portable"):
+                _, report = matrix_costs(target, 195, terms, 348)
+                self.assertEqual("s24" in report["cycle_range"], terms == 511)
+
+        model = nn.Sequential(nn.Linear(196, 63), nn.ReLU(), nn.Flatten(), nn.Linear(252, 10))
+        session = self.capture(model, torch.randn(1, 4, 196))
+        reference = self.root / "original"
+        opts = dict(precision="int8", q28=True, optimize="manual", ram_budget_bytes=1321)
+        with patch.object(graph_resources, "_fit_prefixes", side_effect=lambda s, a, *args: a):
+            export_session(session, reference, **opts)
+        old = self.native(reference, session)
+        samples = np.random.default_rng(439).normal(size=(10, 784)).astype("f")
+        samples[0] = 0
+        samples[1] = np.tile([-128, 127], 392)
+        samples[2:5] *= 1e-7
+
+        for target in ("auto", "cortex-a35", "cortex-m7", "portable"):
+            package = self.root / target
+            exported = export_session(session, package, runtime_target=target, **opts)
+            manifest = exported["manifest"]
+            self.assertEqual(exported["analysis"]["deployment"]["q28"], manifest["q28"])
+            self.assertLessEqual(aligned_workspace(manifest["workspace_members"]), 1321)
+            layer = next(iter(manifest["q28"]["dynamic_buffers"].values()))
+            prefix = layer["adaptive_matrix"]
+            if target == "portable":
+                self.assertNotIn("prediction", prefix)
+            else:
+                self.assertEqual(prefix["codec"], "s24")
+                self.assertGreater(prefix["capacity_bytes"], layer["output_bytes"])
+                self.assertGreaterEqual(layer["peak_write_bytes"], prefix["capacity_bytes"])
+                self.assertEqual(prefix["max_retained"], prefix["capacity_bytes"] // 3)
+            new = self.native(package, session)
+            for sample in samples:
+                before = old.run(sample, "run_quantized")
+                after = new.run(sample, "run_quantized")
+                self.assertEqual(before.tobytes(), after.tobytes())
+
+    @torch.no_grad()
+    def test_optional_silu_table_has_a_separate_error_contract(self):
+        """Compile the emitted C99 opt-in and compare every signed code at each step."""
+        model = nn.Sequential(nn.Conv2d(1, 8, 3, padding=1), nn.BatchNorm2d(8), nn.SiLU(),
+                              nn.Conv2d(8, 8, 1), nn.BatchNorm2d(8), nn.Hardswish(),
+                              nn.Flatten(), nn.Linear(512, 10))
+        session = self.capture(model, torch.randn(1, 1, 8, 8))
+        export_session(session, self.package, precision="int8", q28=True,
+                       optimize="manual", ram_budget_bytes=1028)
+        with (self.package / "model.c").open("a", encoding="utf-8") as c:
+            c.write("""
+int32_t compare_silu(float step)
+{
+    int8_t exact[256];
+    int8_t lut[258] = {0};
+    int8_t codes[256];
+
+    for (int32_t i = 0; i < 256; i++) {
+        codes[i] = (int8_t)(i - 128);
+    }
+
+    nn_build_silu_s8_table(nn_silu_scale_q48(step), exact);
+    graph_post_silu(codes, 256, step, lut + 1);
+    for (int32_t i = 0; i < 256; i++) {
+        const int32_t error = (int32_t)codes[i] - exact[i];
+
+        if (error < -1 || error > 1 || (step > 8.0f && error != 0)) {
+            return i + 1;
+        }
+    }
+
+    return lut[0] || lut[257];
+}
+""")
+        native = ExportedModel(self.package, session.spec, "int8", ("-O3", "-DAI4C_APPROX_SILU=1"))
+        self.addCleanup(native.close)
+        compare = native.library.compare_silu
+        compare.argtypes = [ct.c_float]
+        compare.restype = ct.c_int32
+        for step in [2**-14, 2**-13, 0.125, 8.0, 16.0, *np.geomspace(2**-13, 8, 128)]:
+            self.assertEqual(compare(float(step)), 0, step)
+
+
+    def test_retention_rejects_an_insufficient_decode_gap(self):
+        """A replayed output must have room for an entire last raw scan."""
+        from model_converter import graph_q28, graph_resources
+
+        model = nn.Sequential(
+            nn.Conv2d(1, 19, 3, padding=1), nn.ReLU(), nn.Conv2d(19, 5, 1),
+            nn.AdaptiveAvgPool2d(1), nn.Flatten(),
+        )
+        spec = self.capture(model, torch.randn(1, 1, 9, 11)).spec
+        plan = graph_resources.plan_layout(spec, "int8", q28=True).plan
+        plan.recompute[0] = 14
+        self.assertFalse(graph_q28.adaptive_rows(spec, plan, 0))
+        plan.recompute[0] = 13
+        self.assertTrue(graph_q28.adaptive_rows(spec, plan, 0)["plane_scan"])
+
+
+    def test_lossless_width_and_final_code_guard(self) -> None:
+        """Check signed endpoints, odd planes, zero peaks and a changed encoder."""
+        from model_converter import graph_q28, graph_replay
+
+        widths = ((0, 2), (32767, 2), (32768, 3), (8388607, 3))
+        for bound, width in widths:
+            self.assertEqual(graph_q28.sum_width(bound), width)
+        for bad in (-1, 8388608):
+            with self.assertRaises(ConversionError):
+                graph_q28.sum_width(bad)
+        extreme = np.array([[[-128, 127]], [[-2, 1]]], dtype=np.int8)
+        self.assertEqual(graph_q28.retained_bound(extreme), 255 * 255)
+        with self.assertRaises(ConversionError):
+            graph_q28.retained_bound(extreme.astype(np.uint8))
+        layer = graph_replay.Projection(8, 31, 4096, False, True, 2)
+        self.assertEqual(layer.write_words(1), 109)
+        self.assertEqual(graph_replay.codec_cost(layer, 1), 7 * 31 * 16)
+
+        conv = nn.Conv1d(32, 24, 5, bias=False)
+        with torch.no_grad():
+            conv.weight.zero_()
+            conv.weight[:, 0, 0] = 1
+        model = nn.Sequential(conv, nn.ReLU(), nn.MaxPool1d(2), nn.Flatten(), nn.Linear(24 * 31, 3))
+        session = self.capture(model, torch.rand(1, 32, 66))
+        source = np.random.default_rng(15).integers(256, size=(7, 32 * 66), dtype=np.uint8)
+        source[0].fill(0)
+        source[1].fill(255)
+        for limit in (None, 3652):
+            folder = self.root / str(limit)
+            opts = dict(precision="int8", q28=True, optimize="manual", ram_budget_bytes=limit,
+                        input_scale=1 / 255)
+            report = export_session(session, folder, **opts)["manifest"]["q28"]
+            native = self.native(folder, session)
+            actual = np.stack([native.run(row) for row in source]).tobytes()
+            if limit is None:
+                expected = actual
+                continue
+            self.assertEqual(expected, actual)
+            buf = next(iter(report["dynamic_buffers"].values()))
+            self.assertEqual(buf["sum_storage_bits"], 16)
+            self.assertEqual(buf["sum_magnitude_bound"], 255 * 127)
+            self.assertLessEqual(native.library.ai_model_workspace_size(), limit)
+
+        with patch.object(graph_q28, "quantize_rows", return_value=(np.zeros((24, 32, 5), np.int8),)):
+            with self.assertRaisesRegex(ConversionError, "exceed retained sum proof"):
+                export_session(session, self.package, **opts)
+
+    def test_mixed_widths_and_budgeted_core_selection(self) -> None:
+        """Exercise both compact readers together, then isolate the last replay."""
+        conv = nn.Conv1d(32, 32, 5, bias=False)
+        with torch.no_grad():
+            conv.weight.zero_()
+            conv.weight[:, 1, 0] = -1
+        model = nn.Sequential(conv, nn.ReLU(), nn.MaxPool1d(2), nn.Conv1d(32, 96, 5),
+                              nn.ReLU(), nn.MaxPool1d(2), nn.Flatten(), nn.Linear(96 * 13, 5))
+        session = self.capture(model, torch.randn(1, 32, 64))
+        source = np.random.default_rng(31).integers(256, size=(8, 2048), dtype=np.uint8)
+        opts = dict(precision="int8", optimize="manual", q28=True, input_zero_point=128,
+                    input_scale=1 / 128)
+        for limit in (None, 3308):
+            folder = self.root / str(limit)
+            report = export_session(session, folder, ram_budget_bytes=limit, **opts)["manifest"]["q28"]
+            native = self.native(folder, session)
+            actual = np.stack([native.run(row) for row in source]).tobytes()
+            if limit is None:
+                expected = actual
+                continue
+            self.assertEqual(expected, actual)
+            widths = [b["sum_storage_bits"] for b in report["dynamic_buffers"].values()
+                      if "sum_storage_bits" in b]
+            self.assertEqual(widths, [16, 24])
+
+        model = nn.Sequential(nn.Conv2d(1, 32, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
+                              nn.Conv2d(32, 112, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
+                              nn.Flatten(), nn.Linear(1792, 10))
+        session = self.capture(model, torch.rand(1, 1, 16, 16))
+        for target, tail in (("cortex-a35", 1), ("cortex-m7", 0), ("cortex-m7-no-dsp", 1)):
+            report = export_session(session, self.root / target, ram_budget_bytes=9156,
+                                    runtime_target=target, **opts)["manifest"]["q28"]
+            self.assertEqual(report["planning"]["extra_macs"], tail * 18432)
+            self.assertEqual(report["planning"]["rejected_on_codec_cost"], tail)
+
+    def test_signed_gate_index_ties_and_signed_extremes(self):
+        """Check the emitted fast path against integer division including INT64_MIN."""
+        model = nn.Sequential(nn.Conv2d(1, 8, 3, padding=1), nn.BatchNorm2d(8), nn.SiLU(),
+                              nn.Conv2d(8, 8, 1), nn.BatchNorm2d(8), nn.Hardswish(),
+                              nn.Flatten(), nn.Linear(512, 10))
+        session = self.capture(model, torch.randn(1, 1, 8, 8))
+        result = export_session(session, self.package, precision="int8", q28=True,
+                                optimize="manual", ram_budget_bytes=1028)
+        plan = result["manifest"]["q28"]["signed_gate_index"]
+        self.assertEqual(plan["compile_switch"], "AI4C_GATE_INDEX")
+        with (self.package / "model.c").open("a", encoding="utf-8") as source:
+            source.write("""
+int32_t check_index(int64_t x)
+{
+    return graph_signed_gate_code(x);
+}
+""")
+        native = ExportedModel(self.package, session.spec, "int8", ("-DAI4C_GATE_INDEX=1",))
+        self.addCleanup(native.close)
+        index = native.library.check_index
+        index.argtypes = (ct.c_int64,)
+        index.restype = ct.c_int32
+        scale = 1 << 28
+        values = [-(1 << 63), (1 << 63) - 1, -1, 0, 1]
+        for k in range(-260, 261):
+            values.extend(k * scale + scale // 2 + i for i in (-1, 0, 1))
+        for value in values:
+            expected = max(-127, min(127, round(Fraction(value, scale))))
+            self.assertEqual(index(value), expected, value)
+
+    def test_bitmap_linear_exact_bytes_and_studio_budget(self):
+        """One compressed projector and one ordinary classifier share a graph."""
+        dense = nn.Linear(64, 512)
+        with torch.no_grad():
+            dense.weight[::2].zero_()
+            dense.weight[1::2, 1::2] = 0
+        model = nn.Sequential(nn.Conv2d(3, 32, 3, padding=1), nn.ReLU(),
+                              nn.Conv2d(32, 64, 3, padding=1), nn.AdaptiveAvgPool2d(1),
+                              nn.Flatten(), dense, nn.Hardswish(), nn.Linear(512, 10))
+        session = self.capture(model, torch.randn(1, 3, 16, 16))
+        common = dict(precision="int8", q28=True)
+        original = self.root / "dense"
+        baseline = export_session(session, original, optimize="manual", **common)["manifest"]
+        self.assertNotIn("sparse_linear", baseline)
+        result = export_session(session, self.package, optimize="flash", **common)
+        info = result["manifest"]
+        summary = info["sparse_linear"]
+        self.assertEqual(summary["format"], "block_bitmap_s8_v2")
+        self.assertEqual(len(summary["layers"]), 1)
+        layer = next(iter(summary["layers"].values()))
+        self.assertEqual(layer["block_columns"], 32)
+        self.assertEqual(layer["stored_bytes"], 64 * 512 // 8 + layer["nonzeros"])
+        self.assertEqual(summary, result["analysis"]["deployment"]["sparse_linear"])
+        self.assertEqual(info["parameter_bytes"], baseline["parameter_bytes"] - summary["saved_bytes"])
+        self.assertEqual(info["workspace_members"], baseline["workspace_members"])
+        control, actual = self.native(original, session), self.native(self.package, session)
+        rng = np.random.default_rng(123)
+        for sample in (np.zeros(768), np.ones(768), rng.normal(size=768), rng.normal(size=768) * 1e-6):
+            vector = sample.astype(np.float32)
+            self.assertEqual(actual.run(vector, "run_quantized").tobytes(),
+                             control.run(vector, "run_quantized").tobytes())
+
+    def test_bitmap_guard_and_bit_order(self):
+        """Codes in ragged rows or MAC-heavy graphs must not trigger bitmap decoding."""
+        from model_converter.graph_sparse import encode
+
+        row = np.array([[127, 0, -1] + [0] * 12 + [-127]], dtype=np.int8)
+        self.assertEqual(encode(row).tobytes(), bytes([5, 128, 127, 255, 129]))
+        with self.assertRaises(ConversionError):
+            encode(row[:, :-1])
+        with self.assertRaises(ConversionError):
+            encode(row.astype(np.int16))
+        with self.assertRaises(ConversionError):
+            encode(row[:, :0])
+        model = nn.Sequential(nn.Linear(128, 512))
+        with torch.no_grad():
+            model[0].weight[:, ::2] = 0
+        session = self.capture(model, torch.randn(1, 128))
+        result = export_session(session, self.package, precision="int8", optimize="flash")
+        self.assertNotIn("sparse_linear", result["manifest"])
+
+    def test_bitmap_blocks_do_not_cross_rows_or_chunks(self) -> None:
+        """Decode independently, including empty blocks, unaligned starts and chunk boundaries."""
+        from model_converter.graph_sparse import encode
+
+        rng = np.random.default_rng(48)
+        for width, block in ((16, 16), (48, 16), (64, 32), (96, 32)):
+            codes = rng.integers(-127, 128, (4101, width), dtype=np.int8)
+            codes[rng.random(codes.shape) < 0.5] = 0
+            codes[::17] = 0
+            codes[-1] = 0
+            codes[-1, -1] = -127
+            packed = encode(codes)
+            rebuilt = np.zeros_like(codes)
+            pos = 0
+            for target in rebuilt.reshape(-1, block):
+                mask = int.from_bytes(packed[pos:pos + block // 8].tobytes(), "little")
+                pos += block // 8
+                while mask:
+                    column = (mask & -mask).bit_length() - 1
+                    target[column] = packed[pos]
+                    pos += 1
+                    mask &= mask - 1
+            self.assertEqual(pos, codes.size // 8 + np.count_nonzero(codes))
+            self.assertEqual(pos, packed.size)
+            np.testing.assert_array_equal(rebuilt, codes)
+
+
+    def test_post_replay_gate_lifetimes_and_exact_codes(self):
+        """One table uses the written tail, the other must wait for the last input read."""
+        model = nn.Sequential(nn.Conv2d(1, 8, 3, padding=1), nn.BatchNorm2d(8), nn.SiLU(),
+                              nn.Conv2d(8, 8, 1), nn.BatchNorm2d(8), nn.Hardswish(),
+                              nn.Flatten(), nn.Linear(512, 10))
+        session = self.capture(model, torch.randn(1, 1, 8, 8))
+        options = dict(precision="int8", q28=True, optimize="manual", ram_budget_bytes=1028)
+        reference = self.root / "reference"
+        export_session(session, reference, runtime_target="portable", **options)
+        control = self.native(reference, session)
+        result = export_session(session, self.package, **options)
+        info = result["manifest"]["q28"]
+        self.assertEqual(result["analysis"]["deployment"]["q28"], info)
+        tables = [v["post_gate_table"] for v in info["dynamic_buffers"].values()]
+        self.assertEqual(tables, [
+            {"offset_bytes": 512, "size_bytes": 256, "source": "released_sums"},
+            {"offset_bytes": 0, "size_bytes": 256, "source": "last_input"},
+        ])
+        # Test the actual emitted routines with odd, unaligned buffers and both sentinels.
+        with (self.package / "model.c").open("a", encoding="utf-8") as source:
+            source.write("""
+int32_t check_post_gate(float step, int32_t silu)
+{
+    const float bounded = step < 3.0f ? step : 3.0f;
+    const int64_t slope = graph_q28_round(bounded * (268435456.0f / 6.0f));
+    int8_t block[518] = {0};
+    int8_t *codes = block + 1;
+
+    for (int i = 0; i < 259; ++i) {
+        codes[i] = (int8_t)((i % 256) - 128);
+    }
+
+    if (silu) {
+        graph_post_silu(codes, 259, step, block + 261);
+    } else {
+        graph_post_hardswish(codes, 259, step, block + 261);
+    }
+
+    for (int i = 0; i < 259; ++i) {
+        const int8_t q = (int8_t)((i % 256) - 128);
+        const int64_t gate = (INT64_C(1) << 27) + q * slope;
+        int8_t expected = q;
+
+        if (silu) {
+            expected = nn_silu_s8_code(q, nn_silu_scale_q48(step));
+        } else if (gate < (INT64_C(1) << 28)) {
+            expected = gate <= 0 ? 0 : graph_q28_code(q * gate, 0);
+        }
+
+        if (codes[i] != expected) {
+            return i + 1;
+        }
+    }
+
+    return block[0] || block[260] || block[517];
+}
+""")
+        # Exercise the same gate with the compact path forced on a portable host.
+        compact = ExportedModel(self.package, session.spec, "int8", ("-DAI4C_COMPACT_SILU=1",))
+        try:
+            evaluate = compact.library.check_post_gate
+            evaluate.argtypes = (ct.c_float, ct.c_int32)
+            evaluate.restype = ct.c_int32
+            for n in range(1, 129):
+                # Include the change of direction of the tail recurrence as well
+                # as the actual rounding boundaries, on both sides of each key.
+                boundaries = [1309 / (1024 * (n - 0.5))]
+                for k in range(n // 2):
+                    boundaries.append(np.log((2 * n - 2 * k - 1) / (2 * k + 1)) / n)
+                for step in map(np.float32, boundaries):
+                    for scale in (np.nextafter(step, np.float32(0)), step,
+                                  np.nextafter(step, np.float32(np.inf))):
+                        self.assertEqual(evaluate(scale, 1), 0, (n, scale))
+        finally:
+            compact.close()
+        native = self.native(self.package, session)
+        self.assertEqual(native.library.ai_model_workspace_size(), 1028)
+        check = native.library.check_post_gate
+        check.argtypes = (ct.c_float, ct.c_int32)
+        check.restype = ct.c_int32
+        steps = [0, 1e-12, 2 ** -13, 3, 10, 2 ** 15]
+        steps.extend(k * 6 / 2 ** 28 for k in (1, 8191, 8192, 8193))
+        for step in steps:
+            for scale in (np.float32(step), np.nextafter(np.float32(step), np.float32(np.inf))):
+                for mode in (0, 1):
+                    self.assertEqual(check(scale, mode), 0, (scale, mode))
+        for row in (np.zeros(64), np.full(64, 255), np.arange(64) * 4):
+            x = row.astype(np.uint8)
+            self.assertEqual(control.run(x).tobytes(), native.run(x).tobytes())
+
+    def test_post_replay_rejects_a_live_view_or_short_allocation(self):
+        from types import SimpleNamespace
+
+        from model_converter.graph_memory import ArenaTrace
+        from model_converter.graph_q28 import post_gate_tables
+
+        spec = SimpleNamespace(metadata={"nodes": [
+            {}, {}, {"op": "conv1d", "inputs": [1], "shape": [1, 8, 64]},
+        ]})
+        plan = SimpleNamespace(
+            allow_post_gates=True, recompute={2: 6}, scales={}, direct_pool=None,
+            unsigned_head=None, channel_readers={}, channel_tiles={}, per_channel={},
+            packed={}, channel_links={}, resize_convs={},
+            q28={0: SimpleNamespace(activation="identity"),
+                 2: SimpleNamespace(activation="silu", pool=None, relu=False)},
+            dynamic_units={0: SimpleNamespace(end=1, readers=(2,)), 2: SimpleNamespace(end=2)},
+        )
+        offsets = {0: 0, 1: 0, 2: 64}
+        for end, words, expected in ((2, 64, {2: (0, "last_input")}), (3, 64, {}), (2, 63, {})):
+            trace = ArenaTrace({0: 0, 1: 0, 2: 2}, {0: 2, 1: end, 2: 3},
+                               {0: words, 1: words, 2: 128}, {2: 128}, [], {})
+            trace.verify(offsets, 192)
+            self.assertEqual(post_gate_tables(spec, plan, offsets, trace), expected)
+
+    def test_post_replay_dispatch_requires_a_qualified_target_and_replay(self):
+        model = nn.Sequential(nn.Conv2d(1, 8, 3, padding=1), nn.SiLU(),
+                              nn.Conv2d(8, 8, 1), nn.SiLU(), nn.Flatten(), nn.Linear(512, 10))
+        session = self.capture(model, torch.randn(1, 1, 8, 8))
+        for target, budget, enabled in (("cortex-m7", 1028, True), ("cortex-a35", 1028, True),
+                                        ("portable", 1028, False), ("auto", 2564, False),
+                                        ("cortex-m7-no-dsp", 1028, False)):
+            result = export_session(session, self.root / target, precision="int8", q28=True,
+                                    runtime_target=target, optimize="manual", ram_budget_bytes=budget)
+            buffers = result["manifest"]["q28"]["dynamic_buffers"]
+            self.assertEqual(["post_gate_table" in unit for unit in buffers.values()],
+                             [enabled, enabled], target)
+
+    def test_replay_gate_dispatch_checks_tail_and_available_space(self):
+        """A saved prefix must hold all final codes and a disjoint temporary table."""
+        from types import SimpleNamespace
+
+        from model_converter import graph_kernels, graph_q28
+
+        def flags_for(activation, saved, independent=False, plane=64):
+            nodes = [{"op": "conv1d", "shape": [1, 8, plane]}]
+            edge = graph_q28.Edge(1, None, False, None, activation)
+            plan = SimpleNamespace(direct_pool=None, q28={0: edge}, recompute={0: 8 - saved},
+                                   channel_links={0: 1} if independent else {})
+            flags = {}
+            graph_kernels._schedule_gate_tables(flags, plan, nodes)
+            return flags
+
+        self.assertNotIn("REPLAY_TABLE", flags_for("silu", 2))
+        self.assertIn("M7_REPLAY_TABLE", flags_for("silu", 3))
+        self.assertIn("M7_REPLAY_TABLE", flags_for("silu", 6))
+        self.assertNotIn("M7_REPLAY_TABLE", flags_for("silu", 7))
+        self.assertNotIn("M7_REPLAY_TABLE", flags_for("hardswish", 4))
+        self.assertIn("REPLAY_TABLE", flags_for("hardswish", 4))
+        self.assertNotIn("PLANE_TABLE", flags_for("silu", 4, True, 255))
+        self.assertIn("PLANE_TABLE", flags_for("silu", 4, True, 256))
 
     @torch.no_grad()
     def test_dynamic_q28_budget_preserves_every_score(self):

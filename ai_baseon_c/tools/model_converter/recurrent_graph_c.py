@@ -61,6 +61,13 @@ def recurrent_code_count(node, input_shape):
     return max(input_shape[-1], widest) + hidden
 
 
+def _code_bytes(inputs: int, feedback: int, block: int) -> int:
+    """Mirror graph_recurrent_step in bytes, including mixed 8/16-bit directions."""
+    # Projected pairs release their second input. The first input stays
+    # disjoint from feedback even on the unpaired tail of an odd sequence.
+    return max(block * inputs, inputs + feedback)
+
+
 def recurrent_scratch(node, input_shape, quantized=True, *, block=1, promoted=()):
     """Shared peak scratch in float slots. Include byte codes only for INT8 builds."""
     if node["op"] not in RECURRENT_CELLS:
@@ -76,7 +83,7 @@ def recurrent_scratch(node, input_shape, quantized=True, *, block=1, promoted=()
         return intermediate + gates
     if not promoted:
         inputs = recurrent_code_count(node, input_shape) - hidden
-        return intermediate + block * gates + (block * inputs + hidden + 3) // 4
+        return intermediate + block * gates + (_code_bytes(inputs, hidden, block) + 3) // 4
     # A direction reads exactly one input matrix and one feedback matrix.
     # Reserve their joint peak, not a sum of unrelated maxima across layers.
     peak = 0
@@ -86,8 +93,9 @@ def recurrent_scratch(node, input_shape, quantized=True, *, block=1, promoted=()
         suffix = role[len("weight_ih"):]
         inputs = input_shape[-1] if suffix in ("_l0", "_l0_reverse") else width
         feedback = node["params"]["weight_hh" + suffix]
-        codes = block * inputs * (2 if key in promoted else 1)
-        peak = max(peak, codes + hidden * (2 if feedback in promoted else 1))
+        codes = inputs * (2 if key in promoted else 1)
+        state = hidden * (2 if feedback in promoted else 1)
+        peak = max(peak, _code_bytes(codes, state, block))
     return intermediate + block * gates + (peak + 3) // 4
 
 

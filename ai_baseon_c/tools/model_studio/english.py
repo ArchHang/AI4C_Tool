@@ -1,6 +1,40 @@
 """English catalog for Model Studio. Placeholders follow the Chinese source."""
 
 MESSAGES = {
+    "仅存非零权重和位置。权重从 {0:,} B 减至 {1:,} B，编码不改变数值。":
+        "Nonzero weights and positions use {1:,} B instead of {0:,} B. The weight codes are unchanged.",
+    " {0} 个全连接层省下 {1:,} B，读取位置会增加计算。":
+        " Saved {1:,} B across {0} linear layers. Decoding positions adds work.",
+    "允许融合线性子图（无需样本）": "Fuse affine regions without samples",
+    "提高 SiLU 精度（INT16）": "Higher precision SiLU (INT16)",
+    " · SiLU 混合精度": " · Mixed precision SiLU",
+    "无需训练样本。对部分 SiLU 激活临时使用 16 位，权重仍用 INT8。"
+    "可减少小信号误差，也可能增加耗时。导出后请比较原模型和 C 的输出。":
+        "Use 16-bit values for selected SiLU activations without training samples. Weights stay INT8. "
+        "This can reduce small-signal errors and may take longer. Compare C outputs with the source model.",
+    "已提高 {0} 处 SiLU 的精度，其中 {1} 处直接传递编码。":
+        "Raised precision at {0} SiLU nodes. {1} pass codes directly to the next layer.",
+    "未找到适合提高精度的 SiLU，已保留原有精度。":
+        "No eligible SiLU nodes. Kept the original precision.",
+    " · 允许融合线性子图": " · Affine fusion allowed",
+    "尝试合并连续线性层、同源卷积分支，或将全局平均提前。"
+    "只接受能节省计算或存储且不增加工作区的方案。INT8 预测可能改变，请用独立样本验证。":
+        "Merge consecutive linear maps, combine parallel convolutions or move global averaging earlier. "
+        "Requires compute or storage savings without workspace growth. INT8 decisions can change. "
+        "Use independent inputs to verify the export.",
+    "已融合线性子图，INT8 结果可能变化。请用独立样本与原图比较。":
+        "Affine regions fused. INT8 outputs may change. Compare with the original graph on independent inputs.",
+    "未找到符合资源和计算量要求的合并方案，保留原图。":
+        "Kept the original graph. No merge met the resource and compute limits.",
+    "合并分类头 · 可选分组剪枝": "Merge classifier · optional group pruning",
+    "填 0 只合并两层。再省空间可填 12.5，需校准。请用独立数据验证。": "0 merges only. Try 12.5 with calibration to save more storage. Validate on separate data.",
+    " · 合并后保留 {0} 个分类特征": " · {0} classifier features retained",
+    "适合末尾有两个连续线性层的 CNN。填 0 也会合并两层，可能改变输出。\n填 12.5 表示再剪掉约八分之一的输入组，每组 8 个特征。请选 16～128 个代表性训练样本。\n动态 INT8 可省存储，收集特征也要时间。请检查每类召回和设备耗时。": "For CNNs ending in two consecutive linear layers. Even 0 merges the layers and may change scores.\n12.5 removes about one in eight groups of eight features. Supply 16 to 128 representative training samples.\nDynamic INT8 can save storage. Gathering features takes time. Check per-class recall and device latency.",
+    "分类头合并需要先恢复原模型。": "Restore the original model before merging the classifier.",
+    "分类头已合并。请用独立数据验证导出的动态 INT8 结果。": "Classifier merged. Validate the exported dynamic INT8 model on held-out data.",
+    "分类头合并适合动态 INT8。当前配置不会使用分组压紧。": "Classifier merging targets dynamic INT8. The selected configuration does not pack groups.",
+    "剪枝后至少保留一组。若只需合并两层，请填 0。": "Retain at least one group. Use 0 to merge only.",
+    "分类特征数须为 8 的倍数且至少有两组。可填 0 仅合并分类头。": "Use a multiple of 8 with at least two groups. Use 0 to merge only.",
     (
         "均衡适合第一次导出。工具先检查预算，再尽量少重复计算、少用 RAM。\n"
         "速度和存储难以兼顾时，再选择最紧张的那一项。"
@@ -24,12 +58,12 @@ MESSAGES = {
         "This can reduce peak memory but increase inference time."
     ),
     (
-        "Flash 紧张时选这项。工具优先缩小权重和其他常量数组，可能放弃部分加速。\n"
-        "程序代码还要占空间，请核对最终链接结果。"
+        "Flash 紧张时选这项。符合条件的 INT8 全连接层只保存非零权重和位置，已有的零值不会改变。\n"
+        "读取位置需要时间。请比较板上速度，并核对最终链接大小。"
     ): (
-        "Use this when Flash is tight. Smaller constant arrays take priority over some speed "
-        "optimizations.\n"
-        "Code also uses Flash. Check the final linker map."
+        "When Flash is tight, eligible INT8 linear layers can store nonzero weights and their "
+        "positions without changing the weight codes.\n"
+        "Decoding takes time. Check target latency and the final linker map."
     ),
     (
         "自动模式按权重选择小数位数，用来把乘加结果换算到下一层的范围。\n"
@@ -64,14 +98,13 @@ MESSAGES = {
         "It changes class scores. Export stops if settings such as weight scaling do not match."
     ),
     (
-        "选自动时，库会根据编译选项启用加速内核。指定处理器前请核对芯片支持的指令集。\n"
-        "要在多种芯片上复用同一份源码，选通用 C。导出时会按模型形状优化标量计算，无需手动改代码。\n"
-        "通用 C 仍可使用硬件浮点。请按部署包 README.txt 编译。"
+        "自动适配：导出一份源码，编译时按指令集和算子形状启用加速。无法确认时保留通用路径。\n"
+        "指定处理器：按实际核心和浮点配置导出。通用 C 关闭专用内核，仍可使用硬件浮点。\n"
+        "实测优化：先导出自动适配的动态 INT8 图，再比较 Arm 设备上的实测结果。"
     ): (
-        "Auto enables kernels based on compiler flags. Check the instruction set before selecting a core.\n"
-        "Choose Portable C to use the same source on different chips. The exporter optimizes scalar "
-        "operations for the model shapes automatically.\n"
-        "Portable C can still use hardware floating point. Follow README.txt in the export."
+        "Auto uses one source package. Compiler features and shapes select kernels with a generic fallback.\n"
+        "Choose a specific CPU and floating-point configuration, or Portable C for scalar kernels with optional hardware FP.\n"
+        "For measured tuning, export a dynamic INT8 graph with Auto, then compare timings on Arm."
     ),
     (
         "芯片支持 DSP 或 NEON 时，开启后可一次处理多个数据。选错可能导致程序无法运行。\n"
@@ -568,7 +601,44 @@ MESSAGES = {
     "语言已切换": "Language changed",
     "请先关闭子窗口，再切换语言。": "Close the open dialog before switching languages.",
     "语言已切换，但未能保存偏好设置。": "Language changed. Could not save preferences.",
-    "自动选择后端": "Auto-select backend",
+    "自动选择后端 · 编译时适配": "Auto · select at compile time",
+    "自动适配或指定处理器": "Auto or select a processor",
+    "实测优化 · Arm…": "Tune on Arm measurements…",
+    "实测优化 · Arm": "Measured tuning for Arm",
+    "目标编译器决定可用指令，按算子选择内核。动态 INT8 包导出后可用“实测优化”比较 Arm 方案。": (
+        "The compiler selects available kernels per operator. Compare Arm timings after exporting a dynamic INT8 graph."
+    ),
+    "1 · 生成待测内核和计时模板": "1 · Build trials and timing template",
+    "2 · 读取实测结果并选出内核": "2 · Select from measured timings",
+    "选择以自动适配导出的动态 INT8 图和目标 GCC。此处不会连接或烧录设备。": (
+        "Select a dynamic INT8 graph exported with Auto and the target GCC. No devices will be accessed."
+    ),
+    "逐个链接 trials 中的目标文件，保持同一输入、时钟和存储位置。按正序和逆序各装载一次，每帧计时三次。": (
+        "Link trial objects individually. Keep inputs, clock and memory placement fixed. "
+        "Load in forward and reverse order and time each frame three times."
+    ),
+    "选择填好的计时 JSON。沿用第一步的部署包、处理器、编译器和预算，另选新目录。": (
+        "Select the completed timing JSON and a new folder. Reuse the package, CPU, compiler and limits from step 1."
+    ),
+    "请选择实际用于测试的处理器。": "Select the processor used for the measurements.",
+    "编译后端 {0}。各算子的可用路径见 schedule.json。": (
+        "Compiled backend {0}. See schedule.json for available kernel paths."
+    ),
+    "两次装载，共 {0} 组帧内中位数，平均 {1:.4f} ms。实际栈水位 {2:,} B。": (
+        "Two loads, {0} frame medians, mean {1:.4f} ms. Observed stack high-water mark {2:,} B."
+    ),
+    "默认内核不满足预算，已选择符合限制的最快候选。": (
+        "The default exceeds the budget. Selected the fastest eligible candidate."
+    ),
+    "相对默认内核，平均耗时减少 {0:.2f}%。请换一批输入复核。": (
+        "Mean latency fell by {0:.2f}% versus the default. Verify on separate inputs."
+    ),
+    "没有其他合格候选能稳定胜出，保留参照方案。": (
+        "Kept the reference. No other eligible candidate consistently improved latency."
+    ),
+    "此时尚未按速度选型。完成设备测试后，请用第二步读取计时文件。": (
+        "No speed ranking yet. Use step 2 with the completed timing file after testing on your device."
+    ),
     "通用 C · 标量内核": "Portable C · Scalar",
     "标量": "Scalar",
     "沿用工程的 FPU 和 ABI": "Use project FPU and ABI",
@@ -655,7 +725,17 @@ MESSAGES = {
     "导入模型开始分析": "Open a model to begin",
     "将 PyTorch 模型导出为 C": "Export a PyTorch model to C",
     "打开模型，查看内存用量，再导出可编译的 C 代码。": "Inspect the model and its memory requirements, then generate C code.",
-    "打开 .pth、.pt 或 .onnx": "Open .pth, .pt or .onnx",
+    "相邻投影已合并，INT8 结果可能变化。请用独立样本与原图比较。": (
+        "Adjacent projections were merged. Compare INT8 results with the original graph on independent inputs."
+    ),
+    "按完整文件摘要匹配 TorchVision 模型 {0}。请使用原权重的 RGB 预处理和类别顺序。": (
+        "Matched TorchVision {0} by file hash. Use the original RGB preprocessing and class order."
+    ),
+    "SiLU、通道门控与分组卷积组合可能放大 INT8 误差。请用独立样本对照原模型，必要时选择 INT16 或 FP32。": (
+        "SiLU, channel gates and grouped convolution can amplify INT8 error. Check independent "
+        "inputs against the source model. Consider INT16 or FP32 if needed."
+    ),
+    "打开 PyTorch、ONNX 或 Safetensors": "Open PyTorch, ONNX or Safetensors",
     "先自动识别模型结构。\n识别不了时，仍可查看权重。": "Detect the graph automatically.\nIf unavailable, inspect the weights.",
     "选择模型文件…   Ctrl+O": "Open model…   Ctrl+O",
     "用训练代码补全结构": "Use training code",
@@ -682,6 +762,14 @@ MESSAGES = {
     "量化与校准": "Quantization and calibration",
     "权重步长估计": "Weight scale estimation",
     "用训练样本优化量化": "Tune with training data",
+    "自动合并线性层与卷积": "Fuse linear layers and convolutions",
+    "只尝试可合并的相邻运算。用校准样本比较导出 C 的误差、参数和工作区。有设备记录时按实测周期选择，否则只能预估计算量。请另用独立样本复核。": "Try compatible adjacent operations. Check exported C on calibration data, parameter bytes and workspace. Rank by measured cycles when available, otherwise by estimated work. Verify on independent data.",
+    " · 算子合并": " · Operator fusion",
+    " 已合并 {0} 处，参数 {1:,} → {2:,} B，复核集 RMSE {3:.4g} → {4:.4g}。": " Fused {0} pairs. Parameters {1:,} → {2:,} B. Holdout RMSE {3:.4g} → {4:.4g}.",
+    " 已按设备实测周期选择。": " Selected using measured device cycles.",
+    " 未提供设备计时，按乘加次数估算。": " No device timing. Ranked by estimated MACs.",
+    " 保留原图。没有满足全部条件的合并方案。": " Kept the original graph. No fusion passed all checks.",
+    " 详细选择依据见 manifest.json 的 graph_algebra。": " See graph_algebra in manifest.json for details.",
     "动态量化参数搜索": "Search dynamic INT8 settings",
     "允许搜索静态激活量化方案": "Allow static activation ranges",
     "按矩阵评估混合精度": "Mixed precision per matrix",
@@ -696,6 +784,29 @@ MESSAGES = {
     "深度卷积激活精度": "Depthwise precision",
     "激活量化": "Activation quantization",
     "动态 · 逐样本": "Dynamic · Per sample",
+    "动态量程计算": "Dynamic range search",
+    "全动态 · 逐帧统计": "Full · Current input",
+    "上界证明 · 提前停止": "Certified early stop",
+    "步长预测 · 失准重算": "Predict and verify",
+    "直流响应保护 · DC": "DC response protection",
+    " 已为 {0} 层生成可选量程路径，实际执行取决于目标后端。":
+        " Optional range kernels generated for {0} layers. Actual use depends on the backend.",
+    " 本次没有符合条件的层，全部使用当前帧统计。":
+        " No eligible layers. All ranges use full current-input statistics.",
+    "按当前输入计算真实峰值，不使用历史帧。仅部分需要重算的卷积支持加速。":
+        "Use current-input peaks. Only some replayed convolutions can use the faster paths.",
+    "先统计本帧全部通道的峰值再编码。无需校准，不依赖输入顺序，适合首次部署。":
+        "Measure all channel peaks before encoding. No calibration or input history is needed.",
+    "只有证明剩余通道无法改变峰值时才省略重复计算。证明本身也需要时间。":
+        "Skip range work only when a bound proves the peak cannot change. Checking it takes time.",
+    ("用已算出的通道预测本帧步长，并检查所有剩余通道。预测失准时按真实峰值重算整层。\n"
+     "最终结果与全动态一致，耗时可能增加。仅适用于部分需要重算的 1×1 卷积。"):
+        ("Predict the scale from the current prefix. Check the rest and replay once on a miss.\n"
+         "Matches full dynamic output but may take longer. Only for eligible 1×1 convolutions."),
+    ("逐通道微调权重步长，同时检查权重误差和输入为常数时的响应误差。两项都不变差才接受。\n"
+     "无需校准数据，设备不增加参数。仍需用独立样本核对分类结果。"):
+        ("Refine channel scales only if neither weight MSE nor constant-input error increases.\n"
+         "No calibration or extra device parameters. Check accuracy on independent samples."),
     "静态 · 校准数据": "Static · Calibrated",
     "校准方法": "Calibration method",
     "最小值与最大值 · MinMax": "MinMax calibration",
@@ -763,7 +874,6 @@ MESSAGES = {
     "接入 C 工程": "C integration",
     "找不到导出目录，请检查文件夹是否已移动。": "Export folder not found. Check whether it was moved.",
     "已复制导出目录": "Export path copied",
-    "处理器核心或指令集": "CPU core or ISA",
     "整数运算": "Integer backend",
     "浮点单元与调用约定": "Floating point and ABI",
     "{0}_run_int8 接收 uint8，步长 {1}，零点 {2}": "{0}_run_int8 accepts uint8, scale {1}, zero point {2}",
@@ -948,8 +1058,8 @@ MESSAGES = {
     " {0} 段使用整数重定标。": " Connections with integer requantization: {0}.",
     " 基准小数位数为 {0}。": " Base precision of {0} fractional bits.",
     " 按通道归一化倍率。": " Per-channel multiplier normalization.",
-    "为满足工作区预算，{0} 层会重算点积。": "To meet the budget, {0} layers recompute dot products.",
-    "其中 {0} 层只需重算部分通道。": "Only some channels are recomputed in {0} layers.",
+    "为满足工作区预算，{0} 层可能重算点积。": "To meet the budget, {0} layers may recompute dot products.",
+    "其中 {0} 层最多只需重算部分通道。": "In {0} of these layers, only a subset of channels may need recomputation.",
     "请核对验证集输出。": "Check validation outputs.",
     " {0} 个插值节点。": " Resize nodes: {0}.",
     " 提前执行 1×1 卷积，减少 {0:,} MAC。": " Moving 1×1 convolution earlier saves {0:,} MACs.",
@@ -1174,9 +1284,9 @@ MESSAGES = {
     "单次推理": "Single inference",
     "{0}    {1} 份 × {2:,} B": "{0}    {1} × {2:,} B",
     "可选流式上下文    {0:,} B（已含单次工作区，另需预留状态 {1:,} B）": "Optional streaming context    {0:,} B (includes workspace, adds {1:,} B for state)",
-    "动态整数重定标    保留累加值 {0} 层，重算点积 {1} 层": "Dynamic requantization    {0} layers keep sums, {1} recompute dot products",
-    "部分重算    其中 {0} 层合计可复用 {1:,} 个通道的结果": "Partial recomputation    {0} layers reuse {1:,} channel results",
-    "重算开销    约增加 {0:,} 次乘加（按稠密卷积或全连接估算）": "Estimated overhead    {0:,} additional dense MACs",
+    "动态整数重定标    全量保留 {0} 层，可能重算点积 {1} 层": "Dynamic requantization    {0} layers retain all sums, {1} may recompute dot products",
+    "部分重算    其中 {0} 层合计至少可复用 {1:,} 个通道的结果": "Partial recomputation    {0} layers reuse at least {1:,} channel results",
+    "重算开销    最多增加 {0:,} 次乘加（按稠密卷积或全连接估算）": "Estimated overhead    Up to {0:,} additional dense MACs",
     "{0} 占 {1:,} B": "{0} uses {1:,} B",
     "峰值节点 {0}    {1}": "Peak node {0}    {1}",
     "静态分块    {0} 组卷积按通道分块，点积次数不变": "Static tiling    {0} convolution groups tiled by channel, same dot count",
@@ -1214,13 +1324,12 @@ MESSAGES = {
     "1   选择权重和原模型": "1   Select weights and model definition",
     "模型权重": "Weights",
     "PyTorch 检查点": "PyTorch checkpoint",
-    "选择模型 .py…": "Select model .py…",
+    "选择 .py 或 .json…": "Select .py or .json…",
     "只读取源码，列出可能的无参入口。也可手动填写。": "Source scan only. Select a factory or enter one manually.",
     "导入根目录": "Import root",
     "模型入口": "Model factory",
-    "选择无参模型类或工厂函数，如 models:build_model。模块已安装时根目录可留空。": (
-        "Choose a no-argument class or function such as models:build_model. Leave the root "
-        "blank for installed modules."
+    "选择匹配的 @vision: 架构（输入 1 3 224 224），或填写训练入口，如 models:build_model。": (
+        "Select a matching @vision: graph (1 3 224 224) or enter a factory like models:build_model."
     ),
     "2   提供一条与训练时格式相同的输入": "2   Provide a sample in training format",
     "按形状生成全零输入": "Create zeros with this shape",
@@ -1233,10 +1342,9 @@ MESSAGES = {
     "3   检查并保存计算图": "3   Check and save the graph",
     "新图文件": "New graph file",
     "图检查点": "Graph checkpoint",
-    "仅在检查通过后创建新文件，不覆盖原权重。运行时会执行训练代码，独立进程没有安全隔离。请确认来源可信。": (
-        "Creates a new file only after checks pass. Keeps your weights intact. This runs "
-        "training code in a separate process without security isolation. Only use trusted "
-        "sources."
+    "仅在检查通过后创建新文件，不覆盖原权重。仅 Python 入口会运行训练代码，请确认来源可信。JSON 与内置结构只读取数据。": (
+        "Keeps your weights intact. Only Python factories execute training code. "
+        "Choose trusted sources. JSON and built-in graphs use data only."
     ),
     "取消": "Cancel",
     "请检查导入设置": "Check import settings",
@@ -1339,7 +1447,7 @@ MESSAGES = {
     ),
     "从这里到 {0} 使用 INT8 整数重定标。": "INT8 requantization to {0}.",
     "保留 {0:,} B 累加值，原地压缩": "Keep {0:,} B of sums and compress in place",
-    "保留前 {0} 个通道，仅重算末尾 {1} 个通道": "Keep the first {0} channels and recompute the last {1}",
+    "至少保留前 {0} 个通道，最多重算末尾 {1} 个通道": "Keep at least {0} leading channels and recompute up to {1} trailing channels",
     "首遍求范围，第二遍重算全部点积": "Measure the range, then recompute all dot products",
     "{0}，输出 {1:,} B。": "{0}. Output {1:,} B.",
     "离线生成 {0} 字节激活表。": "Precompute a {0} B activation table.",

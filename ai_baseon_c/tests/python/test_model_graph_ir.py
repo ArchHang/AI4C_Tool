@@ -203,7 +203,7 @@ class GraphCaptureTests(unittest.TestCase):
                 return x.relu() if isinstance(x, torch.Tensor) else x.sigmoid()
 
         cases = ((Alias().eval(), "aliases"), (Specialized().eval(), "FX trace differs"),
-                 (nn.Mish().eval(), "Mish"), (nn.ReLU(), "eval mode"),
+                 (nn.Softshrink().eval(), "Softshrink"), (nn.ReLU(), "eval mode"),
                  (nn.BatchNorm1d(2, track_running_stats=False).eval(), "statistics"))
         with TemporaryDirectory() as directory:
             destination = Path(directory) / "model.pth"

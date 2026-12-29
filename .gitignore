@@ -126,7 +126,9 @@
 !/ai_baseon_c/tests/fs01/bench/dashboard.html
 /ai_baseon_c/tests/validation/*
 !/ai_baseon_c/tests/validation/verify_*.py
+!/ai_baseon_c/tests/validation/benchmark_protocol.py
 /ai_baseon_c/tests/python/*
+!/ai_baseon_c/tests/python/test_benchmark_protocol.py
 !/ai_baseon_c/tests/python/test_model_*.py
 /ai_baseon_c/tests/python/test_model_studio_board_matrix.py
 !/ai_baseon_c/tests/python/test_weight_cache_converter.py
@@ -144,6 +146,7 @@
 /results/*
 !/results/README.md
 !/results/benchmarks.csv
+!/results/optimization-map.html
 /docs/*
 !/docs/guide.md
 !/docs/guide.en.md
@@ -153,3 +156,4 @@
 /docs/assets/*
 !/docs/assets/model-studio.png
 !/docs/assets/model-studio.en.png
+!/docs/assets/research-map.svg

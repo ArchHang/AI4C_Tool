@@ -403,7 +403,6 @@ static GRAPH_DIRECTION_INLINE int32_t graph_recurrent_step(const graph_direction
 #else
     const size_t input_bytes = cfg->inputs;
 #endif
-    int8_t *hidden = codes + input_bytes * (1u + GRAPH_RECURRENT_PAIR);
     graph_feedback_t frame = {
         .cfg = cfg,
         .input = codes,
@@ -441,6 +440,16 @@ static GRAPH_DIRECTION_INLINE int32_t graph_recurrent_step(const graph_direction
     }
 
     if (!zero) {
+#if GRAPH_RECURRENT_PAIR && GRAPH_SPECIAL_M7
+        /* M7 的双步点积已经用完两份编码。奇数尾步仍读取第一份，改用
+         * 空闲的第二组门。每单元至少有四字节，足够容纳 INT16 反馈。 */
+        int8_t *hidden = saved != NULL ? codes : (int8_t *)(void *)(state.gates + rows);
+#else
+        /* 双步投影已经消耗第二份输入编码，可在原址写入反馈。单步或奇数
+         * 尾步还会读取第一份编码，因此两种路径都保留前 input_bytes 字节。 */
+        int8_t *hidden = codes + input_bytes;
+#endif
+
         frame.hidden = hidden;
 #if GRAPH_RECURRENT_BOUNDED
         /* tanh 与标准 LSTM 的隐藏输出在 [-1,1]，细胞状态仍保留浮点。 */

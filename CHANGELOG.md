@@ -2,6 +2,15 @@
 
 ## 未发布 / Unreleased
 
+- 动态 INT8 图新增可选的空间 SiLU 混合精度，支持无样本选层、查看选择依据、项目重放和方案比较。默认精度与部署接口保持不变。
+- Dynamic INT8 graphs can protect selected spatial SiLU nodes with INT16 codes. Selection, planning, project replay and comparison work without calibration data. Existing exports keep their default precision and ABI.
+
+- 通过文件完整摘要识别 12 个 TorchVision 检查点。新增 Safetensors、声明式 JSON 计算图和显式权重绑定。扩充 PyTorch 静态分块、通道与像素重排、ONNX 固定轴和子像素变换。支持在单读者下采样时复用输入前缀。目标头文件缺失时可退回 C99。
+- Added offline graph binding for twelve exact TorchVision files, Safetensors and explicit JSON graphs. Expanded PyTorch partition and shuffle support and ONNX axis and subpixel operations. Eligible downsampling stages reuse input storage. Automatic Arm selection checks intrinsic header availability.
+
+- 动态 INT8 导出增加 AArch64 短平面、卷积滑窗和 Cortex-M7 空闲工作区复用。受限内存下，部分一维卷积可用无损行标签减少重算。沿用原有接口，无需额外样本。请重新导出后复核应用栈和链接体积。
+- Dynamic INT8 export now supports short AArch64 projections, convolution windows and reuse of free arena space on Cortex-M7. Eligible memory-constrained 1D convolutions can retain more exact sums. Re-export and check the stack and linked image on your target.
+
 ## 1.0.0-rc.5 · 本地候选版 / Local candidate
 
 - 选择[通用 C · 标量内核](docs/guide.md#portable-c99)时，转换器按卷积形状选择窗口复用方式。静态 INT8 支持逐通道门控、长通道 1×1 投影和更紧凑的定点系数。独立 C99 库也更新了标量点积。C 接口保持兼容。

@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import replace
 from math import prod
 from pathlib import Path
-import sys
 
 import numpy as np
-
 from library_sources import ARM_TARGETS
 
 from . import host_check
@@ -80,12 +79,14 @@ def _with_head_offsets(plan: DeploymentPlan, head: int) -> DeploymentPlan:
 def _targets(plan, matrices, bank):
     """Only instrument materialized, signed input arrays with known steps."""
     graph = plan.layout.plan
+    # A compact consumer reads one ephemeral plane, never an entire array.
+    virtual = {pair.reader for pair in graph.channel_pairs.values()}
     remaining = _MAX_TRACE_BYTES
     targets = {}
     for index, data in sorted(bank.samples.items()):
         if (data.node["params"]["weight"] not in matrices
                 or index in graph.dense_rows or index in graph.resize_convs
-                or index in graph.channel_tiles or index in graph.deferred
+                or index in graph.channel_tiles or index in graph.deferred or index in virtual
                 or (index in graph.per_channel and index not in graph.channel_readers)):
             continue
         shape = tuple(tensor_shape(plan.spec, data.node["inputs"][0]))

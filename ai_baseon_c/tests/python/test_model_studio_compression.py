@@ -88,6 +88,68 @@ class CompressionTests(unittest.TestCase):
         for key in left:
             self.assertTrue(torch.equal(left[key], right[key]), key)
 
+    def test_projection_is_explicit_bounded_and_validated(self):
+        from model_studio.analysis import analyze_session
+
+        cnn, _ = make_session()
+        original = deepcopy(cnn.state)
+        candidate, info = prune_session(cnn, 0, "head8")
+        self.assert_state_equal(cnn.state, original)
+        self.assertEqual(info["removed"], 0)
+        self.assertEqual(candidate.metadata["ai4c_linear_head"], "projected")
+        self.assertNotIn("ai4c_linear_head", cnn.metadata)
+        self.assertEqual(analyze_session(candidate)["layers"][-1]["attributes"]["mask_bytes"], 0)
+        for kind in ("rnn", "lstm"):
+            with self.assertRaises(ConversionError):
+                prune_session(make_session(kind)[0], 0, "head8")
+        for amount in (0.01, 0.25, 1.0):
+            with self.assertRaises(ConversionError):
+                prune_session(cnn, amount, "head8")
+        with self.assertRaises(ConversionError):
+            prune_session(candidate, 0, "head8")
+        # A marker alone must never authorize removal of an arbitrary classifier.
+        candidate.spec.arrays["fc2_weight"][0, 0] = 0.99
+        with self.assertRaises(ConversionError):
+            analyze_session(candidate)
+
+    def test_shared_groups_survive_roundtrip_and_match_dense_c(self):
+        from model_studio.analysis import load_session
+        from model_studio.services import export_session
+        from test_model_converter import ExportedModel, TEST_BUILD_DIR
+
+        session, _ = make_session()
+        for key, tensor in session.state.items():
+            if tensor.ndim >= 2:
+                tensor.normal_(0, 0.12)
+        inputs = np.random.default_rng(396).integers(0, 256, (32, 64), dtype=np.uint8)
+        with tempfile.TemporaryDirectory(dir=TEST_BUILD_DIR) as tmp:
+            root = Path(tmp)
+            path = root / "train.npy"
+            np.save(path, inputs)
+            with self.assertRaises(ConversionError):
+                prune_session(session, 0.25, "head8", data_path=path, max_samples=15)
+            result, report = prune_session(session, 0.25, "head8", data_path=path, max_samples=24)
+            self.assertEqual(report["removed"], 8)
+            save_checkpoint(result, root / "compressed.pth")
+            outputs = {}
+            for label in ("shared8", "projected"):
+                candidate = load_session(root / "compressed.pth")
+                self.assertEqual(candidate.metadata["ai4c_linear_head"], "shared8")
+                candidate.metadata["ai4c_linear_head"] = label
+                candidate.spec = parse_spec(candidate.state, candidate.metadata)
+                package = root / label
+                data = export_session(candidate, package, precision="int8", input_zero_point=128)
+                manifest = data["manifest"]
+                self.assertEqual(manifest["int8_classifier"]["layout"], label)
+                self.assertEqual(manifest["parameter_bytes"],
+                                 sum(row["weight_bytes"] for row in data["analysis"]["layers"]))
+                native = ExportedModel(package, candidate.spec, "int8")
+                try:
+                    outputs[label] = np.stack([native.run(x) for x in inputs[24:]])
+                finally:
+                    native.close()
+            self.assertEqual(outputs["shared8"].tobytes(), outputs["projected"].tobytes())
+
     def test_cnn_physical_pruning_tracks_bn_flatten_and_head(self):
         session, _ = make_session()
         snapshot = deepcopy(session)

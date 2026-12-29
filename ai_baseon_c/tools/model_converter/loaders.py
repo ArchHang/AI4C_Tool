@@ -64,9 +64,10 @@ def tensor_state(checkpoint):
     if not isinstance(checkpoint, Mapping):
         raise ConversionError("Expected a state_dict or checkpoint wrapping a tensor state_dict")
     names = [name for name in ("state_dict", "model_state_dict") if name in checkpoint]
-    model = checkpoint.get("model")
-    if isinstance(model, Mapping) and model and all(isinstance(v, torch.Tensor) for v in model.values()):
-        names.append("model")
+    for key in ("model", "net", "weights"):
+        model = checkpoint.get(key)
+        if isinstance(model, Mapping) and model and all(isinstance(v, torch.Tensor) for v in model.values()):
+            names.append(key)
     if len(names) > 1:
         raise ConversionError("Ambiguous checkpoint: export only one model weight mapping")
     state = checkpoint[names[0]] if names else checkpoint
@@ -92,6 +93,19 @@ def unwrap_state(state, expected=None):
     return state
 
 
+def load_weights(path: Path):
+    """Use the format's restricted loader, never retry safetensors as a pickle."""
+    if path.suffix.lower() == ".safetensors":
+        try:
+            from safetensors import safe_open
+        except ImportError as exc:
+            raise ConversionError("Install safetensors to read .safetensors files") from exc
+        # Studio keeps the session alive. Do not pin the user's file mapping on Windows.
+        with safe_open(str(path), framework="pt", device="cpu") as data:
+            return {key: data.get_tensor(key).clone() for key in data.keys()}
+    return torch.load(path, map_location="cpu", weights_only=True)
+
+
 def load_checkpoint(path, trusted_module=False):
     path = Path(path)
     if not path.is_file():
@@ -106,9 +120,11 @@ def load_checkpoint(path, trusted_module=False):
         if trusted_module:
             # Still use the restricted weights-only unpickler, even after explicit opt-in.
             with torch.serialization.safe_globals(allowed):
-                checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+                checkpoint = load_weights(path)
         else:
-            checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+            checkpoint = load_weights(path)
+    except ConversionError:
+        raise
     except Exception as error:
         raise ConversionError("Safe checkpoint loading failed. For a custom model, use save_graph_checkpoint "
                               "in its training environment. "
@@ -132,10 +148,19 @@ def load_checkpoint(path, trusted_module=False):
     else:
         raise ConversionError("Expected tensor state_dict, checkpoint mapping, or known full module")
     normalized = dict(state)
-    if metadata.get("schema") != "torch_graph_v1":
-        normalized, metadata = normalize_cnn_checkpoint(unwrap_state(normalized), metadata)
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
-    return normalized, metadata, digest.hexdigest()
+    identity = digest.hexdigest()
+    if not metadata and path.suffix.lower() != ".safetensors":
+        from .graph_recipe import bind_recipe, identify_vision, vision_recipe
+
+        name = identify_vision(identity)
+        if name is not None:
+            weights, graph = bind_recipe(normalized, vision_recipe(name))
+            graph["vision_recipe"] = name
+            return weights, graph, identity
+    if metadata.get("schema") != "torch_graph_v1":
+        normalized, metadata = normalize_cnn_checkpoint(unwrap_state(normalized), metadata)
+    return normalized, metadata, identity

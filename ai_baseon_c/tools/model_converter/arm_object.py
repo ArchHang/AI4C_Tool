@@ -71,6 +71,44 @@ class Toolchain:
             metrics.update(memory_cost(asm, stack, metrics["load_bytes"]))
         return metrics
 
+    def dispatch(self, folder: Path, flags: list[str]) -> dict:
+        """Read the selected object's compile-time gates using the same GCC flags.
+
+        Evaluate expressions with the target preprocessor. A macro such as
+        GRAPH_USE_DUAL_ROW may expand to an expression, not a literal 0 or 1.
+        No target code is linked or executed, and no weight arrays are printed.
+        """
+        gates = {
+            "dsp": "GRAPH_USE_ARM_DSP",
+            "neon": "GRAPH_USE_NEON",
+            "m4": "NN_GRAPH_M_CORE == 4",
+            "m7": "NN_GRAPH_M_CORE == 7",
+            "dual_row": "GRAPH_USE_DUAL_ROW",
+            "dynamic_pair": "defined(GRAPH_USE_DYNAMIC_DSP)",
+            "dynamic_quad": "defined(GRAPH_USE_DYNAMIC_QUAD)",
+            "input_panel": "defined(GRAPH_USE_DYNAMIC_QUAD) && NN_GRAPH_USE_INPUT_PANEL",
+            "direct_layout": "defined(GRAPH_DIRECT_LAYOUT)",
+            "m7_feed": "defined(GRAPH_M7_FEED)",
+            "channel_pipeline": "defined(GRAPH_CHANNEL_PIPE)",
+            "vector_encoding": "defined(GRAPH_VECTOR_INPUT)",
+        }
+        lines = ['#include "model.c"', "#define AI4C_PROBE_READY 1"]
+        for name, condition in gates.items():
+            lines.extend((f"#if {condition}", f"#define AI4C_DISPATCH_{name} 1", "#endif"))
+        probe = folder / "dispatch.c"
+        probe.write_text("\n".join(lines) + "\n", encoding="ascii")
+        macros = _run([self.gcc, *flags, "-E", "-dM", probe.name], folder)
+        definitions = set(macros.splitlines())
+        if "#define AI4C_PROBE_READY 1" not in definitions:
+            raise ConversionError("Incomplete Arm preprocessor report")
+        enabled = {name for name in gates if f"#define AI4C_DISPATCH_{name} 1" in definitions}
+        return {
+            "backend": "neon" if "neon" in enabled else "arm_dsp" if "dsp" in enabled else "c",
+            "core_hint": next((core for core in ("m4", "m7") if core in enabled), None),
+            "gates": sorted(enabled.difference(("dsp", "neon", "m4", "m7"))),
+            "scope": "Preprocessor gates only. Bounds, shapes and tails may use generic code.",
+        }
+
 
 def memory_cost(asm: str, stack: str, load_bytes: int) -> dict:
     """Charge the model's own sections and nonrecursive C frames.

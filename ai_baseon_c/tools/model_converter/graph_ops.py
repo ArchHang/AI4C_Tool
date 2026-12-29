@@ -1,15 +1,23 @@
 """Operator traits and tensor rules shared by scheduling, resource costing and C codegen."""
 
 import math
+from dataclasses import replace
 
-from .model_types import ConversionError, GRAPH_INT8_POINTWISE, ModelSpec, RECURRENT_CELLS
-
+from .model_types import (
+    GRAPH_INT8_POINTWISE,
+    RECURRENT_CELLS,
+    ConversionError,
+    ModelSpec,
+)
 
 CONVOLUTIONS = {"conv1d", "conv2d"}
 AFFINE = CONVOLUTIONS | {"linear"}
 VIEWS = {"identity", "flatten", "reshape"}
 FUSED_ACTIVATIONS = {"relu", "relu6", "hardswish", "hardsigmoid"}
-EXTRA_ACTIVATIONS = {"hardswish", "hardsigmoid", "leaky_relu", "softplus", "gelu"}
+EXTRA_ACTIVATIONS = {
+    "hardswish", "hardsigmoid", "leaky_relu", "softplus", "gelu",
+    "mish", "softsign", "logsigmoid", "elu", "selu",
+}
 # Small tensors use the scalar kernel and save the 256-byte lookup table.
 SILU_TABLE_MIN_ELEMENTS = 64
 RECURRENT = RECURRENT_CELLS | {"recurrent_view", "tensor_slice"}
@@ -25,7 +33,7 @@ ADAPTIVE_MAX = {"adaptivemaxpool1d", "adaptivemaxpool2d"}
 ADAPTIVE = ADAPTIVE_AVG | ADAPTIVE_MAX
 CHECK_FINITE = (AFFINE | POOL | ADAPTIVE | PROBABILITIES | {"sum", "mean"}
                  | {"resize", "layernorm", "groupnorm"}
-                 | BINARY | RECURRENT_CELLS | {"batchnorm", "leaky_relu", "softplus"})
+                 | BINARY | RECURRENT_CELLS | {"batchnorm", "leaky_relu", "softplus", "selu"})
 OBJECT_LIMIT = 0x7fffffff
 
 
@@ -61,3 +69,73 @@ def needs_step(plan, i: int) -> bool:
     if i in plan.q28 and (i in plan.encoded_inputs or i in plan.reused):
         return False
     return i not in plan.encoded_tail
+
+
+# These are *scheduling* candidates. The ordinary lowering pass still checks
+# each actual fusion, including pooling geometry, encodings and tensor aliases.
+_TAIL_OPS = (
+    FUSED_ACTIVATIONS
+    | GRAPH_INT8_POINTWISE
+    | VIEWS
+    | {
+        "batchnorm",
+        "maxpool1d",
+        "maxpool2d",
+        "sigmoid",
+        "tanh",
+    }
+)
+
+
+def group_private_chains(spec: ModelSpec) -> ModelSpec:
+    """Make private unary consumers adjacent to their projection in a validated DAG.
+
+    A moved operation reads only its immediately preceding producer. Every
+    other node stays in relative order, including all inputs of joins. No
+    model names, layer numbers or training-specific parameter keys are used.
+
+    Returns:
+        The input object if already ordered or stateful. Otherwise a new
+        execution graph sharing the original read-only weights.
+    """
+    nodes = spec.metadata["nodes"]
+    successor: dict[int, int | None] = {}
+    for index, node in enumerate(nodes):
+        if node["op"] in RECURRENT_CELLS:
+            return spec
+        for source in node["inputs"]:
+            if source >= 0:
+                successor[source] = index if source not in successor else None
+
+    successor[spec.metadata["output"]] = None
+    mapping = {-1: -1}
+    for index, node in enumerate(nodes):
+        if index in mapping:
+            continue
+        mapping[index] = len(mapping) - 1
+        if node["op"] not in AFFINE:
+            continue
+        cursor = index
+        while (child := successor.get(cursor)) is not None:
+            tail = nodes[child]
+            if tail["inputs"] != [cursor] or tail["op"] not in _TAIL_OPS:
+                break
+            mapping[child] = len(mapping) - 1
+            cursor = child
+
+    if all(index == slot for index, slot in mapping.items()):
+        return spec
+
+    ordered: list[dict] = []
+    for index in mapping:
+        if index == -1:
+            continue
+        node = nodes[index]
+        inputs = [mapping[source] for source in node["inputs"]]
+        if any(source >= len(ordered) for source in inputs):
+            raise RuntimeError("Operator order violated a producer dependency")
+        ordered.append(dict(node, inputs=inputs))
+    metadata = dict(
+        spec.metadata, nodes=ordered, output=mapping[spec.metadata["output"]]
+    )
+    return replace(spec, metadata=metadata)

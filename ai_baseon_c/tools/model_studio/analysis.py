@@ -6,7 +6,7 @@ files, quantizing matrices, or allocating tensors with activation-sized shapes.
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 from pathlib import Path
 
@@ -86,6 +86,12 @@ def load_session(path, architecture="auto", input_length=None, seq_length=None,
         path, trusted_module=trusted_module, auto_legacy=auto_legacy)
     _validate_state(state, allow_empty=metadata.get("schema") == "torch_graph_v1")
     warnings = list(notices)
+    if metadata.get("vision_recipe"):
+        from model_converter.graph_recipe import identify_vision
+
+        name = identify_vision(digest)
+        if name:
+            warnings.append(tr("按完整文件摘要匹配 TorchVision 模型 {0}。请使用原权重的 RGB 预处理和类别顺序。", name))
     if metadata.get("schema") == "torch_graph_v1" and (input_length is not None or seq_length is not None):
         warnings.append(tr("已使用图中记录的输入形状。更改形状时，请用新的样例输入重新捕获计算图。"))
         input_length = seq_length = None
@@ -105,6 +111,11 @@ def load_session(path, architecture="auto", input_length=None, seq_length=None,
             warnings.append(tr("源图的恒等捷径已在导入时折入卷积核。"))
         if metadata["eca_kernel_size"]:
             warnings.append(tr("ECA 根据当前样本计算通道权重。INT8 模式的门值使用 FP32 计算。"))
+    if spec is not None and spec.architecture == "graph":
+        from model_converter.graph_recipe import sensitive_gates
+
+        if sensitive_gates(spec.metadata["nodes"]):
+            warnings.append(tr("SiLU、通道门控与分组卷积组合可能放大 INT8 误差。请用独立样本对照原模型，必要时选择 INT16 或 FP32。"))
     return ModelSession(Path(path).resolve(), digest, state, metadata, spec, warnings)
 
 
@@ -244,13 +255,27 @@ def _cnn_layers(session, precision, payload, activation_policy):
                          [1, d["flatten_size"]], activation_size=activation_size,
                          attributes={"start_dim": 1, "end_dim": -1},
                          notes=["Shape-only view; activation_bytes is logical size, not a new allocation."]))
+    from model_converter.linear_head import projected_head
+    head = projected_head(session.spec, precision, activation_policy)
+    if head and precision == "int8":
+        names = ["fc1.weight", "fc1.bias", "fc2.weight", "fc2.bias"]
+        classes = d["num_classes"]
+        weight_names.extend(("fc1.weight", "fc2.weight"))
+        layers.append(_layer("fc1", "Linear", [1, head.width], [1, classes],
+                             _parameter_count(state, names),
+                             payload["fc1_weight"] + payload["fc1_bias"] + head.mask_bytes,
+                             head.columns * classes, 4,
+                             {"stored_columns": head.columns, "mask_bytes": head.mask_bytes},
+                             ["INT8 uses one projection. Parameter count includes the PyTorch identity."], names))
+        return layers, weight_names
     for name, inputs, outputs in (("fc1", d["flatten_size"], d["hidden_size"]),
                                   ("fc2", d["hidden_size"], d["num_classes"])):
         original = [f"{name}.weight", f"{name}.bias"]
         weight_names.append(original[0])
         layers.append(_layer(name, "Linear", [1, inputs], [1, outputs],
                              _parameter_count(state, original),
-                             payload[f"{name}_weight"] + payload[f"{name}_bias"] + payload.get(f"{name}_requant", 0),
+                             payload[f"{name}_weight"] + payload[f"{name}_bias"] + payload.get(f"{name}_requant", 0)
+                             + (payload.get("fc1_groups", 0) if name == "fc1" else 0),
                              inputs * outputs, 1 if name == "fc1" and precision == "int8" and activation_policy == "static" else 4,
                              {"activation": "none"},
                              (["FC1 has no ReLU; eval-mode Dropout is omitted."] if name == "fc1"
@@ -379,7 +404,8 @@ def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_po
                     q28: bool = False, ram_budget_bytes: int | None = None, resize_policy="auto",
                     optimize=DEFAULT_GOAL, adaptive_q28=False, flash_budget_bytes=None,
                     usage="once", instances=1, ram_regions=(), recurrent_policy="dynamic",
-                    fixed_gates=None, runtime_target="auto", fraction_bits=None, device=None):
+                    fixed_gates=None, runtime_target="auto", fraction_bits=None, device=None,
+                    projection_fusion=False, peak_policy="full", mixed_activations=False):
     """Return JSON-safe graph/inventory data without exporting or running inference.
 
     ``weight_bytes`` is deployed constant-array payload assigned to a logical
@@ -398,7 +424,8 @@ def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_po
         optimize=optimize, adaptive_q28=adaptive_q28, fraction_bits=fraction_bits,
         flash_budget_bytes=flash_budget_bytes,
         usage=usage, instances=instances, ram_regions=ram_regions, runtime_target=runtime_target,
-        device=device,
+        device=device, projection_fusion=projection_fusion, peak_policy=peak_policy,
+        mixed_activations=mixed_activations,
     )
     if session.spec is None:
         return _analysis(session, resolve_options(None, options), None)
@@ -407,6 +434,10 @@ def analyze_session(session, precision="int8", weight_scaling="maxabs", cache_po
 
 def analyze_deployment(session: ModelSession, plan: DeploymentPlan) -> dict:
     """Describe the exact placement used for this Studio export."""
+    if plan.original is not None and session.spec is plan.original.spec:
+        # Keep the loaded session untouched for editing and FP32 comparison.
+        state = {name: torch.from_numpy(array) for name, array in plan.spec.arrays.items()}
+        session = replace(session, spec=plan.spec, state=state, metadata=plan.spec.metadata)
     if session.spec is not plan.spec:
         raise ConversionError("The deployment plan belongs to a different model")
     return _analysis(session, plan.options, plan)
@@ -435,13 +466,29 @@ def _analysis(session, options, plan):
     layers, deployment = [], {"precision": precision, "weight_scaling": weight_scaling,
                               "cache_policy": cache_policy, "cache_budget_bytes": cache_budget_bytes,
                               "recurrent_block": recurrent_block, "activation_policy": activation_policy,
+                              "peak_policy": options.peak_policy,
                               "calibration_method": calibration_method if (
                                   activation_policy == "static" or calibration_method in (
-                                      "match", "sensitivity", "dynamic_fit", "joint")) else None}
+                                      "match", "sensitivity", "dynamic_fit", "joint", "algebra")) else None}
     if plan is not None:
         deployment["runtime_target"] = options.runtime_target
         deployment.update(target_metadata(options.runtime_target))
         payload, memory = plan.payload, plan.memory
+        if options.mixed_activations:
+            graph = plan.layout.plan
+            deployment.update(mixed_activations=True, int16_activation_count=len(graph.wide_activations),
+                              silu_plane_count=len(graph.silu_planes))
+            if not graph.wide_activations:
+                warnings.append(tr("未找到适合提高精度的 SiLU，已保留原有精度。"))
+        if options.projection_fusion:
+            deployment["projection_fusion"] = memory["projection_fusion"]
+            if memory["projection_fusion"]["selected"]:
+                warnings.append(tr("相邻投影已合并，INT8 结果可能变化。请用独立样本与原图比较。"))
+        if "ai4c_linear_head" in session.spec.metadata:
+            if precision == "fp32" or activation_policy != "dynamic":
+                warnings.append(tr("分类头合并适合动态 INT8。当前配置不会使用分组压紧。"))
+            else:
+                warnings.append(tr("分类头已合并。请用独立数据验证导出的动态 INT8 结果。"))
         if options.recurrent_policy != "dynamic":
             warnings.append(tr("已启用实验性循环量化。请复核分类和数值误差，连续流需按最长运行时间检查状态漂移。"))
         if graph:
@@ -450,6 +497,15 @@ def _analysis(session, options, plan):
             deployment["fp32_depthwise"] = fp32_depthwise
             deployment["depthwise_per_channel"] = depthwise_per_channel
             layers, weight_names = _operator_layers(session.spec, payload)
+            if "sparse_linear" in memory:
+                sparse = memory["sparse_linear"]
+                deployment["sparse_linear"] = sparse
+                for layer in layers:
+                    encoding = sparse["layers"].get(layer["name"])
+                    if encoding is not None:
+                        layer["notes"].append(tr(
+                            "仅存非零权重和位置。权重从 {0:,} B 减至 {1:,} B，编码不改变数值。",
+                            encoding["elements"], encoding["stored_bytes"]))
             if "resize" in memory:
                 _describe_resize(layers, memory["resize"])
                 if ram_budget_bytes is not None:
@@ -476,7 +532,7 @@ def _analysis(session, options, plan):
                             detail = tr("保留 {0:,} B 累加值，原地压缩", item['accumulator_bytes'])
                         elif item["mode"] == "partial":
                             detail = (tr(
-                                "保留前 {0} 个通道，仅重算末尾 {1} 个通道",
+                                "至少保留前 {0} 个通道，最多重算末尾 {1} 个通道",
                                 item['retained_channels'], item['recomputed_channels']))
                         else:
                             detail = tr("首遍求范围，第二遍重算全部点积")

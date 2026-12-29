@@ -3,3 +3,5 @@
 numpy>=1.23
 # Checkpoint inspection uses torch.serialization.get_unsafe_globals_in_checkpoint.
 torch>=2.6
+# Data-only checkpoint input, including the desktop build.
+safetensors>=0.6.2

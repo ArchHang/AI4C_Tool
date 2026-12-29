@@ -39,6 +39,42 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(proc.returncode, code, (proc.stderr, proc.stdout))
         return json.loads(proc.stdout)
 
+    def test_dynamic_plan_and_export_share_a_bounded_summary(self):
+        options = ["--integer-rescale", "--precision", "int8"]
+        plan = self.cli("plan", "image.pth", *options)
+        deployed = self.cli("export", "image.pth", "dynamic_segments", *options)
+        path = self.root / "dynamic_segments" / "manifest.json"
+        segments = json.loads(path.read_bytes())["q28"]["segments"]
+        self.assertTrue(segments)
+        self.assertEqual(plan["peak_search"], deployed["peak_search"])
+        self.assertEqual(plan["peak_search"], {
+            "policy": "full", "predicted_layers": 0, "certified_layers": 0,
+        })
+        self.assertEqual(plan["integer_segments"], deployed["integer_segments"])
+        self.assertEqual(plan["integer_segments"], {
+            "count": len(segments),
+            "transfers": sum(len(s["transfers"]) for s in segments),
+            "logical_bytes": sum(s["logical_bytes"] for s in segments),
+        })
+
+    def test_mixed_activation_summary_matches_the_package(self):
+        import torch
+        from model_converter import save_graph_checkpoint
+
+        layer = torch.nn.Conv2d(4, 4, 3, padding=1, groups=4, bias=False)
+        layer.weight.detach().fill_(0.25)
+        net = torch.nn.Sequential(torch.nn.Conv2d(2, 4, 1), torch.nn.SiLU(), layer).eval()
+        save_graph_checkpoint(net, torch.ones(1, 2, 7, 9), self.root / "mixed.pth")
+        options = ["--precision", "int8", "--mixed-activations"]
+        plan = self.cli("plan", "mixed.pth", *options)
+        export = self.cli("export", "mixed.pth", "wide", *options)
+        info = json.loads((self.root / "wide/manifest.json").read_bytes())["graph_optimizations"]
+        self.assertEqual(plan["int16_activation_count"], 1)
+        for field, key in (("int16_activation_count", "int16_activation_nodes"),
+                           ("silu_plane_count", "silu_plane_readers")):
+            self.assertEqual(plan[field], export[field])
+            self.assertEqual(export[field], len(info.get(key, {})))
+
     def test_configuration_launches_isolated_cli_and_info_needs_no_packages(self):
         config = self.cli("config", "--format", "json")["mcpServers"]["ai4c"]
         command = [config["command"], *config["args"]]

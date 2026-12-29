@@ -3,14 +3,23 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import re
 import shutil
 import sys
 import tempfile
+from pathlib import Path
 
-from arm_profiles import ARM_TARGETS, SCHEDULE_CORES as CORES
-from . import arm_cost, arm_layers, arm_object, measurements, publication
+from arm_profiles import ARM_TARGETS
+from arm_profiles import SCHEDULE_CORES as CORES
+
+from . import (
+    arm_cost,
+    arm_layers,
+    arm_object,
+    kernel_reloads,
+    measurements,
+    publication,
+)
 from .budget import WIDTHS, aligned_workspace
 from .model_types import ConversionError
 
@@ -107,7 +116,7 @@ def _workspace_bytes(meta: dict) -> int:
 
 def _variants(meta: dict, source: bytes, core: str, level: str) -> dict:
     """Bound the search to independent switches that never change quantization."""
-    flags = {"default": []}
+    flags: dict[str, list[str]] = {"default": []}
     if level == "Os":
         return flags
     q28 = meta["q28"]
@@ -135,8 +144,50 @@ def _variants(meta: dict, source: bytes, core: str, level: str) -> dict:
     return flags
 
 
+def _kernel_trials(meta: dict, source: bytes, core: str) -> dict[str, dict]:
+    """Keep the C package and floating-point ABI fixed for all whole-graph trials."""
+    if meta["q28"]["mode"] != "dynamic":
+        raise ConversionError("Kernel comparison requires a dynamic INT8 graph")
+
+    profile = ARM_TARGETS["cortex-" + core]
+    trials: dict[str, dict] = {"default": {"switches": []}}
+    portable = ["-DNN_FORCE_SCALAR=1"]
+    strict = [*portable, "-fno-tree-vectorize", "-fno-tree-slp-vectorize"]
+    # Replace only the ISA option. Keep the selected FPU, float ABI and CPU tuning.
+    if core in ("m4", "m7"):
+        trials["scalar"] = {"switches": [*strict, "-march=armv7-m", f"-mtune={profile.cpu}"],
+                            "replace_cpu": True}
+    elif profile.abi == "aapcs64":
+        trials["scalar"] = {"switches": [*strict, f"-mcpu={profile.cpu}+nosimd"],
+                            "replace_cpu": True}
+
+    if b"#ifndef NN_GRAPH_USE_PIPELINE" in source:
+        # The mandatory compressed front end never has a full-size fallback.
+        # This switch only splits optional producer/consumer pairs.
+        trials["separate"] = {"switches": ["-DNN_GRAPH_USE_PIPELINE=0"]}
+    # A retained 1x1 projection can reuse the input even without a pipeline.
+    # Change only the layout control implemented by this target.
+    if profile.abi == "aapcs64" and b"#define GRAPH_INPUT_REUSE 1" in source:
+        trials["planar"] = {"switches": ["-DNN_GRAPH_USE_INPUT_PANEL=0"]}
+    elif profile.abi == "aapcs64" and b"#define GRAPH_INPUT_REUSE_TRIAL 1" in source:
+        trials["panel"] = {"switches": ["-DNN_GRAPH_USE_INPUT_PANEL=1"]}
+    elif profile.schedule == 7 and b"#ifndef NN_GRAPH_USE_M7_FEED" in source:
+        trials["planar"] = {"switches": ["-DNN_GRAPH_USE_M7_FEED=0"]}
+    if b"#ifndef NN_GRAPH_USE_PIPELINE" not in source:
+        # Compiler vectorization is still legal. Do not label this as scalar.
+        trials["portable"] = {"switches": portable}
+    return trials
+
+
+def _build_flags(common: list[str], candidate: dict) -> list[str]:
+    """Keep the published response file identical to the object build."""
+    if candidate.get("replace_cpu"):
+        common = [option for option in common if not option.startswith("-mcpu=")]
+    return common + candidate["switches"]
+
+
 def _compile(folder, toolchain, meta, source, header, core, level, mix_layers,
-             *, joint=False):
+             *, joint=False, compare_kernels=False):
     profile = ARM_TARGETS["cortex-" + core]
     common = [*profile.flags, "-std=c99", "-pedantic-errors", "-ffp-contract=off",
               "-fno-fast-math", "-ffunction-sections", "-fdata-sections",
@@ -159,8 +210,10 @@ def _compile(folder, toolchain, meta, source, header, core, level, mix_layers,
     if profile.schedule and windows and (joint or mix_layers):
         expand = arm_layers.joint_variants if joint else arm_layers.variants
         candidates.update(expand(meta, source, core, level))
+    if compare_kernels:
+        candidates = _kernel_trials(meta, source, core)
     for name, candidate in candidates.items():
-        flags = common + candidate["switches"]
+        flags = _build_flags(common, candidate)
         if joint:
             result = toolchain.build(folder, flags, account_memory=True)
         else:
@@ -179,6 +232,8 @@ def _compile(folder, toolchain, meta, source, header, core, level, mix_layers,
             "policy": meta["q28"]["mode"], "precision": meta["precision"],
             "workspace_bytes": _workspace_bytes(meta),
             "parameter_bytes": meta["parameter_bytes"], "candidates": rows}
+    if compare_kernels:
+        info["comparison"] = "whole_graph_v1"
     info["hardware"] = hardware
     info["study_sha256"] = _hash(json.dumps(info, sort_keys=True).encode())
     return info
@@ -202,7 +257,9 @@ def _choose(report, goal, timings, load_limit, frame_limit, *, nodes=None):
     if not allowed:
         raise ConversionError("No compiled object meets the supplied limits")
     if goal == "measured":
-        evidence = measurements.select_compiled(report, timings, allowed)
+        choose = (kernel_reloads.select if report.get("comparison") == "whole_graph_v1"
+                  else measurements.select_compiled)
+        evidence = choose(report, timings, allowed)
         report["measurement"] = evidence
         selected = evidence["selected"]
         return next(c for c in allowed if c["id"] == selected)
@@ -222,7 +279,8 @@ def _choose(report, goal, timings, load_limit, frame_limit, *, nodes=None):
 def schedule(package: Path, destination: Path, *, compiler: str | None, core: str,
              level: str = "O3", goal: str = "auto", timings: Path | None = None,
              max_load_bytes: int | None = None, max_frame_bytes: int | None = None,
-             emit_trials: bool = False, mix_layers: bool = False) -> dict:
+             emit_trials: bool = False, mix_layers: bool = False,
+             compare_kernels: bool = False) -> dict:
     """Compile trusted generated C into a new directory. Never execute target code.
 
     Raises ConversionError on unsupported options, compiler errors or mismatched
@@ -230,6 +288,13 @@ def schedule(package: Path, destination: Path, *, compiler: str | None, core: st
     """
     if core not in CORES or level not in _LEVELS or goal not in _GOALS:
         raise ConversionError("Unsupported Arm target, optimization level or goal")
+    if type(compare_kernels) is not bool:
+        raise ConversionError("compare_kernels must be a boolean")
+    if compare_kernels:
+        if mix_layers or level == "Os":
+            raise ConversionError("Compare kernels separately from layer mixing at -O2 or -O3")
+        if goal == "auto":
+            goal = "measured" if timings is not None else "default"
     if type(mix_layers) is not bool:
         raise ConversionError("mix_layers must be a boolean")
     if mix_layers and level == "Os":
@@ -244,9 +309,15 @@ def schedule(package: Path, destination: Path, *, compiler: str | None, core: st
     with tempfile.TemporaryDirectory() as temporary:
         work = Path(temporary)
         toolchain = locate(compiler, core, work)
-        report = _compile(work, toolchain, meta, source, header, core, level, mix_layers)
+        report = _compile(work, toolchain, meta, source, header, core, level, mix_layers,
+                          compare_kernels=compare_kernels)
         selected = _choose(report, goal, records, max_load_bytes, max_frame_bytes,
                            nodes=meta["nodes"])
+        options = _build_flags(report["flags"], selected)
+        # Only the chosen object's flags describe the delivered backend. This
+        # audit is not a new scheduling input and does not change the study ID.
+        if b"#define AI4C_GRAPH_DOT_H_" in source:
+            report["compiled_dispatch"] = toolchain.dispatch(work, options)
         report.update(goal=goal, selected=selected["id"], max_load_bytes=max_load_bytes,
                       max_frame_bytes=max_frame_bytes,
                       scope="Object sections and individual GCC frames only. "
@@ -262,14 +333,14 @@ def schedule(package: Path, destination: Path, *, compiler: str | None, core: st
                 # device to run a trial that violates an explicit resource cap.
                 eligible = {c["id"] for c in report["candidates"] if "identical_to" not in c
                             and _eligible(c, max_load_bytes, max_frame_bytes, False)}
-                template = measurements.timing_template(report, eligible=eligible)
+                template = (kernel_reloads.template(report, eligible) if compare_kernels
+                            else measurements.timing_template(report, eligible=eligible))
                 (out / "timings.template.json").write_text(
                     json.dumps(template, indent=2) + "\n", encoding="utf-8")
                 for name in sorted(eligible):
                     shutil.copyfile(work / (name + ".o"), trials / (name + ".o"))
             shutil.copyfile(work / (selected["id"] + ".o"), out / "model.o")
             (out / "model.h").write_bytes(header)
-            options = report["flags"] + selected["switches"]
             (out / "flags.rsp").write_text("\n".join(options) + "\n", encoding="ascii")
             (out / "schedule.json").write_text(
                 json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
@@ -292,12 +363,16 @@ def main(argv: list[str]) -> int:
                         help="Save distinct objects within the limits and a timing template")
     parser.add_argument("--mix-layers", action="store_true",
                         help="Compare up to six additional layer and fused-pooling schedules")
+    parser.add_argument("--compare-kernels", action="store_true",
+                        help="Compare whole-graph dynamic INT8 kernels. Auto uses paired board "
+                             "timings when supplied and keeps the default otherwise.")
     args = parser.parse_args(argv)
     try:
         report = schedule(args.package, args.output_dir, compiler=args.compiler, core=args.core,
                           level=args.level, goal=args.goal, timings=args.timings,
                           max_load_bytes=args.max_load_bytes, max_frame_bytes=args.max_frame_bytes,
-                          emit_trials=args.emit_trials, mix_layers=args.mix_layers)
+                          emit_trials=args.emit_trials, mix_layers=args.mix_layers,
+                          compare_kernels=args.compare_kernels)
     except (OSError, ConversionError) as exc:
         print(f"Scheduling failed: {exc}", file=sys.stderr)
         return 2

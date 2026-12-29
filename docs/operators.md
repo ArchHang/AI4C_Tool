@@ -19,6 +19,11 @@
 | `MaxPool`、`AveragePool`、`GlobalAveragePool`、`GlobalMaxPool` | 一维或二维，显式对称填充或无填充。最大池化仅取数值，平均池化不支持扩张 |
 | `Gemm`、`MatMul` | 右侧为固定二维矩阵。Gemm 要求 `transA=0`，支持 `transB`、`alpha`、`beta` 和标量或逐输出偏置 |
 | `Relu`、`LeakyRelu`、`Tanh`、`Sigmoid`、`HardSwish`、`Gelu`、`Abs`、`Neg`、`Clip` | 参数常量，按节点所在的 opset 校验。Clip 至少提供一个固定边界 |
+| `HardSigmoid`、`Softplus` | 前者按 ONNX 的 `alpha` 和 `beta` 进行缩放、平移和限幅，默认值为 0.2 和 0.5。后者使用固定的标准参数 |
+| `Elu`、`Softsign`、`Mish` | Elu 使用常量 `alpha`，默认 1。Mish 要求 opset 18 及以上。按输入形状逐元素计算 |
+| `Squeeze`、`Unsqueeze` | 固定 INT64 轴向量，允许负轴，禁止重复。Squeeze 可省略轴，只能删除长度为 1 的轴 |
+| `DepthToSpace`、`SpaceToDepth` | 四维 NCHW，正整数块边长。前者允许 DCR、CRD，通道数须能被块面积整除。后者两个空间轴均须能被块边长整除 |
+| `Dropout` | 仅推理默认模式，可带常量比例，不接受训练标志和掩码输出 |
 | `Softmax`、`LogSoftmax` | 按给定轴归一化，默认末轴 |
 | `Add`、`Sub`、`Mul`、`Concat` | 两个张量或兼容的标量、常量广播。Concat 只拼接运行时张量 |
 | `ReduceMean`、`ReduceSum`、`ReduceMax`、`ReduceMin` | 固定轴，输出至少保留一维 |
@@ -52,7 +57,7 @@
 | 动态、静态均支持 | `ReLU6`、`Hardsigmoid`、符合条件的非重叠 `AvgPool1d/2d`、输出空间为 1 的 `AdaptiveAvgPool1d/2d`、等形状或逐通道广播的张量加乘 |
 | 动态、静态均支持 | [最近邻及符合条件的线性、双线性插值](#resize)，沿用上游的 INT8 步长 |
 | 动态、静态均支持 | [零值或复制边界的填充](#padding)、[交换或重排轴](#shapes)、[取负](#branches)。要求整个张量共用对称步长，变换链末端由兼容的卷积或全连接读取 |
-| 静态查表 | 紧接投影的 `SiLU`、`GELU`、`Sigmoid`、`Tanh`、`Hardswish`、`Softplus`、`LeakyReLU`、`abs`。也支持下文列出的等价函数写法 |
+| 静态查表 | 紧接投影的 `SiLU`、`GELU`、`Sigmoid`、`Tanh`、`Hardswish`、`Softplus`、`LeakyReLU`、`abs`、`Mish`、`Softsign`、`LogSigmoid`、`ELU`、`SELU`。也支持下文列出的等价函数写法 |
 
 <a id="layers"></a>
 ## 卷积、全连接和归一化
@@ -170,9 +175,14 @@ LayerNorm 和 GroupNorm 用当前输入计算总体方差，`eps` 必须为有�
 | `nn.Tanh` | `torch.tanh`、`F.tanh`、`x.tanh()` | FP32 | 双曲正切 |
 | `nn.Hardsigmoid` | `F.hardsigmoid` | FP32 | 分段线性门控 |
 | `nn.Hardswish` | `F.hardswish` | FP32 | 输入乘以分段线性门值 |
-| `nn.SiLU` | `F.silu` | **INT8** 编码 | 整数输出码按输入步长还原 |
+| `nn.SiLU` | `F.silu` | 默认 INT8 编码，可选[局部 INT16](guide.md#mixed-activations) | 输入和输出共用当前步长，支持条件见手册 |
 | `nn.GELU` | `F.gelu` | FP32 | `approximate="none"` 或 `"tanh"` |
 | `nn.Softplus` | `F.softplus` | FP32 | `beta` 为正，`beta` 和 `threshold` 都是有限常数 |
+| `nn.Mish` | `F.mish` | FP32 | 输入乘以 Softplus 的双曲正切 |
+| `nn.Softsign` | `F.softsign` | FP32 | 输入除以自身绝对值加一，静态对称表可只存半边 |
+| `nn.LogSigmoid` | `F.logsigmoid` | FP32 | 使用负 Softplus 形式，避免先对很小的概率取对数 |
+| `nn.ELU` | `F.elu` | FP32 | `alpha` 是固定有限值，默认 1 |
+| `nn.SELU` | `F.selu` | FP32 | 使用 PyTorch 的固定缩放系数 |
 | — | `abs(x)`、`operator.abs`、`torch.abs`、`torch.absolute`、`x.abs()`、`x.absolute()` | **INT8** 编码 | 支持运行时张量绝对值 |
 
 **分类输出**　对于 `[1,类别数]`，用 `dim=-1`。对于 `[1,类别数,H,W]` 的逐像素分类，用 `dim=1`。导出结果已包含模型中的概率计算，不要再计算一次 Softmax。若只比较最大分数的类别，且后续没有算子需要概率，可以直接导出分类分数。LogSoftmax 先减去组内最大值，再减去指数和的对数，避免对下溢为零的概率取对数。
@@ -201,7 +211,7 @@ LayerNorm 和 GroupNorm 用当前输入计算总体方差，`eps` 必须为有�
 <details>
 <summary>已有模型使用原地操作时，哪些可以保留？</summary>
 
-- `nn.ReLU`、`nn.ReLU6`、`nn.Hardtanh`、`nn.LeakyReLU`、`nn.SiLU`、`nn.Hardsigmoid`、`nn.Hardswish` 及其 `F.*` 形式可设 `inplace=True`。
+- `nn.ReLU`、`nn.ReLU6`、`nn.Hardtanh`、`nn.LeakyReLU`、`nn.SiLU`、`nn.Hardsigmoid`、`nn.Hardswish`、`nn.ELU`、`nn.SELU`、`nn.Mish` 及其 `F.*` 形式可设 `inplace=True`。
 - 还可识别 `x.relu_()`、`torch.abs_`、`x.abs_()`、`x.absolute_()`、`x.add_`、`x.sub_`、`x.subtract_`、`x.mul_`、`x.multiply_`、`+=`、`-=` 和 `*=`。
 - 目标须为新生成且只有这一处使用的中间张量。模型输入、共享分支、视图和索引结果均应改用非原地形式。原地广播不能扩大目标形状。建议直接返回或继续使用该操作的返回值。
 
@@ -222,6 +232,10 @@ LayerNorm 和 GroupNorm 用当前输入计算总体方差，`eps` 必须为有�
 | 增加单例轴 | `torch.unsqueeze`、`x.unsqueeze(dim)` | 结果最多四维 |
 | 交换两轴 | `torch.transpose`、`x.transpose(i,j)`、`torch.swapaxes`、`x.swapaxes(i,j)`、`torch.swapdims`、`x.swapdims(i,j)` | 例如 `[1,C,T]` 到 `[1,T,C]` 使用 `x.transpose(1,2)` |
 | 重排所有轴 | `torch.permute`、`x.permute(...)` | 每个轴恰好出现一次，支持负轴 |
+| 分块 | `torch.chunk`、`x.chunk`、`torch.split`、`x.split` | 固定轴，正整数份数、块宽或正整数分段表。只导出由固定索引或解包选中的张量。chunk 可能返回更少的块 |
+| 通道重排 | `nn.ChannelShuffle`、`torch.channel_shuffle` | 三或四维，分组整除通道数。支持分组视图、交换两个通道轴、连续化、恢复原形状的标准模式 |
+| 像素重排 | `nn.PixelShuffle`、`nn.PixelUnshuffle`、`F.pixel_shuffle`、`F.pixel_unshuffle` | NCHW，正整数倍率。放大时通道数须能被倍率的平方整除，缩小时高和宽都须能被倍率整除 |
+| 随机深度 | `torchvision.ops.stochastic_depth` | 只接受推理模式，返回原值。不会在部署端随机丢弃分支 |
 | 连续布局 | `x.contiguous()` | 默认 `torch.contiguous_format` |
 | 读取静态尺寸 | `x.size()`、`x.size(dim)`、`x.shape`、`x.shape[i]`、`x.shape[-2:]` | 可用于固定形状，例如 `x.reshape(x.size(0), -1)` |
 | 维数和首轴长度 | `x.dim()`、`x.ndim`、`x.ndimension()`、`len(x)` | 前三者返回轴数，最后一个返回首轴长度 |

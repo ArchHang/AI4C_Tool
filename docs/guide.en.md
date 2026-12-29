@@ -27,10 +27,12 @@ A filename ending in `.pth` or `.pt` tells you how a file is named. The contents
 | What you have | What to do |
 |---|---|
 | Captured `torch_graph_v1` checkpoint | Open it directly. The graph and parameters travel together. |
-| A `state_dict` or a dictionary with a `state_dict`, `model_state_dict` or `model` mapping | Open it to inspect tensors. Supply the model factory and an input example to recover connections. |
+| A registered original TorchVision checkpoint | [Match the file hash](#weight-graphs) to load the built-in forward graph offline. |
+| Safetensors or a PyTorch tensor mapping in `.pth`, `.pt`, `.ckpt` or `.bin` | Inspect tensors. Supply a data-only graph, the original architecture or a trusted training factory. PyTorch wrappers may use `state_dict`, `model_state_dict`, `model`, `net` or `weights`. |
 | A runnable `nn.Module` in a training project | Capture it in evaluation mode with [the Python API](#save-graph). |
 | A recognized built-in time-series classifier checkpoint | Confirm dimensions and the forward computation before using the available model-specific options. |
 | Self-contained FP32 ONNX model | Check the [ONNX subset](#onnx) and open the file directly. |
+| Prequantized signed INT8 TFLite | Use the [source CLI](#lite-int8) with its optional reader. Only a subset is supported. |
 | TFLite, TorchScript, a quantized QAT graph or an arbitrary pickled module | Return to the training project and capture a supported floating-point model. These formats have no general direct import route. |
 
 Use a fixed shape and a batch size of one. A new resolution, sequence length or branch configuration can require a new capture. Keep the same cropping, color order, normalization and signal processing used during training. Apply each preprocessing step exactly once.
@@ -162,12 +164,51 @@ Use one fixed FP32 input with leading batch 1 and one fixed FP32 output, ranks 1
 | Gemm, MatMul | Constant right matrix. Gemm supports transB, alpha, beta and scalar or per-output bias with transA=0 |
 | Relu, LeakyRelu, Tanh, Sigmoid, HardSwish, Gelu, Abs, Neg, Clip, Softmax, LogSoftmax | Constant parameters, at least one bound for Clip, default last axis for Softmax |
 | Add, Sub, Mul, Concat, ReduceMean, ReduceSum, ReduceMin, ReduceMax | Compatible broadcasting, runtime tensors for Concat, fixed reduction axes and rank ≥1 output |
+| HardSigmoid, Softplus, Dropout | Use ONNX alpha and beta. Dropout requires inference defaults and a single output. |
+| Squeeze, Unsqueeze | Fixed, distinct INT64 axes. Squeeze accepts omitted axes. Keep rank 1–4. |
+| DepthToSpace, SpaceToDepth | NCHW and a positive block size. DepthToSpace supports DCR and CRD. |
 | Identity, Constant, Flatten, Reshape, Transpose | Tensor-valued Constant, fixed INT64 shape and allowzero=0 for Reshape |
 
 The converter checks each node and the declared output shape. Verify with independent `reference` scores from the original framework or ONNX Runtime.
 
 <a id="custom-checkpoint"></a>
 ## 4. Bring your own PyTorch model
+
+<a id="weight-graphs"></a>
+### Recover a graph without Python training code
+
+Open a registered file directly. The converter compares every byte through a full SHA-256 digest against the [offline catalog](../ai_baseon_c/tools/model_converter/vision_recipes.json). It includes these graphs and parameter bindings. Bring your own weights.
+
+| TorchVision version | Model names |
+|---|---|
+| `IMAGENET1K_V1` | `squeezenet1_0`, `squeezenet1_1`, `mobilenet_v3_small`, `resnet18`, `shufflenet_v2_x0_5`, `shufflenet_v2_x1_0`, `efficientnet_b0`, `mnasnet0_5` |
+| `IMAGENET1K_V2` | `mobilenet_v2`, `mobilenet_v3_large`, `resnet50`, `regnet_x_400mf`, `efficientnet_b1` |
+
+For `efficientnet_b1-c27df63c.pth`, the built-in deployment graph uses 224×224. The TorchVision B1 V2 evaluation transform resizes the shorter side to 255 and crops to 240×240. To match that transform, capture the model with `save_graph_checkpoint` and a `[1,3,240,240]` example. Report scores and compute costs separately for these two resolutions.
+
+All entries use FP32 RGB in NCHW order, shape `[1,3,224,224]`. Follow the [weight-specific preprocessing and label order](https://docs.pytorch.org/vision/stable/models.html). Changing a file name is harmless. Fine-tuning or re-saving changes the digest. If you know the exact architecture, select the corresponding `@vision:` entry in Studio or run the following commands. A different classifier, stride or forward path requires its actual graph.
+
+```powershell
+python ai_baseon_c/tools/prepare_graph.py weights.safetensors --vision-model mobilenet_v3_small --output graph.pth
+python ai_baseon_c/tools/convert_model.py graph.pth --precision fp32 --runtime-target portable --output-dir deploy
+```
+
+For custom weights, describe the edges in JSON. This example expects `head.weight` of shape `[2,3]` and `head.bias` of shape `[2]`. Save it as `head.json`, choose it in the Studio import dialog, or run `python ai_baseon_c/tools/prepare_graph.py head.safetensors --graph-json head.json --output head_graph.pth`.
+
+```json
+{
+  "input_shape": [1, 3],
+  "nodes": [
+    {"op": "linear", "inputs": [-1], "params": {"weight": "head.weight", "bias": "head.bias"}},
+    {"op": "relu", "inputs": [0]}
+  ],
+  "output": 1
+}
+```
+
+Use `-1` for the model input. Other indices start at zero and refer to earlier nodes. The last node is the output. Parameter names are exact. Use `attrs` for operator options. The limit is 8192 connected nodes and 4 MiB of JSON. Shape checks alone cannot verify an unknown forward pass. Compare FP32 against the original model before testing INT8. Check INT16 or FP32 when channel gates and depthwise layers are sensitive to quantization.
+
+PyTorch capture also supports fixed `chunk` and `split` with integer selection, `nn.ChannelShuffle`, `nn.PixelShuffle`, `nn.PixelUnshuffle`, and evaluation-mode TorchVision stochastic depth. Only static channel-group reshaping can temporarily use rank five.
 
 ### From weights and training code
 
@@ -266,6 +307,28 @@ python ai_baseon_c/tools/convert_model.py --help
 
 `--plan` produces a JSON assessment. Choose either `--plan` or `--output-dir`. A plan is an estimate. Confirm the final package after calibration and linking. Keep application files outside the export directory because CLI exports can update existing generated files.
 
+<a id="lite-int8"></a>
+### Export an existing INT8 TFLite model
+
+The source CLI can reuse the weights, scales and zero points in a trusted `.tflite` file. It requires no training or calibration data. For this path alone, install just the dependencies below. PyTorch is optional. The GUI file picker and MCP do not expose it. Run the commands from the repository root and use a new output directory.
+
+```shell
+python -m pip install -r ai_baseon_c/requirements-lite.txt
+python ai_baseon_c/tools/convert_model.py --lite-int8 network.tflite --plan --workspace-bytes 43008
+python ai_baseon_c/tools/convert_model.py --lite-int8 network.tflite deploy_int8 --workspace-bytes 43008
+```
+
+The example limits activations and temporary storage to 42 KiB. Reserve additional space for the stack, caller I/O and other tasks. Omit the byte limit to use shape-based grouping. Smaller groups may cause more input reads. Compare whole-model latency across budgets. Use `--full-planes` for a control that retains all intermediate channels. On a failed plan, check stderr and the exit code. The planner is heuristic and its reported requirement is not a proven minimum.
+
+**Reduce parameter storage** by adding `--compact-zero-channels` to both commands. On a private convolution → depthwise → convolution chain, this can remove groups of four depthwise outputs that always encode real zero and adjust downstream biases. Inspect `zero_channels` in the manifest for the removed original channel indices. An empty list means no channels qualified. The proof needs no samples. The peak workspace and the speedup depend on the shapes.
+
+1. Check the model hash and I/O in `manifest.json`. Compile `model.c` with `model.h`. The target needs no interpreter. Define `NN_FORCE_SCALAR=1` to test the portable implementation.
+2. Allocate one `ai_model_workspace_t arena` per concurrent instance and call `ai_model_init(&arena, sizeof arena)`. Keep large workspaces off the task stack.
+3. Match the original preprocessing and input rounding. Encode `q = clip(round(x / scale) + zero_point, -128, 127)` and keep NHWC order for images. Pass the signed bytes unchanged, with no extra offset, to `ai_model_run_int8((const uint8_t *)q, AI_MODEL_INPUT_ELEMENTS, scores, AI_MODEL_OUTPUT_ELEMENTS, &arena)`. Input, float output and workspace must be disjoint. Both functions return zero on success.
+4. The output contains the dequantized scores of the original graph. No softmax is added. Compare every score with your reference interpreter on identical input bytes. Convolution and depthwise convolution use two rounding steps, dense layers use one. Interpreter versions and kernel implementations can differ.
+
+The reader accepts one fixed-shape, batch-one subgraph with one input and output, signed INT8 activations, constant INT8 weights and INT32 biases. It supports rank-four images and rank-two vectors, ungrouped Conv2D, square depthwise convolution with multiplier one (stride 1 or 2, no dilation), constant spatial PAD before convolution, equal-shape ADD, global average pooling, non-overlapping VALID max pooling, grid-preserving RESHAPE and dense layers. Fused activations are limited to NONE, ReLU and ReLU6. Mixed float graphs, broadcasting, standalone softmax and custom operators are unsupported. Files are limited to 32 MiB and 1024 operators. Run the planner to check versions, scales and accumulator bounds.
+
 <a id="ai-agent"></a>
 ### Automate a deployment with the CLI, MCP and Skill
 
@@ -318,6 +381,10 @@ First subtract the space needed by the application, I/O, stack and other tasks. 
 | Minimize RAM | `ram` | Lower total context memory. Dynamic INT8 can retain part of an accumulator buffer and recompute the rest. |
 | Minimize constant size | `flash` | Fewer bytes for weights, scales, biases and tables. Executable size still depends on the target build. |
 
+**Saving space in already sparse models.** Choose dynamic INT8, per-row MaxAbs and **Minimize constant size** (`--optimize flash`). Eligible linear layers store a bitmap and the nonzero codes. Check `sparse_linear.layers` and `saved_bytes` in `manifest.json`. Each block stores its position mask immediately before its nonzero weights. The `block_columns` field gives the width. Deploy the code and weights from the same export. The CPU target and compiler flags determine which decoder runs. The estimate counts constant arrays. Use the linker map for final Flash usage. Encoding preserves every INT8 code and performs no pruning. Evaluate any earlier pruning separately. If decoding costs too much time, export again with `--optimize speed`.
+
+**Comparing gated rescaling.** When `q28.signed_gate_index` appears, every relevant projection has signed SiLU or Hardswish post-processing. AArch64 NEON and Cortex-M7 DSP builds can compute a nearest-even index directly. Compile `model.c` with `-DAI4C_GATE_INDEX=0` to compare the generic path. A value of `1` still requires graph eligibility. This only affects the branch with 28 fractional bits. Weights, scales and workspace stay unchanged.
+
 For explicit control use `--optimize manual`. Inspect `manifest.json` for the chosen plan. On operator graphs, `memory.optimization.projection_outputs` lists the output of each convolution or linear layer. The machine-readable values `q28`, `channel_encoded` and `fp32` indicate the fixed-point path, per-channel encoding and floating-point output respectively. A floating-point output can follow an integer dot product. Read `integer_rescale` for the actual coefficient precision.
 
 <a id="quantization"></a>
@@ -331,6 +398,24 @@ Choose **tensor bit width**, **activation ranges** and **requantization precisio
 | `int8` | INT8 weights and inputs, INT32 accumulation on supported paths | First choice for small weight arrays. Compatible connections can pass integer activations directly. Other operators and output scores may use FP32. |
 | `int16` | INT16 weights and inputs, INT64 accumulation | Try when INT8 error is too large. Supported graphs need a convolution, linear layer or recurrent projection. Allow more memory and check target speed. |
 | `both` | Separate FP32 and INT8 paths | Compare both versions in one program. Export a single precision for production if only one is needed. |
+
+<a id="mixed-activations"></a>
+**If spatial SiLU loses small signals**, select dynamic INT8 in Studio and enable **Higher precision SiLU (INT16)** under quantization. The option appears for compatible configurations with spatial SiLU. Alternatively, pass `--mixed-activations` to the converter or agent CLI, or set `mixed_activations` to true in Python or MCP. The converter inspects graph edges, weights and normalization gains. Selected SiLU operations use dynamic INT16 input and output codes. Weights remain INT8. The option is off by default and requires no training or calibration data.
+
+```powershell
+python ai_baseon_c/tools/convert_model.py network.pth --precision int8 --mixed-activations --output-dir out
+```
+
+- Use a single-call dynamic INT8 operator graph. Static calibration, FP32 depthwise overrides and projection fusion are incompatible. Direct integer links to convolutions stay intact. The planner may separate SiLU before global average pooling. It leaves 1×1 gates and Hardswish unchanged.
+- Inspect `graph_optimizations.int16_activation_nodes` in `manifest.json`. An empty object means the original path was retained. When available, `activation_gain_inf` reports local error amplification bounds for downstream convolutions. These bounds do not predict task accuracy.
+- `graph_optimizations.silu_plane_readers` lists private links to per-channel depthwise convolutions that can consume codes directly. If the planner cannot prove that output writes preserve unread input, it keeps separate scratch space. Read the actual workspace size from `ai_model_workspace_size()`. When code space is tight, try `--optimize flash` and check the linked size and latency separately.
+- `graph_optimizations.packed_silu` lists pointwise projections that use compact scratch storage. Products accumulate in INT32. The usual compact format uses three bytes per sum. When `silu_sum_bytes = 2`, the kernel recomputes any sum it cannot store directly from the unchanged input. This reduces peak workspace. Latency can vary with input. For deadline analysis, `silu_replay_max_macs` gives the maximum additional MAC count per inference for this path.
+- `m7_projection_offsets_bytes` gives byte offsets for the Cortex-M7 DSP kernel to reorder inputs in unused workspace. Other targets can use the standard projection. Measure stack usage separately on the target.
+- Protected nodes share a 770-byte table. Latency can increase. The kernel needs no full INT16 feature map, but separating pooling can change peak workspace. Check `--plan` first. Use `--compare` with this option to include the mixed candidate and check both exports on identical inputs.
+
+**If small positive activations lose detail**, try `--full-range-relu` in the source CLI or `full_range_relu=True` in `convert_checkpoint`. This option requires a dynamic INT8 graph with current-frame peak scaling. Eligible ReLU and ReLU6 outputs use 256 nonnegative levels instead of 128, still one byte per element. The next operation must be an unpadded, ungrouped 1×1 convolution with exclusive use of that input and proven integer bounds. The converter skips incompatible edges. If none qualify, remove the option to export with the usual encoding.
+
+Run `python ai_baseon_c/tools/convert_model.py model.pth --precision int8 --full-range-relu --plan` to check the budget. Replace `--plan` with `--output-dir build/full` to export. Check `full_range_relu.edges` and `correction_bytes` in the manifest for the selected connections and extra constant storage. Rounding and latency can change. Compare both versions on the same inputs against the same floating-point reference and task metrics. The option is off by default.
 
 <a id="int16"></a>
 One million densely stored weights require about 4 MB in FP32, 2 MB in INT16 or 1 MB in INT8, before scales, biases and code. A narrower type does not change the number of model parameters. INT16 uses wider accumulators because three full-scale same-sign products can exceed INT32. INT16 cannot be combined with `--integer-rescale`.
@@ -354,6 +439,7 @@ The graph exporter treats an output channel of a convolution or one row of a lin
 | `--weight-scaling` | Studio | What it does |
 |---|---|---|
 | `maxabs` | Maximum absolute value | The default maps the largest magnitude to the signed limit, 127 for INT8 or 32767 for INT16, with a small positive scale floor. |
+| `dc` | DC response protection | Try three row scales on the host. Accept changes only if neither weight MSE nor the error for a constant input increases relative to MaxAbs. No calibration or additional device parameters. Check end-to-end accuracy. |
 | `mse` | Minimum MSE | By default, try 101 scales from 50% to 100% of the maximum-based scale. Choose the smallest mean squared weight error. Larger outliers may clip. |
 | `refine` | Least-squares refinement | Start from the MSE search. For fixed codes, try $s=\sum_j w_j q_j/\sum_j q_j^2$ when the denominator is positive. Re-encode and retain improvements for up to eight iterations. |
 
@@ -380,7 +466,21 @@ $K$ counts fractional bits of the coefficients. For $m_c=0.25$, $K=16$ encodes t
 
 Use one override at a time. These controls apply to eligible INT8 connections. Requesting integer requantization on a graph with no eligible connection produces a diagnostic. A compatible subgraph may use integer lookup tables for nonlinearities and scaled integer arithmetic for branches. An unsupported consumer, incompatible scale or final score can still require a floating-point boundary.
 
-In `manifest.json`, inspect `q28.paths` and `q28.scale_preserving_nodes`. Zero padding, reflection, replication, circular padding, axis permutations and negation can operate on signed bytes when the tensor shares one symmetric scale and every branch ends at a compatible convolution or linear layer. A nonzero constant fill or a reader requiring per-channel input scales can break this path.
+**Use a third-party model.** Supply the graph and its weights. If you have the original PyTorch model, load the weights in a trusted environment, call `model.eval()` and capture the deployment shape with `save_graph_checkpoint(model, sample.float(), "network.pth")`. You can also import a supported ONNX graph. A bare `state_dict` usually omits strides, pooling and branch connections. Changing the filename or specifying an input shape cannot recover them.
+
+The planner uses operators, dependencies, shapes, data types and resource limits. Under the default dynamic INT8 policy, a convolution and its private activation can run together even if the file places an independent convolution between them. The planner preserves shared values and the input order of sums and concatenations. You do not need to select a network family.
+
+**Check the exported plan.** In `manifest.json`, inspect `graph_optimizations.conv_epilogues` for fused operations, `q28.integer_operators` for integer nodes and `q28.float_boundaries` for reasons to return to floating point. When `optimization.operator_order` is present, compare the two plans and read `selected` and `reason`. The zero-based `source_indices[i]` maps execution slot `i` to the original node. Other optimizations can still apply when this section is absent. Moving a quantization boundary can change rounding. Check outputs on independent samples and measure latency on the target.
+
+**Choosing a schedule for branches.** Start with full dynamic INT8 and Balanced. In `optimization.branch_fusion`, `selected` describes the final choice. Under `baseline_routes_and_trials`, `routes` records how the original plan handles Add, Mul and Concat. The edges in `encode_edges` share a single observed maximum across float inputs. In `pools`, a block size of 8 means that eight convolution channels are computed and pooled immediately. A zero means that branches are pooled separately in the original channel order. Compare `original_bytes`, `candidate_bytes` and `reason`. Early rejections have no candidate size.
+
+For a tight memory limit, compare Balanced and RAM. Explicit Cortex-A35 with Speed favors contiguous pooling. On Cortex-M7, `dynamic_m7_gate` lists broadcast products eligible for specialization. Compiler options and the current frame's multiplier determine whether the integer fast path runs. The generic integer kernel handles other cases. To check the original layout, use Manual with the same quantization settings.
+
+Inspect `q28.paths` and `q28.scale_preserving_nodes` for integer connections. Zero padding, reflection, replication, circular padding, axis permutations and negation can operate on signed bytes when the tensor shares one symmetric scale and every branch ends at a compatible convolution or linear layer. A nonzero constant fill or a reader requiring per-channel input scales can break this path.
+
+**Trace continuous INT8 transfers.** For a dynamic integer graph, inspect `memory.q28.segments` in the plan or `q28.segments` in the manifest. Each connected segment lists `transfers` from a `producer` via its fused `output` to all `readers`. A true `per_channel` means the connection carries a scale for each channel. The `logical_bytes` count includes a tensor shared by two branches only once. It describes encoded values and cannot predict peak RAM, bus traffic or latency. The final reader may still emit floats. The field is omitted when there are no dynamic integer transfers.
+
+Planning and export in the lightweight CLI and MCP return an `integer_segments` summary. The `count`, `transfers` and `logical_bytes` fields give the number of segments, number of transferred tensors and total logical bytes. Use the full `convert_model.py --plan` report or the exported manifest for individual nodes.
 
 For calibrated activation tables, `q28.lookup_entries` counts logical grid points and `q28.lookup_storage_bytes` counts stored bytes. Tanh and Abs each cover 1,023 points with a 512-byte table. Check the linked image for code size and alignment costs.
 
@@ -393,6 +493,76 @@ python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/normalize
 In `manifest.json → integer_rescale` check `selection`, `fraction_bits` and `signed_dot_bound`. A null fractional-bit count indicates runtime normalization where applicable. Dynamic channels can adjust precision to protect tiny nonzero multipliers and prevent overflow. Check predictions and latency before choosing an override.
 
 The terminology follows the affine scale and zero point in the [LiteRT quantization specification](https://developers.google.com/edge/litert/quantization/quantization_spec) and the fixed-point multiplier and shift described by [Jacob et al., CVPR 2018](https://arxiv.org/abs/1712.05877). The three menu options and range protections are specific to AI4C Tool.
+
+### Dynamic range search
+
+For a first deployment, keep **Dynamic · Per sample** and **Full · Current input**. Static activation scales require representative calibration inputs. The three dynamic policies below use the same peak definition and no previous frames. Select one in Studio under the memory and kernel settings or use `--peak-policy` (`peak_policy` in Python).
+
+| Policy | Behavior |
+| --- | --- |
+| `full` (default) | Measure every channel of the current input before encoding. Compatible AArch64 NEON kernels can reuse released storage on the second pass. |
+| `certified` | Skip redundant range probes only when a bound proves they cannot change the peak. Applies to selected 1×1 and pooled 3×3 convolutions. Selected depthwise layers also require a version 2 profile. |
+| `predict` | Predict the scale from the retained prefix of a partially replayed 1×1 projection. Verify all remaining extrema before saturation. A miss discards provisional codes and replays the full layer once. Frequent misses can be slower. |
+
+On Cortex-M7 with DSP and room for additional code, try `--optimize speed` while keeping `full`. Selected 1×1 projections may share input loads across two output channels. Check `dynamic_pointwise.m7_pair` for candidates and confirm the linked size and stack high-water mark on your target. Change `--peak-policy` separately to isolate the effect of prediction.
+
+```sh
+python ai_baseon_c/tools/convert_model.py model.pth --plan --precision int8 --integer-rescale --ram-budget-bytes 65536 --peak-policy predict
+```
+
+Replace the example RAM limit with your budget and `--plan` with `--output-dir build/predict` to export. In `manifest.json` check `peak_policy` and `peak_search.predicted_layers` or `peak_search.certified_layers`. These identify compiled candidates. An empty list means full measurement. Backend restrictions can also disable a path. Replay counts include the worst-case retry. Do not shrink RAM just to trigger prediction. The optional modes require single-run dynamic INT8 graphs without calibration, output matching or projection fusion.
+
+<a id="replay-profile"></a>
+### Optional target measurement for recomputation
+
+A dynamic INT8 depthwise convolution first finds its output range. Saving the dot products avoids a second convolution. Computing them again can avoid writing and reading a large temporary buffer. The faster option can change when you move the workspace.
+
+**Standard exports need no setup.** To measure a target once, use the same compiler flags, cache configuration and workspace placement as the intended deployment. The result can be reused across models without training data, a memory map or bandwidth settings.
+
+1. Run `python ai_baseon_c/tools/convert_model.py --replay-probe --output-dir build/probe` with a new destination. Compile the generated C99 `model.c` separately from your application model.
+2. Place the probe workspace in the intended memory. Supply a monotonically increasing 32-bit timer. One measurement must take at least one tick and fewer than $2^{31}$ ticks. Minimize background activity. The probe warms up each arm and measures both orders.
+
+```c
+#include "probe.h"
+
+static ai_model_workspace_t arena;
+static uint32_t record[AI4C_PROBE_WORDS];
+
+extern uint32_t read_ticks(void);
+
+/* Read the record with your debugger or transport after success. */
+int measure_memory_cost(void)
+{
+    return ai4c_probe(&arena, read_ticks, record, AI4C_PROBE_WORDS);
+}
+```
+
+3. Only on a zero return value, save the 64 little-endian words in order as a 256-byte binary file. Use the following commands or pass `replay_profile="device.bin"` to `convert_checkpoint`.
+
+```powershell
+python ai_baseon_c/tools/convert_model.py model.pth --plan --replay-profile device.bin
+python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/network --replay-profile device.bin
+```
+
+**Read the result.** In `manifest.json`, `replay_cost.layers` lists `replay` for additional recomputation, `peak_replay` for a bounded peak search, `retain` for saving the sums or `preserve` for an unchanged schedule. `private_layers` identifies dedicated kernels. No timer or probe is linked into the deployment.
+
+Add `--peak-policy certified` to enable bounded depthwise search with a version 2 record. The record alone keeps full range measurement. Check `replay_cost.bound_table_bytes` for read-only storage and verify linked size and stack separately.
+
+**Check partial replay.** Look for `suffix_schedule.method` in each affected buffer under `q28.dynamic_buffers`. If a hardware profile was used, also check `replay_cost.suffix_layers`. The compact CLI and MCP summaries include the requested policy and selected layer counts under `peak_search`. A zero count means the ordinary path was retained. Counts describe the plan and cannot predict how often a trial will succeed at run time.
+
+| Method | Effect |
+| --- | --- |
+| `positive_window` | For 3×3 convolutions with max pooling, use nonnegative inputs and weight signs to skip redundant range scans. |
+| `plane_bound` | Check a 1×1 convolution against the current frame’s range for each input plane and reuse released storage. |
+| `repack` | Keep the original peak scan. On the second pass, reuse space released by compression to compute and encode one output plane at a time. |
+| `auto_repack` | Use the same storage on eligible AArch64 NEON builds, leaving other backends unchanged. |
+| `predict` | Check the provisional step and repeat at most once. `max_repeated_channels` includes the prefix. |
+
+Missing fields mean that the original path remains active. This can happen when all sums fit, the profile is unsuitable, buffers overlap, or a Flash limit applies. The workspace already includes reused bytes. Check stack use and linked size separately.
+
+**Check memory use.** With `replay_cost.record_version` 2, the converter tries to reclaim storage for sums that will be recomputed in full. It reports `prior_workspace_bytes` and `reclaimed_bytes` only if the verified layout cuts total workspace by at least 5%. Version 1 records still work and keep the layout during this selection step. Update both the C source and header after export. Use `ai_model_workspace_size()` to allocate each instance. Check the final linked size because a dedicated kernel may add code.
+
+**Scope.** The CLI and Python option requires a single-run dynamic INT8 graph and enables integer rescaling. Use balanced, speed or manual optimization with projection fusion off. Only eligible 3×3 depthwise convolutions with ReLU and safe input lifetimes are considered. Corrupt files and incompatible explicit targets are rejected. Automatic targeting cannot detect a changed workspace location. Remeasure after changing the target, clocks, compiler, cache or memory placement. Omit this option when a representative measurement is unavailable.
 
 <a id="depthwise-quantization"></a>
 ### Depthwise convolution
@@ -428,6 +598,33 @@ Use finite, preprocessed floating-point data or `uint8` codes matching the expor
 
 <a id="joint-ptq"></a>
 <a id="weight-matching"></a>
+<a id="graph-algebra"></a>
+### Fuse adjacent operators
+
+**With weights only**, select dynamic INT8 and a single invocation, then enable **Fuse affine regions without samples** for a feed-forward graph. This is off by default. It requires no training data, calibration data or host C compiler. Keep it off if decisions must stay identical.
+
+```sh
+python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/projections --precision int8 --projection-fusion --optimize speed --bundle-runtime
+```
+
+Candidates include consecutive linear layers, a convolution followed by a unit-stride pointwise projection, aligned branches added at the same resolution, and a global average after a pointwise convolution. The converter can average first and project once. A nonlinear activation between these operators blocks the rewrite. The planner checks channel groups, sampling, single-use intermediates and parameter ownership.
+
+Each candidate must fit the budget. Parameter bytes, aligned workspace and estimated MACs including replay must each stay flat or decrease. The normal MAC threshold is 5%, or 2% with a global mean move. A 10% reduction in parameter bytes or workspace can also qualify. Measure latency on the target. Export fails if neither plan fits. Check `projection_fusion.selected` and `reason` in `manifest.json`. The `changes` list can describe a rejected candidate.
+
+Optional `--verify-data eval.npz` uses GCC to compare the export with FP32 C from the **original graph**. It does not select the graph. Evidence is recorded as `structure_only`, `unlabelled` or `labelled`. See `acceptance` for measured error, task metrics and any threshold decisions. Measurements without limits have status `measured`.
+
+**With calibration samples**, use the following search instead. The two options are mutually exclusive.
+
+For a single-output, feed-forward graph in dynamic INT8, select **Tune with training data → Fuse linear layers and convolutions**. This replaces the dynamic parameter search. The converter checks adjacent linear maps and a regular 1D or 2D convolution followed by a unit-stride, zero-padding-free pointwise convolution. It can cross identities and one compatible inference BatchNorm. It preserves nonlinearities, branch points and tied parameters.
+
+```sh
+python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/fused --precision int8 --calibration-method algebra --calibration-data train.npz --verify-data eval.npz --bundle-runtime
+```
+
+Use native GCC and at least 16 independent examples. Shuffle class-ordered data before applying a sample cap. Every fourth input is reserved for review. Keep a separate file for final verification. Supply optional `labels` or regression `task_targets`. Grouped calibration and streaming are unsupported in this mode. Leave fusion off if you need bit-identical INT8 output.
+
+Planning shows the original graph. Read the deployed sizes in `analysis.json` from Studio. In `manifest.json`, inspect `graph_algebra.trials` and `selected`. Trial zero is the original. Without timings, the tool estimates work from MAC counts. To select by real P95 cycles, use `--profile-candidates`, measure the programs in `benchmark.zip` under identical conditions and fill in `profile.json` including linked bytes and peak stack. Repeat the export in a new directory with `--device-profile profile.json` instead of the first flag. Only the profiling workflow considers folding BatchNorm throughout the graph. Keep separate measurements per device and build.
+
 ### Improve dynamic INT8 using training samples
 
 In **Quantization and calibration**, enable **Tune with training data**. Start with **Search dynamic INT8 settings**. Leave **Allow static activation ranges** unchecked to require dynamic activations. The host compiles and runs candidates. GCC must be on PATH. Start with at least 16 representative inputs and a separate validation set.
@@ -465,7 +662,62 @@ The distinction between calibration and scale granularity is discussed in [Wu et
 
 ### Compare pruning candidates
 
-General operator graphs can be quantized directly. Prune and fine-tune a custom graph in its training project, then capture it again. Studio offers structural pruning only for recognized classifier layouts with known layer dependencies.
+**General operator graphs.** For existing sparse weights, export with dynamic INT8, MaxAbs and **Minimize constant storage**. Look for `indexed_pointwise` in `manifest.json`. Its `layers` section lists original and retained input widths and executed dot-product MACs. The savings in `saved_bytes` include index costs. The exporter keeps all nonzero INT8 coefficients. Dense layers remain supported.
+
+The Python API offers three ways to change a graph before export. Put `ai_baseon_c/tools` on `PYTHONPATH`. The desktop app accepts the resulting checkpoint. Its built-in structured pruning controls remain limited to the sequence classifiers listed below.
+
+1. **Keep a fixed mask while fine-tuning.** Use a `groups=1` pointwise convolution. With `2:4`, four output rows share two retained inputs per group of four. `block50` removes half of the 4×4 blocks. The lighter `3:4` and `block25` masks usually retain dense execution.
+
+```python
+import torch
+from model_converter import pointwise_mask
+
+mask = pointwise_mask(conv.weight, pattern="2:4")
+with torch.no_grad():
+    conv.weight.mul_(mask)
+# Repeat the masked update after every optimizer.step(), then capture the model again.
+```
+
+2. **Narrow an SE inverted residual block.** Supply a `torch_graph_v1` checkpoint and representative preprocessed floating-point inputs in `[N,C,H,W]` order. Labels are optional. Provide a new destination. Use `device="cuda"` only with an available CUDA installation. CPU is the default.
+
+```python
+from model_converter import prune_bottlenecks
+
+report = prune_bottlenecks(
+    "image.pth", "image_small.pth", "train_inputs.npy",
+    amount=0.125, max_samples=128,
+)
+print(report["blocks"])
+```
+
+The permitted removal fraction is 0.0625 to 0.25. The count is rounded down to a multiple of eight in each eligible block. Only isolated, shape-compatible Hardswish and SE expansions are accepted. Conversion reports an error when none qualify. An input file can be `.npy` or `.npz` with an `inputs` array. Lists of shards are supported. Check accuracy on separate data and measure latency, linked size and stack on your target.
+
+3. **Search dense, sparse and physically narrower variants.** This opt-in Python path requires labeled samples and a native GCC on PATH. It fits weights and compiles multiple candidates. Use ordinary export when the existing scores must be preserved. Model Studio can open the resulting `selected.pth`.
+
+```python
+from model_converter import PruningPolicy, convert_pruned_checkpoint
+
+policy = PruningPolicy(
+    processor="cortex-a35",
+    parameter_bytes=2_540_000,
+    workspace_bytes=453_900,
+    max_top1_drop=0.025,
+    max_relative_l2=0.225,
+)
+report = convert_pruned_checkpoint(
+    "image.pth", "image_deploy",
+    fit=["train_a.npy", "train_b.npy"],
+    validation="selection.npz", policy=policy,
+)
+print(report["selected"], report["parameters"], report["workspace"])
+```
+
+- Select `cortex-a35` or `cortex-m7` for the cost prior. Configure the target compiler and NEON or DSP separately. The search covers only [profiled shapes and private edges](algorithms.md#joint-pruning). It accepts a single NCHW `torch_graph_v1` input with one `[1, classes]` output. Export uses dynamic INT8, row-wise MaxAbs, integer rescaling and `optimize="flash"`.
+- Use one to sixteen files of preprocessed floating-point training inputs for `fit`. The converter reads up to 512 rows in file order. Supply a separate `.npz` with floating-point `inputs` and integer `labels` for `validation`. Use an even count from 32 to 512, subject to tensor-size limits. Make both halves representative. The first ranks candidates, the second can only veto. Keep a separate test set.
+- The byte limits apply to parameters and one workspace. Budget code, I/O and stack separately. The example permits a drop of 2.5 percentage points in Top-1 and a relative L2 change of 22.5% in scores against the original dynamic INT8 model. These are example limits on validation data.
+- The destination must be new. It receives C sources, `selected.pth` and `pruning.json`. Check `selected` for node indices, method and nominal removal fraction. Check `indexed` for actual sparse execution. An empty selection preserves the original when it fits. No package is published when all verified options exceed the limits. The input checkpoint stays untouched.
+
+#### Compare candidates in Model Studio
 
 1. Under **Compress and validate**, record the original model's results on independent data.
 2. Select a method and a target reduction. A structured percentage applies to each eligible layer, with at least one unit retained. The overall parameter reduction will vary.
@@ -479,7 +731,14 @@ General operator graphs can be quantized directly. Prune and fine-tune a custom 
 | Pruning and distillation | Uses the original model's soft predictions to fit the smaller model. Provide at least eight training examples. |
 | Taylor and reconstruction / Channel reconstruction | Uses calibration inputs to estimate sensitivity or restore outputs. Channel reconstruction requires the supported built-in CNN. |
 | CNN classifier SVD | Factorizes consecutive linear layers with no intervening nonlinearity. The available rank limits compression. |
+| Merge classifier · optional group pruning | For a built-in 1D CNN with consecutive linear layers and fewer classes than hidden units. Dynamic INT8 can bypass an intermediate quantizer. |
 | Unstructured pruning | Zeros selected weights. Dense arrays and dense MAC counts stay the same. |
+
+**Merge only.** With this method selected, entering `0` still merges the two layers. Start with dynamic INT8 and per-row MaxAbs weights. Removing the intermediate quantizer can change both scores and decisions. Restore the original if exact agreement is required.
+
+**Reduce storage further.** Restore the original, then try `12.5` to remove one eighth of the eight-feature groups, rounding the group count down. Use 16–128 representative training examples and a separate validation set. Group pruning requires at least two complete groups, no remainder, and no ECA or global average pooling. Gathering features costs time. Measure latency as well as storage.
+
+Check `int8_classifier` in `manifest.json`. The layout is `projected` for one dense projection or `shared8` for bitmap packing. The field `stored_columns` counts active columns. FP32 and static INT8 retain the two layers in the candidate. Keep the full candidate checkpoint with its metadata. Check the exported C scores and per-class recall before deployment.
 
 <a id="platforms"></a>
 ## 8. Compile for an embedded target
@@ -511,7 +770,7 @@ Enable C99 in Keil or use `-std=c99` in GCC. Start with strict floating-point be
 <a id="portable-c99"></a>
 ### Use the same C99 source on different processors
 
-Under **Quantize and export → CPU core or ISA**, choose **Portable C · Scalar** or add `--runtime-target portable` to the export command. Compile the same package in C99 mode for each processor. Choose **Auto-select backend** to let the library enable DSP or NEON kernels based on target compiler flags.
+Under **Quantize and export → Auto or select a processor**, choose **Portable C · Scalar** or add `--runtime-target portable` to the export command. Compile the same package in C99 mode for each processor. Choose **Auto · select at compile time** to let the library enable DSP or NEON kernels based on target compiler flags.
 
 Keep your current package when upgrading. Export to a new directory using the same model, input contract and calibration data. Compare outputs on the same independent samples, then replace `model.c`, `model.h` and any bundled `runtime/` together. The input format, quantization settings and workspace API stay the same.
 
@@ -520,6 +779,25 @@ Keep your current package when upgrading. Export to a new directory using the sa
 - `portable` disables explicit ISA acceleration in the library. Set the target compiler flags to match the actual FPU, DSP and vector capabilities. Leave compiler-provided macros unchanged.
 
 For a static INT8 channel multiply, one gate value may be reused across an entire plane. The optional `channel_gates.broadcast_input` field in `manifest.json` maps each multiply to its gate source. For example, a key of 11 and a value of 10 mean that node 11 reads its gates from node 10.
+
+### Check dynamic INT8 pointwise convolution
+
+Select dynamic INT8 and a speed build. Choose automatic targeting, Cortex-M7 DSP or little-endian AArch64 NEON. No calibration samples or manual weight packing are required. With automatic targeting, use the compiler flags for the actual instruction set. If the M7 project does not identify the core, define `NN_GRAPH_M_CORE=7` for `model.c` and enable DSP support in the compiler.
+
+In `manifest.json`, look for `dynamic_pointwise`. The lists `m7_pair` and `a64_panels` identify candidate nodes. The `planned_groups` entry estimates group counts for the retained channels on the first pass. For example, `{"4": 2, "3": 1}` covers 11 channels in two groups of four and one group of three. See `q28.dynamic_buffers` for the channels that require recomputation. The final path depends on the build, arithmetic bounds and available space. When the section is absent, the standard kernels apply.
+
+Zero `workspace_extra_bytes` means the kernels reuse planned space. Do not allocate `dynamic_neon.quad_panel_bytes` a second time. The call stack and linked size may grow. To exclude these specializations, set an explicit stack or Flash budget before export. Check the stack high-water mark with the production compiler flags. See the [workspace derivation](algorithms.md#dynamic-pointwise).
+
+**How can I reduce input rearrangement on AArch64?** Check `dynamic_neon.input_reuse` in the dynamic INT8 export's `manifest.json`. When possible, the producer writes codes in the order the next 1×1 convolution needs. Other eligible layers may pack their inputs on the consumer side. The two switches are independent.
+
+| Manifest field | Deployment behavior | Disable separately |
+|---|---|---|
+| `direct_layouts` | The encoder interleaves adjacent channels. `channel_block` gives the group size, 2 or 4. `in_place` uses their original slots. `contiguous` borrows free space in the existing arena. `tail_bytes` stay in planar order. | `-DNN_GRAPH_USE_DIRECT_LAYOUT=0` |
+| `candidates` | The consumer packs inputs into unused output space. Only this path uses `enabled_by_default`. `repeated_interleave_bytes` estimates the amount of repeated rearrangement avoided. | `-DNN_GRAPH_USE_INPUT_PANEL=0` |
+
+Keep the same public input, output and workspace. The `borrowed_bytes` are already included in the arena. Compiler flags and the target ISA determine which candidates run. If code or stack space is tight, disable direct writes for `model.c` first. Keep other flags fixed and compare scores, latency, linked size and stack usage on the same inputs. Set both switches to zero to disable both paths. No action is needed if these fields are absent.
+
+**How do I check Cortex-M7 projection layouts?** In `manifest.json`, `dynamic_m7.transpose_offsets_bytes` lists reserved transpose locations by consumer node. If the consumer also appears in `m7_direct_layout.edges`, a gate can write the channels for each position directly into the projection panel. `offset_bytes` is relative to `arena`. The workspace already includes `panel_bytes`. The two backends can reuse the same addresses. To isolate the effect of direct writes, compile `model.c` with `-DNN_GRAPH_USE_M7_FEED=0`. The consumer can still transpose its input and use DSP instructions. Compare scores, linked size, and stack usage on the same inputs.
 
 <a id="arm-static"></a>
 ### Check the Arm paths for a static INT8 graph
@@ -534,7 +812,17 @@ For a static INT8 channel multiply, one gate value may be reused across an entir
 <a id="arm-targets"></a>
 ### Arm CPU, integer backend and floating-point ABI
 
-Use automatic selection if the target project supplies suitable architecture flags. Select portable scalar C for a common baseline. Select an explicit core and features only after checking the actual processor. A CPU family name alone may leave optional units unspecified.
+Choose **Auto or select a processor** in the export pane.
+
+| What you know | Action | Output |
+|---|---|---|
+| Your build already supplies architecture flags | Keep **Auto · select at compile time** (`auto`) | The converter checks shapes. The target compiler enables compatible kernels. Recompile the same C package for each processor. The desktop CPU and USB devices do not determine this choice. |
+| You know the target core | Select it and check the integer, FPU and ABI options | The package records target-specific hints and build flags. Match these to the actual hardware and libraries. |
+| You can time a dynamic INT8 graph on Arm | Export with `auto`, then choose **Tune on Arm measurements…** | Generate trials, time them on the device and import the evidence. Link the selected `model.o` with its matching header. Studio does not program the board. |
+
+For graphs, inspect `backend_schedule` in `manifest.json`. The Arm scheduling command reports `compiled_dispatch` in `schedule.json`. It includes the backend, M-series hint and compile-time gates. A layer may still use another path because of shape, memory or tail constraints.
+
+For Cortex-M4 and M7, the graph uses an explicit `NN_GRAPH_M_CORE` (4, 7 or generic 0) before a CMSIS `__CORTEX_M` visible to `model.c`. Without either hint, an Armv7E-M build with DSP and double-precision support can use M7 scheduling unless optimizing for size. Single-precision M4 and M7 builds can have identical feature macros. Generic DSP remains available in that case. A hint never grants instructions outside the target ISA.
 
 - On Cortex-M4, M7 and M33, DSP and the FPU are separate settings. A scalar integer backend can still use hardware floating point. Check single versus double precision on M7.
   To benchmark [dynamic INT8 convolution and requantization on M4](algorithms.md#m4-dynamic), export an INT8 graph for Cortex-M4 with DSP. Build `model.c` with Arm GCC 8 or later and the project's floating-point ABI. Rebuild with `-DNN_GRAPH_M4_DYNAMIC=0` for a baseline that keeps other DSP kernels. Use identical inputs, clock, memory placement and optimization level. Both `--optimize flash` and `-Os` already disable this optimization.
@@ -564,6 +852,8 @@ python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/rv32 --ru
 <a id="deployment-budget"></a>
 ### Enforce memory limits
 
+With `--optimize speed`, eligible dynamic INT8 pointwise kernels reuse existing sums to process multiple output channels. A parameter array cap still permits this path. An explicit stack reservation must be at least 8,192 B. A device Flash limit keeps the conservative path. Check the linked size and stack high-water mark even when the workspace is unchanged.
+
 Choose **Model limits** for the amount left for inference alone. Choose **From device capacity** for total available RAM or Flash. Enter KiB in Studio and bytes on the command line or through MCP. Leave an unknown device capacity blank.
 
 ```sh
@@ -571,6 +861,17 @@ python ai_baseon_c/tools/convert_model.py model.pth --plan --device-ram-bytes 65
 ```
 
 The planner subtracts reserved space, the total stack allowance and additional float I/O buffers before selecting kernels. If a model-only limit is also given, the tighter constraint wins. Keep the same options for export. Inspect `resources` in the plan or manifest.
+
+For dynamic INT8 with a RAM limit, inspect `q28.dynamic_buffers` in `manifest.json`. A `sum_storage_bits` value of 16 or 24 means the exporter proved a lossless range for pooled sums. The MACs still use INT32. Compare `recomputed_channels`, `extra_macs` and workspace at equal budgets. The base plan gives a conservative replay count. Actual work depends on the input. Two optional records explain how the runtime uses the existing buffer without extra calibration.
+
+- `adaptive_rows` counts channels. A record holds one pooled row or one spatial plane. `plane_scan` indicates that a complete plane is scanned before compression. `retained_channels` is the guaranteed count. `max_retained` and `max_replay` bound the retained and recomputed channels respectively. `narrow_bytes` and `wide_bytes` give the record sizes.
+- `adaptive_matrix` counts dot products for a constant-weight projection. The prefix may end partway through a row. `capacity_bytes` is borrowed from the output, so `accumulator_bytes` may be zero. `min_retained` and `max_retained` bound the number of values saved. Each dot product has `terms` inputs.
+
+Check program and stack size separately. The codec cost in `q28.planning` is an estimate in MAC equivalents. Leave the RAM limit unset when memory is ample.
+
+Some SiLU and Hardswish layers reuse consumed scratch space for a 256-byte lookup table. Each table uses the current activation scale. Check linked code size and stack usage separately, even when workspace size stays the same.
+
+Look for `post_gate_table` on a SiLU layer in `q28.dynamic_buffers`. Eligible Cortex-M7 DSP and AArch64 NEON builds use compact integer thresholds. Compile `model.c` with `-DAI4C_COMPACT_SILU=0` for full thresholds or `=1` to try compact thresholds on another binary32 target. Keep the separate interpolation option `AI4C_APPROX_SILU` off for exact code comparisons.
 
 - Known RAM equals all aligned workspaces, persistent states, float input and output arrays, application reserves and the stack allowance, minus I/O already included in application reserves. Each concurrent instance owns its buffers. Counts are totals across instances. The default float API uses four bytes per element even with INT8 weights.
 - Use `--reuse-input` or `--reuse-output` only for application buffers already counted in reserved RAM. Input, output and workspace still require disjoint storage. An unspecified stack allowance leaves peak stack use unknown.
@@ -581,6 +882,8 @@ The planner subtracts reserved space, the total stack allowance and additional f
 - **Flash budget** covers model arrays. Reserve space for executable code, libraries, read-only application data and alignment separately.
 - **RAM budget** covers the configured contexts. For `--usage stream`, include persistent state. Use `--instances` for concurrent contexts. They may share read-only constants. Reserve the input, output, stacks, interrupts and other tasks separately.
 - **Contiguity** matters. A workspace must fit in one available region. If memory is fragmented, optionally supply sizes using repeated `--ram-region`. The planner does not concatenate separate banks into one buffer.
+
+For dynamic INT8, the converter checks whether adjacent convolutions can share storage for partial sums and final codes. The export manifest lists tiled pairs under `dynamic_pipeline.channel_pairs`. If present, `head_gap_bytes` reports a temporary loan to the first layer. Both are already reflected in the workspace size. Do not subtract them again. Compare runtime stack usage and linked firmware size separately. The original scale boundaries still apply.
 - Confirm `deployment_budget` and target `sizeof` checks, then examine the linked ELF or map file. The compiler's actual alignment and the firmware's stack use matter.
 
 ```sh
@@ -618,6 +921,23 @@ For an existing package, `python ai_baseon_c/tools/convert_model.py --schedule b
 In `schedule.json`, inspect `hardware.dense_layers` for the default number of simultaneous outputs and the input block size. Joint planning records this separately for each layout. Candidate switches can change these defaults. For a fixed export, add `--mix-layers` to both runs to compare individual projection changes. Convolution window overrides use the M4 and M7 DSP profiles. Turning off layer comparisons still allows whole-model alternatives.
 
 Once you supply valid timings, joint planning selects the fastest eligible median by default. The option `--latency-slack-pct 3` lets the planner minimize Flash and then RAM among candidates whose median and p95 are both at most 103% of the fastest candidate's corresponding values. The allowed range is 0–5. Compare `measurement.fastest` and `selected` and confirm the result on independent inputs.
+
+<a id="measured-kernels"></a>
+#### Choose a whole-graph kernel from board measurements
+
+In **Tune on Arm measurements…**, use the same auto package, compiler, core and budgets for both steps, with separate output directories. Check `flags.rsp` against your hardware and ABI. Presets cover Cortex-M4, M7, A7, A9, A35 and A53. For other combinations, compile the C package with your project flags and measure it in your own build.
+
+Packing and reduction can outweigh parallel arithmetic on small layers. Use `--compare-kernels` on a bundled, auto-target dynamic INT8 graph with integer rescaling. Choose `O2` or `O3` and run this comparison separately from `--mix-layers`. Replace `m7` with `a35` for an AArch64 Cortex-A35. If needed, pass the same `--compiler` path to both commands.
+
+```sh
+python ai_baseon_c/tools/convert_model.py --schedule build/net --core m7 --compare-kernels --emit-trials --output-dir build/trials
+python ai_baseon_c/tools/convert_model.py --schedule build/net --core m7 --compare-kernels --timings build/trials/timings.json --output-dir build/chosen
+```
+
+1. Run the first command. Without timings, `auto` keeps the default in this mode. Link each distinct trial object separately. On M4, M7, A35 and A53, `scalar` restricts the instruction set and disables automatic vectorization while retaining the floating-point ABI. `portable` allows compiler vectorization. `separate` splits only optional pipelines. `planar` disables applicable input panels or direct feeds. `panel` tests interleaved packing when the default retains planar input. The template lists the available alternatives.
+2. Copy `timings.template.json` to `timings.json`. Keep the `ai4c_arm_reloads_v1` format and compilation identities. Fix the clock, memory placement, compiler and ordered inputs. Reload candidates once in forward order and once in reverse. Set `cores` and fill `loads[reload][core]` with an independent capture containing its raw `sha256`, measured `stack_bytes` and `cycles`. Set `clock_hz` to the CPU frequency. For a peripheral timer, set `counter_hz` to the number of ticks per second. A missing or null value means one tick per CPU cycle. Enter raw ticks in `cycles`, using the same counter throughout. Each row contains three timed calls on one frame after warm-up. Provide at least five frame medians across both loads per candidate and use a diverse input set.
+3. Record `image_bytes` as separately linked model `text+data` including parameters. Supply ELF, input and output hashes. Check every output byte against host C, verify repeatability and guard bytes, and confirm that cycle counts did not wrap. The collector is responsible for matching hashes to raw data. Optional `limits` cap linked bytes, observed stack or workspace plus stack. Leave unused fields `null` and reserve extra space for interrupts, callers and I/O.
+4. Run the second command. Inspect `measurement.shortlist` and `selected` in `schedule.json`. A feasible default is replaced only if all per-load and per-core means beat its best mean, the average falls by more than 1%, the median falls by at least 2%, p95 rises by at most 1% and at least 60% of paired observations improve. If the default exceeds the measured limits, selection is restricted to feasible objects. Link `build/chosen/model.o` with the matching header and recheck on separate inputs. Remeasure after changing clocks, toolchain or memory layout.
 
 <a id="c-api"></a>
 ## 9. Call the model from C

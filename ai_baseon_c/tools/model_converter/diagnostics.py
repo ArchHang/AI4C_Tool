@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 import math
-from pathlib import Path
 import shutil
 import tempfile
+from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
-
 from ai4c_version import VERSION
+
 from . import host_check, stream_samples
 from .deployment import DeploymentOptions, DeploymentPlan, plan_deployment
 from .emitter import emit_resolved
@@ -61,9 +61,9 @@ def _times(root: Path, plan: DeploymentPlan, samples: int) -> np.ndarray:
 
 
 def _latency(times: np.ndarray, samples: int) -> dict:
-    return dict(unit="us", samples=samples, rounds=len(times),
-                median_us=float(np.median(times)), min_us=float(times.min()),
-                max_us=float(times.max()), scope="host_batch_mean", warmup="capture_then_adaptive")
+    return {"unit": "us", "samples": samples, "rounds": len(times),
+                "median_us": float(np.median(times)), "min_us": float(times.min()),
+                "max_us": float(times.max()), "scope": "host_batch_mean", "warmup": "capture_then_adaptive"}
 
 
 def benchmark(plan: DeploymentPlan, package: Path, work: Path, data: Path) -> dict:
@@ -111,8 +111,8 @@ class _Observer:
             final -= 1
         count = math.prod(nodes[final]["shape"])
         op = nodes[index]["op"]
-        segment = dict(index=index, end=final, name=nodes[final]["name"], op=op,
-                       elements=count, storage="timing_only")
+        segment = {"index": index, "end": final, "name": nodes[final]["name"], "op": op,
+                       "elements": count, "storage": "timing_only"}
         self.segments.append(segment)
         # Pools can write compacted or redirected codes, and channel tiling can
         # leave only a partial tensor in memory. Never decode these as floats.
@@ -136,7 +136,9 @@ class _Observer:
                 step = f"&workspace->q28_step[{plan.scale_slots[scale_index]}]"
             segment["step_count"] = domains
             # The unsigned ReLU head stores [0,255] shifted into signed bytes.
-            segment["zero_point"] = -128 if scale_index == plan.unsigned_head else 0
+            unsigned = (scale_index == plan.unsigned_head
+                        or scale_index in plan.relu_grids.values())
+            segment["zero_point"] = -128 if unsigned else 0
             pointer = f"(const int8_t *)(const void *)(workspace->arena + {offsets[index]}u)"
             after += f"\nai4c_probe_i8({pointer}, {count}u, {step}, {domains}u);"
             size = count + 4 * domains
@@ -228,9 +230,9 @@ def _errors(actual: np.ndarray, expected: np.ndarray) -> dict:
             if diff[j] > maximum:
                 maximum, frame, offset = float(diff[j]), i, start + j
             total += float(np.square(diff, out=diff).sum())
-    return dict(max_abs=maximum, rmse=math.sqrt(total / actual.size),
-                worst_sample=int(frame), element=int(offset),
-                reference=float(expected[frame, offset]), actual=float(actual[frame, offset]))
+    return {"max_abs": maximum, "rmse": math.sqrt(total / actual.size),
+                "worst_sample": int(frame), "element": int(offset),
+                "reference": float(expected[frame, offset]), "actual": float(actual[frame, offset])}
 
 
 @host_check.reuse_graph_objects()
@@ -257,20 +259,24 @@ def diagnose(spec: ModelSpec, options: DeploymentOptions, **inputs) -> dict:
         base, base_time, base_layers, expected = _profile(
             Path(temp) / "base", reference, host_check.float_inputs(frames, options), {})
         scores, elapsed, layers, actual = _profile(Path(temp) / "candidate", candidate, frames, calibration)
+    # Node numbers change after a projection merge. Names are unique and
+    # the rewrite preserves the final node's identity. Skip unobserved ends.
+    reference_ends = {part["name"]: part["end"] for part in base_layers}
     first = None
     for row in layers:
         end = row["end"]
-        if end in actual and end in expected and actual[end].shape == expected[end].shape:
-            error = _errors(actual[end], expected[end])
+        ref = reference_ends.get(row["name"])
+        if end in actual and ref in expected and actual[end].shape == expected[ref].shape:
+            error = _errors(actual[end], expected[ref])
             row["error"] = error
             if first is None and error["max_abs"] > 0:
                 first = end
-    return dict(format="ai4c_layer_report_v1", tool_version=VERSION, samples=len(frames),
-                inputs_sha256=host_check._digest(frames), precision=options.precision,
-                reference="fp32_c", target_performance="not_measured", compiler=_compiler_version(),
-                fp32_latency=base_time, latency=elapsed, flags=list(host_check._FLAGS),
-                first_observed_difference=first, output_error=_errors(scores, base),
-                layers=layers, fp32_layers=base_layers, scope="graph" if layers else "output_only")
+    return {"format": "ai4c_layer_report_v1", "tool_version": VERSION, "samples": len(frames),
+                "inputs_sha256": host_check._digest(frames), "precision": options.precision,
+                "reference": "fp32_c", "target_performance": "not_measured", "compiler": _compiler_version(),
+                "fp32_latency": base_time, "latency": elapsed, "flags": list(host_check._FLAGS),
+                "first_observed_difference": first, "output_error": _errors(scores, base),
+                "layers": layers, "fp32_layers": base_layers, "scope": "graph" if layers else "output_only"}
 
 
 def _compiler_version() -> str:

@@ -10,8 +10,11 @@ AI4C Tool 在电脑上将 PyTorch 模型和受支持的 ONNX 模型转换为可�
 |---|---|---|
 | [桌面工作台](docs/guide.md#gui) | 模型文件、可选的样本 | 图结构、逐层开销、压缩比较和部署包 |
 | [命令行与自动化](docs/guide.md#ai-agent) | 模型、部署参数和资源预算 | 可重复的规划、导出与主机校验结果 |
+| [已有 INT8 的 TFLite 图](docs/guide.md#lite-int8) | 受支持的单文件量化图，可限制工作区字节数 | 源码 CLI 保留原量化参数，按通道分块生成独立 C99 代码 |
 | [通用 C99 部署](docs/guide.md#portable-c99) | 需要在多种处理器上复用的模型 | 按模型形状优化的标量内核，可用同一份源码分别编译速度和体积优先的版本 |
 | [Arm 联合规划](docs/guide.md#joint-plan) | 可调度的 INT8 图、交叉编译器、RAM 和 Flash 额度 | 经过预算筛选的目标文件、调度理由和可选的测速候选 |
+| [无样本合并相邻投影](docs/guide.md#graph-algebra) | 动态 INT8 前馈图和权重 | 比较原图与合并图的参数、工作区和乘加量。需手动开启，结果可能改变 |
+| [局部提高 SiLU 精度](docs/guide.md#mixed-activations) | 含空间 SiLU 的动态 INT8 图 | 无需校准即可保护部分小信号。私有连接可向逐通道深度卷积直接传递编码，导出清单列出实际命中位置 |
 | [Arm 静态 INT8 部署](docs/guide.md#arm-static) | 固定输入形状和有代表性的校准样本 | 按层选择卷积、激活写回和通道门控，保留 C99 通用实现 |
 | [独立 C99 库](ai_baseon_c/README.md) | 已有的 C 或 C++ 工程 | 可直接链接的算子、平台探测和状态接口 |
 
@@ -42,7 +45,7 @@ python ai_baseon_c/tools/convert_model.py --demo image --output-dir build/first-
 | 你手上的材料 | 操作 |
 |---|---|
 | 包含计算图的 `.pth` 或 `.pt`，或已保存的部署项目 | [导入模型](docs/guide.md#gui)或[重开整个项目](docs/guide.md#projects) |
-| 只有 `state_dict` 权重 | [查看权重与兼容性](docs/guide.md#inventory)，再用可信的[模型构造函数和样例输入](docs/guide.md#custom-checkpoint)恢复结构 |
+| TorchVision 官方权重、Safetensors、普通 `state_dict` | [检查权重与结构](docs/guide.md#weight-graphs)。已登记的官方原文件可直接打开。自定义权重可提供 JSON 连接、匹配的内置图或可信的 Python 构造函数 |
 | 训练好的 `nn.Module` | [保存计算图](docs/guide.md#save-graph)，多输入或字典输出使用[命名端口](docs/guide.md#named-ports) |
 | 单文件 FP32 `.onnx` | [检查 opset、形状和算子](docs/operators.md#onnx)，源码版另装 `ai_baseon_c/requirements-onnx.txt` |
 | 已有 `model.c` 和 `model.h` | 先读部署包内的 `README.txt` 和 `manifest.json`，再按[编译说明](docs/guide.md#platforms)和 [C 接口](docs/guide.md#c-api)接入工程 |
@@ -56,6 +59,7 @@ python ai_baseon_c/tools/convert_model.py --demo image --output-dir build/first-
 | 选择精度和目标处理器 | [精度选择](docs/guide.md#quantization) · [自动规划](docs/guide.md#auto-plan) · [Arm](docs/guide.md#arm-targets) · [RISC-V](docs/guide.md#riscv) |
 | 比较方案、定位误差 | [方案比较](docs/guide.md#compare-plans) · [逐层诊断](docs/guide.md#diagnose) · [连续流](docs/guide.md#streaming) |
 | 选择布局、内核和测速方式 | [联合规划](docs/guide.md#joint-plan) · [已有 C 包](docs/guide.md#arm-schedule) · [预测范围](docs/algorithms.md#arm-predictor) |
+| 判断哪种优化能解决部署瓶颈 | [研究路线图与收益归属](docs/algorithms.md#research-map) · [查看大图](docs/assets/research-map.svg) · [按模型和板卡对比实测收益](results/optimization-map.html) · [研究优先级](results/README.md#research-priorities) |
 | 修改工具或复核性能 | [目录和测试入口](CONTRIBUTING.md#layout) · [算法技术手册](docs/algorithms.md) · [实测报告](results/README.md) |
 
 ## 许可与反馈

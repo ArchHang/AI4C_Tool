@@ -1,19 +1,20 @@
 """Command-line adapter for the file-based export and read-only planning APIs."""
 
 import argparse
-from dataclasses import fields
 import json
-from pathlib import Path
 import sys
+from dataclasses import fields
+from pathlib import Path
 
 import arm_profiles
 from ai4c_version import VERSION
 from library_sources import RISCV_TARGETS, RUNTIME_TARGETS
+
 from .api import PLAN_FORMAT, convert_checkpoint, plan_checkpoint
 from .deployment import DeploymentOptions
 from .device import DEVICE_FIELDS, take_device
 from .optimization import DEFAULT_GOAL, GOALS
-from .planning import RECURRENT_POLICIES
+from .planning import PEAK_POLICIES, RECURRENT_POLICIES
 from .quantization import WEIGHT_SCALINGS
 from .schema import ConversionError
 
@@ -51,6 +52,7 @@ def _parser(planning: bool) -> argparse.ArgumentParser:
                           epilog="Prefix the model path with --save-project, --compare or --diagnose. "
                                  "Replay with --project project.ai4c --output-dir NEW_FOLDER. "
                                  "Try --demo image --output-dir NEW_FOLDER or --demo sensor --output-dir NEW_FOLDER. "
+                                 "For signed prequantized models see --lite-int8 --help. "
                                  "For integer scheduling see --joint --help or --schedule --help.",
                           allow_abbrev=False)
     parser.add_argument("checkpoint", type=Path)
@@ -71,6 +73,9 @@ def _parser(planning: bool) -> argparse.ArgumentParser:
                              "Use rnn to confirm tanh for a matching state_dict that omits the activation.")
     parser.add_argument("--precision", choices=("int8", "int16", "fp32", "both"), default="int8",
                         help="int16: W16A16 operator graph with int64 sums. both: FP32 and INT8.")
+    parser.add_argument("--mixed-activations", action="store_true",
+                        help="Use INT16 for eligible standalone spatial SiLU in dynamic INT8 "
+                             "graphs. No calibration. Adds a shared table when used.")
     depthwise = parser.add_mutually_exclusive_group()
     depthwise.add_argument("--depthwise-per-channel", action="store_true", default=None,
                            help="Use separate input scales for depthwise convolutions (default).")
@@ -101,6 +106,12 @@ def _parser(planning: bool) -> argparse.ArgumentParser:
                         help="Default balanced. speed favors integer coverage without extra MACs, "
                              "ram minimizes required RAM, flash minimizes constant arrays, "
                              "manual uses the specified settings without a search.")
+    parser.add_argument("--full-range-relu", action="store_true",
+                        help="Use 256 activation levels before eligible dynamic INT8 pointwise convolutions")
+    parser.add_argument("--projection-fusion", action="store_true",
+                        help="Fold affine chains, branches and global means in dynamic INT8. "
+                             "Requires no calibration. Decisions may change. "
+                             "Use --verify-data to compare against the original FP32 graph.")
     shifts = parser.add_mutually_exclusive_group()
     shifts.add_argument("--fraction-bits", type=int, metavar="BITS",
                         help="Fractional bits for the INT8 requantization multiplier and bias "
@@ -116,6 +127,10 @@ def _parser(planning: bool) -> argparse.ArgumentParser:
                              "Requires int8 or both. Check accuracy after export.")
     parser.add_argument("--activation-policy", choices=("dynamic", "static"), default="dynamic",
                         help="Static PTQ requires representative inputs for a feed-forward graph or CNN")
+    parser.add_argument("--peak-policy", choices=PEAK_POLICIES, default="full",
+                        help="Dynamic INT8 range search. Full uses this input. Certified may skip "
+                             "proven redundant range work. Predict checks the current prefix "
+                             "and replays the layer once on a miss. See manifest for eligible sites.")
     parser.add_argument("--calibration-data", type=Path,
                         help="Training features in .npy, .npz or feat_bin manifest.csv. "
                              "For matching, optional calibration_groups[N] identifies conditions.")
@@ -123,15 +138,15 @@ def _parser(planning: bool) -> argparse.ArgumentParser:
                         help="Protect correct labels and constrain changes to classification margins.")
     profiling = parser.add_mutually_exclusive_group()
     profiling.add_argument("--profile-candidates", action="store_true",
-                           help="Export dynamic_fit, sensitivity or joint variants to a new timing directory.")
+                           help="Export algebra, dynamic_fit, sensitivity or joint variants to a new timing directory.")
     profiling.add_argument("--device-profile", type=Path,
                            help="Select a measured variant using the filled device profile JSON.")
     parser.add_argument("--calibration-samples", type=int, default=256,
                         help="Maximum calibration frames (default 256); minmax reads a prefix, balanced samples across classes")
     parser.add_argument("--calibration-method", choices=(
                         "minmax", "balanced", "reconstruct", "lp3", "match",
-                        "sensitivity", "dynamic_fit", "joint"),
-                        default="minmax", help="Use match for dynamic INT8 graph weight selection, "
+                        "sensitivity", "dynamic_fit", "joint", "algebra"),
+                        default="minmax", help="Use algebra for calibrated INT8 affine fusion. Use match for dynamic INT8 graph weight selection, "
                         "terminal Linear calibration and stream feedback fitting. Optional labels "
                         "or task_targets protect task quality on calibration data. "
                         "sensitivity also measures mixed activation "
@@ -147,7 +162,8 @@ def _parser(planning: bool) -> argparse.ArgumentParser:
     parser.add_argument("--static-head-profile", type=Path,
                         help="Optional fitted classifier JSON for the matching checkpoint and balanced static calibration")
     parser.add_argument("--weight-scaling", choices=WEIGHT_SCALINGS, default="maxabs",
-                        help="Per-row scale selection. refine improves the MSE grid by least squares on the host.")
+                        help="Per-row scales. refine uses least squares after MSE. dc limits both "
+                             "the row MSE and constant-input response error versus MaxAbs.")
     parser.add_argument("--mse-min-ratio", type=float, default=0.5,
                         help="Smallest maxabs scale multiplier searched by mse (default 0.5)")
     parser.add_argument("--mse-steps", type=int, default=101,
@@ -163,6 +179,8 @@ def _parser(planning: bool) -> argparse.ArgumentParser:
     parser.add_argument("--bundle-runtime", action="store_true",
                         help="Copy the required C runtime into the export for a self-contained build")
     targets = ("auto", "portable", *arm_profiles.ARM_CPUS, *RISCV_TARGETS)
+    parser.add_argument("--replay-profile", type=Path,
+                        help="Binary record for this target and memory. Generate with --replay-probe --output-dir DIR")
     parser.add_argument("--runtime-target", choices=RUNTIME_TARGETS,
                         metavar="CPU", default="auto",
                         help="Deployment target: " + ", ".join(targets) +
@@ -193,6 +211,10 @@ def _parser(planning: bool) -> argparse.ArgumentParser:
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--lite-int8"]:
+        from . import lite_int8
+
+        return lite_int8.main(argv[1:])
     if argv[:1] == ["--demo"]:
         from . import demos
 
@@ -212,6 +234,10 @@ def main(argv=None):
         "--save-project", "--compare", "--diagnose", "--project") else None
     planning = "--plan" in argv
     try:
+        if argv[:1] == ["--replay-probe"] and action is None:
+            from . import replay_probe
+
+            return replay_probe.main(argv[1:])
         if action == "--project":
             from .projects import replay
 
@@ -226,6 +252,10 @@ def main(argv=None):
         if action and planning:
             raise ConversionError("This command writes a new directory. Use --output-dir.")
         args = _parser(planning).parse_args(argv)
+        if (action or planning) and args.replay_profile is not None:
+            from .replay_profile import load_record
+
+            args.replay_profile = load_record(args.replay_profile)
         options = vars(args)
         args.device = take_device(options)
         backend = options.pop("arm_backend")
@@ -256,6 +286,20 @@ def main(argv=None):
                 print(json.dumps(error.acceptance), file=sys.stderr)
         return 2
     print(f"exported {manifest['schema']} ({manifest['precision']}) to {args.output_dir.absolute()}")
+    if "input_graph" in manifest:
+        print(f"TorchVision graph by SHA-256: {manifest['input_graph']['name']}. "
+              "Use the original RGB preprocessing and class order.")
+    if args.mixed_activations:
+        nodes = manifest["graph_optimizations"]["int16_activation_nodes"]
+        if nodes:
+            print(f"Dynamic INT16 activation coding at {len(nodes)} spatial SiLU nodes. "
+                  "See graph_optimizations.int16_activation_nodes in manifest.json.")
+        else:
+            print("No eligible spatial SiLU nodes. The INT8 schedule is unchanged.")
+    if manifest.get("validation_advice") == "compare_gated_depthwise_int8":
+        print("SiLU, channel gates and grouped convolution can amplify INT8 error. "
+              "Check independent inputs against the source model. Consider INT16 or FP32 if needed.",
+              file=sys.stderr)
     if "optimization" in manifest:
         search = manifest["optimization"]
         chosen = search["candidates"][search["selected"]]

@@ -41,10 +41,17 @@ typedef int32_t graph_acc_t;
 #define GRAPH_LIMIT_ENCODING_UNROLL 1
 #endif
 
+/* 大输入只在已确认的 AArch64 NEON 目标使用向量除法和就近取偶。 */
+#if defined(GRAPH_NEON_INPUT) && defined(GRAPH_LIMIT_ENCODING_UNROLL) && GRAPH_ARM_NEON            \
+    && (!defined(NN_GRAPH_NEON_TUNE) || NN_GRAPH_NEON_TUNE) && !GRAPH_INT16
+#define GRAPH_VECTOR_INPUT 1
+#endif
+
 /* M 核和 AArch32 共用无符号峰值扫描。前者可以省去软件浮点比较，后者允许 GCC 向量化。
  * 显式开启时要求 binary32 和整数的存储顺序相同，舍入模式为就近取偶。 */
 #ifndef NN_GRAPH_FAST_DYNAMIC
-#if (GRAPH_ARM_M_TARGET || (defined(GRAPH_ARM_WIDE) && !defined(__aarch64__)))                     \
+#if (GRAPH_ARM_M_TARGET || (defined(GRAPH_ARM_WIDE) && !defined(__aarch64__))                      \
+     || defined(GRAPH_VECTOR_INPUT))                                                               \
     && defined(__SIZEOF_FLOAT__) && __SIZEOF_FLOAT__ == 4 && defined(__FLT_MANT_DIG__)             \
     && __FLT_MANT_DIG__ == 24 && defined(__FLT_MAX_EXP__) && __FLT_MAX_EXP__ == 128                \
     && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__                        \
@@ -67,6 +74,23 @@ static inline uint32_t graph_abs_peak_bits(const float *values, size_t count)
 {
     uint32_t peak = 0u;
 
+#if defined(GRAPH_VECTOR_INPUT)
+    uint32x4_t first = vdupq_n_u32(0);
+    uint32x4_t second = first;
+
+    /* 左移一位移出符号，再分别归约两组四项。用整数比较保留 NaN 的全部尾数位。 */
+    for (; count >= 8u; count -= 8u) {
+        const uint32x4_t a = vreinterpretq_u32_f32(vld1q_f32(values));
+        const uint32x4_t b = vreinterpretq_u32_f32(vld1q_f32(values + 4));
+
+        first = vmaxq_u32(first, vshlq_n_u32(a, 1));
+        second = vmaxq_u32(second, vshlq_n_u32(b, 1));
+        values += 8;
+    }
+
+    peak = vmaxvq_u32(vmaxq_u32(first, second)) >> 1;
+
+#endif
     for (size_t i = 0; i < count; ++i) {
         uint32_t bits;
 
@@ -205,9 +229,10 @@ static inline graph_code_t graph_symmetric_code(float input, float scale)
 
 static inline void graph_encode(const float *input, size_t count, graph_code_t *codes, float scale)
 {
-#if defined(GRAPH_LIMIT_ENCODING_UNROLL) && defined(GRAPH_ARM_NEON) && GRAPH_ARM_NEON             \
-    && defined(GRAPH_Q28_STATIC) && GRAPH_Q28_STATIC && !GRAPH_INT16                              \
-    && (!defined(NN_GRAPH_NEON_TUNE) || NN_GRAPH_NEON_TUNE)
+#if defined(GRAPH_VECTOR_INPUT)                                                                   \
+    || (defined(GRAPH_LIMIT_ENCODING_UNROLL) && defined(GRAPH_ARM_NEON) && GRAPH_ARM_NEON          \
+        && defined(GRAPH_Q28_STATIC) && GRAPH_Q28_STATIC && !GRAPH_INT16                           \
+        && (!defined(NN_GRAPH_NEON_TUNE) || NN_GRAPH_NEON_TUNE))
     const float32x4_t upper = vdupq_n_f32(GRAPH_CODE_LIMIT);
     const float32x4_t lower = vnegq_f32(upper);
     const float32x4_t step = vdupq_n_f32(scale);

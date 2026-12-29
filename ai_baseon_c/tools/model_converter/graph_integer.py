@@ -13,14 +13,14 @@ from .schema import ConversionError, ModelSpec
 
 LOOKUPS = frozenset({
     "silu", "gelu", "sigmoid", "tanh", "hardswish",
-    "leaky_relu", "softplus", "abs",
+    "leaky_relu", "softplus", "abs", "mish", "softsign", "logsigmoid", "elu", "selu",
 })
 # Use a finer grid for the preactivation only. The output stays one byte.
 LUT_RADIUS = 511
 # A transport preserves every input magnitude and introduces at most real zero.
 # Only symmetric, per-tensor activations can pass through these nodes unchanged.
 TRANSPORT = frozenset({"permute", "pad", "neg"})
-LOOKUP_PARITY = {"abs": 1, "tanh": -1}
+LOOKUP_PARITY = {"abs": 1, "tanh": -1, "softsign": -1}
 MAXIMUM = {"maxpool1d", "maxpool2d"}
 MEAN = {"avgpool1d", "avgpool2d", "adaptiveavgpool1d", "adaptiveavgpool2d"}
 

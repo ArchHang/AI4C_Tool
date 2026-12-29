@@ -1,27 +1,56 @@
 """Assemble standalone C packages from an already resolved operator graph."""
 
-from dataclasses import dataclass, replace
 import json
 import math
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
-
 from library_sources import (
-    ARM_TARGETS, RISCV_TARGETS, arm_preamble, bundled_build_notes,
-    riscv_preamble, target_metadata,
+    ARM_TARGETS,
+    RISCV_TARGETS,
+    arm_preamble,
+    bundled_build_notes,
+    riscv_preamble,
+    target_metadata,
 )
-from . import graph_bounds, graph_groups, graph_integer, graph_q28, graph_resize, graph_stream
+
+from . import (
+    graph_bounds,
+    graph_groups,
+    graph_integer,
+    graph_pipeline,
+    graph_q28,
+    graph_resize,
+    graph_stream,
+)
 from .c_graph import (
-    _write_c_array, default_entry, emit_common, emit_header, entry_signature, source_intro,
+    _write_c_array,
+    default_entry,
+    emit_common,
+    emit_header,
+    entry_signature,
+    source_intro,
 )
 from .c_layout import render_c
 from .deployment import DeploymentPlan
 from .graph_execution import emit_entry, emit_execution
-from .graph_specialization import arm_paths, specialize
-from .graph_kernels import config_decl, has_neon_pair_work, kernel_source, pointwise_work
+from .graph_kernels import (
+    config_decl,
+    has_neon_pair_work,
+    kernel_source,
+    pointwise_work,
+)
 from .graph_ops import ADAPTIVE, AFFINE, POOL, needs_step
-from .model_types import ConversionError, GRAPH_INT8_POINTWISE, depthwise_indices
+from .graph_specialization import (
+    a64_input_reuse,
+    arm_paths,
+    m7_output_panels,
+    schedule_feeds,
+    schedule_pairs,
+    specialize,
+)
+from .model_types import GRAPH_INT8_POINTWISE, ConversionError, depthwise_indices
 from .quantization import quantize_rows
 from .recurrent_schedule import FIXED_GATE_PREAMBLE
 
@@ -221,6 +250,14 @@ def _write_parameters(stream, deployment, plan, names, *, projection, row_method
     spec, options = deployment.spec, deployment.options
     nodes = spec.metadata["nodes"]
     floating, quantized, needed_scales = deployment.layout.kinds
+    sum_limits = {}
+    front = plan.channel_pairs.get(0)
+    narrow_key = (nodes[front.reader]["params"]["weight"]
+                  if front and front.depth_slot and front.depth_bits < 19 else None)
+    peak_weights = {nodes[i]["params"]["weight"] for i in plan.peak_replay}
+    for index, bound in plan.compact_sums.items():
+        key = nodes[index]["params"]["weight"]
+        sum_limits[key] = min(bound, sum_limits.get(key, bound))
     errors = {}
     fixed_weights = {nodes[i]["params"]["weight"] for i in plan.q28} if plan.scales else set()
     affine_weights = {
@@ -249,6 +286,9 @@ def _write_parameters(stream, deployment, plan, names, *, projection, row_method
     bounds = {}
     offsets = None
     head_key = None
+    grids: dict[str, list[int]] = {}
+    for reader in plan.relu_grids:
+        grids.setdefault(nodes[reader]["params"]["weight"], []).append(reader)
     if plan.unsigned_head is not None:
         head = plan.q28[plan.unsigned_head].consumer
         head_key = nodes[head]["params"]["weight"]
@@ -277,9 +317,20 @@ def _write_parameters(stream, deployment, plan, names, *, projection, row_method
             elif rounding is not None:
                 rounding.apply(key, array, codes, scales, plan.scales, errors[key])
             # Always prove the final codes, after any calibration or reconstruction.
+            if (key == narrow_key and front is not None
+                    and graph_bounds.depth_record_bits(codes) > front.depth_bits):
+                raise ConversionError(f"Depthwise weights exceed record width: {key}")
+            if key in peak_weights:
+                _write_c_array(stream, names[key] + "_limits", graph_bounds.depthwise_endpoints(codes))
+            if key in sum_limits and graph_q28.retained_bound(codes) > sum_limits[key]:
+                raise ConversionError(f"Final INT8 weights exceed retained sum proof: {key}")
             if codes.dtype == np.int8 and key in affine_keys:
-                proof, correction = graph_bounds.prove(codes, unsigned=key == head_key)
+                proof, correction = graph_bounds.prove(codes, unsigned=key == head_key or key in grids)
                 bounds[key] = proof
+                for reader in grids.get(key, ()):
+                    if correction is None or correction.size != nodes[reader]["shape"][1]:
+                        raise ConversionError("Invalid pointwise activation correction")
+                    _write_c_array(stream, f"graph_relu_offset_{reader}", correction)
                 if key == head_key and plan.head_offset_bytes:
                     offsets = correction
                 if codes.ndim in (3, 4) and math.prod(codes.shape[2:]) == 1:
@@ -291,7 +342,18 @@ def _write_parameters(stream, deployment, plan, names, *, projection, row_method
                     dot_limit = max(dot_limit, proof.signed_abs)
             elif key in affine_weights:
                 dot_limit = max(dot_limit, graph_integer.dot_bound(codes))
-            if (key in candidates and codes.dtype == np.int8 and codes.ndim == 2
+            if key in plan.indexed_cols:
+                from . import graph_indexed
+                packed, indices = graph_indexed.encode(codes, plan.indexed_cols[key])
+                _write_c_array(stream, names[key] + "_q", packed)
+                _write_c_array(stream, names[key] + "_indices", indices)
+            elif key in plan.sparse_fc:
+                from . import graph_sparse
+                stream_codes = graph_sparse.encode(codes)
+                if stream_codes.size != plan.sparse_fc[key]:
+                    raise ConversionError(f"Weight encoding changed after planning: {key}")
+                _write_c_array(stream, names[key] + "_q", stream_codes)
+            elif (key in candidates and codes.dtype == np.int8 and codes.ndim == 2
                     and codes.shape[0] >= 8 and codes.shape[1] >= 64
                     and codes.shape[1] % 16 == 0 and bounds[key].pair_safe):
                 panels[key] = codes
@@ -389,6 +451,12 @@ def _record_activation_policy(manifest, spec, plan, calibration, bits):
             manifest["activation_quantization"] += (
                 " Depthwise inputs share one scale. Verify accuracy against per-channel"
                 " and FP32 before deployment.")
+    if plan.wide_activations:
+        manifest["activation_quantization"] += (
+            " Standalone SiLU nodes listed in graph_optimizations.int16_activation_nodes "
+            "use dynamic INT16 input codes (nearest even, +/-32767, minimum step 1e-12), "
+            "a shared interpolated Q15 sigmoid tail and INT16 output codes at that step. "
+            "The graph interface stays FP32. Weights remain INT8.")
     if promoted:
         manifest["quantized_projection"].update(
             mixed_input_bits=16,
@@ -450,6 +518,54 @@ def _write_usage(output, manifest, plan, matching_report, projection):
         + port_note + rnn_note + bundled_build_notes(manifest["bundled_runtime"]) + "\n", encoding="utf-8")
 
 
+def _panel_schedule(spec, plan, indices: tuple[int, ...], max_rows: int) -> dict:
+    """Predict eligible group counts without iterating over individual output channels."""
+    groups = {}
+    for index in indices:
+        if index in plan.compact_sums:
+            continue
+        layer = graph_q28.projection(spec, plan, index)
+        retained = layer.channels - plan.recompute.get(index, 0)
+        remaining = retained
+        counts = {}
+        for width in range(max_rows, 1, -1):
+            # The last group starts with at least 4b - 3 or b retained rows left.
+            minimum = 4 * width - 3 if layer.independent else width
+            if remaining >= minimum:
+                count = 1 + (remaining - minimum) // width
+                counts[str(width)] = count
+                remaining -= count * width
+        if remaining:
+            counts["1"] = remaining
+        if counts:
+            groups[spec.metadata["nodes"][index]["name"]] = counts
+    return groups
+
+
+def _dynamic_neon_metadata(spec, plan):
+    """Distinguish temporary NEON panels from the target-independent arena plan."""
+    metadata = {
+        "candidates": plan.dynamic_neon,
+        "control": "NN_GRAPH_SPECIALIZE",
+        "scope": "AArch64 NEON, little endian, speed build, subject to runtime checks",
+    }
+    panels = {}
+    for index in plan.dynamic_neon.get("quad", ()):
+        if plan.recompute.get(index) or index in plan.compact_sums:
+            continue
+        layer = graph_q28.projection(spec, plan, index)
+        if layer.independent:
+            # Four INT32 planes temporarily share the unwritten INT8 suffix.
+            # Whole-layer scaling already accounts for every plane in the plan.
+            name = spec.metadata["nodes"][index]["name"]
+            panels[name] = 4 * layer.plane * layer.sum_bytes
+    if panels:
+        metadata["quad_panel_bytes"] = panels
+    if plan.dynamic_neon.get("quad"):
+        metadata["input_reuse"] = a64_input_reuse(spec, plan)
+    return metadata
+
+
 def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None,
                calibration_data=None, calibration_samples=256, row_methods=None,
                matching_report=None, projection=None) -> dict:
@@ -489,7 +605,7 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
     # two below covers that and the float32 rounding boundary.
     # Ordinary models compile out the exceptional rescale path altogether.
     activation_limit = 32767 if promoted else plan.numeric.limit
-    if plan.unsigned_head is not None:
+    if plan.unsigned_head is not None or plan.relu_grids:
         activation_limit = max(activation_limit, 255)
     wide_rescale = any(
         max(float(a.max()), -float(a.min())) * (2 * activation_limit * math.prod(a.shape[1:])) > float(np.finfo(np.float32).max)
@@ -500,6 +616,8 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
     saved_bytes = 0
     with (output / "model.c").open("w", encoding="utf-8") as stream:
         _write_preamble(stream, o, plan)
+        if plan.relu_grids:
+            stream.write("#define GRAPH_RELU_GRID 1\n")
         parameters = _write_parameters(stream, deployment, plan, names, projection=projection,
                                        row_methods=row_methods, rounding=rounding)
         # Choose the fractional precision from the actual integer weights after fitting.
@@ -549,6 +667,19 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
                 _write_c_array(stream, f"activation_step_{index}", steps)
         graph_resize.write_tables(stream, nodes, plan, _write_c_array)
         plan = specialize(spec, plan, o)
+        if precision == "int8" and plan.stage_observer is None and not plan.trace_inputs:
+            pairs = {**graph_pipeline.channel_pairs(spec, plan, layout.offsets),
+                     **plan.channel_pairs}
+            # A paired projection no longer calls the standalone M7 entry point.
+            standalone = plan.transpose_slots.keys() - pairs.keys()
+            # Do not enlarge row-pipeline tiles to enable a standalone panel.
+            use_transpose = plan.m7_transpose or (plan.m7_extend and not pairs)
+            plan = replace(plan, channel_pairs=pairs,
+                           m7_transpose=use_transpose and bool(standalone))
+        elif plan.gate_slots:
+            plan = replace(plan, gate_slots={})
+        # Pair only materialized tensors after mandatory channel pipelines are known.
+        plan = schedule_feeds(spec, schedule_pairs(spec, plan))
         kernels, source, stream_api = _execution_sections(
             deployment, plan, names, wide_rescale, parameters)
         stream.write(render_c(*kernels) + "\n")
@@ -576,8 +707,8 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
                 "weight_quantization": {"scale_selection": weight_scaling, "scheme": "symmetric_per_output_row",
                                         "range": [-plan.numeric.limit, plan.numeric.limit],
                                         "rounding": "reconstruct" if rounding else "ties_to_even",
-                                        "mse_min_ratio": mse_min_ratio if weight_scaling != "maxabs" else None,
-                                        "mse_steps": mse_steps if weight_scaling != "maxabs" else None},
+                                        "mse_min_ratio": mse_min_ratio if weight_scaling in ("mse", "refine") else None,
+                                        "mse_steps": mse_steps if weight_scaling in ("mse", "refine") else None},
                 "weight_quantization_error": parameters.errors,
                 "activation_quantization": "INT8 Conv/Linear quantize the input tensor dynamically. "
                     "RNN/GRU/LSTM encode inputs and hidden state per step. Products accumulate in int32. "
@@ -589,6 +720,61 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
                 "weight_cache": memory["weight_cache"],
                 "parameter_bytes": memory["parameter_array_bytes"] - saved_bytes,
                 "bundled_runtime": runtime}
+    if "vision_recipe" in spec.metadata:
+        from .graph_recipe import identify_vision
+
+        name = identify_vision(checkpoint_sha256) if checkpoint_sha256 else None
+        if name is not None:
+            manifest["input_graph"] = {"origin": "torchvision", "name": name, "match": "sha256"}
+    if precision in ("int8", "both"):
+        from .graph_recipe import sensitive_gates
+
+        if sensitive_gates(nodes):
+            manifest["validation_advice"] = "compare_gated_depthwise_int8"
+    if plan.channel_pairs or plan.gate_slots:
+        manifest["dynamic_pipeline"] = graph_pipeline.describe(plan)
+    if plan.m7_five:
+        manifest["dynamic_m7_five"] = {
+            "candidates": list(plan.m7_five),
+            "requires": "Cortex-M7 DSP, contiguous 5-tap row, 4 valid outputs, 24+ inputs",
+            "fallback": "generic integer window",
+        }
+    if plan.m7_feeds:
+        manifest["m7_direct_layout"] = {
+            "control": "NN_GRAPH_USE_M7_FEED",
+            "edges": [{"producer": i, "consumer": i + 1, "offset_bytes": 4 * value,
+                       "panel_bytes": math.prod(nodes[i]["shape"])}
+                      for i, value in plan.m7_feeds.items()],
+        }
+    if plan.m7_gates:
+        manifest["dynamic_m7_gate"] = {
+            "candidates": list(plan.m7_gates),
+            "requires": "Cortex-M7 DSP, one channel gate, bounded multiplier and product",
+            "fallback": "generic integer join",
+        }
+    if plan.dynamic_neon:
+        manifest["dynamic_neon"] = _dynamic_neon_metadata(spec, plan)
+    if plan.m7_transpose or plan.m7_stems:
+        manifest["dynamic_m7"] = {
+            "control": "NN_GRAPH_SPECIALIZE",
+            "stem_candidates": list(plan.m7_stems),
+            "transpose_offsets_bytes": {
+                str(i): offset * 4 for i, offset in plan.transpose_slots.items()
+            } if plan.m7_transpose else {},
+        }
+    if plan.dynamic_dsp or plan.dynamic_neon.get("quad"):
+        manifest["dynamic_pointwise"] = {
+            "m7_pair": list(plan.dynamic_dsp),
+            "m7_output_panels": m7_output_panels(spec, plan),
+            "a64_panels": plan.dynamic_neon.get("quad", []),
+            "max_rows": {"m7": 2, "a64": 4},
+            "planned_groups": {
+                "m7": _panel_schedule(spec, plan, plan.dynamic_dsp, 2),
+                "a64": _panel_schedule(spec, plan, tuple(plan.dynamic_neon.get("quad", ())), 4),
+            },
+            "control": "NN_GRAPH_SPECIALIZE",
+            "workspace_extra_bytes": 0,
+        }
     if plan.channel_gates:
         manifest["channel_gates"] = {
             "broadcast_input": {str(i): gate for i, gate in plan.channel_gates.items()},
@@ -625,10 +811,13 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
             "nodes": [i for i, node in enumerate(nodes)
                       if node.get("params", {}).get("weight") in parameters.panels],
         }
+    if plan.relu_grids:
+        manifest["full_range_relu"] = deployment.memory["full_range_relu"]
+        manifest["q28"] = dict(manifest["q28"], range_exception=manifest["full_range_relu"])
     if plan.unsigned_head is not None:
-        manifest["unsigned_relu"] = dict(
-            producer=plan.unsigned_head, consumer=plan.q28[plan.unsigned_head].consumer,
-            logical_range=[0, 255], stored_zero_point=-128, rounding="ties_to_even")
+        manifest["unsigned_relu"] = {
+            "producer": plan.unsigned_head, "consumer": plan.q28[plan.unsigned_head].consumer,
+            "logical_range": [0, 255], "stored_zero_point": -128, "rounding": "ties_to_even"}
         if plan.head_offset_bytes:
             manifest["unsigned_relu"].update(
                 correction_bytes=plan.head_offset_bytes, condition="GRAPH_HEAD_CORRECTION")
@@ -655,6 +844,16 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
         manifest["weight_matching"] = matching_report
     if "ports" in spec.metadata:
         manifest["ports"] = spec.metadata["ports"]
+    if activation_policy == "dynamic" and precision == "int8":
+        manifest["peak_policy"] = o.peak_policy
+        manifest["peak_search"] = {
+            "scope": "current_input", "history_bytes": 0,
+            "certified_layers": sorted(plan.peak_replay | {
+                i for i, mode in plan.suffix_replay.items() if mode in ("positive_window", "plane_bound")}),
+            "predicted_layers": sorted(i for i, mode in plan.suffix_replay.items() if mode == "predict"),
+        }
+    if "projection_fusion" in deployment.memory:
+        manifest["projection_fusion"] = deployment.memory["projection_fusion"]
     if "optimization" in deployment.memory:
         manifest["optimization"] = deployment.memory["optimization"]
     if o.adaptive_q28:
@@ -676,6 +875,13 @@ def emit_graph(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256=None
             "dynamic_range_guard": not bool(plan.scales),
         }
     _record_activation_policy(manifest, spec, plan, calibration, bits)
+    schedule = {"mode": "auto" if target == "auto" else "specified",
+                "target": target, "selection": "compile_time"}
+    if (precision == "int8" and target == "auto" and plan.q28 and not plan.scales
+            and manifest.get("q28", {}).get("mode") == "dynamic"
+            and any(n["op"] in ("conv1d", "conv2d", "linear") for n in nodes)):
+        schedule["measured_arm"] = "compare-kernels"
+    manifest["backend_schedule"] = schedule
     (output / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
                                           encoding="utf-8")
     _write_usage(output, manifest, plan, matching_report, projection)

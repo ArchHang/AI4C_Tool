@@ -1,0 +1,3 @@
+# Optional FlatBuffer schema reader for the source CLI's --lite-int8 mode.
+numpy>=1.23
+tflite==2.18.0

@@ -5,6 +5,30 @@
 #ifndef AI4C_GRAPH_Q28_H_
 #define AI4C_GRAPH_Q28_H_
 
+/* 共享同一开关。关闭时，生产者和消费者同时回到普通平面布局。 */
+#if defined(GRAPH_DYNAMIC_PAIRED_INPUT)
+#ifndef NN_GRAPH_USE_DIRECT_LAYOUT
+#define NN_GRAPH_USE_DIRECT_LAYOUT 1
+#endif
+#if GRAPH_SPECIAL_A64 && GRAPH_Q28_POINTWISE && NN_GRAPH_USE_POINTWISE                             \
+    && defined(GRAPH_DOT_PAIR_SAFE) && NN_GRAPH_USE_DIRECT_LAYOUT && !defined(__OPTIMIZE_SIZE__)
+#define GRAPH_DIRECT_LAYOUT 1
+typedef struct graph_pair_route {
+    uint8_t read;  /* 0 为普通平面，1 为图内默认交错，2 为混合图中的四通道块。 */
+    uint8_t write; /* 最后一次编码直接生成交错块。 */
+    int32_t delta; /* 字节偏移。零表示原位，非零指向验证过的临时区。 */
+} graph_pair_route_t;
+
+#define GRAPH_PAIR_ROUTE(r, w, d)                                                                  \
+    ,                                                                                              \
+    {                                                                                              \
+        r, w, d                                                                                    \
+    }
+#else
+#define GRAPH_PAIR_ROUTE(r, w, d)
+#endif
+#endif
+
 typedef struct graph_q28_filter {
     const int8_t *weights;
 #if GRAPH_Q28_STATIC
@@ -27,6 +51,9 @@ typedef struct graph_q28_filter {
     uint8_t activation;
 #endif
     uint8_t relu;
+#if defined(GRAPH_Q28_COMPACT)
+    uint8_t compact; /* 0 沿用 INT32。2、3 表示经证明可无损保存的字节数。 */
+#endif
 #if GRAPH_Q28_LUT && GRAPH_Q28_MIXED_LUT
     int8_t lookup_parity; /* 0 表示完整表，1 表示偶函数，-1 表示奇函数。 */
 #endif
@@ -36,6 +63,15 @@ typedef struct graph_q28_filter {
 #endif
 #if GRAPH_Q28_DIRECT_POOL
     int32_t compact_back; /* 从累加区起点回退的字节数，零表示原位压缩。 */
+#endif
+#if defined(GRAPH_SUFFIX_REPLAY)
+    uint8_t suffix; /* 普通池化卷积与逐点卷积在不同内核中消费此标志。 */
+#endif
+#if defined(GRAPH_RELU_GRID)
+    const int32_t *correction; /* 对输入零点为 -128 的逐点卷积，保存每行的 128 × 权重和。 */
+#endif
+#if defined(GRAPH_DIRECT_LAYOUT)
+    graph_pair_route_t route;
 #endif
 } graph_q28_filter_t;
 
@@ -122,6 +158,7 @@ static inline int32_t graph_q28_columns(const graph_spatial_t *s, int32_t left, 
 
 /* 调用方传入当前行剩余输出数，返回实际完成列数。池化的下行使用相同
  * 水平起点与列数，因而即使上行包含补零，两行的分块边界也保持一致。 */
+/* GRAPH_DYNAMIC_FIVE_KERNEL */
 #if defined(GRAPH_INLINE_POOL_ROWS) && defined(GRAPH_SEPARABLE_ROWS)
 #define GRAPH_SCAN_INLINE inline __attribute__((always_inline))
 #else
@@ -131,6 +168,12 @@ static GRAPH_SCAN_INLINE int32_t graph_q28_scan(const graph_conv_t *cfg, const i
                                                 const int8_t *weights, graph_window_t win,
                                                 int32_t *sums)
 {
+#if defined(GRAPH_FIVE_ROW_ENABLED)
+    if (graph_five_row_matches(cfg, win)) {
+        return graph_five_row(cfg, input + win.x, weights, sums);
+    }
+
+#endif
 #if defined(GRAPH_INLINE_POOL_ROWS) && defined(GRAPH_REGULAR_ROWS)
     graph_four_columns_int8(cfg, input, weights, win, sums);
 
@@ -158,9 +201,9 @@ static GRAPH_SCAN_INLINE int32_t graph_q28_scan(const graph_conv_t *cfg, const i
 #endif
 #if defined(GRAPH_USE_NEON_STRIPS)
     /* 同图可混用其他几何参数。尾列由原窗口裁剪，池化上下行的分块保持一致。 */
-    if (win.outputs >= 8 && s->kernel_width == 3 && s->kernel_height == 3
-        && s->pad_x == 1 && s->pad_y == 1 && s->stride_x == 1 && s->stride_y == 1
-        && s->dilation_x == 1 && s->dilation_y == 1) {
+    if (win.outputs >= 8 && s->kernel_width == 3 && s->kernel_height == 3 && s->pad_x == 1
+        && s->pad_y == 1 && s->stride_x == 1 && s->stride_y == 1 && s->dilation_x == 1
+        && s->dilation_y == 1) {
         graph_neon_strip8(cfg, input, weights, win, sums);
         return 8;
     }
@@ -181,7 +224,7 @@ static GRAPH_SCAN_INLINE int32_t graph_q28_scan(const graph_conv_t *cfg, const i
     return 4;
 #endif
 #endif
-#if defined(GRAPH_SCALAR_INT8) && defined(__OPTIMIZE_SIZE__) && GRAPH_Q28_POINTWISE \
+#if defined(GRAPH_SCALAR_INT8) && defined(__OPTIMIZE_SIZE__) && GRAPH_Q28_POINTWISE                \
     && NN_GRAPH_USE_POINTWISE && defined(GRAPH_SCALAR_EDGES) && !defined(GRAPH_SCALAR_WIDE)
     /* 短投影只保留单列循环。无补零的 1×1 采样点一定在平面内，不用逐通道裁剪。 */
     if (s->kernel_height == 1 && s->kernel_width == 1 && s->pad_y == 0 && s->pad_x == 0) {
@@ -232,11 +275,18 @@ static GRAPH_SCAN_INLINE int32_t graph_q28_scan(const graph_conv_t *cfg, const i
 enum { GRAPH_Q28_LANES = GRAPH_TILE_WIDTH };
 #elif GRAPH_DSP_POINTWISE
 enum { GRAPH_Q28_LANES = 4 };
+#elif defined(GRAPH_SCALAR_ALIGNED) && defined(GRAPH_SCALAR_INT8) && NN_GRAPH_M_CORE == 7          \
+    && defined(__arm__)
+/* 此图的空间投影均无短尾。单点仍走独立点积，DSP 和向量路径在前面选定。 */
+enum { GRAPH_Q28_LANES = 7 };
 #elif defined(GRAPH_SCALAR_INT8) && defined(GRAPH_SCALAR_WIDE)
 /* 仅对长通道且尾列代价较小的投影扩宽。保持相同的 INT32 点积和写回顺序。 */
 enum { GRAPH_Q28_LANES = 16 };
 #elif defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_7M__)
 enum { GRAPH_Q28_LANES = 4 };
+#elif defined(GRAPH_SCALAR_EIGHT) && defined(__aarch64__)
+/* 仅缩短标量 AArch64 的长尾。四列 DSP 和向量内核有各自的宽度约束。 */
+enum { GRAPH_Q28_LANES = 8 };
 #elif defined(__SSE2__) && !defined(__AVX2__)
 /* 128 位向量可容纳八个扩展后的半字，减少短平面上的寄存器压力。 */
 enum { GRAPH_Q28_LANES = 8 };
@@ -278,12 +328,7 @@ typedef struct graph_q28_target {
 
 #if defined(GRAPH_COMPACT_ROWS)
 /* 常用布局的编号等于一行的 32 位字数。宽乘数、窄偏置使用独立标记。 */
-enum {
-    GRAPH_ROW_I64_I32 = 1,
-    GRAPH_ROW_I32_I32 = 2,
-    GRAPH_ROW_I32_I64 = 3,
-    GRAPH_ROW_I64_I64 = 4
-};
+enum { GRAPH_ROW_I64_I32 = 1, GRAPH_ROW_I32_I32 = 2, GRAPH_ROW_I32_I64 = 3, GRAPH_ROW_I64_I64 = 4 };
 
 /**
  * @brief 从低字和有符号高字恢复原值。使用乘法避开负数左移和非对齐读取。
@@ -360,9 +405,9 @@ static inline int8_t graph_affine_code(int64_t value, int32_t relu)
 #endif
 }
 
-#if ((GRAPH_ARM_M_TARGET && GRAPH_USE_ARM_DSP) || defined(GRAPH_SCALAR_INT8)) \
-    && GRAPH_Q28_LUT && !GRAPH_Q28_MIXED_LUT \
-    && GRAPH_Q28_LUT_PARITY == 0 && GRAPH_Q28_RADIUS <= 1024 && ((-3 >> 1) == -2)
+#if ((GRAPH_ARM_M_TARGET && GRAPH_USE_ARM_DSP) || defined(GRAPH_SCALAR_INT8)) && GRAPH_Q28_LUT     \
+    && !GRAPH_Q28_MIXED_LUT && GRAPH_Q28_LUT_PARITY == 0 && GRAPH_Q28_RADIUS <= 1024               \
+    && ((-3 >> 1) == -2)
 #define GRAPH_Q28_WORD_STORE 1
 
 /**
@@ -465,8 +510,8 @@ static inline int32_t graph_q28_pick(int32_t a, int32_t b, int32_t is_reversed)
 #endif
 
 #if GRAPH_Q28_FUSED_MAX
-#if GRAPH_DIRECT_MAX && GRAPH_USE_ARM_DSP && NN_GRAPH_M_CORE == 4 && defined(GRAPH_DSP_WINDOW)     \
-    && GRAPH_DSP_WINDOW
+#if GRAPH_DIRECT_MAX && GRAPH_USE_ARM_DSP && (NN_GRAPH_M_CORE == 4 || NN_GRAPH_M_CORE == 7)        \
+    && defined(GRAPH_DSP_WINDOW) && GRAPH_DSP_WINDOW
 #define GRAPH_DIRECT_MAX_ACTIVE 1
 
 /* 单批次、无填充、步幅与膨胀为一。直接从各输入平面读取相邻的四个窗口，
@@ -651,8 +696,8 @@ static inline int graph_neon_write8(const graph_q28_filter_t *filter, graph_q28_
 
     /* 每项绝对值至多 2^14，增益至多 2^31。乘积和偏置各不超过
      * 2^(K+29)，因此修正前后均可用 INT64，舍入后可用 INT32。 */
-    if (GRAPH_AFFINE_BITS > 32 || inputs > max_inputs || row[0] < INT32_MIN
-        || row[0] > INT32_MAX || row[1] < -limit || row[1] > limit
+    if (GRAPH_AFFINE_BITS > 32 || inputs > max_inputs || row[0] < INT32_MIN || row[0] > INT32_MAX
+        || row[1] < -limit || row[1] > limit
 #if GRAPH_Q28_RESIDUAL
         || target.skip != NULL
 #endif
@@ -953,8 +998,7 @@ static inline void graph_q28_conv(const graph_conv_t *cfg, const int8_t *input,
                                   const graph_q28_filter_t *filter, graph_q28_target_t output)
 {
 #if defined(GRAPH_USE_INPUT_PATCH)
-    if (graph_plane_patch_matches(cfg)) {
-        graph_input_patches(cfg, input, filter, output);
+    if (graph_input_patches(cfg, input, filter, output)) {
         return;
     }
 
@@ -969,8 +1013,8 @@ static inline void graph_q28_conv(const graph_conv_t *cfg, const int8_t *input,
 #if GRAPH_Q28_POINTWISE && NN_GRAPH_USE_POINTWISE && !defined(__OPTIMIZE_SIZE__)
     const graph_spatial_t *s = &cfg->spatial;
 
-    if (s->kernel_height == 1 && s->kernel_width == 1 && s->stride_x == 1
-        && s->stride_y == 1 && s->pad_x == 0 && s->pad_y == 0) {
+    if (s->kernel_height == 1 && s->kernel_width == 1 && s->stride_x == 1 && s->stride_y == 1
+        && s->pad_x == 0 && s->pad_y == 0) {
 #if GRAPH_PANEL_ENABLED
         const int32_t inputs = cfg->inputs / cfg->groups;
         const int32_t plane = graph_input_plane(cfg);

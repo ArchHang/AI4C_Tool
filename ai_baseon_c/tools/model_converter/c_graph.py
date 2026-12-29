@@ -345,7 +345,114 @@ def _conv_note(dimensions, index, target):
             f"[{channels} x {width}] 写入 {target}。 */")
 
 
-def emit_cnn(spec, prefix, precision, scale, zero_point, cache=(), calibration=None):
+def _projected_classifier(p, classes, head):
+    source = "feature.data"
+    gather = ""
+    if head.groups:
+        source = "packed_input"
+        gather = f'''    /* 卷积累加区已失效。按共享位图收集一次，所有类别复用同一份特征。 */
+    uint8_t *packed_input = (uint8_t *)workspace->accumulators;
+    const size_t written = nn_gather_shared8(feature.data, {p}_fc1_groups,
+                                              {head.width // 8}u, packed_input);
+
+    if (written != {head.columns}u) {{
+        return CNN_DATA_EXCEPTION;
+    }}
+
+'''
+    return f'''{gather}    static const linear_param_i8_t classifier = {{
+        {head.columns}u, {classes}u, {p}_fc1_weight_q, {p}_fc1_weight_scale, {p}_fc1_bias
+    }};
+
+    status = linear_int8_run({source}, &classifier, &activation, logits);
+
+    return status == CNN_NORMAL ? {p}_finite(logits, {p.upper()}_OUTPUT_ELEMENTS) : status;
+}}
+'''
+
+
+def _two_stage_classifier(p, d, calibration):
+    code = []
+    if calibration:
+        head = calibration["layers"]["fc1"]
+        code.append(f'''    status = linear_int8_q28(feature.data, {d['flatten_size']}u, {p}_fc1_weight_q,
+                             {p}_fc1_q28, {d['hidden_size']}u, workspace->fc_hidden_q);
+    if (status != CNN_NORMAL) {{
+        return status;
+    }}
+
+    activation.scale = {float_literal(head['scale'])};
+    activation.zp = {head['zero_point']};''')
+    else:
+        code.append(f'''    static const linear_param_i8_t hidden_head = {{
+        {d['flatten_size']}u, {d['hidden_size']}u, {p}_fc1_weight_q,
+        {p}_fc1_weight_scale, {p}_fc1_bias
+    }};
+
+    status = linear_int8_run(feature.data, &hidden_head, &activation, workspace->fc_hidden);
+    if (status != CNN_NORMAL) {{
+        return status;
+    }}
+
+    float minimum = workspace->fc_hidden[0];
+    float maximum = minimum;
+
+    for (size_t index = 0; index < {d['hidden_size']}u; index++) {{
+        const float value = workspace->fc_hidden[index];
+
+        if (!isfinite(value)) {{
+            return CNN_DATA_EXCEPTION;
+        }}
+
+        if (value < minimum) {{
+            minimum = value;
+        }}
+
+        if (value > maximum) {{
+            maximum = value;
+        }}
+    }}
+
+    activation.scale = fmaxf((maximum - minimum) / 255.0f, 1e-9f);
+    if (!isfinite(activation.scale)) {{
+        return CNN_DATA_EXCEPTION;
+    }}
+
+    if (maximum - minimum < 255.0f * 1e-9f) {{
+        /* 整行接近常数时，按绝对峰值定标，保留非零常数的幅度。 */
+        const float magnitude = fmaxf(fabsf(minimum), fabsf(maximum));
+
+        activation.scale = magnitude > 1e-9f ? magnitude / 128.0f : 1e-9f;
+        activation.zp = minimum < 0.0f ? 255 : 0;
+    }} else {{
+        /* 量化范围必须覆盖实数零。例如输入范围为 [1, 2] 时，如果只把零点限制为 0，
+         * 而不调整步长，可表示的范围就只有 [0, 1]。 */
+        minimum = fminf(minimum, 0.0f);
+        maximum = fmaxf(maximum, 0.0f);
+        activation.scale = fmaxf((maximum - minimum) / 255.0f, 1e-9f);
+
+        const float zero_point = fminf(fmaxf(-minimum / activation.scale, 0.0f), 255.0f);
+
+        activation.zp = (int)nn_round_bounded_i32(zero_point);
+    }}
+
+    quantize_u8(workspace->fc_hidden, {d['hidden_size']}u, activation.scale, activation.zp,
+                workspace->fc_hidden_q);''')
+    head_bias = "fc2_bias_static" if calibration and "classifier_bias_adjustment" in calibration else "fc2_bias"
+    code.append(f'''    static const linear_param_i8_t output_head = {{
+        {d['hidden_size']}u, {d['num_classes']}u, {p}_fc2_weight_q,
+        {p}_fc2_weight_scale, {p}_{head_bias}
+    }};
+
+    status = linear_int8_run(workspace->fc_hidden_q, &output_head, &activation, logits);
+
+    return status == CNN_NORMAL ? {p}_finite(logits, {p.upper()}_OUTPUT_ELEMENTS) : status;
+}}
+''')
+    return "\n\n".join(code)
+
+
+def emit_cnn(spec, prefix, precision, scale, zero_point, cache=(), calibration=None, head=None):
     d, code = spec.dimensions, []
     p = prefix
     kernel_size = d.get("eca_kernel_size", 0)
@@ -449,82 +556,10 @@ def emit_cnn(spec, prefix, precision, scale, zero_point, cache=(), calibration=N
     if (status != CNN_NORMAL) {
         return status;
     }''')
-        if calibration:
-            head = calibration["layers"]["fc1"]
-            code.append(f'''    status = linear_int8_q28(feature.data, {d['flatten_size']}u, {p}_fc1_weight_q,
-                             {p}_fc1_q28, {d['hidden_size']}u, workspace->fc_hidden_q);
-    if (status != CNN_NORMAL) {{
-        return status;
-    }}
-
-    activation.scale = {float_literal(head['scale'])};
-    activation.zp = {head['zero_point']};''')
+        if head:
+            code.append(_projected_classifier(p, d["num_classes"], head))
         else:
-            code.append(f'''    static const linear_param_i8_t hidden_head = {{
-        {d['flatten_size']}u, {d['hidden_size']}u, {p}_fc1_weight_q,
-        {p}_fc1_weight_scale, {p}_fc1_bias
-    }};
-
-    status = linear_int8_run(feature.data, &hidden_head, &activation, workspace->fc_hidden);
-    if (status != CNN_NORMAL) {{
-        return status;
-    }}
-
-    float minimum = workspace->fc_hidden[0];
-    float maximum = minimum;
-
-    for (size_t index = 0; index < {d['hidden_size']}u; index++) {{
-        const float value = workspace->fc_hidden[index];
-
-        if (!isfinite(value)) {{
-            return CNN_DATA_EXCEPTION;
-        }}
-
-        if (value < minimum) {{
-            minimum = value;
-        }}
-
-        if (value > maximum) {{
-            maximum = value;
-        }}
-    }}
-
-    activation.scale = fmaxf((maximum - minimum) / 255.0f, 1e-9f);
-    if (!isfinite(activation.scale)) {{
-        return CNN_DATA_EXCEPTION;
-    }}
-
-    if (maximum - minimum < 255.0f * 1e-9f) {{
-        /* 整行接近常数时，按绝对峰值定标，保留非零常数的幅度。 */
-        const float magnitude = fmaxf(fabsf(minimum), fabsf(maximum));
-
-        activation.scale = magnitude > 1e-9f ? magnitude / 128.0f : 1e-9f;
-        activation.zp = minimum < 0.0f ? 255 : 0;
-    }} else {{
-        /* 量化范围必须覆盖实数零。例如输入范围为 [1, 2] 时，如果只把零点限制为 0，
-         * 而不调整步长，可表示的范围就只有 [0, 1]。 */
-        minimum = fminf(minimum, 0.0f);
-        maximum = fmaxf(maximum, 0.0f);
-        activation.scale = fmaxf((maximum - minimum) / 255.0f, 1e-9f);
-
-        const float zero_point = fminf(fmaxf(-minimum / activation.scale, 0.0f), 255.0f);
-
-        activation.zp = (int)nn_round_bounded_i32(zero_point);
-    }}
-
-    quantize_u8(workspace->fc_hidden, {d['hidden_size']}u, activation.scale, activation.zp,
-                workspace->fc_hidden_q);''')
-        head_bias = "fc2_bias_static" if calibration and "classifier_bias_adjustment" in calibration else "fc2_bias"
-        code.append(f'''    static const linear_param_i8_t output_head = {{
-        {d['hidden_size']}u, {d['num_classes']}u, {p}_fc2_weight_q,
-        {p}_fc2_weight_scale, {p}_{head_bias}
-    }};
-
-    status = linear_int8_run(workspace->fc_hidden_q, &output_head, &activation, logits);
-
-    return status == CNN_NORMAL ? {p}_finite(logits, {p.upper()}_OUTPUT_ELEMENTS) : status;
-}}
-''')
+            code.append(_two_stage_classifier(p, d, calibration))
     if precision in ("fp32", "both"):
         for i, shape in enumerate(d["conv_shapes"]):
             out_ch, in_ch = shape[:2]

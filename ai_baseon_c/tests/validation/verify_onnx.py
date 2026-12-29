@@ -37,6 +37,24 @@ def _fixtures():
         op("Softmax", ["s"], ["y"], axis=-1)
     ], dict(kernel=rand(4, 2, 3, 3), b=rand(4), g=rand(4), z=rand(4), mean=rand(4),
             var=1 + rand(4), w=rand(3, 4), bias=rand(3))
+    yield "subpixel", [1, 3, 4, 6], [1, 2, 4, 6], [
+        op("SpaceToDepth", ["x"], ["t"], blocksize=2),
+        op("Conv", ["t", "k"], ["v"]),
+        op("DepthToSpace", ["v"], ["d"], blocksize=2, mode="DCR"),
+        op("HardSigmoid", ["d"], ["y"])
+    ], dict(k=rand(8, 12, 1, 1))
+    yield "crd", [1, 2, 3, 4], [1, 2, 6, 8], [
+        op("Conv", ["x", "k"], ["v"]),
+        op("DepthToSpace", ["v"], ["d"], blocksize=2, mode="CRD"),
+        op("HardSigmoid", ["d"], ["y"], alpha=0.35, beta=0.2)
+    ], dict(k=rand(8, 2, 1, 1))
+    yield "vector", [1, 5], [1, 2], [
+        op("MatMul", ["x", "w"], ["r"]),
+        op("Unsqueeze", ["r", "axes"], ["s"]),
+        op("Softplus", ["s"], ["t"]),
+        op("Dropout", ["t"], ["v"]),
+        op("Squeeze", ["v", "axes"], ["y"])
+    ], dict(w=rand(5, 2), axes=np.array([-1, 1], np.int64))
     yield "signal", [1, 3, 16], [1, 4], [
         op("Conv", ["x", "k"], ["v"], group=3, pads=[1, 1]),
         op("Add", ["x", "v"], ["r"]),
@@ -55,6 +73,12 @@ def _fixtures():
         op("Concat", ["s", "v"], ["out"], axis=-1),
         op("Reshape", ["out", "shape"], ["y"])
     ], dict(w=rand(6, 2), b=rand(2), one=np.array(1, np.float32), shape=np.array([1, -1], np.int64))
+    yield "activations", [1, 6], [1, 4], [
+        op("MatMul", ["x", "w"], ["v"]),
+        op("Mish", ["v"], ["m"]),
+        op("Elu", ["m"], ["e"], alpha=0.3),
+        op("Softsign", ["e"], ["y"])
+    ], dict(w=rand(6, 4))
 
 
 def build(item):
@@ -62,7 +86,8 @@ def build(item):
     graph = h.make_graph(nodes, name, [h.make_tensor_value_info("x", onnx.TensorProto.FLOAT, shape)],
                          [h.make_tensor_value_info("y", onnx.TensorProto.FLOAT, out)],
                          [numpy_helper.from_array(a, k) for k, a in weights.items()])
-    return h.make_model(graph, opset_imports=[h.make_opsetid("", 17)], ir_version=9)
+    version = 18 if any(node.op_type == "Mish" for node in nodes) else 17
+    return h.make_model(graph, opset_imports=[h.make_opsetid("", version)], ir_version=9)
 
 
 def check_rejections(root: Path) -> list[str]:

@@ -109,7 +109,32 @@
 #define GRAPH_SHARED_CONV
 #endif
 
-#if defined(GRAPH_ARM_SITES) || defined(GRAPH_CHANNEL_GATES)
+/* 调度提示不授予指令能力。工程显式值（含 0）优先，其次为 CMSIS。
+ * 在未提供型号的 Armv7E-M 速度构建中，用双精度配置选择 M7 的访存和展开策略。
+ * 单精度无法区分 M4 与 M7，其他架构和关闭 DSP 的工程也保留通用调度。 */
+#ifndef NN_GRAPH_M_CORE
+#if defined(__CORTEX_M)
+#if __CORTEX_M == 4 || __CORTEX_M == 7
+#define NN_GRAPH_M_CORE __CORTEX_M
+#else
+#define NN_GRAPH_M_CORE 0
+#endif
+#elif GRAPH_USE_ARM_DSP && defined(__ARM_ARCH_7EM__) && defined(__ARM_FP) && (__ARM_FP & 8)        \
+    && !defined(__OPTIMIZE_SIZE__)
+#define NN_GRAPH_M_CORE 7
+#else
+#define NN_GRAPH_M_CORE 0
+#endif
+#endif
+
+#if NN_GRAPH_M_CORE != 0 && NN_GRAPH_M_CORE != 4 && NN_GRAPH_M_CORE != 7
+#error "NN_GRAPH_M_CORE must be 0, 4 or 7"
+#endif
+
+#if defined(GRAPH_ARM_SITES) || defined(GRAPH_CHANNEL_GATES) || defined(GRAPH_DYNAMIC_NEON)       \
+    || defined(GRAPH_DYNAMIC_DSP) || defined(GRAPH_M7_GATE) || defined(GRAPH_DYNAMIC_ROWS)         \
+    || defined(GRAPH_M7_TRANSPOSE) || defined(GRAPH_M7_STEM)                                      \
+    || (defined(GRAPH_RECURRENT_PAIR) && GRAPH_RECURRENT_PAIR)
 #ifndef NN_GRAPH_SPECIALIZE
 #define NN_GRAPH_SPECIALIZE 1
 #endif
@@ -121,13 +146,7 @@
 #define GRAPH_SPECIAL_A64 1
 #endif
 #if GRAPH_USE_ARM_DSP && defined(__ARM_ARCH_7EM__)
-/* 单独编译 model.c 时可能没有 CMSIS。仅对 ARMv7E-M 的双精度配置推断 M7 调度。
- * 不根据单精度推断型号，显式选择和工程定义优先。 */
-#if !defined(NN_GRAPH_M_CORE) && !defined(__CORTEX_M) && defined(__ARM_FP) && (__ARM_FP & 8)
-#define GRAPH_SPECIAL_M7 1
-#else
 #define GRAPH_SPECIAL_M7 (NN_GRAPH_M_CORE == 7)
-#endif
 #endif
 #endif
 #endif
@@ -138,20 +157,6 @@
 #endif
 #ifndef GRAPH_SPECIAL_M7
 #define GRAPH_SPECIAL_M7 0
-#endif
-
-/* 整数 DSP 与浮点调用约定相互独立。内核型号只影响调度，不授予指令集能力。
- * 优先采用工程指定的内核，再读 CMSIS 宏。浮点精度无法区分 M4 与单精度 M7。 */
-#ifndef NN_GRAPH_M_CORE
-#if defined(__CORTEX_M) && (__CORTEX_M == 4 || __CORTEX_M == 7)
-#define NN_GRAPH_M_CORE __CORTEX_M
-#else
-#define NN_GRAPH_M_CORE 0
-#endif
-#endif
-
-#if NN_GRAPH_M_CORE != 0 && NN_GRAPH_M_CORE != 4 && NN_GRAPH_M_CORE != 7
-#error "NN_GRAPH_M_CORE must be 0, 4 or 7"
 #endif
 
 /* 小型堆叠循环层的输入宽度在调用点已知。只在 GCC 速度构建中展开调用，

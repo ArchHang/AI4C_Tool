@@ -2,21 +2,36 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from numbers import Real
-import re
+from typing import TYPE_CHECKING
 
 import numpy as np
+from library_sources import ARM_TARGETS, RUNTIME_TARGETS, supports_arm_dsp
 
-from library_sources import RUNTIME_TARGETS, supports_arm_dsp
+from . import graph_order, recurrent_schedule
 from .budget import assess_budget, context_limit
 from .device import constrain
-from .model_types import ConversionError, ModelSpec, depthwise_default, validate_precision
+from .model_types import (
+    ConversionError,
+    ModelSpec,
+    depthwise_default,
+    validate_precision,
+)
 from .optimization import GOALS, choose_plan
-from .planning import MATCHING_METHODS, RECURRENT_POLICIES, DeploymentOptions, DeploymentPlan
-from . import recurrent_schedule
+from .planning import (
+    MATCHING_METHODS,
+    PEAK_POLICIES,
+    RECURRENT_POLICIES,
+    DeploymentOptions,
+    DeploymentPlan,
+)
 from .quantization import WEIGHT_SCALINGS
 from .template_resources import template_resources
+
+if TYPE_CHECKING:
+    from .graph_resources import GraphLayout
 
 
 def validate_graph_options(cache_policy, cache_budget_bytes, recurrent_block, activation_policy,
@@ -48,6 +63,29 @@ def resolve_options(spec: ModelSpec | None, options: DeploymentOptions) -> Deplo
     o = (replace(options, recurrent_block=1)
          if options.recurrent_block is None else options)
     validate_precision(spec, o.precision)
+    if type(o.full_range_relu) is not bool:
+        raise ConversionError("full_range_relu must be boolean")
+    if o.full_range_relu and (
+            o.precision != "int8" or o.activation_policy != "dynamic"
+            or o.replay_profile is not None or o.projection_fusion or o.peak_policy != "full"
+            or o.usage != "once" or o.calibration_method != "minmax"
+            or (spec is not None and spec.architecture != "graph")):
+        raise ConversionError("full_range_relu requires a dynamic INT8 graph with current-frame peaks")
+    if type(o.mixed_activations) is not bool:
+        raise ConversionError("mixed_activations must be boolean")
+    if o.mixed_activations and (
+            o.precision != "int8" or o.activation_policy != "dynamic" or o.fp32_depthwise
+            or o.calibration_method != "minmax" or o.projection_fusion or o.usage != "once"
+            or (spec is not None and spec.architecture != "graph")):
+        raise ConversionError("Mixed activations require a single-use dynamic INT8 graph without "
+                              "calibration, FP32 depthwise overrides or projection fusion")
+    if type(o.projection_fusion) is not bool:
+        raise ConversionError("projection_fusion must be boolean")
+    if o.projection_fusion and (
+            o.precision != "int8" or o.activation_policy != "dynamic"
+            or o.calibration_method != "minmax" or o.usage != "once"
+            or (spec is not None and spec.architecture != "graph")):
+        raise ConversionError("Projection fusion requires a dynamic INT8 graph without calibration")
     if type(o.bundle_runtime) is not bool:
         raise ConversionError("bundle_runtime must be boolean")
     if o.runtime_target not in RUNTIME_TARGETS:
@@ -62,7 +100,7 @@ def resolve_options(spec: ModelSpec | None, options: DeploymentOptions) -> Deplo
             or not 0 <= o.input_zero_point <= 255):
         raise ConversionError("uint8 input requires positive finite float32 scale and zero point in [0,255]")
     if o.weight_scaling not in WEIGHT_SCALINGS:
-        raise ConversionError("weight_scaling must be maxabs, mse or refine")
+        raise ConversionError(f"weight_scaling must be one of {WEIGHT_SCALINGS}")
     if (not isinstance(o.mse_min_ratio, Real) or isinstance(o.mse_min_ratio, bool)
             or not 0 < o.mse_min_ratio <= 1):
         raise ConversionError("mse_min_ratio must be finite in (0,1]")
@@ -74,10 +112,18 @@ def resolve_options(spec: ModelSpec | None, options: DeploymentOptions) -> Deplo
         raise ConversionError("activation_policy must be dynamic or static")
     if o.calibration_method not in ("minmax", "balanced", "reconstruct", "lp3", *MATCHING_METHODS):
         raise ConversionError("calibration_method must be minmax, balanced, reconstruct, lp3, "
-                              "match, sensitivity, dynamic_fit or joint")
+                              "match, algebra, sensitivity, dynamic_fit or joint")
     if o.calibration_method == "balanced" and o.activation_policy != "static":
         raise ConversionError("Balanced calibration requires activation_policy=static")
     graph = spec is not None and spec.architecture == "graph"
+    if o.peak_policy not in PEAK_POLICIES:
+        raise ConversionError(f"peak_policy must be one of {PEAK_POLICIES}")
+    if o.peak_policy != "full":
+        if (not graph or o.activation_policy != "dynamic" or o.precision != "int8"
+                or o.calibration_method != "minmax" or o.usage != "once" or o.projection_fusion):
+            raise ConversionError("Peak search needs a dynamic INT8 graph, usage=once, "
+                                  "without calibration or projection fusion")
+        o = replace(o, q28=True)
     if o.fixed_gates is None:
         # A single table serves all quantized tanh/sigmoid cells. Leave the
         # full-precision controls and explicit minimum-Flash plans unchanged.
@@ -94,10 +140,13 @@ def resolve_options(spec: ModelSpec | None, options: DeploymentOptions) -> Deplo
             raise ConversionError("Output matching requires a dynamic INT8 operator graph")
         if len(spec.metadata.get("ports", {}).get("outputs", ())) > 1:
             raise ConversionError("Output matching requires a single graph output")
-    if o.calibration_method == "sensitivity":
-        if not recurrent_schedule.layers(spec) or o.recurrent_policy != "dynamic":
-            raise ConversionError("Sensitivity search requires graph RNN, GRU or LSTM "
-                                  "with recurrent_policy=dynamic")
+    if o.calibration_method == "algebra" and (
+            o.precision != "int8" or o.usage != "once" or recurrent_schedule.layers(spec)):
+        raise ConversionError("Graph algebra requires a feed-forward INT8 graph and usage=once")
+    if o.calibration_method == "sensitivity" and (
+            not recurrent_schedule.layers(spec) or o.recurrent_policy != "dynamic"):
+        raise ConversionError("Sensitivity search requires graph RNN, GRU or LSTM "
+                              "with recurrent_policy=dynamic")
     if o.recurrent_policy not in RECURRENT_POLICIES:
         raise ConversionError(f"recurrent_policy must be one of {RECURRENT_POLICIES}")
     if o.recurrent_policy != "dynamic" or (graph and o.recurrent_block == 2):
@@ -135,6 +184,119 @@ def resolve_options(spec: ModelSpec | None, options: DeploymentOptions) -> Deplo
 
 def plan_deployment(spec: ModelSpec, options: DeploymentOptions) -> DeploymentPlan:
     """Resolve all storage decisions once. No rendering, calibration, or file I/O."""
+    if options.full_range_relu:
+        from .graph_q28 import full_range_edges
+
+        options = replace(options, q28=True)
+        base = graph_order.plan_dynamic(spec, options, _plan_order)
+        layout = base.layout
+        if layout is None:
+            raise ConversionError("No integer graph for full_range_relu")
+        grids = full_range_edges(base.spec, layout.plan)
+        if not grids:
+            raise ConversionError("No private ReLU or ReLU6 edge to a supported 1x1 convolution")
+        nodes = base.spec.metadata["nodes"]
+        sizes = {f"relu_offset:{i}": 4 * nodes[i]["shape"][1] for i in grids}
+        extra = sum(sizes.values())
+        total = layout.memory["parameter_array_bytes"] + extra
+        if total > 2147483647:
+            raise ConversionError("Full-range INT8 parameter arrays exceed the C99 limit")
+        memory = dict(layout.memory, parameter_array_bytes=total)
+        layout = replace(layout, plan=replace(layout.plan, relu_grids=grids),
+                         payload={**layout.payload, **sizes}, memory=memory)
+        report = {"edges": [{"producer": p, "consumer": c} for c, p in grids.items()],
+                      "logical_range": [0, 255], "stored_zero_point": -128, "correction_bytes": extra}
+        updated = dict(base.memory, parameter_array_bytes=total, full_range_relu=report)
+        return _finish(base.spec, base.options, layout, layout.payload, updated)
+    if options.replay_profile is not None:
+        options = replace(options, q28=True)
+        return _cost_replay(_plan_one(spec, options), options.replay_profile)
+    if not options.projection_fusion:
+        return graph_order.plan_dynamic(spec, options, _plan_order)
+
+    # A projection boundary can change INT8 rounding. Preserve the unmodified
+    # graph for reference verification, including when its arrays exceed budget.
+    from . import graph_algebra
+
+    return graph_algebra.plan_projections(_plan_one(spec, options), options, _plan_one)
+
+
+def _plan_order(spec: ModelSpec, options: DeploymentOptions) -> DeploymentPlan:
+    """Compare execution orders after each has its final budget and replay schedule."""
+    return _range_schedule(_plan_one(spec, options))
+
+
+def _range_schedule(base: DeploymentPlan) -> DeploymentPlan:
+    """Inspect the winning layout only. Do not trade RAM or precision for a prediction."""
+    from . import replay_cost
+
+    layout, o = base.layout, base.options
+    if layout is None or not base.fits_budget or not o.q28 or o.precision != "int8":
+        return base
+    if (o.activation_policy != "dynamic" or o.calibration_method != "minmax"
+            or o.optimize in ("ram", "flash") or o.usage != "once" or o.flash_budget_bytes
+            or (o.device and (o.device.device_flash_bytes or o.device.stack_bytes is not None))):
+        return base
+    selected = replay_cost.range_schedule(base.spec, layout, o.peak_policy, o.runtime_target)
+    if selected is layout:
+        return base
+    return _record_layout(base, selected, base.memory.get("optimization"))
+
+
+def _cost_replay(base: DeploymentPlan, record: str) -> DeploymentPlan:
+    """Apply a measured replay policy, then reprice the winning layout once."""
+    from . import replay_cost, replay_profile
+    from .graph_resources import reclaim_replay
+
+    o = base.options
+    profile = replay_profile.decode(record)
+    if (o.precision != "int8" or o.activation_policy != "dynamic" or not o.q28
+            or base.layout is None or o.usage != "once" or o.optimize in ("ram", "flash")
+            or o.projection_fusion or o.calibration_method != "minmax"):
+        raise ConversionError("Replay profiling needs a dynamic integer INT8 graph "
+                              "and a speed, balanced or manual goal")
+    arm = ARM_TARGETS.get(o.runtime_target)
+    if o.runtime_target != "auto" and not (arm and (
+            (arm.backend == "arm_dsp" and arm.schedule == 7 and profile.backend == "m7_dsp")
+            or (arm.backend == "neon" and arm.cpu == "cortex-a35" and profile.backend == "aarch64_neon"))):
+        raise ConversionError("Replay profile does not match the selected processor")
+    layout = replay_cost.select(base.spec, base.layout, profile)
+    search = base.memory.get("optimization")
+    # The older three-point record promises stable offsets. Keep that contract
+    # and never reinterpret a partial replay forced by an earlier RAM limit.
+    if (profile.version == 2 and base.fits_budget and not base.layout.plan.recompute
+            and layout.plan.recompute):
+        resized = reclaim_replay(base.spec, layout)
+        if resized is not layout:
+            trial = with_layout(base, resized, o)
+            if trial.fits_budget:
+                base, layout = trial, resized
+
+    if (o.peak_policy == "certified" and not o.flash_budget_bytes and base.fits_budget
+            and not (o.device and (o.device.device_flash_bytes or o.device.stack_bytes is not None))):
+        layout = replay_cost.specialize(base.spec, layout, profile)
+
+    result = _record_layout(base, layout, search)
+    return result if o.peak_policy == "certified" else _range_schedule(result)
+
+
+def _record_layout(base: DeploymentPlan, layout: GraphLayout, search: dict | None) -> DeploymentPlan:
+    """Synchronize the final workspace, replay cost and optimization report."""
+    memory = dict(base.memory, **layout.locations)
+    memory["q28"] = {**base.memory["q28"], **layout.locations["q28"]}
+    if search is not None:
+        rows = list(search["candidates"])
+        winner = search["selected"]
+        actual = sum(row["extra_macs"] for row in memory["q28"]["dynamic_buffers"].values())
+        rows[winner] = dict(rows[winner], replay_macs=actual,
+                            workspace_bytes=base.budget["workspace_bytes_aligned"],
+                            ram_required_bytes=base.budget["ram_required_bytes"])
+        memory["optimization"] = dict(search, candidates=rows)
+    return replace(base, memory=memory, layout=layout)
+
+
+def _plan_one(spec: ModelSpec, options: DeploymentOptions) -> DeploymentPlan:
+    """Plan one graph independently, preserving its original device limits."""
     if options.device is not None:
         limits = constrain(spec, options.device, options.instances,
                            ram=options.ram_budget_bytes, flash=options.flash_budget_bytes)
@@ -162,7 +324,7 @@ def plan_deployment(spec: ModelSpec, options: DeploymentOptions) -> DeploymentPl
     return plan
 
 
-def _evaluate(spec, o, *, minimize_workspace=False, float_outputs=frozenset()):
+def _evaluate(spec, o, *, minimize_workspace=False, float_outputs=frozenset(), fusion=None):
     """Cost a single resolved variant with the real allocator."""
     layout = None
     limit = context_limit(o.ram_budget_bytes, o.instances, o.ram_regions)
@@ -177,20 +339,40 @@ def _evaluate(spec, o, *, minimize_workspace=False, float_outputs=frozenset()):
     if spec.architecture == "graph":
         from .graph_resources import plan_layout
 
+        arm = ARM_TARGETS.get(o.runtime_target)
+        replay_tables = o.runtime_target == "auto" or bool(arm and (
+            (arm.backend == "arm_dsp" and arm.schedule == 7)
+            or (arm.backend == "neon" and arm.cpu == "cortex-a35")))
         layout = plan_layout(spec, o.precision, o.fp32_depthwise, o.depthwise_per_channel,
                              o.activation_policy, o.q28, limit, o.resize_policy,
                              minimize_workspace=minimize_workspace, float_outputs=float_outputs,
+                             fusion=fusion, mixed_activations=o.mixed_activations,
                              recurrent_block=o.recurrent_block, recurrent_policy=o.recurrent_policy,
-                             fixed_gates=o.fixed_gates)
+                             fixed_gates=o.fixed_gates, allow_compact=o.optimize != "flash",
+                             allow_post_gates=replay_tables,
+                             allow_mean_sums=(o.optimize not in ("ram", "flash")
+                                              and o.device is None
+                                              and o.flash_budget_bytes is None),
+                             allow_row_bands=(replay_tables and o.device is None
+                                              and o.flash_budget_bytes is None),
+                             retention_profile=("portable" if o.runtime_target == "auto" else
+                                                "m7" if replay_tables and arm.schedule == 7 else
+                                                "a35" if replay_tables else None),
+                             m7_sum_schedule=bool(arm and arm.schedule == 7 and arm.backend == "arm_dsp"),
+                             sum_encoder=((o.weight_scaling, o.mse_min_ratio, o.mse_steps)
+                                          if o.calibration_method not in MATCHING_METHODS
+                                          or o.calibration_method == "algebra" else None))
         if o.calibration_method in MATCHING_METHODS and not layout.kinds[1]:
             raise ConversionError("Output matching requires quantized weight matrices")
+        if o.optimize == "flash":
+            from . import graph_indexed, graph_sparse
+            layout = graph_sparse.select(spec, layout, o)
+            layout = graph_indexed.select(spec, layout, o)
         payload, memory = layout.payload, {**layout.memory, **layout.locations}
-        if o.adaptive_q28 or o.fraction_bits is not None:
-            if not layout.plan.scales and not any(
-                unit.activation not in ("sigmoid", "tanh")
-                for unit in layout.plan.q28.values()
-            ):
-                raise ConversionError("Selecting K needs a compatible INT8 affine connection")
+        custom_scaling = o.adaptive_q28 or o.fraction_bits is not None
+        if custom_scaling and not layout.plan.scales and not any(
+                unit.activation not in ("sigmoid", "tanh") for unit in layout.plan.q28.values()):
+            raise ConversionError("Selecting K needs a compatible INT8 affine connection")
     else:
         payload, memory = template_resources(spec, o.precision, o.cache_policy, o.cache_budget_bytes,
                                              o.recurrent_block, o.activation_policy, o.calibration_method)
@@ -212,12 +394,12 @@ def _finish(spec, o, layout, payload, memory):
         if o.adaptive_q28:
             projection["adaptive_affine_bits"] = True
         if projection["mode"] == "dynamic":
-            projection["dynamic_affine"] = dict(
-                policy=("normalize" if o.adaptive_q28 else
-                        "manual" if o.fraction_bits is not None else "auto"),
-                multiplier_bits=32, max_fraction_bits=48, per_output_channel=True,
-                zero_relu=True, excluded_activations=["sigmoid", "tanh"],
-            )
+            projection["dynamic_affine"] = {
+                "policy": ("normalize" if o.adaptive_q28 else
+                           "manual" if o.fraction_bits is not None else "auto"),
+                "multiplier_bits": 32, "max_fraction_bits": 48, "per_output_channel": True,
+                "zero_relu": True, "excluded_activations": ["sigmoid", "tanh"],
+            }
         memory = dict(memory, q28=projection)
     budget = assess_budget(memory["parameter_array_bytes"], memory["workspace_members"],
                            o.flash_budget_bytes, o.ram_budget_bytes, usage=o.usage,

@@ -557,6 +557,20 @@ class GraphContinuationTests(unittest.TestCase):
         for entry, sample in (("run_int8", frame), ("run_quantized", x.numpy())):
             np.testing.assert_array_equal(planned.run(sample, entry), baseline.run(sample, entry))
 
+    def test_pair_workspace_reserves_live_codes_only(self):
+        from model_converter.recurrent_graph_c import recurrent_scratch
+
+        node = {"op": "lstm", "attrs": {"hidden_size": 19, "bidirectional": False,
+                                        "num_layers": 1, "steps": 7},
+                "params": {"weight_ih_l0": "x", "weight_hh_l0": "h"}}
+        for inputs in (3, 11, 32):
+            for keys in ((), ("h",), ("x",), ("x", "h")):
+                x = inputs * (2 if "x" in keys else 1)
+                h = 19 * (2 if "h" in keys else 1)
+                for block, codes in ((1, x + h), (2, x + max(x, h))):
+                    size = recurrent_scratch(node, (1, 7, inputs), block=block, promoted=keys)
+                    self.assertEqual(size, 4 * 19 * block + (codes + 3) // 4)
+
     def test_recurrent_planner_accounts_for_weight_reuse_and_scratch(self):
         model = _Sequence(nn.LSTM)
         model.rnn = nn.LSTM(32, 7, 2, batch_first=True, bias=False)

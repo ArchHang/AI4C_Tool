@@ -101,7 +101,19 @@
 #define NN_PLATFORM_LITTLE_ENDIAN 0
 #endif /* __BYTE_ORDER__ */
 
-#if defined(__ARM_NEON) && (__ARM_NEON != 0)
+/* 工具链可能声明了指令集，却没有随附对应的内建函数头文件。
+ * 支持头文件探测时独立检查两套扩展，缺失的那一套回到通用 C。 */
+#if defined(__has_include)
+#if !__has_include(<arm_neon.h>)
+#define NN_ARM_NO_NEON_HEADER 1
+#endif
+#if !__has_include(<arm_acle.h>)
+#define NN_ARM_NO_ACLE_HEADER 1
+#endif
+#endif
+
+#if !defined(NN_ARM_NO_NEON_HEADER) && NN_PLATFORM_LITTLE_ENDIAN                                   \
+    && defined(__ARM_NEON) && (__ARM_NEON != 0)
 #define NN_TARGET_HAS_NEON 1
 #else
 #define NN_TARGET_HAS_NEON 0
@@ -116,7 +128,8 @@
 #define NN_COMPILER_HAS_SIMD32 1
 #endif /* __clang__ */
 
-#if defined(__ARM_FEATURE_DSP) && (__ARM_FEATURE_DSP != 0) && defined(__ARM_FEATURE_SIMD32)        \
+#if !defined(NN_ARM_NO_ACLE_HEADER) && defined(__ARM_FEATURE_DSP) && (__ARM_FEATURE_DSP != 0)      \
+    && defined(__ARM_FEATURE_SIMD32)                                                               \
     && (__ARM_FEATURE_SIMD32 != 0) && NN_PLATFORM_LITTLE_ENDIAN && NN_COMPILER_HAS_SIMD32
 #define NN_TARGET_HAS_ARM_DSP 1
 #else

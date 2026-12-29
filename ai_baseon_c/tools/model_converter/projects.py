@@ -2,25 +2,26 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, fields
 import hashlib
 import json
 import math
-from pathlib import Path
 import platform
 import shutil
 import stat
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
 
 import numpy as np
 import torch
-
 from ai4c_version import VERSION
+
 from .acceptance import contract
 from .deployment import DeploymentOptions, plan_deployment
 from .device import DeviceBudget
 from .emitter import emit_deployment
 from .loaders import load_checkpoint
 from .model_types import ConversionError, ModelSpec
+from .planning import MATCHING_METHODS
 from .publication import staged_export
 from .schema import parse_spec
 
@@ -112,12 +113,10 @@ def _validate(policy: DeploymentOptions, extras: dict, assets: dict) -> None:
         raise ConversionError("Protected classes need verification data")
     if type(extras.get("protect_decisions", False)) is not bool:
         raise ConversionError("Invalid decision protection setting")
-    needs_data = policy.activation_policy == "static" or policy.calibration_method in (
-        "match", "sensitivity", "dynamic_fit", "joint")
+    needs_data = policy.activation_policy == "static" or policy.calibration_method in MATCHING_METHODS
     if needs_data != ("calibration_data" in assets):
         raise ConversionError("Only calibrated policies require calibration_data")
-    if extras.get("protect_decisions") and policy.calibration_method not in (
-            "match", "sensitivity", "joint", "dynamic_fit"):
+    if extras.get("protect_decisions") and policy.calibration_method not in MATCHING_METHODS:
         raise ConversionError("Decision protection requires output matching")
     if extras.get("calibration_protected_classes") and policy.calibration_method != "balanced":
         raise ConversionError("Protected calibration classes require balanced calibration")
@@ -149,7 +148,7 @@ def read(path: str | Path) -> Project:
                            "deployment", "options", "environment"}:
             raise ValueError("Unexpected project fields")
         if not isinstance(record["environment"], dict):
-            raise ValueError("Invalid project environment")
+            raise TypeError("Invalid project environment")
         assets = record["assets"]
         if not isinstance(assets, dict) or assets.keys() - _ASSETS.keys():
             raise ValueError("Unsupported project assets")
@@ -165,12 +164,23 @@ def read(path: str | Path) -> Project:
             if _digest(root / name) != digest:
                 raise ValueError(f"{name} changed. Rebuild the project from trusted inputs.")
         values = record["deployment"]
+        if isinstance(values, dict):
+            values.setdefault("full_range_relu", False)
+            values.setdefault("mixed_activations", False)
+        if isinstance(values, dict) and "replay_profile" not in values:
+            values["replay_profile"] = None
+        if isinstance(values, dict) and "peak_policy" not in values:
+            # Explicit device records used the certified path before this field existed.
+            values["peak_policy"] = "certified" if values.get("replay_profile") else "full"
+        if isinstance(values, dict) and values.keys() == _POLICY - {"projection_fusion"}:
+            # Projects without the opt-in must reproduce the original graph.
+            values["projection_fusion"] = False
         if not isinstance(values, dict) or values.keys() != _POLICY:
             raise ValueError("Incomplete deployment policy")
         if values["device"] is not None:
             values["device"] = DeviceBudget(**values["device"])
         if not isinstance(values["ram_regions"], list):
-            raise ValueError("Invalid project RAM configuration")
+            raise TypeError("Invalid project RAM configuration")
         values["ram_regions"] = tuple(values["ram_regions"])
         policy = DeploymentOptions(**values)
         extras = record["options"]
@@ -214,12 +224,12 @@ def create(destination: Path, state: dict, spec: ModelSpec, settings: dict) -> P
                 raise ConversionError("Portable projects accept self-contained .npy or .npz data")
             target = stage / (_ASSETS[key] + suffix)
             shutil.copyfile(original, target)
-            assets[key] = dict(name=target.name, sha256=_digest(target))
+            assets[key] = {"name": target.name, "sha256": _digest(target)}
         _validate(policy, extras, assets)
-        record = dict(format=FORMAT, tool_version=VERSION, model_sha256=_digest(model),
-                      deployment=asdict(policy), assets=assets, options=extras,
-                      environment=dict(python=platform.python_version(), torch=str(torch.__version__),
-                                       numpy=np.__version__))
+        record = {"format": FORMAT, "tool_version": VERSION, "model_sha256": _digest(model),
+                      "deployment": asdict(policy), "assets": assets, "options": extras,
+                      "environment": {"python": platform.python_version(), "torch": str(torch.__version__),
+                                       "numpy": np.__version__}}
         record["sha256"] = hashlib.sha256(_canonical(record)).hexdigest()
         (stage / FILENAME).write_text(json.dumps(record, indent=2, allow_nan=False) + "\n",
                                       encoding="utf-8")

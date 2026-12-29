@@ -44,11 +44,17 @@ def prepared_checkpoint(request, *, report=None):
         staged = Path(directory) / "graph.pth"
         frozen = getattr(sys, "frozen", False)
         command = [sys.executable, "--prepare-graph"] if frozen else [sys.executable, "-B", str(tool)]
-        args = [*command, str(request.source), "--factory", request.factory, "--output", str(staged)]
+        args = [*command, str(request.source), "--output", str(staged)]
+        if request.factory == "@graph" and request.code is not None:
+            args.extend(("--graph-json", str(request.code)))
+        elif request.factory.startswith("@vision:"):
+            args.extend(("--vision-model", request.factory.split(":", 1)[1]))
+        else:
+            args.extend(("--factory", request.factory))
         checks = Path(directory) / "checks.json"
         if report is not None:
             args.extend(("--compatibility-report", str(checks)))
-        if request.code is not None:
+        if request.code is not None and request.factory != "@graph":
             args.extend(("--factory-file", str(request.code)))
         if request.project is not None:
             args.extend(("--project-dir", str(request.project)))
@@ -143,19 +149,23 @@ class PreparationDialog:
 
         heading(0, tr("1   选择权重和原模型"))
         field(1, tr("模型权重"), self.source, lambda: filedialog.askopenfilename(
-            parent=win, filetypes=[(tr("PyTorch 检查点"), "*.pth *.pt"), (tr("所有文件"), "*.*")]))
+            parent=win, filetypes=[(tr("PyTorch 检查点"), "*.pth *.pt *.ckpt *.bin *.safetensors"), (tr("所有文件"), "*.*")]))
         choose = ttk.Frame(body)
         choose.grid(row=2, column=0, columnspan=3, sticky="ew", pady=4)
-        ttk.Button(choose, text=tr("选择模型 .py…"), command=self._browse_source).pack(side="left")
+        ttk.Button(choose, text=tr("选择 .py 或 .json…"), command=self._browse_source).pack(side="left")
         self.code_label = ttk.Label(choose, text=tr("只读取源码，列出可能的无参入口。也可手动填写。"),
                                     foreground="#536782", wraplength=385)
         self.code_label.pack(side="left", padx=8)
         self.hint_button = ttk.Button(choose, command=self._show_hints)
         field(3, tr("导入根目录"), self.project, lambda: filedialog.askdirectory(parent=win))
         ttk.Label(body, text=tr("模型入口")).grid(row=4, column=0, sticky="w")
-        self.factory_box = ttk.Combobox(body, textvariable=self.factory)
+        from model_converter.graph_recipe import vision_names
+
+        self.vision_entries = tuple("@vision:" + name for name in vision_names())
+        self.factory_box = ttk.Combobox(body, textvariable=self.factory, values=self.vision_entries)
+        self.factory_box.bind("<<ComboboxSelected>>", self._preset)
         self.factory_box.grid(row=4, column=1, columnspan=2, sticky="ew", pady=4)
-        ttk.Label(body, text=tr("选择无参模型类或工厂函数，如 models:build_model。模块已安装时根目录可留空。"),
+        ttk.Label(body, text=tr("选择匹配的 @vision: 架构（输入 1 3 224 224），或填写训练入口，如 models:build_model。"),
                   foreground="#536782").grid(row=5, column=0, columnspan=3, sticky="w")
         heading(6, tr("2   提供一条与训练时格式相同的输入"))
         options = ttk.Frame(body)
@@ -186,7 +196,7 @@ class PreparationDialog:
         heading(12, tr("3   检查并保存计算图"))
         field(13, tr("新图文件"), self.output, lambda: filedialog.asksaveasfilename(
             parent=win, defaultextension=".pth", filetypes=[(tr("图检查点"), "*.pth")]))
-        ttk.Label(body, text=tr("仅在检查通过后创建新文件，不覆盖原权重。运行时会执行训练代码，独立进程没有安全隔离。请确认来源可信。"), wraplength=555, foreground="#945021",
+        ttk.Label(body, text=tr("仅在检查通过后创建新文件，不覆盖原权重。仅 Python 入口会运行训练代码，请确认来源可信。JSON 与内置结构只读取数据。"), wraplength=555, foreground="#945021",
                   justify="left").grid(row=14, column=0, columnspan=3, sticky="w", pady=4)
         buttons = ttk.Frame(body)
         buttons.grid(row=15, column=0, columnspan=3, sticky="e", pady=(8, 0))
@@ -242,19 +252,44 @@ class PreparationDialog:
             self._show_filename(self.paths[str(self.output)])
         self.suggested = suggested
 
+    def _preset(self, _event):
+        if self.factory.get() in self.vision_entries:
+            self.project.set("")
+            self.shape.set("1 3 224 224")
+            self.mode.set("shape")
+
     def _browse_source(self):
         file = filedialog.askopenfilename(parent=self.window, title=tr("选择原模型定义"),
-                                          filetypes=[(tr("Python 源码"), "*.py")])
+                                          filetypes=[("Python / JSON", "*.py *.json"),
+                                                     (tr("Python 源码"), "*.py"), ("JSON", "*.json")])
         if file:
             self.select_source(Path(file))
 
     def select_source(self, file: Path) -> None:
         """Offer candidates, requiring a choice when the file has multiple entries."""
+        if file.suffix.lower() == ".json":
+            from model_converter.graph_recipe import read_recipe
+            from model_converter.graph_ir import _input_shape
+
+            try:
+                shape = _input_shape(read_recipe(file).get("input_shape"))
+            except (OSError, ValueError, RuntimeError) as exc:
+                messagebox.showerror(tr("请检查导入设置"), str(exc), parent=self.window)
+                return
+            self.source_file, self.source_info = file.resolve(), None
+            self.project.set("")
+            self.factory_box.configure(values=("@graph", *self.vision_entries))
+            self.factory.set("@graph")
+            self.shape.set(" ".join(map(str, shape)))
+            self.mode.set("shape")
+            self.hint_button.pack_forget()
+            self.code_label.configure(text=file.name)
+            return
         try:
             info = inspect_source(file)
         except (OSError, ValueError) as exc:
             self.source_file = self.source_info = None
-            self.factory_box.configure(values=())
+            self.factory_box.configure(values=self.vision_entries)
             self.factory.set("")
             self.project.set("")
             self.hint_button.pack_forget()
@@ -307,10 +342,15 @@ class PreparationDialog:
             raise ValueError(tr("请选择包含训练模块的目录，或留空使用已安装的模块。"))
         factory = self.factory.get().strip()
         module, _, attribute = factory.partition(":")
-        if not attribute.isidentifier() or not all(s.isidentifier() for s in module.split(".")):
-            raise ValueError(tr("请填写可导入的 模块名:无参构造函数，例如 my_training.models:build_model。"))
         code = None
-        if self.source_info and module == self.source_info.module:
+        if factory == "@graph" and self.source_file and self.source_file.suffix.lower() == ".json":
+            code = self.source_file
+            project = None
+        elif factory in self.vision_entries:
+            project = None
+        elif not attribute.isidentifier() or not all(s.isidentifier() for s in module.split(".")):
+            raise ValueError(tr("请填写可导入的 模块名:无参构造函数，例如 my_training.models:build_model。"))
+        elif self.source_info and module == self.source_info.module:
             code = self.source_file
         hints = self.source_info.hints if code else ()
         if self.mode.get() == "example":

@@ -26,10 +26,12 @@
 | 手上的内容 | 可以直接打开吗 | 如何处理 |
 |---|---|---|
 | 含 `torch_graph_v1` 计算图的 `.pth` 或 `.pt` | 可以 | 用工作台打开或直接传给 `convert_model.py`。接收方无需训练代码 |
-| 普通 `state_dict` 或含 `state_dict`、`model_state_dict` 或 `model` 权重映射的字典 | 通常需要补充模型定义 | [提供构造函数和输入](#custom-checkpoint)。权重没有记录池化位置、分支连接和无参数激活 |
+| 已登记的 TorchVision 原始文件 | 可以 | SHA-256 完全匹配时自动加载[内置计算图](#weight-graphs) |
+| `.safetensors` 或 PyTorch 格式的 `.pt`、`.pth`、`.ckpt`、`.bin` 权重 | 可以查看张量 | 按[权重建图](#weight-graphs)补 JSON、显式指定内置图，或[指定训练入口](#custom-checkpoint)。扩展名不能证明文件格式 |
 | 训练环境中可运行的 `nn.Module` | 先保存计算图 | [调用 Python 接口](#save-graph)。任意完整模型的 pickle 文件不能直接通用导入 |
 | 含内置时序分类器结构声明的检查点 | 可以 | 导入时检查尺寸和连接。可使用[专用校准与剪枝](#compression) |
 | 单文件浮点 ONNX | 有条件支持 | 先核对 [ONNX 算子与限制](operators.md#onnx)。桌面候选版自带解析器，源码运行另装可选依赖 |
+| 已量化的 INT8 TFLite | 源码 CLI，限定子集 | 使用 [已有量化参数导出](#lite-int8)，需要可选解析器 |
 | TFLite、TorchScript 或已量化的 QAT 计算图 | 不支持直接导入 | 从原训练工程取回受支持的浮点模型再捕获 |
 
 **输入约定**　批量为 1，形状固定，模型须处于 `eval()` 模式。可直接使用单张量接口，也可将[多路输入和字典输出](#named-ports)打包为一份输入和一份输出。更换分辨率或序列长度时，检查后续层的尺寸并重新捕获。
@@ -203,13 +205,49 @@ python ai_baseon_c/tools/convert_model.py --diagnose demo/model.pth --precision 
 <a id="custom-checkpoint"></a>
 ## 4. 把自己的模型交给转换器
 
-### 只有训练权重
+<a id="weight-graphs"></a>
+### 无训练代码时怎样恢复结构
 
-权重文件可以直接保存张量字典，也可把它放在 `state_dict`、`model_state_dict` 或 `model` 字段中。若同一文件有多套候选权重，先从训练环境中明确选出一套。工具使用 `weights_only=True` 读取。按构造函数加载时，优先匹配原始键名。若所有键都有相同的 `module.` 或 `_orig_mod.` 前缀，会逐层尝试去除，最多四层。最终的键名、形状和数据类型必须与模型一致。
+1. 直接打开文件。与登记的官方原文件**完整 SHA-256** 一致时，工具自动取得图结构，输入为 `[1,3,224,224]` 的 FP32 RGB 张量。改文件名不影响识别。工具离线工作，不会自动下载权重或执行同名 Python 文件。
+2. 自行微调、重新保存或改用 Safetensors 后，文件摘要会变。若确认模型构造和训练时完全一致，在**补充模型结构 → 模型入口**选择对应的 `@vision:...`，或使用下面的命令。权重形状相同仍可能有不同的池化步长、分支和激活。若改过分类头、输入尺寸或前向逻辑，应使用实际结构。
+3. 核对权重版本对应的缩放、裁剪、归一化和类别顺序。先验收 FP32，再用独立样本比较量化后的分数与任务指标。有门控和深度卷积的网络尤其需要检查。若 INT8 超出误差预算，可复测 INT16 和 FP32，并核对参数占用。
+
+| TorchVision 权重版本 | 内置图名称 |
+|---|---|
+| `IMAGENET1K_V1` | `squeezenet1_0`、`squeezenet1_1`、`mobilenet_v3_small`、`resnet18`、`shufflenet_v2_x0_5`、`shufflenet_v2_x1_0`、`efficientnet_b0`、`mnasnet0_5` |
+| `IMAGENET1K_V2` | `mobilenet_v2`、`mobilenet_v3_large`、`resnet50`、`regnet_x_400mf`、`efficientnet_b1` |
+
+注意 `efficientnet_b1-c27df63c.pth` 的尺寸。内置部署图统一使用 224×224。TorchVision 的 B1 V2 验证预处理将短边缩放至 255 后裁剪到 240×240。若需复现官方预处理，请用 `save_graph_checkpoint` 和形状为 `[1,3,240,240]` 的样例重新捕获。两种输入下的分数与计算量需要分开比较。
+
+查阅 [TorchVision 权重与预处理](https://docs.pytorch.org/vision/stable/models.html) 和[本地完整摘要与算子连接](../ai_baseon_c/tools/model_converter/vision_recipes.json)。内置图只有结构和参数绑定，不含训练权重。以下命令适用于同结构的自有权重。
+
+```powershell
+python ai_baseon_c/tools/prepare_graph.py weights.safetensors --vision-model mobilenet_v3_small --output graph.pth
+python ai_baseon_c/tools/convert_model.py graph.pth --precision fp32 --runtime-target portable --output-dir deploy
+```
+
+**手工连接算子。** 例如文件里有 `head.weight`（形状 `[2,3]`）和 `head.bias`（`[2]`），实际执行三输入、两输出的全连接后接 ReLU。将下列内容存为 `head.json`。向导中选择该文件，或执行 `python ai_baseon_c/tools/prepare_graph.py head.safetensors --graph-json head.json --output head_graph.pth`。
+
+```json
+{
+  "input_shape": [1, 3],
+  "nodes": [
+    {"op": "linear", "inputs": [-1], "params": {"weight": "head.weight", "bias": "head.bias"}},
+    {"op": "relu", "inputs": [0]}
+  ],
+  "output": 1
+}
+```
+
+`-1` 表示模型输入，节点从 0 编号，只能引用已出现的节点。最后一个节点为输出。参数键与原始文件严格对应。可以填写唯一的 `name` 和算子所需的 `attrs`。仅接受固定形状、可达的静态图，最多 8192 个节点，JSON 最大 4 MiB。缺权重、形状不符、未使用的参数或重复字段均拒绝。工具可以检查连接和尺寸，手动提供的前向语义仍需和原模型核对。
+
+### 用可信训练代码恢复结构
+
+权重文件可以直接保存张量字典，也可把它放在 `state_dict`、`model_state_dict`、`model`、`net` 或 `weights` 字段中。若同一文件有多套候选权重，先从训练环境中明确选出一套。PyTorch 文件使用 `weights_only=True` 读取，Safetensors 使用独立读取器。按构造函数加载时，优先匹配原始键名。若所有键都有相同的 `module.` 或 `_orig_mod.` 前缀，会逐层尝试去除，最多四层。最终的键名、形状和数据类型必须与模型一致。
 
 假设训练工程 `training/` 中有 `network.py`，其中的 `build_model()` 无需参数即可构造与训练时相同的模型。若原构造函数需要参数，在训练工程里编写一个无参函数，填入训练时的类别数、通道数和其他配置，返回 `nn.Module`。
 
-点击**权重概览 → 补充模型结构**，或打开**工具 → 从训练权重准备计算图**。点击**选择模型 .py** 后，向导仅读取所选文件的源码并列出候选入口。有多个候选时，请选择训练时创建完整模型的入口。自动扫描支持 2 MiB 以内的 UTF-8 源文件，其他情况可手动填写入口。
+点击**权重概览 → 补充模型结构**，或打开**工具 → 从训练权重准备计算图**。点击**选择 .py 或 .json…** 后，向导仅读取所选文件的源码并列出候选入口。有多个候选时，请选择训练时创建完整模型的入口。自动扫描支持 2 MiB 以内的 UTF-8 源文件，其他情况可手动填写入口。
 
 要先检查代码，请点击**源码检查**，可直接保存 JSON 报告。此时不会执行训练代码。提示覆盖整份文件，可能包含未执行的分支。没有出现提示也无法保证所有算子都能转换。
 
@@ -302,7 +340,7 @@ Linux 或 macOS 运行 `./build/image_example`，Windows 运行 `.\build\image_e
 | `--output-dir` | 指定部署包目录。不同模型和候选精度建议各用独立目录 |
 | `--precision fp32` / `int8` / `int16` / `both` | 浮点、8 位量化、16 位量化或 FP32 和 INT8 双版本。命令行默认为 `int8`，纯浮点算子图要显式选 `fp32` |
 | `--optimize balanced` / `speed` / `ram` / `flash` / `manual` | 选择[规划目标](#auto-plan)，默认 `balanced`。`manual` 用于固定方案做对照 |
-| `--weight-scaling maxabs` / `mse` / `refine` | 为每行权重选择步长，默认 `maxabs`。[比较三种方法](#refine) |
+| `--weight-scaling maxabs` / `dc` / `mse` / `refine` | 为每行权重选择步长，默认 `maxabs`。[比较各方法](#refine) |
 | `--calibration-method dynamic_fit` | 提供 `--calibration-data` 后[自动优选动态 INT8](#joint-ptq)。可用 `--profile-candidates` 和 `--device-profile` [按实测数据选型](#device-profile) |
 | `--calibration-method joint` | 显式允许在前馈图上比较静态范围，最终激活方式见导出清单 |
 | `--integer-rescale` / `--normalize-multiplier` | 要求通用图存在可用的整数连接。后者还会为动态投影逐通道选 K，或为静态投影离线选择[系数小数位](#adaptive-q28) |
@@ -334,6 +372,28 @@ Windows 单文件版也支持 `.\AI4C-Model-Studio.exe --convert`。如果终端
 在可规划的结果中，`budget.parameter_bytes` 是常量数组字节数，`budget.workspace_bytes_aligned` 是含预计对齐填充的一份工作区。实际使用多份或流式上下文时，查看 `budget.ram_required_bytes`。代码、栈和输入输出需[另计](#deployment-budget)。通用图的 `nodes` 按执行依赖排列，`inputs` 中的 `-1` 代表模型输入，其他数字是从 0 开始的节点索引。融合见 `graph_optimizations`，定点路径和上采样策略可分别查看 `memory.q28`、`memory.resize`。
 
 **检查的边界。** 规划会读取权重文件，跳过校准、生成 C 和推理。选择 `--activation-policy static` 可以先估算用量，看到 `calibration_required=true` 后在正式导出时提供校准数据。若 `inferred_from_weights=true`，还需核对训练程序的 `forward`。导出后比较清单和规划中的 `checkpoint_sha256`，再用同一批输入[验证数值](#validation)。
+
+<a id="lite-int8"></a>
+### 已有 INT8 的 TFLite 图怎样导出
+
+如果拿到的是已经量化好的 `.tflite`，使用源码命令行的 `--lite-int8`。它沿用文件内的权重、步长和零点，无需训练数据或再次校准。只使用这个入口时，安装下面的依赖即可，无需 PyTorch。该入口与 PyTorch 的动态量化分开，桌面打开对话框和 MCP 暂未接入。从仓库根目录运行，先检查计划，再导出到不存在的新目录。
+
+```shell
+python -m pip install -r ai_baseon_c/requirements-lite.txt
+python ai_baseon_c/tools/convert_model.py --lite-int8 network.tflite --plan --workspace-bytes 43008
+python ai_baseon_c/tools/convert_model.py --lite-int8 network.tflite deploy_int8 --workspace-bytes 43008
+```
+
+预算以字节计，示例为 42 KiB，只含中间激活和算子暂存。栈、输入、输出和其他任务须单独留出。省略预算时，工具会按形状分组。降低预算可能需要多次读取输入，建议比较几档预算下的整网速度。`--full-planes` 可保留所有中间通道用于对照。规划失败时查看标准错误和退出码，不会生成残缺包。规划器采用启发式搜索，报出的需求量不代表数学最小值。
+
+**进一步减小参数区**　可在规划和导出命令中同时加 `--compact-zero-channels`。当“卷积 → 深度卷积 → 卷积”的中间值没有其他读者时，转换器可以删除深度卷积中必定编码为实数零的通道，并修正下游偏置。只移除四个一组的完整通道。清单中的 `zero_channels` 列出受影响的张量和原始通道下标。列表为空表示没有符合条件的通道。该选项无需样本，不按权重大小猜测通道重要性。参数区可能减小，峰值工作区和速度取决于具体形状。
+
+1. 检查 `manifest.json` 的 `checkpoint_sha256`、输入形状和编码。把 `model.c` 和 `model.h` 加入工程，不需要在设备上运行解释器。可用 `NN_FORCE_SCALAR=1` 编译可移植对照版本。
+2. 每个并发实例分配独立的 `ai_model_workspace_t arena`，调用 `ai_model_init(&arena, sizeof arena)`。较大的工作区放在静态存储区，避免用尽任务栈。
+3. 按原模型预处理。按 `q = clip(round(x / scale) + zero_point, -128, 127)` 编码，舍入遵循原输入管线。图像按 NHWC 连续排布。形参虽为 `const uint8_t *`，传的是有符号 INT8 的原始比特，不能额外加 128。使用 `ai_model_run_int8((const uint8_t *)q, AI_MODEL_INPUT_ELEMENTS, scores, AI_MODEL_OUTPUT_ELEMENTS, &arena)`。输入、浮点输出、工作区互不重叠。两个接口都以 0 表示成功。
+4. 输出是反量化后的原图分数，工具不另加 softmax。用相同输入字节对照参考解释器的全部输出。卷积与深度卷积按两次舍入处理，全连接按单次舍入处理。不同解释器版本及优化内核可能采用不同舍入，发布前需验证自己的模型。
+
+仅使用可信文件。当前限制为单子图、单入单出、批量 1、固定尺寸、有符号 INT8 激活、常量 INT8 权重和 INT32 偏置。图像为四维，向量可为二维。支持无分组 Conv2D、深度倍率为 1 的方形 DepthwiseConv2D（卷积步长 1 或 2、无膨胀）、卷积前常量空间 PAD、同形 ADD、全局平均池化、不重叠 VALID 最大池化、保持编码的 RESHAPE 和普通全连接。融合激活限 NONE、ReLU、ReLU6。浮点混合图、广播相加、独立 softmax 和自定义算子不在此入口范围内。文件最大 32 MiB，最多 1024 个算子，具体版本、尺度和累加边界以规划检查为准。
 
 <a id="ai-agent"></a>
 ### 用 CLI、MCP 和 Skill 自动部署
@@ -389,6 +449,10 @@ MCP 参数用下划线。例如 `ai4c_plan` 的参数为 `{"checkpoint":"image.p
 | RAM 占用优先 | `--optimize ram` | 先比较全部实例的 RAM。动态 INT8 单版本还会尝试只保存部分累加结果，用重算减少工作区 |
 | 最小化常量存储 | `--optimize flash` | 先比较权重、偏置、步长、查找表等常量数组总字节数。程序代码和对齐开销以链接结果为准 |
 
+**模型里已经有很多零权重时，怎样减小存储？** 选择动态 INT8、按行最大绝对值和「最小化常量存储」（命令行 `--optimize flash`）。工具会检查全连接层是否适合用位图保存非零权重。导出后查看 `manifest.json` 的 `sparse_linear.layers` 和 `saved_bytes`。每个块由位置图和非零值组成，`block_columns` 标出块宽。请把同次导出的模型代码与参数一起部署。读取路径由目标架构和编译选项决定，详情见[分块存储及解码](algorithms.md#sparse-storage)。这些数字只统计常量数组，实际 Flash 以链接结果为准。此步骤保留全部 INT8 码，不会主动剪枝。原模型经过剪枝时，请另用测试集复核精度。若解码拖慢推理，改用「速度优先」并重新导出。
+
+**怎样对照非线性重定标？** 清单出现 `q28.signed_gate_index` 时，所有相关投影都接有符号的 SiLU 或 Hardswish 后处理。AArch64 NEON 或 Cortex-M7 DSP 构建可直接算出按最近偶数舍入的索引。编译 `model.c` 时设置 `-DAI4C_GATE_INDEX=0` 可对照通用实现。强制设为 `1` 仍须通过转换器的适用性检查。只影响 28 位小数的分支，不改变权重、量化步长或工作区。
+
 **为什么一张图可以同时使用两种路径？** 例如 `卷积 → Tanh → 卷积 → ReLU → 卷积`。第一段可用查找表把 Tanh 直接转换成下一层的 INT8 输入，第二段的 ReLU 无需这张表。常量空间紧张时，编译器可以让 Tanh 输出浮点数，保留第二段的整数连接。每次调整都重新检查分支、使用者和缓冲区寿命。共享同一张表的层会一起评估。
 
 这里的额外乘加是重算引入的次数减去上采样前移卷积所节省的次数。上述目标只在导出时生效。芯片无需读取 JSON、枚举方案或在线调优。
@@ -402,6 +466,7 @@ python ai_baseon_c/tools/convert_model.py model.pth --plan --optimize balanced -
 1. **检查是否放得下。** 自动模式优先选择同时满足两项预算的候选。全部超限时，规划只展示两项缺口之和最小的方案，正式导出会停止。可调整预留量、重新选精度或缩小模型。
 2. **看选中了什么。** 在规划 JSON 中取 `memory.optimization.candidates[memory.optimization.selected]`。下标从 0 开始。`workspace_bytes` 含对齐填充，`replay_macs` 是每次推理额外重算的乘加数。`saved_resize_macs` 是提前卷积节省的乘加数。导出后的清单将同一记录放在顶层 `optimization`。
 3. **看内存为何够用。** 通用图的 `memory.arena` 只描述复用区。`capacity_bytes` 是该区的容量，`peak_live_bytes` 是同一时刻需保留的最大字节数，`peak_live_index` 是首次达到该值的节点。两者之差可能来自连续空间要求。放在区外的步长等数组另占工作区，判断能否部署请用完整的 `budget.workspace_bytes_aligned`。
+   动态 INT8 会自动检查相邻卷积能否共用暂存和最终编码区。导出清单的 `dynamic_pipeline.channel_pairs` 列出分块交接，`head_gap_bytes` 表示首层临时借用的空闲空间。它们已计入规划结果，无需手动再减。比较方案时还应检查栈水位和固件链接体积。详见[分块共享原理](algorithms.md#如何让点积暂存与最终编码共享同一块内存)。
 4. **确认层间格式。** 通用图的 `memory.optimization.projection_outputs` 按节点名列出卷积和全连接的输出。标记 `q28` 表示定点重定标，`channel_encoded` 表示逐通道编码，`fp32` 表示浮点输出。输出为浮点的层仍可使用 INT8 权重和整数点积。模型最终输出为浮点分数。
 5. **按相同选项导出并验证。** `--plan` 返回的 `memory.optimization.decision` 解释了选择。常见的 `integer` 表示采用可用的定点连接，`without_tables` 表示去掉需要查表的连接，`no_integer_path` 表示未找到兼容连接，`integer_over_budget` 表示整数候选均超出预算。未强制使用整数重定标时，后两种情况可以保留浮点衔接。
 
@@ -420,6 +485,24 @@ python ai_baseon_c/tools/convert_model.py model.pth --plan --optimize balanced -
 | INT8 的分数偏移较大 | 通用图选 `int16` | 比较分数误差、任务指标与运行开销，核对 [INT16 使用条件](#int16) |
 | 想在同一个程序中比较浮点和量化结果 | `both` | 包含两套入口和参数。确定方案后再导出所需的单一精度 |
 
+<a id="mixed-activations"></a>
+**空间 SiLU 的量化误差较大时**，在 Model Studio 选择动态 INT8，展开“量化与校准”，勾选“提高 SiLU 精度（INT16）”。该选项仅在包含空间 SiLU 且配置兼容时显示。也可在转换命令或代理命令中添加 `--mixed-activations`，在 Python 和 MCP 中设置 `mixed_activations` 为真。权重仍为 INT8。转换器根据计算图、卷积权重和归一化增益选择部分 SiLU，在算子内部使用 INT16 输入和输出编码。无需训练集或校准集。该选项默认关闭。
+
+```powershell
+python ai_baseon_c/tools/convert_model.py network.pth --precision int8 --mixed-activations --output-dir out
+```
+
+- 适用于单次运行的动态 INT8 通用图，排除静态校准、显式 FP32 深度卷积和投影融合。开启整数重定标时保留直接交给下一卷积的整数连接。全局平均池化前可单独生成 SiLU。1×1 空间的门控和 Hardswish 保留原路径。
+- 查看 `manifest.json` 的 `graph_optimizations.int16_activation_nodes`。空对象表示全部沿用原路径。`activation_gain_inf` 如存在，记录部分 SiLU 后继卷积的局部误差放大上界。它不能预测具体图像是否会识别正确。
+- 若下一级是逐通道深度卷积，`graph_optimizations.silu_plane_readers` 列出无需再分配编码暂存的连接。转换器检查读者数量和地址重叠情况，无法保证安全的连接保留独立暂存。查看实际工作区请以导出接口 `ai_model_workspace_size()` 为准。若可执行空间较小，可选存储优先目标 `--optimize flash`，单独核对链接体积和耗时。
+- `graph_optimizations.packed_silu` 列出可压缩暂存的逐点卷积。点积用 INT32 计算，常规压缩每项占三字节。若同时看到 `silu_sum_bytes = 2`，则每项暂存两字节，超出可直接保存范围时从原输入精确重算。这样可降低工作区峰值，但每帧耗时可能变化。`silu_replay_max_macs` 给出单次推理中这部分最多新增的乘加次数。有严格时限时请按最坏情况评估。
+- `m7_projection_offsets_bytes` 给出 Cortex-M7 输入重排区的字节偏移。该区复用已有工作区，只有开启相应 DSP 内核时才使用。实际任务栈请在目标平台另测。
+- 命中时全图共用 770 B 表，可能增加耗时。无需分配完整的 INT16 特征图，拆开池化前的融合仍可能改变峰值工作区。先用 `--plan` 核对预算，再用相同输入比较两次导出。`--compare` 配合该选项会添加独立的混合精度候选。详见[选择规则与计算公式](algorithms.md#mixed-activations)。
+
+**非负激活的小数值容易丢失时**，可以在源码命令行试用 `--full-range-relu`，或在 Python 的 `convert_checkpoint` 中设置 `full_range_relu=True`。该选项只用于按当前帧定标的动态 INT8 图。它把符合条件的 ReLU 或 ReLU6 输出从 128 个非负等级扩展到 256 个，仍然每个元素占一个字节。下一层必须是独占该输入、无填充、无分组且满足整数范围检查的 1×1 卷积。转换器自动跳过不安全的连接。没有合格连接时会说明原因，移除选项即可按普通模式导出。
+
+先用 `python ai_baseon_c/tools/convert_model.py model.pth --precision int8 --full-range-relu --plan` 查看预算，再把 `--plan` 改为 `--output-dir build/full`。导出清单中的 `full_range_relu.edges` 列出实际转换的连接，`correction_bytes` 是新增的常量字节数。此选项会改变舍入结果，也可能增加耗时。请用相同的输入和同一浮点参考比较输出误差与业务指标，默认关闭。
+
 **定标和位宽分开选。** W 表示权重，A 表示参加点积的输入激活。先选数字格式，再决定激活步长由谁计算。下表列出编译器可组合的实现路径，同一个 INT8 部署包可以同时使用两种重定标方式。
 
 | 通用图的执行路径 | 单个权重 | 点积输入 → 累加器 | 层间处理 |
@@ -431,7 +514,21 @@ python ai_baseon_c/tools/convert_model.py model.pth --plan --optimize balanced -
 
 例如“静态 INT8 + 浮点重定标”和“静态 INT8 + 整数重定标”都用 8 位权重和 8 位点积输入。**K 表示重定标系数的小数位数**。若换算比例为 0.25，带 28 位小数的整数系数就是 $0.25\times2^{28}=67\,108\,864$。累加值为 120 且偏置为零时，转换后的编码是 30。两条路径可能因为舍入顺序、激活近似或中间饱和而得到不同结果。
 
-**怎样确认中间张量也用了 INT8**　打开导出包的 `manifest.json`，先看 `q28.paths` 中的连接，再看 `q28.scale_preserving_nodes`。这里列出直接处理字节的填充、轴重排和取负节点。它们可以串联，要求共用一个对称步长，末端由兼容的卷积或全连接读取。非零常量填充、逐通道输入步长或需要浮点的分支会限制这项优化。
+**网上下载的模型怎样用上优化**　已登记的[官方文件](#weight-graphs)可直接打开。其他模型请提供带连接关系的计算图。已有模型代码和权重时，先在可信的环境中加载权重，调用 `model.eval()`，用实际部署形状的样例执行 `save_graph_checkpoint(model, sample.float(), "network.pth")`。也可以直接导入符合[算子表](operators.md)限制的 ONNX。只含权重的 `state_dict` 通常无法确定分支、步长和池化，修改文件名或补输入尺寸也无法恢复这些信息。
+
+转换器按算子、连接、张量形状、数据类型和资源预算选择实现。对默认的全动态 INT8，假如另一条分支的卷积恰好写在本分支卷积和激活之间，转换器会检查能否把只读本分支结果的后续算子移到一起。共享张量的其他读者和相加、拼接的输入顺序都受保护。无需指定网络系列。
+
+**怎样核对导出结果**　打开 `manifest.json`。`graph_optimizations.conv_epilogues` 列出卷积后融合，`q28.integer_operators` 列出整数节点，`q28.float_boundaries` 解释浮点交接原因。出现 `optimization.operator_order` 时，查看 `selected`、`reason` 和两种计划的开销。`source_indices[i]` 给出执行节点 `i` 对应的原图下标，从 0 起算。未出现该字段时，仍可能有算子融合和硬件优化。整数量化边界改变会影响舍入，部署前请用独立样本检查输出，在目标设备上比较时延。
+
+**多分支网络怎样选方案**　先试全动态 INT8 和“均衡”。若 `optimization.branch_fusion` 存在，`selected` 表示最终是否采用这组布局。`baseline_routes_and_trials` 中的 `routes` 记录原计划的相加、相乘和拼接路径。`encode_edges` 把浮点分支按同一个实测峰值直接编码给后层。`pools` 中 `block=8` 表示每次生成 8 个卷积输出通道并立即池化，`block=0` 表示按原通道顺序分别池化各分支。比较 `original_bytes`、`candidate_bytes` 和 `reason`。未通过前置条件时没有候选字节数。
+
+内存紧张时可比较“均衡”和“RAM 优先”。明确选择 Cortex-A35 和“速度优先”时，转换器倾向保留连续池化。Cortex-M7 的 `dynamic_m7_gate` 列出广播乘法的专用候选。实际调用还取决于编译选项及本帧的倍率，未满足条件时沿用通用整数实现。若只想核对原始布局，可固定量化策略后与手动模式对照。
+
+**怎样确认中间张量也用了 INT8**　先看 `q28.paths` 中的连接，再看 `q28.scale_preserving_nodes`。这里列出直接处理字节的填充、轴重排和取负节点。它们可以串联，要求共用一个对称步长，末端由兼容的卷积或全连接读取。非零常量填充、逐通道输入步长或需要浮点的分支会限制这项优化。
+
+**找出连续传递 INT8 的位置**　动态整数图在规划结果的 `memory.q28.segments` 和导出清单的 `q28.segments` 中列出相连的整数段。按 `transfers` 逐项查看生成节点 `producer`、融合后的输出 `output` 和读取节点 `readers`。`per_channel` 表示沿这条连接逐通道传递步长。一个张量供两个分支读取时，`logical_bytes` 只计一份。它描述传递的编码量，不能据此推算峰值 RAM、总线流量或延迟。末端读取节点仍可能输出浮点。没有动态整数传递时省略此字段。
+
+轻量 CLI 与 MCP 的规划和导出响应使用 `integer_segments` 摘要，分别用 `count`、`transfers` 和 `logical_bytes` 表示段数、传递的张量数和逻辑字节总数。要查看每个节点，可使用 `convert_model.py --plan` 输出的完整计划或导出的清单。
 
 静态查表时，`q28.lookup_entries` 表示可访问的逻辑点数，`q28.lookup_storage_bytes` 表示实际表数组的字节数。例如 Tanh 和 Abs 各用 512 B 表示 1,023 个点。评估 Flash 时还要把编译后的代码和对齐计算在内。详见[整数路径与查表原理](algorithms.md#integer)。
 
@@ -517,23 +614,30 @@ python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/static-in
 
 | 导出时的选择 | 首遍做什么 | 得到步长后做什么 |
 |---|---|---|
-| 保留累加值（默认） | 求范围，同时存下 INT32 点积。融合最大池化时只存每个完整窗口的胜出值 | 逐个读出 4 字节累加值，在同一缓冲区前部顺序写入 1 字节编码。点积只算一次 |
+| 保留累加值（默认） | 求范围，同时存下点积。融合最大池化时只存每个完整窗口的胜出值 | 逐个读出点积，在同一缓冲区前部顺序写入 1 字节编码。点积只算一次 |
 | 部分重算 | 照常求范围，保留前若干输出通道的点积，独立定标的通道可立即压缩 | 先压缩已保存的点积，再对剩余通道重算并直接追加 INT8。适用于单批次卷积 |
 | 全部重算 | 只求范围，不存点积 | 用同一份输入和权重再算一遍，直接写出 INT8。舍入规则不变，耗时可能增加 |
 
-例如，128 个 INT32 结果占 512 B，压成 INT8 后只需 128 B。两段可共用起始地址。整网峰值还受同时存活的其他张量影响，不能直接把各层的占用相加。
+点积始终用 INT32 计算。指定 RAM 上限后，如果需要重算，转换器会检查部分卷积的池化结果能否无损存入 3 字节。例如，128 个点积通常占 512 B，通过范围检查后可以占 384 B，最终 INT8 编码只需 128 B。省出的空间可以多保留几个通道，减少重复计算。这个选择可能增加程序体积。空间充足时无需手动压低预算。
+
+部分 SiLU 和 Hardswish 层可借用已经读完的点积空间建表。表会随着本次输入重新生成，无需提供校准数据。单独检查栈水位和固件大小，工作区不增加时这两项仍可能增加。
+
+**调整 SiLU 的实现。** 先在 `manifest.json` 的 `q28.dynamic_buffers` 中确认 SiLU 层有 `post_gate_table`。在使用 DSP 的 Cortex-M7 快速路径和 AArch64 NEON 路径上，转换器可自动使用紧凑整数分界。目标是保持逐码输出不变。调试时可以给 `model.c` 加 `-DAI4C_COMPACT_SILU=0` 恢复完整分界，或用 `=1` 在其他兼容平台试用。若需要逐码一致，请同时关闭有损插值 `AI4C_APPROX_SILU`。详见[算法说明](algorithms.md#compact-silu)。
 
 在 `manifest.json` 的 `q28.dynamic_buffers` 中逐层核对以下字段。策略在导出时确定，设备无需在运行时搜索或申请堆内存。
 
 | 字段 | 读法 |
 |---|---|
-| `mode` | `retain` 全部保留，`partial` 部分重算，`recompute` 全部重算 |
-| `retained_channels`、`recomputed_channels` | 首遍完成后无需重算、需要重算的输出通道数。两者之和是该层输出通道数 |
+| `mode` | 基础计划分为 `retain` 全部保留、`partial` 部分重算和 `recompute` 按整层重算预留开销。若还有自适应字段，实际重算量可能更少 |
+| `retained_channels`、`recomputed_channels` | 至少能保存的通道数、最多需重算的通道数。两者之和是该层输出通道数 |
 | `dot_passes`、`extra_macs` | 最多计算几遍，以及额外的稠密乘加估算。两遍可能只涉及末尾几个通道。估算含实际内核可跳过的补零位置 |
-| `accumulator_bytes`、`output_bytes` | 同时保存的 INT32 点积字节数和最终 INT8 输出字节数。两者可共用空间 |
+| `accumulator_bytes`、`output_bytes` | 基础计划中的点积暂存量与最终 INT8 输出大小。两者可共享空间。矩阵借用输出区时，前者可以为零 |
+| `sum_storage_bits`、`sum_magnitude_bound` | 使用紧凑暂存时显示 16 或 24 和点积绝对值的证明上界。乘加仍用 INT32。未显示时仍可能启用下述自适应策略。对比同一预算下的重算通道数和工作区 |
+| `adaptive_rows` | 一维卷积按行、二维和深度卷积按输出通道的整张特征图暂存。`plane_scan` 表示先扫描整面再压缩。`narrow_bytes` 与 `wide_bytes` 是两种长度，`max_retained` 和 `max_replay` 分别为可保留和可能重算的通道数上限 |
+| `adaptive_matrix` | 常权重线性层借用 `capacity_bytes` 字节输出空间。`min_retained` 至 `max_retained` 是可保存的点积个数，按元素计数，允许在一行中间停止。`terms` 是每个点积的乘加项数 |
 | `peak_write_bytes` | 该层输出写入期间的峰值，按 4 字节对齐。整网大小以 `ai_model_workspace_size()` 为准 |
 
-若策略变慢，检查 `q28.planning.pool_relocation` 是否引入了复制，再看 `extra_macs` 是否增加。动态方案在 RAM 充足时可保留点积。静态 INT8 若超出预算，可查看 `q28.channel_tiles` 是否将扩张卷积和深度卷积分块执行。分块能减小中间张量，也可能增加内核调用次数。用同样的输入和编译参数进行对照。更多细节见[内存复用和重算](algorithms.md#memory)。
+这两种自适应策略不需要额外校准，工作区上限不变。栈和程序体积仍需通过目标编译器核对。若策略变慢，检查 `q28.planning.pool_relocation` 是否引入了复制，再看 `extra_macs` 是否增加。动态方案在 RAM 充足时可保留点积。静态 INT8 若超出预算，可查看 `q28.channel_tiles` 是否将扩张卷积和深度卷积分块执行。分块能减小中间张量，也可能增加内核调用次数。用同样的输入和编译参数进行对照。更多细节见[内存复用和重算](algorithms.md#memory)。
 
 <a id="adaptive-q28"></a>
 #### 怎样选择重定标小数精度
@@ -586,6 +690,80 @@ python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/calibrate
 
 动态和静态整数重定标都可以在符合条件的连接上传递 INT8。整数双线性插值使用 10 位小数表示每轴权重，两轴累加后只舍入一次。其余支持的插值可用 FP32。仅包含插值且没有量化算子的模型请选择 FP32。若要衡量量化损失，应在相同输入上比较原始 PyTorch、C FP32 和 C 量化输出。
 
+### 全动态量化、提前停止和步长预测
+
+首次部署保留默认的**动态 · 逐样本**和**全动态 · 逐帧统计**。每帧根据本次输入计算量程。权重在电脑上量化，不必提供训练数据。需要固定激活步长时，另选**静态 · 校准数据**，并提供与实际输入相同预处理的代表性数据。静态与动态的快慢取决于实际算子和存储布局。
+
+在 Studio 的**内存与算子设置 → 动态量程计算**中，可以为支持整数重定标的 INT8 卷积图选择以下方法。对应 Python 参数为 `peak_policy`，命令行用 `--peak-policy`。
+
+| 选项 | 运行时行为 | 适合的情况 |
+| --- | --- | --- |
+| `full`（默认） | 统计本帧的全部通道，再按实际峰值编码。部分 AArch64 内核可借用已释放的空间，向量化处理重算通道 | 首次部署、输入来源变化大、需要稳定的时延 |
+| `certified` | 用本帧输入和权重界证明某些通道不会改变峰值，省去这些通道重复的范围探测 | 已有部分重算的 1×1 卷积、3×3 卷积接最大池化，或带版本 2 设备记录的部分深度卷积 |
+| `predict` | 先用本帧前几个输出通道的峰值试编码，检查剩余全部通道。出现更大峰值就丢弃试算结果，按真实峰值重新编码整层 | 部分重算的 1×1 卷积，峰值常落在已暂存通道。预测常失败时会更慢 |
+
+三种方法使用同一量程定义，不读取上一帧，不保留历史状态。加速选项只影响符合条件的层。整层已放得下、发生内存重叠、只许最小代码或使用不兼容的后端时，可能没有加速。不要为了触发预测而主动缩小工作区。切换权重算法、静态校准、量化小数精度或算子融合后，应重新验证误差。
+
+如果 Cortex-M7 有 DSP 并且程序存储空间充裕，可先保持 `full`，只切换到 `--optimize speed`。某些 1×1 卷积会增加双通道内核，让两组权重共享输入读取。查看 `dynamic_pointwise.m7_pair` 核对候选层，按目标编译器的链接映射和栈高水位确认开销。需要测试预测时再单独改变 `--peak-policy`，避免把两项改动的收益混在一起。
+
+```sh
+python ai_baseon_c/tools/convert_model.py model.pth --plan --precision int8 --integer-rescale --ram-budget-bytes 65536 --peak-policy predict
+```
+
+按设备可用字节数替换示例预算。导出时把 `--plan` 换成 `--output-dir build/predict`。查看 `manifest.json` 的 `peak_policy` 和 `peak_search`。`predicted_layers`、`certified_layers` 列出生成了对应路径的节点，不代表运行中每次都成功。列表为空表示没有选中该路径。`q28.dynamic_buffers` 给出每层最坏重算量。静态量化、训练样本优选和投影融合不能与这两个动态加速选项同时指定。
+
+<a id="replay-profile"></a>
+### 选配一次实测，让转换器判断是否重算
+
+动态 INT8 深度卷积需要先确定输出范围。它可以先写下点积，再读回来编码，也可以只找范围，第二遍直接计算并编码。前一种省计算，后一种省存储访问。同一处理器换了工作区位置，选择可能反转。
+
+**普通导出无需配置。** 如果能在目标机上运行一段 C 程序，可以为这套编译选项、缓存设置和工作区位置生成一份计时记录。它可以在多个模型之间复用，无需训练样本、存储地址表或手填带宽。
+
+1. 用 `python ai_baseon_c/tools/convert_model.py --replay-probe --output-dir build/probe` 生成独立的 C99 测量程序。选一个新目录。它使用自己的小模型，请单独编译 `model.c`，保持与部署相同的处理器选项和优化级别。
+2. 将下面的 `arena` 放到实际使用的工作区存储器。提供单调递增的 32 位计数器，确保单次测量非零且少于 $2^{31}$ 个计数。关闭会影响计时的后台任务。一次测量包含预热和正反顺序对照。
+
+```c
+#include "probe.h"
+
+static ai_model_workspace_t arena;
+static uint32_t record[AI4C_PROBE_WORDS];
+
+extern uint32_t read_ticks(void);
+
+/* 成功后用调试器或已有传输接口读取 record。 */
+int measure_memory_cost(void)
+{
+    return ai4c_probe(&arena, read_ticks, record, AI4C_PROBE_WORDS);
+}
+```
+
+3. 仅在返回 0 时，将 `record` 的 64 个小端 32 位字按原顺序保存为 256 字节的 `device.bin`。按以下命令复用。Python 接口为 `convert_checkpoint(..., replay_profile="device.bin")`。
+
+```powershell
+python ai_baseon_c/tools/convert_model.py model.pth --plan --replay-profile device.bin
+python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/network --replay-profile device.bin
+```
+
+**查看结果。** `manifest.json` 的 `replay_cost.layers` 按层标明 `replay`（额外重算）、`peak_replay`（用上界减少峰值探测）、`retain`（保留暂存）或 `preserve`（原方案不变）。`private_layers` 标出使用独立内核的节点。记录只在转换阶段使用。部署模型无需计时器。
+
+给上述命令增加 `--peak-policy certified` 后，版本 2 设备记录可为需要重算的部分 3×3 深度卷积启用 `peak_replay`。只读界表大小见 `replay_cost.bound_table_bytes`。仅提供设备记录时仍按全动态统计。
+
+**检查部分重算。** 若只有一部分通道能放进工作区，查看 `q28.dynamic_buffers` 内的 `suffix_schedule.method`。有设备记录时还可以查看 `replay_cost.suffix_layers` 中的节点编号。CLI 和 MCP 的简要结果在 `peak_search` 中列出所选策略和适用层数。层数为零时使用常规路径，层数大于零也不能说明每一帧都会预测成功。
+
+| 方法 | 运行时发生的变化 |
+| --- | --- |
+| `positive_window` | 3×3 卷积接最大池化时，利用非负输入和权重正负号判断哪些通道能跳过首次峰值扫描。 |
+| `plane_bound` | 用本帧各输入通道的范围检查 1×1 卷积，并复用已经腾出的暂存区。 |
+| `repack` | 保留原有峰值扫描。第二遍借用已经压缩的空间，批量计算、编码一个输出平面。 |
+| `auto_repack` | 在满足条件的 AArch64 NEON 目标上自动复用已释放空间，其他后端保留原路径。 |
+| `predict` | 预测失准最多重放一遍。`max_repeated_channels` 包括可能要重算的前缀。 |
+
+没有这些字段时沿用原路径。常见原因包括整层已经放得下、测量记录不适用、存储区有重叠或已设 Flash 上限。复用区已计入工作区，不能再次扣减。上界检查仍可能增加函数栈和代码大小。详见[原理与限制](algorithms.md#普通卷积与逐点卷积的逐通道提前终止)。
+
+**确认空间。** `replay_cost.record_version` 为 2 时，转换器会在完整重算后尝试回收已不再需要的累加区。只有全图工作区至少缩小 5% 且通过安全检查，才会列出原大小 `prior_workspace_bytes` 和节省量 `reclaimed_bytes`。版本 1 的记录仍可使用，测量选择阶段沿用原布局。重新导出后，请同步更新 C 文件和头文件，按 `ai_model_workspace_size()` 分配每个实例的工作区。独立内核可能增加程序空间，请核对最终链接结果。
+
+**适用边界。** 命令行和 Python 接口支持单次推理、动态 INT8 通用图，自动启用整数重定标。使用默认、速度或手动目标，关闭投影融合。当前只评估通过读写安全检查的部分 3×3 ReLU 深度卷积。计时记录损坏或与显式后端冲突时会报错。自动后端无法识别你是否移动了工作区。换处理器、编译器、缓存配置、存储位置或主频后应重测。不方便测量时省略该选项。详见[代价模型和判据](algorithms.md#replay-cost)。
+
 <a id="depthwise-quantization"></a>
 ### 深度卷积怎么选
 
@@ -632,11 +810,12 @@ print(manifest["q28"]["depthwise_tile_candidates"])
 <a id="refine"></a>
 ### 如何给每一行权重选择步长
 
-Studio 的**权重步长估计**和命令行的 `--weight-scaling` 使用相同设置。三种方法都按输出行处理。卷积的一个输出通道对应一行，整行包含该通道所有输入和卷积核位置的权重。无需校准样本，额外计算全部发生在转换时。
+Studio 的**权重步长估计**和命令行的 `--weight-scaling` 使用相同设置。以下方法都按输出行处理。卷积的一个输出通道对应一行，整行包含该通道所有输入和卷积核位置的权重。无需校准样本，额外计算全部发生在转换时。
 
 | 选项 | 操作 | 何时尝试 |
 |---|---|---|
 | `maxabs` | 让最大绝对值对应编码上限，并对步长设下限 | 先建立基准，转换开销最低 |
+| `dc` | 直流响应保护。微调步长，逐行确认权重均方误差和常量输入下的响应误差均不高于 MaxAbs | 适合尝试含非零均值特征的模型。设备参数数量不变，整网分类仍需验证 |
 | `mse` | 默认在基准步长的 50% 至 100% 之间试 101 个值，保留重建均方误差最小者 | 少量极端值让多数小权重难以表示时 |
 | `refine` | 从 MSE 结果出发，交替优化步长和整数码，最多 8 次 | 允许增加转换时间，想在相同参数字节数下进一步降低权重误差时 |
 
@@ -670,6 +849,42 @@ python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/dynamic -
 | 已测得实际设备性能 | 可选[用实测数据再次选型](#device-profile)。未提供测量表时，选择依据包括误差、任务约束和模型资源估算 |
 
 在 `manifest.json` 中看 `activation_policy` 和 `weight_matching.selected`。后者是 `trials` 中从零开始的编号。选中全范围 ReLU 时，`unsigned_relu` 列出产生和读取该编码的节点。`weight_matching.joint.projection` 记录拟合范围，`excluded` 记录无法使用的候选。复核未通过时保留已通过的方案，`veto` 会说明原因。选中静态激活时，`activation_calibration` 只统计实际参与拟合的样本。输入分布变化会增加饱和风险，请在新场景中重新验证。详见[算法与选择规则](algorithms.md#joint-ptq)。
+
+<a id="graph-algebra"></a>
+### 让转换器尝试合并相邻算子
+
+当两层全连接之间没有非线性激活时，可以把权重矩阵和偏置在电脑上合成一次，设备端只做一次投影。还有两类常见的机会。
+
+- 同一输入分别经过居中对齐的 3×3 和 1×1 卷积，再把输出相加，可以把小卷积核加到大卷积核中心。尺寸和分组匹配的恒等跳连也可折入中心。
+- 先做逐点卷积再对整个空间求均值时，可以先做全局平均，再对每个通道的平均值做一次投影。中间若接了 ReLU，就要保留原顺序。
+
+内部结果还要被其他分支使用、参数共享、通道分组不匹配、广播相加或几何条件不满足时，转换器会保留相关边界。即使是相邻的全连接层，若中间维度很小，合并后也可能更费计算。
+
+**只有模型和权重时**，选择动态 INT8、单次推理，在量化设置中勾选**允许融合线性子图（无需样本）**。默认关闭。该选项适用于前馈通用图，无需训练集、校准集或本机 GCC。若不能接受 INT8 输出改变，请保持关闭。
+
+```sh
+python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/projections --precision int8 --projection-fusion --optimize speed --bundle-runtime
+```
+
+转换器会重新规划张量地址、累加暂存和算子调用。候选须满足预算，参数数组、工作区和计入重算的乘加量均不能增加。通常要求整图乘加量减少至少 5%，有全局平均前移时为 2%。若参数数组或工作区减少至少 10%，也可采用。百分比只用于筛选，实际耗时请在目标芯片测量。两种布局都超限时拒绝导出。
+
+检查 `manifest.json` 中的 `projection_fusion.selected` 和 `reason`。若存在 `changes`，其中 `parallel`、`global_mean`、`linear` 和 `pointwise` 对应并联合并、均值前移、全连接串联合并和逐点投影合并。只有 `selected=true` 才表示实际采用。
+
+有独立验证输入时，可加 `--verify-data eval.npz`。验证使用本机 GCC，把结果和**未合并原图**的 FP32 C 比较，不会重新选择合并方案。`evidence` 为 `structure_only` 时只检查了结构和资源，`unlabelled` 表示已比较数值，`labelled` 表示另有分类标签。实际误差、准确率和验收状态见 `acceptance`。只测得数值且未设阈值时，状态为 `measured`。
+
+**另有校准样本时**，可以改用下列基于样本的搜索。两种合并方式不能同时选择。
+
+1. 选择**动态 INT8**、单次推理、单输出前馈通用图。勾选**用训练样本优化量化 → 自动合并线性层与卷积**。该项与动态量化参数搜索互斥。
+2. 提供至少 16 条独立样本，尽量覆盖每个类别、幅值和使用场景。先打乱按类别排列的文件，确认样本上限没有截掉部分场景。每四条中的第四条留作复核，最终验收要用另一份数据。可用 `labels` 或回归用的 `task_targets`。此模式不使用连续流和 `calibration_groups`。
+3. 查看导出结果。预览预算对应原图。最终的 `analysis.json` 对应所选程序，`manifest.json` 中的 `graph_algebra.trials` 逐个列出算子、误差和资源。编号 0 是原图，`selected` 指向实际导出的一项。保留原图也是正常结果。
+
+```sh
+python ai_baseon_c/tools/convert_model.py model.pth --output-dir build/fused --precision int8 --calibration-method algebra --calibration-data train.npz --verify-data eval.npz --bundle-runtime
+```
+
+没有设备计时时，只把乘加次数当作速度线索。要按真实设备选型，先加 `--profile-candidates` 导出 `benchmark.zip`，在相同条件下测量每个程序的 P95 周期、链接镜像和栈峰值。填写包内的 `profile.json`，保留散列和编号，再用相同模型、样本及选项，换一个输出目录，把上述开关改为 `--device-profile profile.json`。仅在这一流程中额外评估整图批归一化折叠。请按设备分别保存记录，数据只适用于实测的编译参数和硬件。
+
+合并会改变 INT8 舍入。若必须保持每个输出值逐位相同，请保持此选项关闭。选中**保持分类决策**还会拒绝丢失任何原先分类正确的校准样本的方案。详情见[合并判据](algorithms.md#graph-algebra)。
 
 <a id="weight-matching"></a>
 ### 用训练样本优选动态 INT8 的权重步长
@@ -749,7 +964,60 @@ np.savez("train_stream.npz", inputs=blocks, stream_start=starts,
 <a id="compression"></a>
 ## 7. 校准与剪枝何时可用
 
-**先看文件类型。** 通用图可直接量化。若要实际删减自定义图的通道或隐藏单元，请在原训练工程中完成剪枝和微调，再重新捕获。工作台内的结构化剪枝需要已知层间依赖，仅对下表的时序分类器开放。一个用 `save_graph_checkpoint` 保存的 Conv1d 网络仍属于通用图。
+**通用计算图如何剪枝？** 如果模型已有规则零权重，请直接导出。选择动态 INT8、MaxAbs 和“最小化常量存储”，在 `manifest.json` 搜索 `indexed_pointwise`。有该字段才代表使用了共享列索引。`layers` 给出每层的原始列数、实际保留列数和点积次数，`saved_bytes` 已扣除索引。导出不会主动删除非零系数，密集的 1×1 卷积仍可照常转换。
+
+若要改变模型，下面三种方式由 Python 接口提供。在工程根目录把 `ai_baseon_c/tools` 加入 `PYTHONPATH`。桌面程序可直接转换处理好的图，界面中的结构化剪枝选项仍限于下表的时序分类器。
+
+1. **训练时锁定稀疏位置**。对 `groups=1` 的 1×1 卷积使用 `pointwise_mask`。`2:4` 在每连续四个输入中保留两个，同一组四个输出共用位置。`block50` 会将半数 4×4 权重块整体置零。`3:4`、`block25` 可作较轻的训练约束，导出时一般维持稠密计算。
+
+```python
+import torch
+from model_converter import pointwise_mask
+
+mask = pointwise_mask(conv.weight, pattern="2:4")
+with torch.no_grad():
+    conv.weight.mul_(mask)
+# 在每次 optimizer.step() 之后重复上面的掩码操作，微调完成后重新捕获。
+```
+
+2. **对已训练的 SE 倒残差块缩窄内部通道**。输入为 `torch_graph_v1` 文件，样本为完成同样预处理的浮点数组，形状为 `[N,C,H,W]`，不需要标签。输出必须使用新的文件名。默认用 CPU，已安装 CUDA 版 PyTorch 时可显式传入 `device="cuda"`。
+
+```python
+from model_converter import prune_bottlenecks
+
+report = prune_bottlenecks(
+    "image.pth", "image_small.pth", "train_inputs.npy",
+    amount=0.125, max_samples=128,
+)
+print(report["blocks"])
+```
+
+`amount` 的范围为 0.0625 到 0.25，对每个候选块按 8 向下取整。仅识别独占、尺寸匹配、含 Hardswish 和 SE 的扩张块。没有适合的块时会给出错误。样本应覆盖实际部署场景，可提供多个 `.npy` 或含 `inputs` 的 `.npz` 文件。剪枝会改变预测，必须用未参与拟合的样本复核任务指标。实际速度、代码体积与栈峰值请在目标编译配置下测量。
+
+3. **让转换器比较稠密、稀疏和物理通道剪枝**。适用于能重新拟合权重、有标注样本、愿意在电脑上多次编译模型的分类任务。只想保持原有分数时继续用普通导出。该功能通过 Python 调用，要求本机 PATH 中有 GCC。桌面程序可以打开生成的 `selected.pth`。
+
+```python
+from model_converter import PruningPolicy, convert_pruned_checkpoint
+
+policy = PruningPolicy(
+    processor="cortex-a35",
+    parameter_bytes=2_540_000,
+    workspace_bytes=453_900,
+    max_top1_drop=0.025,
+    max_relative_l2=0.225,
+)
+report = convert_pruned_checkpoint(
+    "image.pth", "image_deploy",
+    fit=["train_a.npy", "train_b.npy"],
+    validation="selection.npz", policy=policy,
+)
+print(report["selected"], report["parameters"], report["workspace"])
+```
+
+- `processor` 选 `cortex-a35` 或 `cortex-m7`，用于给候选方案排序。请按目标芯片实际能力配置 C 编译器、NEON 或 DSP。只对[已测量的卷积形状和安全连接](algorithms.md#joint-pruning)尝试改写，其他层保留原结构。仅接收 `torch_graph_v1` 单输入 NCHW、输出 `[1, 类别数]` 的分类图。导出配置固定为动态 INT8、逐行 MaxAbs、`optimize="flash"` 和整数重定标。
+- `fit` 使用与部署预处理相同的浮点输入，可提供单个文件或最多 16 个分片。按顺序最多读取 512 帧。`validation` 提供独立 `.npz`，含浮点 `inputs` 和整数 `labels`。使用至少 32 帧、最多 512 帧的偶数样本，大图会进一步限制数量。前后两半均需代表部署类别，前半筛选，后半只能否决。最终评估另留测试集。
+- 例中的两个字节数分别限制参数区和单实例工作区。另核算链接代码、输入输出和栈。`0.025` 允许相对原动态 INT8 少答对 2.5 个百分点，`0.225` 允许整体输出分数的相对 L2 偏差达到 22.5%。这些是示例阈值，不能保证新输入的精度。
+- 目标目录必须是新目录。生成 C 包、`selected.pth` 和 `pruning.json`。查看 `selected` 中的图节点编号、候选方式、目标删除比例以及 `indexed` 中实际启用索引内核的层。若没有候选通过且原图符合预算，`selected` 为空。若原图也超限，转换器报错并放弃发布。原文件保持不变。
 
 <a id="cnn-features"></a>
 ### 按检查点确认可用功能
@@ -882,7 +1150,14 @@ $$
 | 结构化剪枝与知识蒸馏 | 用原模型输出指导小模型，至少提供 8 个代表性训练输入 |
 | Taylor 剪枝与重建、基于重建的通道剪枝 | 用校准数据评估敏感度或补偿误差，后者仅用于内置 CNN |
 | 分类头低秩分解 · SVD | 内置 CNN 的相邻线性层之间没有非线性时，尝试降低矩阵秩 |
+| 合并分类头 · 可选分组剪枝 | 内置一维 CNN 的最后两层是连续线性层，且类别数少于隐藏宽度时，可合为一层。动态 INT8 能省去一次中间量化 |
 | 非结构化剪枝 | 适合研究权重敏感性，稠密存储和运算量一般不会减少 |
+
+**使用合并分类头。** 仅在选中这一方法时，填 `0` 也会合并两层，但保留所有输入特征。建议先用动态 INT8、逐通道最大绝对值定标导出，单独验证这一步。原分类头中间有一次动态量化，合并后可能改变分数和类别。若必须保留原输出，请恢复原模型。
+
+存储仍紧张时，先恢复原模型，再试填 `12.5`。工具会按每 8 个连续特征一组，去掉约八分之一的组，向下取整。比例只作用于分类头输入。需要 16～128 个有代表性的训练输入，建议先用 128 个，另留一批独立数据验证。分组要求展平长度为 8 的倍数且至少有两组，暂不支持带 ECA 或全局平均池化的分类头。收集特征也要耗时，要在目标设备比较实际延迟。
+
+检查 `manifest.json` 的 `int8_classifier`。其中 `projected` 表示单层稠密投影，`shared8` 表示位图压紧，`stored_columns` 是实际参与点积的列数。静态 INT8 和 FP32 仍按候选文件里的两层执行。请保存包含元数据的完整候选 `.pth`，用独立验证集对比导出的 C 分数、各类召回率和任务指标。需要调整比例时请从原模型重新开始。
 
 <a id="platforms"></a>
 ## 8. 编译部署包
@@ -992,6 +1267,8 @@ python ai_baseon_c/tools/convert_model.py --joint model.pth --ram-bytes 24576 --
 <a id="deployment-budget"></a>
 ### 设置部署预算
 
+在 `--optimize speed` 模式下，适合的动态 INT8 点卷积可以复用工作区中的累加值，同时计算多个输出通道。只设参数数组上限时仍可启用。若显式设置栈预留，则至少需要 8,192 B。设置设备 Flash 总量时保留保守路径。请检查最终链接体积和实测栈水位，工作区不变也可能需要更多栈。
+
 先看你手头的数值代表什么。**模型可用空间**用于已扣除其他占用的推理额度。**从设备总量估算**用于芯片标称容量或为整个应用分配的容量，允许只填一项。桌面填 KiB，命令行和 MCP 填字节。
 
 ```sh
@@ -1067,7 +1344,7 @@ python -m model_converter.elf_memory firmware.elf --region FLASH 0x08000000 1048
 <a id="portable-c99"></a>
 ### 用同一份 C99 源码部署到多种处理器
 
-在 **量化与导出 → 处理器核心或指令集** 中选 **通用 C · 标量内核**，或在导出命令中加 `--runtime-target portable`。同一份部署包可以分别交给各目标的 C99 编译器。需要让库按目标编译选项启用 DSP 或 NEON 时，请选 **自动选择后端**。
+在 **量化与导出 → 自动适配或指定处理器** 中选 **通用 C · 标量内核**，或在导出命令中加 `--runtime-target portable`。同一份部署包可以分别交给各目标的 C99 编译器。需要让库按目标编译选项启用 DSP 或 NEON 时，请选 **自动选择后端 · 编译时适配**。
 
 升级工具后，先保留原部署包。沿用原模型、输入约定和校准数据，导出到新目录。用同一组独立样本核对输出，再整体替换 `model.c`、`model.h` 和随包生成的 `runtime/`。量化参数、输入格式和工作区的使用方法保持不变。
 
@@ -1076,6 +1353,26 @@ python -m model_converter.elf_memory firmware.elf --region FLASH 0x08000000 1048
 - `portable` 关闭库中显式的指令集加速。芯片支持哪些浮点、DSP 或向量指令，仍由目标编译参数决定。不要在工程中手工定义编译器的内置宏。
 
 静态 INT8 图中的逐通道乘法可以先读一个门值，再顺序处理整个通道。`manifest.json` 的 `channel_gates.broadcast_input` 记录乘法节点和门值来源。例如键 11 对应值 10 表示节点 11 使用节点 10 的门值。没有这个字段的模型仍可正常运行。详见[标量计算与存储选择](algorithms.md#scalar-c99)。
+
+<a id="dynamic-pointwise"></a>
+### 检查动态 INT8 的 1×1 卷积加速
+
+选择动态 INT8 和速度优先构建，目标选自动、Cortex-M7 DSP 或小端 AArch64 NEON。无需校准数据或手工重排权重。使用自动目标时，编译参数仍要选对指令集。若 M7 工程未提供内核标识，可为 `model.c` 定义 `NN_GRAPH_M_CORE=7`，同时启用编译器的 DSP 指令支持。
+
+打开 `manifest.json` 的 `dynamic_pointwise`。`m7_pair` 和 `a64_panels` 分别列出两类候选节点。`planned_groups` 按层给出首遍保留区的预计分组。例如 `{"4": 2, "3": 1}` 表示两次处理四个通道，再处理三个，共 11 个。其余需要重算的通道另见 `q28.dynamic_buffers`。这份计划用于核对导出结果，实际执行还取决于指令集、数据范围和可用空间。没有该字段时工具会沿用常规路径。
+
+`workspace_extra_bytes` 为零表示并行计算借用已有空间，`dynamic_neon.quad_panel_bytes` 中的临时用量无需重复分配。任务栈和代码体积可能增加。若二者受限，导出时填写栈或 Flash 预算，工具将避开这组特化。部署前请按正式编译配置复核栈水位。详见[工作区复用原理](algorithms.md#dynamic-pointwise)。
+
+**AArch64 上怎样少做输入重排？** 导出动态 INT8 后，打开 `manifest.json` 的 `dynamic_neon.input_reuse`。工具优先尝试让上游按下游 1×1 卷积需要的顺序写出，其他合适的层仍可在消费端预排。两个开关分别生效。
+
+| 清单字段 | 部署时的行为 | 单独关闭 |
+|---|---|---|
+| `direct_layouts` | 上游编码时交错相邻通道。`channel_block` 为 2 或 4，表示一次按几个通道组织数据。`in_place` 使用原地址，`contiguous` 借用现有工作区中的连续空闲段。`tail_bytes` 保留普通顺序 | `-DNN_GRAPH_USE_DIRECT_LAYOUT=0` |
+| `candidates` | 下游借输出区预排输入。`enabled_by_default` 仅控制这条路径，`repeated_interleave_bytes` 估计可省的重复排列规模 | `-DNN_GRAPH_USE_INPUT_PANEL=0` |
+
+无需修改输入、输出或分配额外工作区。`borrowed_bytes` 是暂借的空间。清单给出编译候选，实际执行还受目标指令集和配置约束。若代码或栈空间紧张，先对 `model.c` 关闭直写，保留其他编译选项，用同一批输入核对分数、整网时延、链接体积和栈水位。要完全禁用两条路径，可同时关闭两个开关。缺少上述字段时无需设置。
+
+**Cortex-M7 上如何检查投影布局？** `dynamic_m7.transpose_offsets_bytes` 给出可借用的转置区，键为消费层编号。若 `m7_direct_layout.edges` 列出了对应层，门控层可直接写出按位置排列的通道数据。`offset_bytes` 为相对工作区内数据区 `arena` 的字节偏移，`panel_bytes` 已包含在工作区内。不要把两个后端的临时区大小相加。若需核对直写的收益，编译 `model.c` 时加 `-DNN_GRAPH_USE_M7_FEED=0`，保留 DSP 点积和消费端预排。用相同的输入检查分数、链接体积和栈水位。
 
 <a id="arm-static"></a>
 ### 检查静态 INT8 的 Arm 加速路径
@@ -1090,7 +1387,15 @@ python -m model_converter.elf_memory firmware.elf --region FLASH 0x08000000 1048
 <a id="arm-targets"></a>
 ### 如何指定 Arm 目标
 
-若已有能运行的固件工程，可以保留 **自动选择后端**（`auto`）。编译器为目标芯片启用哪些扩展，推理库就从这些扩展中选择内核。转换器不会从电脑型号或 USB 设备推断目标硬件。需要把编译参数随模型交付时，在 Model Studio 的 **处理器核心或指令集** 选择实际的 CPU 内核，再核对 **整数运算** 和 **浮点单元与调用约定**。只有存在可选组合时才会显示这两个设置。
+在 **量化与导出 → 自动适配或指定处理器** 选择导出方式。需要对照设备计时，可以在自动导出后继续做实测优化。
+
+| 你掌握的信息 | 操作 | 获得的结果 |
+|---|---|---|
+| 已有工程，想让同一份 C 源码适配不同平台 | 保留 **自动选择后端 · 编译时适配**（`auto`） | 转换器根据算子和张量形状保留候选。目标编译器按指令集和优化选项选择内核，不依赖导出电脑或 USB 设备。换处理器要重新编译 |
+| 已确定核心和工程配置 | 在同一下拉框指定处理器，核对可选的 **整数运算** 和 **浮点单元与调用约定** | 随包给出目标配置和编译选项。显式选择可以消除核心识别歧义，仍需匹配芯片和链接库 |
+| 已有目标 Arm 设备，可重复测量 | 对自动导出的动态 INT8 图点 **实测优化 · Arm…** | 先生成一组目标文件，再读入设备计时，交付通过检查的 `model.o` 和 `model.h`。软件不连接设备或写入固件 |
+
+图部署包的 `manifest.json` 在 `backend_schedule` 中记录导出选择。编译后查看 `schedule.json` 的 `compiled_dispatch`，其中 `backend` 表示编译时后端，`core_hint` 表示 M 系列调度提示，`gates` 列出编译允许的优化。具体层还要满足形状、容量和边界要求。
 
 核心名不限定芯片厂商。选择 M4、M7、M33 后，**沿用工程的 FPU 和 ABI** 保留目标工程已有的浮点编译和链接选项。此时清单中的 `arm_fpu`、`arm_float_abi` 均为 `project`。部署包 `README.txt` 的 `<project-float-flags>` 是占位符，手动编译时必须替换为工程实际使用的选项，例如 `-mfloat-abi=soft`，或者经过确认的 `-mfpu=fpv5-sp-d16 -mfloat-abi=hard`。
 
@@ -1124,7 +1429,7 @@ python ai_baseon_c/tools/convert_model.py model.pth --runtime-target cortex-m4-n
 2. 用 `arm_gcc_link_flags` 链接已有目标文件。标量 M4/M7 保留 FPU 时，GCC 需要按真实 CPU 选择匹配的 Thumb 浮点运行库。不要在链接步骤重新编译模型。可在同组选项下用 `-print-multi-directory` 核对运行库目录。
 3. 要求整个固件都不含 DSP 时，还要反汇编最终 ELF 检查启动代码、HAL 和预编译库。仅选择 `portable` 关闭的是 AI4C 提供的显式整数加速内核，编译器仍可使用工程允许的指令。
 
-**如何区分 M4 与 M7**　显式选择核心可以确定卷积和点积调度。使用 `auto` 时，优先采用工程定义的 `NN_GRAPH_M_CORE`，其次读取编译时可见的 CMSIS `__CORTEX_M`。无法确定核心时使用通用调度，仍按编译器声明的指令集启用加速。单精度 M7 和 M4 可能报告相同的浮点精度，工具不会据此推断核心。
+**如何区分 M4 与 M7**　优先使用工程传给 `model.c` 的 `NN_GRAPH_M_CORE`（`4`、`7` 或通用调度 `0`），其次读取该文件编译时可见的 CMSIS `__CORTEX_M`。两者都没有时，启用 DSP 和双精度浮点的 Armv7E-M 在非尺寸优化构建中使用 M7 调度。单精度 M4 和 M7 可能给出相同的能力宏。此时保留通用 DSP 路径，已知核心可直接指定。核心提示不会开启未授权的指令扩展，不需要为了调度改变浮点 ABI。
 
 **在 M4 上比较动态 INT8 的速度**　导出 INT8 卷积图，选择 Cortex-M4 和 DSP，用 Arm GCC 8 或更新版本按固件的浮点配置编译。转换器会按形状自动选择内核。要单独对比这项[卷积与重定标优化](algorithms.md#m4-dynamic)，给同一份 `model.c` 加 `-DNN_GRAPH_M4_DYNAMIC=0` 再编译一次。两次保持输入、时钟、存储位置和编译优化等级一致。这个开关保留其他 DSP 加速。`--optimize flash` 和 `-Os` 已经关闭这项优化。
 
@@ -1178,6 +1483,23 @@ python ai_baseon_c/tools/convert_model.py --schedule build/image-int8 --core m4 
 | `measured` | 只根据与本次编译匹配的设备计时和验证记录选速度 |
 
 命令行可加 `--max-load-bytes` 或 `--max-frame-bytes` 限制上述两项。若默认方案超限，`default` 会报错，可改用其他目标。优化等级默认 `--level O3`，也支持 `O2` 和 `Os`。`Os` 仅编译默认实现。重复生成相同目标文件的候选只需测一次。
+
+<a id="measured-kernels"></a>
+#### 用整网实测选择标量、DSP 或 NEON
+
+桌面端打开 **实测优化 · Arm…**，选择同一份自动导出的部署包、实际处理器与匹配的 GCC。第一步生成候选，第二步读取计时文件。两步使用相同配置、预算和不同的输出目录。支持 Cortex-M4、M7、A7、A9、A35 和 A53 的预设编译配置。请先检查 `flags.rsp` 和工程的指令集、FPU、ABI 是否一致。需要其他配置时保留 C 包，在自己的工程中测量。
+
+网络较小、通道数较少时，输入打包和水平求和的代价可能抵消并行计算的收益。命令行选项 `--compare-kernels` 可以在同一个部署包上比较不同实现。它适用于已导出的通用动态 INT8 整数重定标图，运行库随包提供，目标选 `auto`，使用 `O2` 或 `O3`。与 `--mix-layers` 分开使用。以下示例用 M7，AArch64 的 A35 改用 `--core a35`。交叉编译器不在搜索路径时，两条命令都加 `--compiler` 指向相同的 GCC。
+
+```sh
+python ai_baseon_c/tools/convert_model.py --schedule build/net --core m7 --compare-kernels --emit-trials --output-dir build/trials
+python ai_baseon_c/tools/convert_model.py --schedule build/net --core m7 --compare-kernels --timings build/trials/timings.json --output-dir build/chosen
+```
+
+1. 先执行第一条命令。没有计时数据时，`auto` 保留默认实现。若想对比的默认目标超过编译预算，请先核对限制。逐个链接 `trials/` 内的目标文件，每次只用一个。`scalar` 在 M4、M7、A35、A53 上限制编译目标并关闭自动向量化，保留浮点 ABI。`portable` 禁用显式加速内核，编译器仍可产生向量指令。`separate` 只拆开可选流水线，`planar` 关闭适用的输入交错或直接供数。`panel` 在默认保留平面布局时单独试用交错打包。以模板中实际存在的候选为准。
+2. 将 `timings.template.json` 复制为 `timings.json`，保留 `ai4c_arm_reloads_v1` 格式和编译摘要。固定时钟、内存位置、工具链和输入顺序，第一轮正序、第二轮逆序重载候选。`cores` 填实际测试核数，`loads[轮次][核序号]` 填独立回读对象。每份包含原始回读的 `sha256`、实测 `stack_bytes` 和 `cycles`。`clock_hz` 填 CPU 主频。若计时单位是外设计时器的计数，`counter_hz` 填每秒计数，留空或 `null` 表示每个 CPU 周期计一次。`cycles` 每行填写同一帧三次完整推理的原始计数，不计预热。同一轮比较只能使用一种计时单位。每个候选两轮合计至少五个帧中位数，建议用更多不同输入。
+3. 填写模型独立链接的 `image_bytes`（含参数的 `text+data`）、ELF、输入及输出摘要。逐帧核对主机与设备输出的原始字节，验证重复执行和保护区后再填写验证标记。采集方负责确认计数器未回绕、摘要与原始回读相符。`limits` 可限制链接字节数、实测栈或工作区加栈，不限制的字段保留 `null`。另给中断、调用方和输入输出预留空间。
+4. 执行第二条命令。在 `schedule.json` 查看 `measurement.shortlist` 和 `selected`。若默认实现合规，切换要求各轮各核的均值范围完全分离、平均时延下降超过 1%、中位数至少降低 2%、P95 最多增加 1%，且配对胜率不低于 60%。若默认超出实测预算，优先选择满足预算的候选。最终链接 `build/chosen/model.o` 并使用同目录的 `model.h`，换一批输入复核。更改编译器、时钟或存储布局后重新测量。
 
 #### 什么时候启用逐层混合调度
 
@@ -1244,7 +1566,7 @@ python ai_baseon_c/tools/convert_model.py --schedule build/image-int8 --core m4 
 | `rv64gc` | `-march=rv64gc -mabi=lp64d` | 64 位通用指令集，双精度硬浮点 ABI |
 | `rv64gcv` | `-march=rv64gcv -mabi=lp64d` | 64 位通用指令集和标准向量扩展 |
 
-例如，已有工程使用 RV32IMC，准备给模型工作区留 32 KiB。可以在**量化与导出 → 处理器核心或指令集**中选择 **RISC-V · RV32IMC**，或使用以下命令。
+例如，已有工程使用 RV32IMC，准备给模型工作区留 32 KiB。可以在**量化与导出 → 自动适配或指定处理器**中选择 **RISC-V · RV32IMC**，或使用以下命令。
 
 ```sh
 python ai_baseon_c/tools/convert_model.py model.pth --plan --runtime-target rv32imc --optimize balanced --ram-budget-bytes 32768

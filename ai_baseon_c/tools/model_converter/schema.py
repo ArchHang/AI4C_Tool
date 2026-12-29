@@ -1,5 +1,7 @@
 """Dispatch validated PyTorch checkpoints to the appropriate model frontend."""
 
+from collections.abc import Mapping
+
 import numpy as np
 
 from .model_types import (
@@ -28,6 +30,32 @@ def normalize_cnn_checkpoint(state, metadata):
     return state, metadata
 
 
+def _cnn_keys() -> tuple[set[str], set[str]]:
+    """Share the compatibility signature between import hints and validation."""
+    required = {"fc1.weight", "fc1.bias", "fc2.weight", "fc2.bias"}
+    optional: set[str] = set()
+    for index in (0, 4, 8):
+        required.add(f"model.{index}.weight")
+        optional.add(f"model.{index}.bias")
+        bn = index + 1
+        required.update(
+            f"model.{bn}.{suffix}"
+            for suffix in ("weight", "bias", "running_mean", "running_var")
+        )
+        optional.add(f"model.{bn}.num_batches_tracked")
+    return required, optional
+
+
+def matches_cnn_weights(state: Mapping[str, object]) -> bool:
+    """Only try a shape hint for the complete known Conv1d tensor signature."""
+    required, optional = _cnn_keys()
+    return (
+        required <= state.keys() <= required | optional
+        and all(getattr(state[f"model.{i}.weight"], "ndim", None) == 3 for i in (0, 4, 8))
+        and all(getattr(state[f"fc{i}.weight"], "ndim", None) == 2 for i in (1, 2))
+    )
+
+
 def cnn_spec(state, metadata, input_length=None):
     schema = metadata.get("schema", "cnn_voice_v1")
     if schema not in ("cnn_voice_v1", "cnn_voice_gap_v1"):
@@ -35,16 +63,7 @@ def cnn_spec(state, metadata, input_length=None):
     pooling = "global_avg" if schema == "cnn_voice_gap_v1" else "flatten"
     if metadata.get("head_pooling", pooling) != pooling:
         raise ConversionError(f"{schema} requires {pooling} head_pooling")
-    required = []
-    optional = []
-    for index in (0, 4, 8):
-        required.append(f"model.{index}.weight")
-        optional.append(f"model.{index}.bias")
-        bn = index + 1
-        required.extend(f"model.{bn}.{suffix}" for suffix in
-                        ("weight", "bias", "running_mean", "running_var"))
-        optional.append(f"model.{bn}.num_batches_tracked")
-    required.extend(("fc1.weight", "fc1.bias", "fc2.weight", "fc2.bias"))
+    required, optional = _cnn_keys()
     eca_kernel = 0
     if metadata.get("source_schema") in CNN_FEATURE_SCHEMAS:
         from .cnn_features import feature_options
@@ -52,7 +71,7 @@ def cnn_spec(state, metadata, input_length=None):
         if input_length is None and "input_length" not in metadata:
             raise ConversionError("Feature CNN needs input_length in its checkpoint or an explicit input length")
         if eca_kernel:
-            required.append("eca.weight")
+            required.add("eca.weight")
     require_keys(state, required, optional)
     length = positive_dimension(metadata.get("input_length", 2048) if input_length is None else input_length,
                                 "input_length", 0x7fffffff)
@@ -174,7 +193,7 @@ def parse_spec(state, metadata, architecture="auto", input_length=None, seq_leng
         raise ConversionError("Expected a torch_graph_v1 checkpoint. " + graph_hint)
     state, metadata = normalize_cnn_checkpoint(state, metadata)
     if architecture == "auto":
-        if "model.0.weight" in state:
+        if metadata.get("schema") in ("cnn_voice_v1", "cnn_voice_gap_v1") or matches_cnn_weights(state):
             architecture = "cnn"
         else:
             hh = next((value for key, value in state.items() if key.endswith("weight_hh_l0")), None)

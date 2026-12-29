@@ -206,7 +206,7 @@ static inline size_t graph_neon_prefix(int32_t channels, int32_t outputs, size_t
 }
 
 #if defined(GRAPH_NEON_PAIR_SAFE) || defined(GRAPH_NEON_PLANE_PATCH)                              \
-    || defined(GRAPH_NEON_DEPTH_PATCH)
+    || defined(GRAPH_NEON_DEPTH_PATCH) || defined(GRAPH_DYNAMIC_SPATIAL)
 /**
  * @brief 将已证明安全的 INT16 局部和扩展到 INT32，再跨组累加。
  * @param[in,out] tile 单个输出通道的八个部分和。
@@ -429,8 +429,9 @@ static inline void graph_dsp_taps(const int16_t *row, const int16_t *weights, in
 static inline void graph_dsp_pointwise(const int8_t *input, const int8_t *weights, size_t plane,
                                        int32_t channels, int32_t sums[4])
 {
-#if defined(GRAPH_M4_DYNAMIC)
-    /* M4 逐通道广播权重，直接取偶、奇半字。四条累加链互不依赖，
+#if defined(GRAPH_M4_DYNAMIC) || (defined(GRAPH_DYNAMIC_ROWS) && GRAPH_SPECIAL_M7                  \
+    && NN_GRAPH_USE_WINDOW)
+    /* 逐通道广播权重，直接取偶、奇半字。四条累加链互不依赖，
      * 省下跨通道交织、拆包和奇数尾通道的分支。 */
     int32_t a = 0, b = 0, c = 0, d = 0;
 

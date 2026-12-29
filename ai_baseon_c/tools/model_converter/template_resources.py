@@ -1,6 +1,7 @@
 """Storage rules for fixed CNN, RNN and LSTM weight layouts."""
 
 from .budget import WIDTHS
+from .linear_head import projected_head
 from .model_types import ConversionError, validate_portable_storage
 
 
@@ -114,6 +115,10 @@ def _workspace(spec, precision, cache_policy, activation_policy, recurrent_block
         else:
             members = [(ctype, name, max(count, channels) if name == scratch else count)
                        for ctype, name, count in members]
+    if projected_head(spec, precision, activation_policy):
+        # ECA may still own the buffer as its channel-mean scratch.
+        members = [field for field in members if field[1] != "fc_hidden_q"
+                   and (field[1] != "fc_hidden" or (d.get("eca_kernel_size") and precision == "int8"))]
     if cache:
         members.append(("int32_t", "weight_cache_ready", 1))
         ctype = "int16_t" if cache_policy == "packed" else "int8_t"
@@ -139,6 +144,15 @@ def template_resources(spec, precision, cache_policy, cache_budget_bytes, recurr
             if name in ("w_ih", "w_hh"):
                 size += int(array.shape[0]) * 4  # int32 affine correction row sums
         by_array[name] = size
+    head = projected_head(spec, precision, activation_policy)
+    if head:
+        classes = spec.dimensions["num_classes"]
+        by_array["fc1_weight"] -= (head.width - head.columns) * classes
+        by_array["fc2_weight"] -= classes * (classes + 4)
+        if precision == "int8":
+            by_array["fc2_bias"] = 0
+        if head.groups:
+            by_array["fc1_groups"] = head.mask_bytes
     if activation_policy == "static":
         if calibration_method == "balanced" and precision == "both":
             # FP32 keeps its original classifier bias alongside the corrected INT8 bias.

@@ -46,9 +46,11 @@ def _integer(low: int, high: int, description: str) -> dict:
 
 # Defaults live in DeploymentOptions. Forward only explicitly supplied values.
 COMMON = {
-    "checkpoint": _path("Trusted .pth, .pt or .onnx under the configured root. Use a relative path."),
+    "checkpoint": _path("Trusted .pth, .pt, .bin, .ckpt, .safetensors or .onnx under the configured root. Use a relative path."),
     "precision": _choice(("int8", "int16", "fp32", "both"), "Default int8. both emits FP32 and INT8."),
     "activation_policy": _choice(("dynamic", "static"), "Default dynamic. Plan static without data."),
+    "peak_policy": _choice(("full", "certified", "predict"),
+                           "Dynamic INT8 only. Full by default. Predict verifies the current input."),
     "optimize": _choice(("balanced", "speed", "ram", "flash"), "Planning objective. Default balanced."),
     "runtime_target": _path("Default auto. Use portable or a target listed by ai4c_info."),
     "usage": _choice(("once", "stream"), "Single calls or persistent state for a streamable graph."),
@@ -62,8 +64,12 @@ COMMON = {
     "stack_bytes": _integer(0, 2**53 - 1, "Additional total stack allowance, not a measurement."),
     "reuse_input": {"type": "boolean", "description": "Input already in reserved RAM."},
     "reuse_output": {"type": "boolean", "description": "Output already in reserved RAM."},
-    "weight_scaling": _choice(("maxabs", "mse", "refine"), "Weight quantization rule. Default maxabs."),
+    "weight_scaling": _choice(("maxabs", "mse", "refine", "dc"), "Weight scaling. Default maxabs."),
     "integer_rescale": {"type": "boolean", "description": "Require compatible INT8 edges. Omit for automatic planning."},
+    "mixed_activations": {"type": "boolean", "description": "Protect eligible spatial SiLU activations with INT16 "
+                          "in dynamic INT8 graphs without calibration. Incompatible with projection fusion."},
+    "projection_fusion": {"type": "boolean", "description": "Opt in to merging adjacent projections in a dynamic "
+                          "INT8 graph without calibration. Decisions may change. Verify with separate inputs."},
     "input_length": _integer(1, 2**31 - 1, "CNN input width if missing from the checkpoint."),
     "seq_length": _integer(1, 2**31 - 1, "Fixed recurrent sequence length if missing."),
 }
@@ -172,7 +178,7 @@ def validate(action: str, args: dict, root: Path) -> dict:
         for key in ("calibration_data", "verify_data"):
             if key in args:
                 values[key] = _input(root, args[key], (".npy", ".npz"))
-    values["checkpoint"] = _input(root, args["checkpoint"], (".pth", ".pt", ".onnx"))
+    values["checkpoint"] = _input(root, args["checkpoint"], (".pth", ".pt", ".ckpt", ".bin", ".safetensors", ".onnx"))
     if "integer_rescale" in values:
         values["q28"] = values.pop("integer_rescale")
     return values

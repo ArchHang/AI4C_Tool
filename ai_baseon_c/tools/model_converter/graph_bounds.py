@@ -33,6 +33,27 @@ class DotBounds:
         }
 
 
+def depthwise_endpoints(codes: np.ndarray) -> np.ndarray:
+    """Return signed row sums for a nonnegative INT8 input, before scaling by 127."""
+    if (codes.dtype != np.int8 or codes.ndim != 4 or codes.shape[1:] != (1, 3, 3)
+            or not codes.size or codes.min() < -127):
+        raise ConversionError("Expected narrow signed INT8 depthwise 3x3 weights")
+    rows = codes.reshape(-1, 9)
+    # Each endpoint fits in 9 * 127. Keep zero in both sets for padded borders.
+    return np.stack((np.minimum(rows, 0).sum(axis=1), np.maximum(rows, 0).sum(axis=1)),
+                    axis=1).astype(np.int16)
+
+
+def depth_record_bits(codes: np.ndarray) -> int:
+    """Bound a single signed-byte depthwise window, including the -128 code."""
+    if codes.dtype != np.int8 or codes.shape[1:] != (1, 3, 3) or not codes.size:
+        raise ConversionError("Expected 3x3 INT8 depthwise filters")
+
+    # |dot| <= 128 * ||q||_1. Adding the sign bit also covers positive powers of two.
+    norms = np.abs(codes.astype(np.int16)).sum(axis=(1, 2, 3), dtype=np.int32)
+    return max(17, (128 * int(norms.max())).bit_length() + 1)
+
+
 def prove(codes: np.ndarray, *, unsigned: bool = False) -> tuple[DotBounds, np.ndarray | None]:
     """Check every output row and any partial sum in the signed dot product.
 

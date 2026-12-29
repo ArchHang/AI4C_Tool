@@ -22,11 +22,20 @@ def _policies(options: DeploymentOptions, calibrated: bool):
     """Compare bit widths with the same caller constraints and input encoding."""
     common = replace(options, activation_policy="dynamic", calibration_method="minmax",
                      adaptive_q28=False, fraction_bits=None, q28=False, fixed_gates=None,
-                     depthwise_per_channel=None, fp32_depthwise=False,
+                     depthwise_per_channel=None, fp32_depthwise=False, mixed_activations=False,
                      cache_policy="none", cache_budget_bytes=None, recurrent_policy="dynamic",
-                     recurrent_block=None)
+                     recurrent_block=None, projection_fusion=False, peak_policy="full",
+                     replay_profile=None)
     yield "fp32", replace(common, precision="fp32")
-    yield "int8_dynamic", replace(common, precision="int8")
+    dynamic = replace(common, precision="int8", peak_policy=options.peak_policy,
+                      replay_profile=options.replay_profile)
+    if options.mixed_activations:
+        dynamic = replace(dynamic, q28=options.q28)
+    yield "int8_dynamic", dynamic
+    if options.mixed_activations:
+        yield "int8_mixed_activations", replace(dynamic, mixed_activations=True)
+    if options.projection_fusion:
+        yield "int8_projection", replace(common, precision="int8", projection_fusion=True)
     yield "int16", replace(common, precision="int16")
     if calibrated:
         yield "int8_static", replace(common, precision="int8", activation_policy="static")
@@ -89,6 +98,17 @@ def compare(spec: ModelSpec, policy: DeploymentOptions, **inputs) -> dict:
             plan = plan_deployment(spec, candidate)
             row.update(resources=plan.resources, fits_budget=plan.fits_budget,
                        budget=plan.budget, status="planned" if plan.fits_budget else "over_budget")
+            if candidate.mixed_activations:
+                count = len(plan.layout.plan.wide_activations)
+                row["int16_activation_count"] = count
+                if not count:
+                    row.update(status="unavailable", reason="No eligible spatial SiLU boundary")
+                    continue
+            if candidate.projection_fusion:
+                row["projection_fusion"] = plan.memory["projection_fusion"]
+                if not row["projection_fusion"]["selected"]:
+                    row.update(status="unavailable", reason=row["projection_fusion"]["reason"])
+                    continue
             if not plan.fits_budget or not verify:
                 continue
             checks = dict(common)

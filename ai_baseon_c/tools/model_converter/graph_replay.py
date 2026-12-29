@@ -20,6 +20,11 @@ class Projection:
     macs_per_channel: int
     independent: bool
     splittable: bool
+    sum_bytes: int = 4
+
+    def __post_init__(self):
+        if self.sum_bytes not in (2, 3, 4) or (self.independent and self.sum_bytes != 4):
+            raise ValueError("Unsupported retained sum layout")
 
     @property
     def minimum_replay(self) -> int:
@@ -28,7 +33,9 @@ class Projection:
             return self.channels
         # Independent steps allow immediate compaction. Otherwise all saved
         # sums remain live until we have the peak of the entire layer.
-        return min(3, self.channels) if self.independent else self.channels - self.channels // 4
+        if self.independent:
+            return min(3, self.channels)
+        return self.channels - self.channels // self.sum_bytes
 
     def write_words(self, replay: int) -> int:
         """Include the transient write peak and the live byte prefix exactly once."""
@@ -37,13 +44,34 @@ class Projection:
         if self.independent and saved:
             transient = (saved + 3) * self.plane
         else:
-            transient = saved * self.plane * 4
+            transient = saved * self.plane * self.sum_bytes
         return (max(live, transient) + 3) // 4
 
     def accumulator_bytes(self, replay: int) -> int:
-        """Peak INT32 data alone, excluding any already packed bytes."""
+        """Peak retained sums alone, excluding any already packed bytes."""
         saved = self.channels - replay
-        return (min(saved, 1) if self.independent else saved) * self.plane * 4
+        return (min(saved, 1) if self.independent else saved) * self.plane * self.sum_bytes
+
+
+def codec_cost(layer: Projection, replay: int, *, finish: bool = False, m7: bool = False) -> int:
+    """Charge both passes in equivalent MACs, including the original prefix.
+
+    A conservative dispatch guard, not a cycle prediction. A halfword needs
+    no byte assembly. Three-byte sums pay a higher charge for extraction.
+    """
+    # Removing the final replay also removes the second-pass dispatcher.
+    # Credit it only when the complete graph loses that path and frees RAM.
+    if finish:
+        per_value = {2: 8, 3: 8 if m7 else 12, 4: 0}[layer.sum_bytes]
+    else:
+        per_value = {2: 16, 3: 32, 4: 0}[layer.sum_bytes]
+    return per_value * layer.plane * (layer.channels - replay)
+
+
+def sum_traffic(layers: dict[int, Projection], replay: dict[int, int]) -> int:
+    """Logical sum writes plus reads. This does not estimate cache misses."""
+    return 2 * sum((layer.channels - replay.get(i, 0)) * layer.plane * layer.sum_bytes
+                   for i, layer in layers.items())
 
 
 @dataclass(frozen=True)
@@ -84,7 +112,7 @@ def choose_channels(
     # Prefer high MAC savings per extra byte. Ties are deterministic across runs.
     def priority(i):
         layer = layers[i]
-        step = layer.plane * (1 if layer.independent else 4)
+        step = layer.plane * (1 if layer.independent else layer.sum_bytes)
         return -layer.macs_per_channel / step, -costs[i], i
 
     queue = [i for i in replay if layers[i].splittable and replay[i] > 1]

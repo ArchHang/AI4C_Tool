@@ -5,6 +5,7 @@ from pathlib import Path
 
 from ai4c_version import VERSION
 from library_sources import runtime_sources, target_metadata
+
 from .deployment import DeploymentOptions, DeploymentPlan, plan_deployment
 from .device import DeviceBudget
 from .loaders import load_checkpoint
@@ -12,8 +13,8 @@ from .optimization import DEFAULT_GOAL
 from .planning import MATCHING_METHODS
 from .schema import ConversionError, parse_spec
 
-
 PLAN_FORMAT = "ai4c_plan_v1"
+_DEFAULT_OPTIONS = DeploymentOptions()
 
 
 def _prepare(checkpoint, architecture, input_length, seq_length, trusted_module, options):
@@ -52,7 +53,7 @@ def describe_plan(plan: DeploymentPlan, digest: str) -> dict:
 
 def plan_checkpoint(checkpoint: str | Path, *, architecture: str = "auto",
                     input_length: int | None = None, seq_length: int | None = None,
-                    trusted_module: bool = False, options: DeploymentOptions = DeploymentOptions()) -> dict:
+                    trusted_module: bool = False, options: DeploymentOptions = _DEFAULT_OPTIONS) -> dict:
     """Inspect one checkpoint. A valid but oversized plan returns fits_budget=False."""
     plan, digest = _prepare(checkpoint, architecture, input_length, seq_length, trusted_module, options)
     return describe_plan(plan, digest)
@@ -80,7 +81,11 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
                        protect_decisions: bool = False, profile_candidates: bool = False,
                        device_profile: str | Path | None = None,
                        device: DeviceBudget | None = None,
-                       io_contract: str | Path | dict | None = None) -> dict:
+                       io_contract: str | Path | dict | None = None,
+                       projection_fusion: bool = False,
+                       full_range_relu: bool = False,
+                       replay_profile: str | Path | None = None,
+                       peak_policy: str = "full", mixed_activations: bool = False) -> dict:
     """Write a validated checkpoint's C package atomically and return its manifest.
 
     Use save_graph_checkpoint in the training environment to capture a custom
@@ -92,6 +97,10 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
     Automatic planning keeps the requested precision and activation policy.
     Use optimize="manual" to pin the floating rescale path, or q28=True
     to require a compatible fixed-point path.
+    projection_fusion=True allows a graph rewrite selected without samples.
+    mixed_activations=True protects standalone spatial SiLU with dynamic INT16 codes.
+    full_range_relu=True uses 256 levels on proven private dynamic ReLU edges.
+    Its INT8 decisions may change. Use verify_data to check the original FP32 C.
     fraction_bits=16..48 requests a shared affine shift. Dynamic channels
     retain integer overflow protection. None selects the shift automatically.
     Leave fixed_gates=None for budget-aware integer gates on INT8 recurrent graphs.
@@ -105,22 +114,27 @@ def convert_checkpoint(checkpoint, output_dir, architecture="auto", precision="i
     For dynamic_fit, joint or sensitivity
     search, export a fresh profiling archive with profile_candidates,
     then supply its completed device_profile on a second conversion.
+    replay_profile accepts a separate 256-byte depthwise timing record. It
+    requires the same execution backend and workspace placement as the probe.
     """
     from .emitter import emit_deployment
     from .publication import staged_export
+    from .replay_profile import load_record
 
     options = DeploymentOptions(
+        replay_profile=load_record(replay_profile), peak_policy=peak_policy,
         prefix=prefix, precision=precision, input_scale=input_scale, input_zero_point=input_zero_point,
         weight_scaling=weight_scaling, mse_min_ratio=mse_min_ratio, mse_steps=mse_steps,
         cache_policy=cache_policy, cache_budget_bytes=cache_budget_bytes, recurrent_block=recurrent_block,
         recurrent_policy=recurrent_policy, fixed_gates=fixed_gates,
         activation_policy=activation_policy, calibration_method=calibration_method,
+        mixed_activations=mixed_activations,
         fp32_depthwise=fp32_depthwise, depthwise_per_channel=depthwise_per_channel,
         optimize=optimize, adaptive_q28=adaptive_q28, fraction_bits=fraction_bits,
         usage=usage, instances=instances, ram_regions=ram_regions,
         q28=q28, ram_budget_bytes=ram_budget_bytes, flash_budget_bytes=flash_budget_bytes,
         resize_policy=resize_policy, runtime_target=runtime_target, bundle_runtime=bundle_runtime,
-        device=device,
+        device=device, projection_fusion=projection_fusion, full_range_relu=full_range_relu,
     )
     plan, digest = _prepare(checkpoint, architecture, input_length, seq_length, trusted_module, options)
     with staged_export(output_dir, allow_existing=not profile_candidates) as staging:

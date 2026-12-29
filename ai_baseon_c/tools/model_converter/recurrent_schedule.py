@@ -106,6 +106,8 @@ def describe(spec: ModelSpec, block: int, policy: str) -> dict:
         "projection_io_bytes": staging,
         "experimental": policy != "dynamic",
     }
+    if block == 2:
+        schedule["feedback_storage"] = "reuse_input_codes"
     if policy == "mixed":
         schedule["int16_activations"] = sorted({key for node in layers(spec)
                                               for role, key in node["params"].items()

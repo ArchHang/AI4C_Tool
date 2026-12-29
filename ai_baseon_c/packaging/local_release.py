@@ -86,7 +86,8 @@ def _onnx_check(report: Path, digest: str) -> dict:
     """Bind the independent ONNX checks to this candidate."""
     data = json.loads(report.read_text(encoding="utf-8"))
     limits = {"int8": 0.08, "fp32": 2e-5}
-    expected = {(name, mode) for name in ("cnn", "dense", "signal") for mode in limits}
+    fixtures = ("cnn", "dense", "signal", "subpixel", "crd", "vector")
+    expected = {(name, mode) for name in fixtures for mode in limits}
     results = data["results"]
     if (data["exe_sha256"] != digest or len(results) != len(expected)
             or {(row["model"], row["precision"]) for row in results} != expected

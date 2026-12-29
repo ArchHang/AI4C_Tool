@@ -1,0 +1,225 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1630" viewBox="0 0 1600 1630" role="img" aria-labelledby="title desc" xml:lang="zh-CN">
+  <title id="title">AI4C Tool 研究路线与收益归属</title>
+  <desc id="desc">按模型与固件、运行内存、计算与访存、数值与任务四条路线，分开看直接收益和代价。24 位暂存只改变动态量化工作区中可证明安全的累加值表示。算例中相同的 1800 字节保存 20 个通道，原先能保存 15 个，仍使用 INT32 计算。</desc>
+  <style>
+    text {font-family:'Microsoft YaHei','PingFang SC','Noto Sans CJK SC','Source Han Sans SC','Noto Sans SC','Heiti SC',sans-serif;}
+    .num {font-family:'Segoe UI','Helvetica Neue',Arial,sans-serif;font-variant-numeric:tabular-nums;}
+    .bold {font-weight:700;}
+    path,line {stroke-linecap:round;stroke-linejoin:round;}
+  </style>
+  <rect x="0" y="0" width="1600" height="1630" rx="0" fill="#FFFFFF"/>
+  <rect x="0" y="0" width="1600" height="8" rx="0" fill="#057C74"/>
+  <text x="50" y="76" font-size="48" fill="#102D42" text-anchor="start" class="num bold">AI4C Tool</text>
+  <line x1="295" y1="40" x2="295" y2="80" stroke="#AFC2CE" stroke-width="2"/>
+  <text x="325" y="76" font-size="42" fill="#102D42" text-anchor="start" class="bold">嵌入式推理研究路线与收益归属</text>
+  <text x="1546" y="73" font-size="23" fill="#425C6B" text-anchor="end" class="num bold">C99  /  CNN · RNN · LSTM</text>
+  <text x="52" y="125" font-size="25" fill="#425C6B" text-anchor="start" class="">从部署瓶颈找到相应的优化方法。每项收益都有自己的计量范围，不能把局部节省直接相加。</text>
+  <rect x="50" y="155" width="1500" height="82" rx="12" fill="#102D42"/>
+  <text x="86" y="206" font-size="23" fill="#93DAD8" text-anchor="start" class="num bold">01</text>
+  <text x="137" y="206" font-size="27" fill="#FFFFFF" text-anchor="start" class="bold">模型与计算图</text>
+  <text x="446" y="206" font-size="23" fill="#93DAD8" text-anchor="start" class="num bold">02</text>
+  <text x="497" y="206" font-size="27" fill="#FFFFFF" text-anchor="start" class="bold">量化与结构改写</text>
+  <text x="828" y="206" font-size="23" fill="#93DAD8" text-anchor="start" class="num bold">03</text>
+  <text x="879" y="206" font-size="27" fill="#FFFFFF" text-anchor="start" class="bold">内存与内核调度</text>
+  <text x="1215" y="206" font-size="23" fill="#93DAD8" text-anchor="start" class="num bold">04</text>
+  <text x="1266" y="206" font-size="27" fill="#FFFFFF" text-anchor="start" class="bold">C99 导出与验证</text>
+  <line x1="337" y1="196" x2="402" y2="196" stroke="#8CB3C0" stroke-width="2.3"/>
+  <path d="M392 188l10 8 -10 8" fill="none" stroke="#8CB3C0" stroke-width="2.3"/>
+  <line x1="710" y1="196" x2="775" y2="196" stroke="#8CB3C0" stroke-width="2.3"/>
+  <path d="M765 188l10 8 -10 8" fill="none" stroke="#8CB3C0" stroke-width="2.3"/>
+  <line x1="1096" y1="196" x2="1161" y2="196" stroke="#8CB3C0" stroke-width="2.3"/>
+  <path d="M1151 188l10 8 -10 8" fill="none" stroke="#8CB3C0" stroke-width="2.3"/>
+  <text x="62" y="291" font-size="23" fill="#425C6B" text-anchor="start" class="bold">研究方向</text>
+  <text x="299" y="291" font-size="23" fill="#425C6B" text-anchor="start" class="bold">直接作用位置</text>
+  <text x="571" y="291" font-size="23" fill="#425C6B" text-anchor="start" class="bold">主要方法</text>
+  <text x="1080" y="291" font-size="23" fill="#425C6B" text-anchor="start" class="bold">收益与限制</text>
+  <line x1="50" y1="311" x2="1550" y2="311" stroke="#D6E1E6" stroke-width="2"/>
+  <g id="route-1">
+  <rect x="50" y="327" width="215" height="186" rx="12" fill="#EBF2FC"/>
+  <g transform="translate(74 349)">
+  <rect x="0" y="0" width="10" height="10" rx="2" fill="#2258A0"/>
+  <rect x="13" y="0" width="10" height="10" rx="2" fill="#2258A0"/>
+  <rect x="26" y="0" width="10" height="10" rx="2" fill="#2258A0"/>
+  <rect x="0" y="13" width="10" height="10" rx="2" fill="#2258A0"/>
+  <rect x="13" y="13" width="10" height="10" rx="2" fill="#2258A0"/>
+  <rect x="26" y="13" width="10" height="10" rx="2" fill="#B7CCE9"/>
+  <rect x="0" y="26" width="10" height="10" rx="2" fill="#B7CCE9"/>
+  <rect x="13" y="26" width="10" height="10" rx="2" fill="#2258A0"/>
+  <rect x="26" y="26" width="10" height="10" rx="2" fill="#2258A0"/>
+  </g>
+  <text x="73" y="428" font-size="28" fill="#2258A0" text-anchor="start" class="bold">模型与固件</text>
+  <text x="74" y="466" font-size="22" fill="#2258A0" text-anchor="start" class="">部署存储 · B</text>
+  <text x="299" y="367" font-size="24" fill="#122E40" text-anchor="start" class="bold">权重与量化参数</text>
+  <text x="571" y="367" font-size="23" fill="#122E40" text-anchor="start" class="">逐通道 INT8、稀疏权重编码</text>
+  <text x="1080" y="367" font-size="23" fill="#425C6B" text-anchor="start" class="">缩小权重区，另计尺度与索引</text>
+  <line x1="294" y1="389" x2="1547" y2="389" stroke="#D6E1E6" stroke-width="1"/>
+  <text x="299" y="429" font-size="24" fill="#122E40" text-anchor="start" class="bold">网络结构</text>
+  <text x="571" y="429" font-size="23" fill="#122E40" text-anchor="start" class="">物理通道剪枝、离线合并投影</text>
+  <text x="1080" y="429" font-size="23" fill="#425C6B" text-anchor="start" class="">减少参数与乘加，需重验精度</text>
+  <line x1="294" y1="451" x2="1547" y2="451" stroke="#D6E1E6" stroke-width="1"/>
+  <text x="299" y="491" font-size="24" fill="#122E40" text-anchor="start" class="bold">内核与常量表</text>
+  <text x="571" y="491" font-size="23" fill="#122E40" text-anchor="start" class="">按图选用内核、按需生成查表数据</text>
+  <text x="1080" y="491" font-size="23" fill="#425C6B" text-anchor="start" class="">核对链接体积，特化可能增大代码</text>
+  </g>
+  <g id="route-2">
+  <rect x="50" y="532" width="215" height="543" rx="12" fill="#E2F5F0"/>
+  <g transform="translate(74 554)">
+  <path d="M1 6H39V33H1Z M7 1V6 M16 1V6 M25 1V6 M34 1V6 M7 33V38 M16 33V38 M25 33V38 M34 33V38" fill="none" stroke="#006D62" stroke-width="2.7"/>
+  <rect x="6" y="12" width="18" height="15" rx="1" fill="#006D62"/>
+  <rect x="27" y="12" width="7" height="15" rx="1" fill="#91CDBC"/>
+  </g>
+  <text x="73" y="633" font-size="28" fill="#006D62" text-anchor="start" class="bold">运行内存</text>
+  <text x="74" y="671" font-size="22" fill="#006D62" text-anchor="start" class="">RAM · B</text>
+  <text x="299" y="572" font-size="24" fill="#122E40" text-anchor="start" class="bold">激活工作区</text>
+  <text x="571" y="572" font-size="23" fill="#122E40" text-anchor="start" class="">按张量生命周期复用地址</text>
+  <text x="1080" y="572" font-size="23" fill="#425C6B" text-anchor="start" class="">减少同时存活的张量所需空间</text>
+  <line x1="294" y1="594" x2="1547" y2="594" stroke="#D6E1E6" stroke-width="1"/>
+  <text x="299" y="634" font-size="24" fill="#006D62" text-anchor="start" class="bold">量化工作区</text>
+  <text x="571" y="634" font-size="23" fill="#122E40" text-anchor="start" class="">累加值无损暂存、按需重算</text>
+  <text x="1080" y="634" font-size="23" fill="#425C6B" text-anchor="start" class="">同样容量可少重算，或缩小暂存区</text>
+  <line x1="294" y1="656" x2="1547" y2="656" stroke="#D6E1E6" stroke-width="1"/>
+  <text x="299" y="696" font-size="24" fill="#122E40" text-anchor="start" class="bold">循环状态与缓存</text>
+  <text x="571" y="696" font-size="23" fill="#122E40" text-anchor="start" class="">循环状态复用、权重分块缓存</text>
+  <text x="1080" y="696" font-size="23" fill="#425C6B" text-anchor="start" class="">保留跨步状态，用 RAM 换取少读权重</text>
+  <line x1="294" y1="718" x2="1547" y2="718" stroke="#D6E1E6" stroke-width="1"/>
+  <text x="299" y="758" font-size="24" fill="#122E40" text-anchor="start" class="bold">栈与临时变量</text>
+  <text x="571" y="758" font-size="23" fill="#122E40" text-anchor="start" class="">限制局部缓冲、调整展开宽度</text>
+  <text x="1080" y="758" font-size="23" fill="#425C6B" text-anchor="start" class="">单测栈水位，工作区预算不含栈</text>
+  </g>
+  <rect x="291" y="787" width="1259" height="276" rx="10" fill="#EFF9F6"/>
+  <text x="320" y="830" font-size="29" fill="#006D62" text-anchor="start" class="bold">24 位暂存</text>
+  <text x="487" y="830" font-size="24" fill="#122E40" text-anchor="start" class="">容量算例  /  24 个通道共享输出步长，每通道 30 个累加值，预算 1,800 B</text>
+  <text x="320" y="874" font-size="23" fill="#122E40" text-anchor="start" class="bold">INT32 累加</text>
+  <line x1="471" y1="866" x2="518" y2="866" stroke="#006D62" stroke-width="2.3"/>
+  <path d="M508 858l10 8 -10 8" fill="none" stroke="#006D62" stroke-width="2.3"/>
+  <text x="542" y="874" font-size="23" fill="#006D62" text-anchor="start" class="bold">范围已证安全</text>
+  <line x1="708" y1="866" x2="757" y2="866" stroke="#006D62" stroke-width="2.3"/>
+  <path d="M747 858l10 8 -10 8" fill="none" stroke="#006D62" stroke-width="2.3"/>
+  <text x="781" y="874" font-size="23" fill="#006D62" text-anchor="start" class="bold">每值存 3 B</text>
+  <line x1="929" y1="866" x2="978" y2="866" stroke="#006D62" stroke-width="2.3"/>
+  <path d="M968 858l10 8 -10 8" fill="none" stroke="#006D62" stroke-width="2.3"/>
+  <text x="1002" y="874" font-size="23" fill="#122E40" text-anchor="start" class="bold">还原 INT32</text>
+  <line x1="1154" y1="866" x2="1202" y2="866" stroke="#006D62" stroke-width="2.3"/>
+  <path d="M1192 858l10 8 -10 8" fill="none" stroke="#006D62" stroke-width="2.3"/>
+  <text x="1226" y="874" font-size="23" fill="#122E40" text-anchor="start" class="bold">重定标为 8 位输出</text>
+  <text x="321" y="926" font-size="23" fill="#122E40" text-anchor="start" class="bold">4 B / 值</text>
+  <rect x="453" y="902" width="27" height="29" rx="3" fill="#507B8F"/>
+  <rect x="484" y="902" width="27" height="29" rx="3" fill="#507B8F"/>
+  <rect x="515" y="902" width="27" height="29" rx="3" fill="#507B8F"/>
+  <rect x="546" y="902" width="27" height="29" rx="3" fill="#507B8F"/>
+  <rect x="577" y="902" width="27" height="29" rx="3" fill="#507B8F"/>
+  <rect x="608" y="902" width="27" height="29" rx="3" fill="#507B8F"/>
+  <rect x="639" y="902" width="27" height="29" rx="3" fill="#507B8F"/>
+  <rect x="670" y="902" width="27" height="29" rx="3" fill="#507B8F"/>
+  <rect x="701" y="902" width="27" height="29" rx="3" fill="#507B8F"/>
+  <rect x="732" y="902" width="27" height="29" rx="3" fill="#507B8F"/>
+  <rect x="763" y="902" width="27" height="29" rx="3" fill="#507B8F"/>
+  <rect x="794" y="902" width="27" height="29" rx="3" fill="#507B8F"/>
+  <rect x="825" y="902" width="27" height="29" rx="3" fill="#507B8F"/>
+  <rect x="856" y="902" width="27" height="29" rx="3" fill="#507B8F"/>
+  <rect x="887" y="902" width="27" height="29" rx="3" fill="#507B8F"/>
+  <rect x="918" y="902" width="27" height="29" rx="3" fill="#DBE5E7"/>
+  <line x1="924" y1="924" x2="939" y2="909" stroke="#8CA3AC" stroke-width="2"/>
+  <rect x="949" y="902" width="27" height="29" rx="3" fill="#DBE5E7"/>
+  <line x1="955" y1="924" x2="970" y2="909" stroke="#8CA3AC" stroke-width="2"/>
+  <rect x="980" y="902" width="27" height="29" rx="3" fill="#DBE5E7"/>
+  <line x1="986" y1="924" x2="1001" y2="909" stroke="#8CA3AC" stroke-width="2"/>
+  <rect x="1011" y="902" width="27" height="29" rx="3" fill="#DBE5E7"/>
+  <line x1="1017" y1="924" x2="1032" y2="909" stroke="#8CA3AC" stroke-width="2"/>
+  <rect x="1042" y="902" width="27" height="29" rx="3" fill="#DBE5E7"/>
+  <line x1="1048" y1="924" x2="1063" y2="909" stroke="#8CA3AC" stroke-width="2"/>
+  <rect x="1073" y="902" width="27" height="29" rx="3" fill="#DBE5E7"/>
+  <line x1="1079" y1="924" x2="1094" y2="909" stroke="#8CA3AC" stroke-width="2"/>
+  <rect x="1104" y="902" width="27" height="29" rx="3" fill="#DBE5E7"/>
+  <line x1="1110" y1="924" x2="1125" y2="909" stroke="#8CA3AC" stroke-width="2"/>
+  <rect x="1135" y="902" width="27" height="29" rx="3" fill="#DBE5E7"/>
+  <line x1="1141" y1="924" x2="1156" y2="909" stroke="#8CA3AC" stroke-width="2"/>
+  <rect x="1166" y="902" width="27" height="29" rx="3" fill="#DBE5E7"/>
+  <line x1="1172" y1="924" x2="1187" y2="909" stroke="#8CA3AC" stroke-width="2"/>
+  <text x="1231" y="926" font-size="23" fill="#122E40" text-anchor="start" class="bold">暂存 15 个</text>
+  <text x="1380" y="926" font-size="23" fill="#425C6B" text-anchor="start" class="">重算 9 个</text>
+  <text x="321" y="974" font-size="23" fill="#006D62" text-anchor="start" class="bold">3 B / 值</text>
+  <rect x="453" y="950" width="27" height="29" rx="3" fill="#007F71"/>
+  <rect x="484" y="950" width="27" height="29" rx="3" fill="#007F71"/>
+  <rect x="515" y="950" width="27" height="29" rx="3" fill="#007F71"/>
+  <rect x="546" y="950" width="27" height="29" rx="3" fill="#007F71"/>
+  <rect x="577" y="950" width="27" height="29" rx="3" fill="#007F71"/>
+  <rect x="608" y="950" width="27" height="29" rx="3" fill="#007F71"/>
+  <rect x="639" y="950" width="27" height="29" rx="3" fill="#007F71"/>
+  <rect x="670" y="950" width="27" height="29" rx="3" fill="#007F71"/>
+  <rect x="701" y="950" width="27" height="29" rx="3" fill="#007F71"/>
+  <rect x="732" y="950" width="27" height="29" rx="3" fill="#007F71"/>
+  <rect x="763" y="950" width="27" height="29" rx="3" fill="#007F71"/>
+  <rect x="794" y="950" width="27" height="29" rx="3" fill="#007F71"/>
+  <rect x="825" y="950" width="27" height="29" rx="3" fill="#007F71"/>
+  <rect x="856" y="950" width="27" height="29" rx="3" fill="#007F71"/>
+  <rect x="887" y="950" width="27" height="29" rx="3" fill="#007F71"/>
+  <rect x="918" y="950" width="27" height="29" rx="3" fill="#007F71"/>
+  <rect x="949" y="950" width="27" height="29" rx="3" fill="#007F71"/>
+  <rect x="980" y="950" width="27" height="29" rx="3" fill="#007F71"/>
+  <rect x="1011" y="950" width="27" height="29" rx="3" fill="#007F71"/>
+  <rect x="1042" y="950" width="27" height="29" rx="3" fill="#007F71"/>
+  <rect x="1073" y="950" width="27" height="29" rx="3" fill="#DBE5E7"/>
+  <line x1="1079" y1="972" x2="1094" y2="957" stroke="#8CA3AC" stroke-width="2"/>
+  <rect x="1104" y="950" width="27" height="29" rx="3" fill="#DBE5E7"/>
+  <line x1="1110" y1="972" x2="1125" y2="957" stroke="#8CA3AC" stroke-width="2"/>
+  <rect x="1135" y="950" width="27" height="29" rx="3" fill="#DBE5E7"/>
+  <line x1="1141" y1="972" x2="1156" y2="957" stroke="#8CA3AC" stroke-width="2"/>
+  <rect x="1166" y="950" width="27" height="29" rx="3" fill="#DBE5E7"/>
+  <line x1="1172" y1="972" x2="1187" y2="957" stroke="#8CA3AC" stroke-width="2"/>
+  <text x="1231" y="974" font-size="23" fill="#006D62" text-anchor="start" class="bold">暂存 20 个</text>
+  <text x="1380" y="974" font-size="23" fill="#425C6B" text-anchor="start" class="">重算 4 个</text>
+  <text x="320" y="1031" font-size="23" fill="#006D62" text-anchor="start" class="bold">每值少占 25% 暂存空间，算例的总预算不变。多留 5 个通道能否加速，取决于编解码代价。</text>
+  <g id="route-3">
+  <rect x="50" y="1094" width="215" height="186" rx="12" fill="#FEF2DD"/>
+  <g transform="translate(74 1116)">
+  <rect x="0" y="0" width="26" height="8" rx="2" fill="#8C4E0A"/>
+  <line x1="1" y1="4" x2="38" y2="4" stroke="#8C4E0A" stroke-width="1.5"/>
+  <rect x="7" y="13" width="26" height="8" rx="2" fill="#8C4E0A"/>
+  <line x1="1" y1="17" x2="38" y2="17" stroke="#8C4E0A" stroke-width="1.5"/>
+  <rect x="14" y="26" width="26" height="8" rx="2" fill="#8C4E0A"/>
+  <line x1="1" y1="30" x2="38" y2="30" stroke="#8C4E0A" stroke-width="1.5"/>
+  </g>
+  <text x="73" y="1195" font-size="28" fill="#8C4E0A" text-anchor="start" class="bold">计算与访存</text>
+  <text x="74" y="1233" font-size="22" fill="#8C4E0A" text-anchor="start" class="">时延 · 周期或 ms</text>
+  <text x="299" y="1134" font-size="24" fill="#122E40" text-anchor="start" class="bold">整数计算链</text>
+  <text x="571" y="1134" font-size="23" fill="#122E40" text-anchor="start" class="">零点修正外提、连续整数重定标</text>
+  <text x="1080" y="1134" font-size="23" fill="#425C6B" text-anchor="start" class="">减少类型转换和重复运算</text>
+  <line x1="294" y1="1156" x2="1547" y2="1156" stroke="#D6E1E6" stroke-width="1"/>
+  <text x="299" y="1196" font-size="24" fill="#122E40" text-anchor="start" class="bold">并行计算</text>
+  <text x="571" y="1196" font-size="23" fill="#122E40" text-anchor="start" class="">DSP / NEON 点积、标量回退</text>
+  <text x="1080" y="1196" font-size="23" fill="#425C6B" text-anchor="start" class="">提高吞吐，收益取决于处理器</text>
+  <line x1="294" y1="1218" x2="1547" y2="1218" stroke="#D6E1E6" stroke-width="1"/>
+  <text x="299" y="1258" font-size="24" fill="#122E40" text-anchor="start" class="bold">访存与数据复用</text>
+  <text x="571" y="1258" font-size="23" fill="#122E40" text-anchor="start" class="">卷积滑窗、输入打包、通道分块</text>
+  <text x="1080" y="1258" font-size="23" fill="#425C6B" text-anchor="start" class="">减少重复读取，计入打包成本</text>
+  </g>
+  <g id="route-4">
+  <rect x="50" y="1299" width="215" height="186" rx="12" fill="#F1EDFB"/>
+  <g transform="translate(74 1321)">
+  <path d="M1 2V36H39 M7 27L16 17L24 21L38 6" fill="none" stroke="#64419A" stroke-width="2.6"/>
+  <circle cx="7" cy="27" r="3.8" fill="#64419A"/>
+  <circle cx="16" cy="17" r="3.8" fill="#64419A"/>
+  <circle cx="24" cy="21" r="3.8" fill="#64419A"/>
+  <circle cx="38" cy="6" r="3.8" fill="#64419A"/>
+  </g>
+  <text x="73" y="1400" font-size="28" fill="#64419A" text-anchor="start" class="bold">精度与决策</text>
+  <text x="74" y="1438" font-size="22" fill="#64419A" text-anchor="start" class="">误差 · 正确率</text>
+  <text x="299" y="1339" font-size="24" fill="#122E40" text-anchor="start" class="bold">量化误差</text>
+  <text x="571" y="1339" font-size="23" fill="#122E40" text-anchor="start" class="">逐通道缩放、自适应小数位、校准</text>
+  <text x="1080" y="1339" font-size="23" fill="#425C6B" text-anchor="start" class="">对照浮点输出，兼顾舍入与饱和</text>
+  <line x1="294" y1="1361" x2="1547" y2="1361" stroke="#D6E1E6" stroke-width="1"/>
+  <text x="299" y="1401" font-size="24" fill="#122E40" text-anchor="start" class="bold">非线性与反馈</text>
+  <text x="571" y="1401" font-size="23" fill="#122E40" text-anchor="start" class="">分段查表、混合精度反馈投影</text>
+  <text x="1080" y="1401" font-size="23" fill="#425C6B" text-anchor="start" class="">检查近似误差和长序列漂移</text>
+  <line x1="294" y1="1423" x2="1547" y2="1423" stroke="#D6E1E6" stroke-width="1"/>
+  <text x="299" y="1463" font-size="24" fill="#122E40" text-anchor="start" class="bold">任务表现</text>
+  <text x="571" y="1463" font-size="23" fill="#122E40" text-anchor="start" class="">逐层敏感度、整网回放、独立验证</text>
+  <text x="1080" y="1463" font-size="23" fill="#425C6B" text-anchor="start" class="">核对 Top-1、召回率和错判样本</text>
+  </g>
+  <line x1="50" y1="1512" x2="1550" y2="1512" stroke="#B9CBD1" stroke-width="2"/>
+  <text x="54" y="1560" font-size="26" fill="#102D42" text-anchor="start" class="bold">联合选择</text>
+  <text x="299" y="1560" font-size="25" fill="#102D42" text-anchor="start" class="bold">按参数、工作区和误差筛选，在目标核上比较稠密计算、稀疏计算与物理通道剪枝。</text>
+  <text x="55" y="1604" font-size="23" fill="#425C6B" text-anchor="start" class="bold">验收口径</text>
+  <text x="299" y="1604" font-size="22" fill="#425C6B" text-anchor="start" class="">内嵌权重已计入镜像，工作区可复用地址。分项核对镜像大小、工作区峰值、栈水位和独立集结果。</text>
+</svg>

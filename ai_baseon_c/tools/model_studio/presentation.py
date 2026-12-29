@@ -7,6 +7,7 @@ from .i18n import labels, tr
 
 METHODS = labels({
     "分类头低秩分解 · SVD": "svd",
+    "合并分类头 · 可选分组剪枝": "head8",
     "结构化剪枝与知识蒸馏": "distillation",
     "基于重建的通道剪枝": "reconstruction",
     "Taylor 剪枝与重建": "taylor",
@@ -24,12 +25,13 @@ DEPLOYMENT_GOALS = labels({
     "最小化常量存储": "flash",
 })
 SCALINGS = labels({"最大绝对值 · MaxAbs": "maxabs", "最小均方误差 · MSE": "mse",
-            "最小二乘优化": "refine"})
+            "最小二乘优化": "refine", "直流响应保护 · DC": "dc"})
 DEPTHWISE_MODES = labels({"逐张量量化": "tensor", "逐通道量化": "channel", "保留 FP32": "fp32"})
 CACHE_POLICIES = labels({"直接读取常量": "none", "复制到工作区": "copy", "DSP 权重预打包": "packed"})
 GRAPH_CANDIDATE_HINT = ("此算子图可直接量化并导出 C。要剪枝，请在训练环境缩减网络后重新保存计算图，"
                         "并用相同输入比较原模型和压缩模型的输出。")
 METHOD_HINTS = labels({
+    "head8": "填 0 只合并两层。再省空间可填 12.5，需校准。请用独立数据验证。",
     "distillation": "先裁去通道，再让小模型学习原模型的输出。至少需要 8 个代表性训练样本。",
     "svd": "压缩 CNN 分类头；完整有效秩通常更稳妥。",
     "reconstruction": "用校准激活选择通道并补偿权重；仅支持当前 CNN。",
@@ -55,8 +57,8 @@ HELP = labels({
         "这样可能省内存，也可能让每次推理变慢。"
     ),
     "goal.flash": (
-        "Flash 紧张时选这项。工具优先缩小权重和其他常量数组，可能放弃部分加速。\n"
-        "程序代码还要占空间，请核对最终链接结果。"
+        "Flash 紧张时选这项。符合条件的 INT8 全连接层只保存非零权重和位置，已有的零值不会改变。\n"
+        "读取位置需要时间。请比较板上速度，并核对最终链接大小。"
     ),
     "adaptive": (
         "自动模式按权重选择小数位数，用来把乘加结果换算到下一层的范围。\n"
@@ -75,9 +77,9 @@ HELP = labels({
         "它会改变分类分数。权重定标等配置不匹配时导出会停止。"
     ),
     "target": (
-        "选自动时，库会根据编译选项启用加速内核。指定处理器前请核对芯片支持的指令集。\n"
-        "要在多种芯片上复用同一份源码，选通用 C。导出时会按模型形状优化标量计算，无需手动改代码。\n"
-        "通用 C 仍可使用硬件浮点。请按部署包 README.txt 编译。"
+        "自动适配：导出一份源码，编译时按指令集和算子形状启用加速。无法确认时保留通用路径。\n"
+        "指定处理器：按实际核心和浮点配置导出。通用 C 关闭专用内核，仍可使用硬件浮点。\n"
+        "实测优化：先导出自动适配的动态 INT8 图，再比较 Arm 设备上的实测结果。"
     ),
     "arm_integer": (
         "芯片支持 DSP 或 NEON 时，开启后可一次处理多个数据。选错可能导致程序无法运行。\n"
@@ -135,6 +137,17 @@ HELP = labels({
         "MaxAbs 按每个通道最大的权重绝对值确定步长。转换快，适合第一次尝试。\n"
         "若少数特别大的权重让小权重都变成零，可改试 MSE。"
     ),
+    "dc": (
+        "逐通道微调权重步长，同时检查权重误差和输入为常数时的响应误差。两项都不变差才接受。\n"
+        "无需校准数据，设备不增加参数。仍需用独立样本核对分类结果。"
+    ),
+    "peak": "按当前输入计算真实峰值，不使用历史帧。仅部分需要重算的卷积支持加速。",
+    "peak.full": "先统计本帧全部通道的峰值再编码。无需校准，不依赖输入顺序，适合首次部署。",
+    "peak.certified": "只有证明剩余通道无法改变峰值时才省略重复计算。证明本身也需要时间。",
+    "peak.predict": (
+        "用已算出的通道预测本帧步长，并检查所有剩余通道。预测失准时按真实峰值重算整层。\n"
+        "最终结果与全动态一致，耗时可能增加。仅适用于部分需要重算的 1×1 卷积。"
+    ),
     "refine": (
         "最小二乘会在 MSE 的基础上继续微调步长，只有权重误差变小时才保留调整。\n"
         "转换更慢，设备上的数组和计算量不增加。"
@@ -146,6 +159,11 @@ HELP = labels({
     "pruning": (
         "压缩会生成一个候选模型，原文件保留。先尝试较小比例，再用独立数据检查输出。\n"
         "如果效果变差，可以恢复原模型。"
+    ),
+    "pruning.head8": (
+        "适合末尾有两个连续线性层的 CNN。填 0 也会合并两层，可能改变输出。\n"
+        "填 12.5 表示再剪掉约八分之一的输入组，每组 8 个特征。请选 16～128 个代表性训练样本。\n"
+        "动态 INT8 可省存储，收集特征也要时间。请检查每类召回和设备耗时。"
     ),
     "pruning.svd": (
         "SVD 只压缩兼容 CNN 末尾连续的线性层，不改卷积层。\n"
@@ -372,14 +390,14 @@ def deployment_budget(report: dict, flash: str, sram: str, flash_reserve: str,
     buffers = info.get("q28", {}).get("dynamic_buffers", {})
     if buffers:
         replay = sum(item["dot_passes"] == 2 for item in buffers.values())
-        lines.append(tr("动态整数重定标    保留累加值 {0} 层，重算点积 {1} 层", len(buffers) - replay, replay))
+        lines.append(tr("动态整数重定标    全量保留 {0} 层，可能重算点积 {1} 层", len(buffers) - replay, replay))
         if replay:
             partial = [item for item in buffers.values() if item.get("mode") == "partial"]
             if partial:
                 saved = sum(item["retained_channels"] for item in partial)
-                lines.append(tr("部分重算    其中 {0} 层合计可复用 {1:,} 个通道的结果", len(partial), saved))
+                lines.append(tr("部分重算    其中 {0} 层合计至少可复用 {1:,} 个通道的结果", len(partial), saved))
             extra = sum(item["extra_macs"] for item in buffers.values())
-            lines.append(tr("重算开销    约增加 {0:,} 次乘加（按稠密卷积或全连接估算）", extra))
+            lines.append(tr("重算开销    最多增加 {0:,} 次乘加（按稠密卷积或全连接估算）", extra))
     arena = info.get("arena", {})
     largest = arena.get("largest_peak_buffers", [])
     if largest:
@@ -454,6 +472,8 @@ def change_description(change):
     title = names.get(method, method)
     old, new = change.get("weights_before"), change.get("weights_after")
     detail = tr(" · 矩阵权重 {0:,} → {1:,}", old, new) if old is not None and new is not None else ""
+    if method == "head8":
+        detail += tr(" · 合并后保留 {0} 个分类特征", change.get("kept", 0))
     if method == "svd" and "rank" in change:
         detail += tr(" · 保留秩 {0}", change['rank'])
         if change.get("exact_linear_rank_retained"):

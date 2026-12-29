@@ -5,8 +5,8 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
+from .errors import ConversionError as ConversionError
 from .quantization import fold_batch_norm
-
 
 CNN_FEATURE_SCHEMAS = ("cnn_voice_features_v1", "cnn_voice_rep_features_v1")
 CNN_REP_SCHEMAS = ("cnn_voice_rep_v1", "cnn_voice_rep_features_v1")
@@ -15,10 +15,6 @@ RECURRENT_GATES = {"rnn": 1, "gru": 3, "lstm": 4}
 RECURRENT_CELLS = frozenset(RECURRENT_GATES)
 GRAPH_QUANTIZABLE_OPS = (frozenset(("conv1d", "conv2d", "linear"))
                          | RECURRENT_CELLS | GRAPH_INT8_POINTWISE)
-
-
-class ConversionError(ValueError):
-    """An unsupported or inconsistent checkpoint, with an actionable diagnostic."""
 
 
 @dataclass
@@ -163,7 +159,7 @@ def store_folded_branch(state, conv, bn, folded, bias):
         state[bn + "." + name] = torch.full((folded.shape[0],), float(name == "weight"), dtype=torch.float32)
 
 
-def validate_precision(spec: ModelSpec, precision: str) -> None:
+def validate_precision(spec: ModelSpec | None, precision: str) -> None:
     """Reject unsupported precision/model pairs before allocating or writing files."""
     if precision not in ("fp32", "int8", "int16", "both"):
         raise ConversionError("precision must be int8, int16, fp32 or both")

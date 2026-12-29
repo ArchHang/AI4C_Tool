@@ -31,7 +31,8 @@ INT16 = QuantizationFormat(16, 64)
 
 # Keep repeated MSE scans cache-sized. Always process whole output rows.
 _BLOCK_ELEMENTS = 64 * 1024
-WEIGHT_SCALINGS = ("maxabs", "mse", "refine")
+SEARCH_SCALINGS = ("maxabs", "mse", "refine")
+WEIGHT_SCALINGS = (*SEARCH_SCALINGS, "dc")
 _REFINEMENT_STEPS = 8
 
 
@@ -74,6 +75,34 @@ def _refine_scales(rows, selected, base, best, codes, errors, ratio, limit):
     _evaluate(rows, selected, codes, errors, limit)
 
 
+def _protect_dc(rows, selected, base, best, codes, errors, limit):
+    """Reduce both row MSE and the response error for a constant input.
+
+    For a fixed MaxAbs code vector q, minimize ||s*q-w||² + k*(sum(s*q-w))².
+    Rounding the proposed step and recomputing codes can invalidate that model.
+    Compare both actual errors after every round and keep ties at the incumbent.
+    """
+    dot = np.einsum("ij,ij->i", rows, codes, dtype=np.float64)
+    norm = np.einsum("ij,ij->i", codes, codes, dtype=np.float64)
+    total = rows.sum(axis=1, dtype=np.float64)
+    gain = codes.sum(axis=1, dtype=np.float64)
+    dc_error = np.abs(base * gain - total)
+    for penalty in (0, 1, 4):
+        denominator = norm + penalty * gain * gain
+        optimum = np.divide(dot + penalty * total * gain, denominator,
+                            out=base.astype(np.float64), where=denominator > 0)
+        with np.errstate(under="ignore"):
+            candidate = np.maximum(optimum, 1e-12).astype(np.float32)
+        mse = _evaluate(rows, candidate, codes, errors, limit)
+        response = np.abs(candidate * codes.sum(axis=1, dtype=np.float64) - total)
+        improves = ((mse <= best) & (response <= dc_error)
+                    & ((mse < best) | (response < dc_error)))
+        np.copyto(selected, candidate, where=improves)
+        np.copyto(best, mse, where=improves)
+        np.copyto(dc_error, response, where=improves)
+    _evaluate(rows, selected, codes, errors, limit)
+
+
 def quantize_rows(weights, weight_scaling="maxabs", mse_min_ratio=0.5, mse_steps=101, *,
                   numeric=INT8):
     """Encode independent rows using FP32 steps and nearest-even rounding."""
@@ -82,7 +111,7 @@ def quantize_rows(weights, weight_scaling="maxabs", mse_min_ratio=0.5, mse_steps
     limit = numeric.limit
     accumulator = np.dtype(f"int{numeric.accumulator_bits}")
     if weight_scaling not in WEIGHT_SCALINGS:
-        raise ValueError("weight_scaling must be maxabs, mse or refine")
+        raise ValueError(f"weight_scaling must be one of {WEIGHT_SCALINGS}")
     if not np.isfinite(mse_min_ratio) or not 0.0 < mse_min_ratio <= 1.0:
         raise ValueError("mse_min_ratio must be finite in (0,1]")
     if not isinstance(mse_steps, int) or isinstance(mse_steps, bool) or not 2 <= mse_steps <= 10001:
@@ -107,7 +136,7 @@ def quantize_rows(weights, weight_scaling="maxabs", mse_min_ratio=0.5, mse_steps
     best_mse = np.empty_like(baseline_mse)
     chosen_ratio = np.ones(row_count, dtype=np.float32)
     ratios = ()
-    if weight_scaling != "maxabs" and mse_min_ratio < 1.0:
+    if weight_scaling in ("mse", "refine") and mse_min_ratio < 1.0:
         with np.errstate(under="ignore"):
             ratios = np.linspace(1.0, mse_min_ratio, mse_steps, dtype=np.float32)[1:]
 
@@ -131,6 +160,9 @@ def quantize_rows(weights, weight_scaling="maxabs", mse_min_ratio=0.5, mse_steps
         best = best_mse[batch]
         best[:] = _evaluate(rows, selected, codes, squared_error, limit)
         baseline_mse[batch] = best
+        if weight_scaling == "dc":
+            _protect_dc(rows, selected, base_scale, best, codes, squared_error, limit)
+            chosen_ratio[batch] = selected / base_scale
         for ratio in ratios:
             with np.errstate(under="ignore"):
                 candidate = np.maximum(base_scale * ratio, np.float32(1e-12))

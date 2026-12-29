@@ -1,6 +1,7 @@
 """Transactional export of the current in-memory candidate and analysis reports."""
 
 import csv
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -46,7 +47,8 @@ def export_session(session, output_dir, prefix="ai_model", precision="int8",
                    device_profile: str | Path | None = None,
                    device=None, io_contract: str | Path | dict | None = None,
                    verify_max_abs: float | None = None,
-                   verify_min_accuracy: float | None = None) -> dict:
+                   verify_min_accuracy: float | None = None, projection_fusion: bool = False,
+                   peak_policy: str = "full", mixed_activations: bool = False) -> dict:
     """Publish a complete new directory; never reload the original checkpoint."""
     if session.spec is None:
         raise ConversionError(tr("当前仅能查看张量；缺少受支持的计算图，不能生成 C。"))
@@ -64,6 +66,8 @@ def export_session(session, output_dir, prefix="ai_model", precision="int8",
         optimize=optimize, adaptive_q28=adaptive_q28, fraction_bits=fraction_bits,
         usage=usage, instances=instances, ram_regions=ram_regions,
         runtime_target=runtime_target, bundle_runtime=bundle_runtime, device=device,
+        projection_fusion=projection_fusion, peak_policy=peak_policy,
+        mixed_activations=mixed_activations,
     )
     with staged_export(destination) as staging:
         plan = plan_deployment(session.spec, options)
@@ -81,7 +85,13 @@ def export_session(session, output_dir, prefix="ai_model", precision="int8",
         if (plan.layout is not None and plan.memory["workspace_bytes_lower_bound"]
                 != manifest["workspace_bytes_lower_bound"]):
             raise ConversionError("Studio workspace differs from the measured model")
-        analysis = analyze_deployment(session, plan)
+        analyzed = session
+        if "graph_algebra" in manifest and session.spec is not plan.spec:
+            # Keep the open checkpoint and its digest unchanged. Only the deployed
+            # tensor inventory and the graph for the analysis pane have changed.
+            state = {k: torch.from_numpy(v) for k, v in plan.spec.arrays.items()}
+            analyzed = replace(session, spec=plan.spec, state=state, metadata=plan.spec.metadata)
+        analysis = analyze_deployment(analyzed, plan)
         if sensitivity:
             analysis["deployment"]["sensitivity"] = sensitivity
         manifest["studio_provenance"] = {
@@ -94,7 +104,7 @@ def export_session(session, output_dir, prefix="ai_model", precision="int8",
         manifest["studio_analysis"] = analysis["summary"]
         manifest["candidate_fp32_comparison"] = validation
         manifest["quality_status"] = ("sample_comparison_only" if validation else "not_evaluated")
-        matching = manifest.get("weight_matching", {})
+        matching = manifest.get("weight_matching") or manifest.get("graph_algebra", {})
         if matching:
             manifest["quality_status"] = "calibration_c_replayed"
         if "host_check" in manifest:

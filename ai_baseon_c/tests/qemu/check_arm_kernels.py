@@ -32,7 +32,9 @@ RECURRENT = ("rnn", "lstm", "rnn-fixed", "lstm-fixed", "gru-tail", *SHORT_ROWS)
 EIGHT_COLUMNS = ("rows-pool", "rows-depthwise", "rows-odd")
 FIVE_CASES = ("five-mixed", "five-eight", "five-pool", "five-short")
 STATIC_NEON = ("linear-panel", "affine-window", "image-patch", "depth-patch", "input-patch")
-VECTOR_CASES = ("rows-wide", "point-join", "linear-four", "activations", *STATIC_NEON, *FIVE_CASES)
+VECTOR_CASES = ("rows-wide", "point-join", "linear-four", "activations", "dynamic-patch",
+                "dynamic-quad",
+                *STATIC_NEON, *FIVE_CASES)
 M4_DYNAMIC = ("unpooled", "projection", "signed")
 TARGETS = ("m3", "m4", "m4-soft", "m7", "m55", "m33-on-m55", "f407-no-dsp", "virt-a7", "zynq-a9",
            "zynqmp-a53", "versal-a72", "a35-on-a53", "a64-dot", "m4-forced",
@@ -80,6 +82,45 @@ class Sequence(nn.Module):
     def forward(self, values):
         out, _ = self.core(values)
         return self.head(out[:, -1, :])
+
+
+class DynamicPatch(nn.Module):
+    """Cover both strides, both kernel sizes, seven columns and odd channel pairs."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.features = nn.Sequential(
+            nn.Conv2d(3, 19, 3, 2, 1), nn.Hardswish(),
+            nn.Conv2d(19, 19, 5, 2, 2, groups=19), nn.ReLU(),
+            nn.Conv2d(19, 73, 1), nn.Hardswish(),
+            nn.Conv2d(73, 73, 3, padding=1, groups=73), nn.Hardswish(),
+        )
+        self.gate = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Conv2d(73, 73, 1), nn.Hardsigmoid())
+        self.head = nn.Sequential(nn.Conv2d(73, 11, 1), nn.AdaptiveAvgPool2d(1),
+                                  nn.Flatten(), nn.Linear(11, 7))
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        features = self.features(inputs)
+        return self.head(features * self.gate(features))
+
+
+class DynamicQuad(nn.Module):
+    """Exercise private steps, non-multiple tails, a shared projection and a residual."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stem = nn.Sequential(nn.Conv2d(3, 16, 3, 1, 1), nn.ReLU())
+        self.project = nn.Sequential(
+            nn.Conv2d(16, 21, 1), nn.Hardswish(),
+            nn.Conv2d(21, 21, 3, 1, 1, groups=21), nn.ReLU(),
+            nn.Conv2d(21, 64, 1), nn.ReLU(), nn.Conv2d(64, 32, 1), nn.ReLU(),
+            nn.Conv2d(32, 16, 1),
+        )
+        self.head = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(16, 7))
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        skip = self.stem(inputs)
+        return self.head(self.project(skip) + skip)
 
 
 class SpatialJoin(nn.Module):
@@ -206,6 +247,10 @@ def fixture(case):
         ), (1, 4, 5, 19)
     if case == "point-join":
         return SpatialJoin(), (1, 3, 5, 11)
+    if case == "dynamic-patch":
+        return DynamicPatch(), (1, 3, 33, 27)
+    if case == "dynamic-quad":
+        return DynamicQuad(), (1, 3, 13, 21)
     if case == "point-post":
         # Two groups, two full spatial tiles, one tail and both signs of BN scale.
         norm = nn.BatchNorm2d(16)
@@ -480,6 +525,10 @@ def prepare(work, case, profile):
             "affine-window": ("#define GRAPH_Q28_POINTWISE 1", "graph_neon_write8("),
             "image-patch": ("#define GRAPH_NEON_PLANE_PATCH 1", "#define GRAPH_NEON_DEPTH_PATCH 1"),
             "depth-patch": ("#define GRAPH_NEON_DEPTH_PATCH 1",),
+            "dynamic-quad": ("#define GRAPH_DYNAMIC_QUAD 1", "#define GRAPH_Q28_CHANNELS 1",
+                             ", GRAPH_JOIN_ADD,"),
+            "dynamic-patch": ("#define GRAPH_DYNAMIC_SPATIAL 1", "#define GRAPH_DYNAMIC_GATE 1",
+                              "#define GRAPH_DYNAMIC_HSWISH 1", "#define GRAPH_DYNAMIC_POINTWISE 1"),
             "input-patch": ("#define GRAPH_NEON_INPUT_PATCH 1",),
             "activations": ("#define GRAPH_Q28_HARDSWISH 1", "#define GRAPH_Q28_ABS 1"),
         }
@@ -653,7 +702,8 @@ def run(name, directory, folder, reference, vitis, compiler, case):
     """Check outputs from the linked image and audit its instruction families."""
     flags = list(entry_flags(case))
     if name == "m7" and case in ("panel-static", "strip-static", "pool-dynamic", "pool-mixed",
-                                 "linear-four", "linear-tail-i16", *FIVE_CASES, *QUAD_CASES):
+                                 "linear-four", "linear-tail-i16", "dynamic-quad",
+                                 *FIVE_CASES, *QUAD_CASES):
         # This target uses fpv5-sp-d16. Single precision alone cannot distinguish M4 from M7.
         flags.append("-DNN_GRAPH_M_CORE=7")
     harness = HERE / "guest_model.c"
@@ -692,15 +742,17 @@ def run(name, directory, folder, reference, vitis, compiler, case):
         if "FIVE_OK" not in probe["stdout"].splitlines():
             raise ValueError(f"{name}: incomplete 5x5 window checks")
         dispatch["five_boundaries_verified"] = True
-    probes = {"gru-short": "gates", "point-join": "pointwise", "point-post": "post"}
-    if case in probes and name in ("a35-on-a53", "zynqmp-a53"):
+    probes = {"gru-short": "gates", "point-join": "pointwise", "point-post": "post",
+              "dynamic-patch": "dynamic", "dynamic-quad": "quad"}
+    panel_probe = case == "dynamic-quad" and name == "m7"
+    if case in probes and (name in ("a35-on-a53", "zynqmp-a53") or panel_probe):
         kind = probes[case]
         probe = runner.run_target(target, directory / kind, folder, HERE / f"neon_{kind}.c",
                                   vitis=vitis, harness_includes_model=True, **options,
                                   extra_cflags=flags)
         if f"{kind.upper()}_OK" not in probe["stdout"].splitlines():
             raise ValueError(f"{name}: incomplete NEON {kind} test")
-        dispatch[f"neon_{kind}_verified"] = True
+        dispatch["dsp_pair_verified" if panel_probe else f"neon_{kind}_verified"] = True
     if case == "signed" and dispatch["GRAPH_NEON_PACK"]:
         # Include the actual generated code so the test can call internal helpers directly.
         kernels = HERE.parents[1] / "src" / "kernels"
@@ -840,6 +892,9 @@ def main():
             for target in args.targets:
                 key = f"{case}/{target}"
                 profile = "stm32f407-no-dsp" if target == "f407-no-dsp" else "auto"
+                # An M7-only bundle must enable the DSP path without any NEON declarations.
+                if target == "m7" and case == "dynamic-quad":
+                    profile = "cortex-m7-sp"
                 if profile not in bundles:
                     bundles[profile] = prepare(work, case, profile)
                 try:

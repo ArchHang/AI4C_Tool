@@ -50,7 +50,7 @@ for name in ("model_studio_gui.py", "prepare_graph.py", "library_sources.py", "a
     add_file(tools_dir / name, source_tree / "tools")
 studio_modules = (
     "__init__", "advanced_pruning", "analysis", "bindings", "calibration_data", "check_view", "compatibility",
-    "compression", "distillation", "english", "factories", "gui", "help_ui", "i18n", "inspection", "joint",
+    "compression", "distillation", "english", "factories", "gui", "head_projection", "help_ui", "i18n", "inspection", "joint",
     "preparation", "presentation", "review", "workflow",
     "reconstruction_pruning", "scheduling", "services", "tables", "validation",
 )
@@ -60,7 +60,8 @@ for path in sorted((tools_dir / "model_converter").glob("*.py")):
     add_file(path, source_tree / "tools/model_converter")
 # C templates are runtime data for both the frozen and external-interpreter paths.
 for path in sorted((tools_dir / "model_converter").iterdir()):
-    if not path.is_file() or not (path.suffix == ".h" or path.name.endswith(".c.in")):
+    if not path.is_file() or not (path.suffix == ".h" or path.name.endswith(".c.in")
+                                  or path.name == "vision_recipes.json"):
         continue
     add_file(path, "model_converter")
     add_file(path, source_tree / "tools/model_converter")
@@ -84,7 +85,7 @@ for name in ("tcl8.6", "tk8.6"):
 # under stable paths. PyInstaller supplies the native bootloader.
 for name in ("torch", "numpy", "sympy", "mpmath", "networkx", "jinja2", "markupsafe",
              "filelock", "typing_extensions", "fsspec", "setuptools", "pyinstaller", "zstandard",
-             "onnx", "protobuf", "ml_dtypes"):
+             "onnx", "protobuf", "ml_dtypes", "safetensors"):
     distribution = metadata.distribution(name)
     for entry in distribution.files or ():
         if any(component.lower().startswith(("license", "licence", "copying", "notice"))
@@ -96,7 +97,7 @@ crt = [(str((system32 / name).resolve(strict=True)), ".") for name in crt_names]
 a = Analysis(
     [str(tools_dir / "model_studio_gui.py")],
     pathex=[str(tools_dir), *map(str, extra_paths)], binaries=crt, datas=datas,
-    hiddenimports=["onnx", "google._upb._message", "ml_dtypes._ml_dtypes_ext",
+    hiddenimports=["safetensors.torch", "onnx", "google._upb._message", "ml_dtypes._ml_dtypes_ext",
                    "onnx.onnx_cpp2py_export"], hookspath=[],
     runtime_hooks=[str(spec_dir / "windowed_streams.py"), str(spec_dir / "cpu_kernel.py")],
     excludes=["IPython", "matplotlib", "pytest", "scipy", "torchaudio", "torchvision", "zstandard.backend_cffi",

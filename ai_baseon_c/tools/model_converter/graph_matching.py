@@ -20,7 +20,7 @@ from .graph_calibration import _samples
 from .graph_emit import emit_graph
 from .model_types import ConversionError
 from .planning import SEARCH_METHODS
-from .quantization import WEIGHT_SCALINGS
+from .quantization import SEARCH_SCALINGS
 
 
 def _candidates(plan):
@@ -35,7 +35,7 @@ def _candidates(plan):
                 group = ("input" if role.startswith("weight_ih") else
                          "feedback" if role.startswith("weight_hh") else node["op"])
                 groups.setdefault(group, set()).add(key)
-    for method in WEIGHT_SCALINGS:
+    for method in SEARCH_SCALINGS:
         if method == plan.options.weight_scaling:
             continue
         yield dict.fromkeys(keys, method)
@@ -474,6 +474,20 @@ def emit_matched(deployment: DeploymentPlan, output_dir, *, checkpoint_sha256,
             Path(device_profile).expanduser() if device_profile is not None else None)
     with tempfile.TemporaryDirectory(prefix="ai4c-match-") as tmp:
         work = Path(tmp).resolve()
+        if deployment.options.calibration_method == "algebra":
+            from . import algebra_search
+
+            if sequence is not None or groups is not None:
+                raise ConversionError("Graph algebra requires ungrouped, independent samples")
+            report, deployment = algebra_search.select(
+                deployment, frames, compiler, work, task=task, protect=protect_decisions,
+                profile=profiling)
+            require_budget(deployment.budget)
+            manifest = emit_graph(deployment, output_dir, checkpoint_sha256=checkpoint_sha256)
+            record_budget(Path(output_dir), manifest, deployment.budget)
+            algebra_search.verify_program(Path(output_dir), report["trials"][report["selected"]])
+            manifest["graph_algebra"] = report
+            return manifest, deployment
         report, projection, deployment = _select(
             deployment, frames, compiler, work, sequence, task, groups,
             protect_decisions, profiling)

@@ -110,10 +110,15 @@ def prune_session(session, amount, method="structured", *, data_path=None,
         raise ConversionError("Pruning amount must be a finite number in [0, 1]") from error
     if not math.isfinite(amount) or not 0 <= amount <= 1:
         raise ConversionError("Pruning amount must be a finite number in [0, 1]")
-    if method not in ("structured", "unstructured", "fpgm", "taylor", "svd", "reconstruction", "distillation"):
-        raise ConversionError("Unknown pruning method: expected structured, unstructured, fpgm, taylor, svd, reconstruction or distillation")
+    if method not in ("structured", "unstructured", "fpgm", "taylor", "svd", "reconstruction", "distillation", "head8"):
+        raise ConversionError("Unknown pruning method: expected structured, unstructured, fpgm, taylor, svd, reconstruction, distillation or head8")
     spec = _validated_spec(session)
-    if method in ("fpgm", "svd", "distillation"):
+    if "ai4c_linear_head" in spec.metadata and amount:
+        raise ConversionError("Reopen the original CNN before applying a new compression")
+    if method == "head8":
+        from .head_projection import validate_projection
+        validate_projection(spec, amount)
+    elif method in ("fpgm", "svd", "distillation"):
         from .advanced_pruning import validate_advanced_budget
         validate_advanced_budget(spec, "fpgm" if method == "distillation" else method, amount)
     elif method == "reconstruction":
@@ -123,7 +128,13 @@ def prune_session(session, amount, method="structured", *, data_path=None,
     before = sum(value.numel() for _, value in _weights(state))
     details = {}
     calibration = None
-    if method == "reconstruction":
+    if method == "head8":
+        from .head_projection import project
+        units, details = project(replace(session, spec=spec), state, amount, data_path, max_samples,
+                                 input_scale, input_zero_point)
+        sparse = ("Dynamic INT8 projects two affine layers into one. Shared 8-column groups trade "
+                  "gather time for storage. Validate output drift on held-out data.")
+    elif method == "reconstruction":
         from .reconstruction_pruning import reconstruct_channels
         units, details = reconstruct_channels(
             replace(session, spec=spec), state, amount, data_path, max_samples,
@@ -162,6 +173,8 @@ def prune_session(session, amount, method="structured", *, data_path=None,
         sparse = ("Unstructured zeros keep all tensor shapes. The current dense C kernels still "
                   "execute the same MACs and allocate the same arrays; no dense size/speed gain is claimed.")
     metadata = _metadata(session, spec)
+    if method == "head8":
+        metadata["ai4c_linear_head"] = "shared8" if amount else "projected"
     new_spec = parse_spec(state, metadata, spec.architecture)
     after = sum(value.numel() for _, value in _weights(state))
     report = {"method": method, "amount": amount, "units": units,

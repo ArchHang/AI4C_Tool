@@ -1,6 +1,6 @@
 /**
  * @file graph_neon_spatial.h
- * @brief 静态卷积的局部输入复用。两个内核共用逐通道定点写回。
+ * @brief 静态与动态卷积共用的局部输入分块及成对乘加。
  */
 #ifndef AI4C_GRAPH_NEON_SPATIAL_H_
 #define AI4C_GRAPH_NEON_SPATIAL_H_
@@ -17,10 +17,16 @@
  * @param[in] input 首个输入平面的起点。
  * @param[in] filter 权重与逐通道定点系数。
  * @param[out] output 输出平面与可选的残差输入。
+ * @return 已写出整个输出平面组时返回 1。不满足条件时返回 0，输出保持不变。
  */
-static void graph_input_patches(const graph_conv_t *cfg, const int8_t *input,
-                                const graph_q28_filter_t *filter, graph_q28_target_t output)
+static int32_t graph_input_patches(const graph_conv_t *cfg, const int8_t *input,
+                                   const graph_q28_filter_t *filter, graph_q28_target_t output)
 {
+    /* 将四通道容量检查和数组访问放在同一函数，所有调用点共用这一上界。 */
+    if (!graph_plane_patch_matches(cfg)) {
+        return 0;
+    }
+
     const graph_spatial_t *s = &cfg->spatial;
     const size_t plane = (size_t)s->output_height * s->output_width;
     const int32_t count = cfg->inputs * 9;
@@ -68,17 +74,24 @@ static void graph_input_patches(const graph_conv_t *cfg, const int8_t *input,
             x += lanes;
         }
     }
+
+    return 1;
 }
 #endif
 
-#if defined(GRAPH_NEON_DEPTH_PATCH)
+#if defined(GRAPH_NEON_DEPTH_PATCH) || defined(GRAPH_DYNAMIC_SPATIAL)
 #define GRAPH_USE_DEPTH_PATCH 1
 
-/* 八个中心相隔最多 14 列，最宽的核为五列。行距取 20，整块固定为 400 字节。 */
-enum { GRAPH_DEPTH_BLOCK = 8, GRAPH_DEPTH_PITCH = 20 };
+/* 步幅二的七点核，最后一次交织加载读取第 6 至 21 字节。缩小纵向块，
+ * 让补零区不超过普通五点核的 400 字节。静态路径保留原大小。 */
+#if defined(GRAPH_DYNAMIC_FRINGE) && !GRAPH_Q28_STATIC
+enum { GRAPH_DEPTH_BLOCK = 8, GRAPH_DEPTH_PITCH = 22, GRAPH_DEPTH_ROWS = 18 };
+#else
+enum { GRAPH_DEPTH_BLOCK = 8, GRAPH_DEPTH_PITCH = 20, GRAPH_DEPTH_ROWS = 20 };
+#endif
 
 typedef struct graph_depth_patch {
-    int8_t rows[GRAPH_DEPTH_PITCH][GRAPH_DEPTH_PITCH];
+    int8_t rows[GRAPH_DEPTH_ROWS][GRAPH_DEPTH_PITCH];
 } graph_depth_patch_t;
 
 /**
@@ -91,11 +104,19 @@ static inline int32_t graph_depth_patch_matches(const graph_conv_t *cfg)
     const graph_spatial_t *s = &cfg->spatial;
     const int32_t k = s->kernel_width;
 
+#if defined(GRAPH_DYNAMIC_FRINGE) && !GRAPH_Q28_STATIC
+    const int32_t minimum = 3;
+    const int32_t supported = k == 3 || k == 5 || k == 7;
+#else
+    const int32_t minimum = 7;
+    const int32_t supported = k == 3 || k == 5;
+#endif
+
     return cfg->batches == 1 && cfg->groups > 1 && cfg->inputs == cfg->groups
-           && cfg->outputs == cfg->groups && (k == 3 || k == 5) && s->kernel_height == k
+           && cfg->outputs == cfg->groups && supported && s->kernel_height == k
            && s->stride_x == s->stride_y && (s->stride_x == 1 || s->stride_x == 2)
            && s->pad_x == k / 2 && s->pad_y == k / 2 && s->dilation_x == 1 && s->dilation_y == 1
-           && s->output_width >= 7 && s->output_height >= 7;
+           && s->output_width >= minimum && s->output_height >= minimum;
 }
 
 /**
@@ -117,16 +138,29 @@ static inline void graph_depth_gather(const graph_spatial_t *s, const int8_t *in
     const int32_t available = s->width - begin;
     const int32_t count = available < width - offset ? available : width - offset;
 
-    /* 先清零再逐行复制交集。只对实际存在的行构造源指针。 */
+    /* 行距与有效宽度分离。固定宽度复制只在本行内重叠，右端不跨过真实输入。
+     * 上下边缘和尾列仍由完整清零保证，下一块复用同一局部存储。 */
     memset(patch, 0, sizeof(*patch));
-
     for (int32_t i = 0; i < height; i++) {
         const int32_t y = window.y + i;
 
         if ((uint32_t)y < (uint32_t)s->height && count > 0) {
             const int8_t *src = input + (size_t)y * s->width + begin;
+            int8_t *target = patch->rows[i] + offset;
 
-            memcpy(patch->rows[i] + offset, src, (size_t)count);
+#if defined(GRAPH_DYNAMIC_SPATIAL) && !GRAPH_Q28_STATIC
+            /* 只处理最大 22 字节的局部行。短行仍按有效长度复制。 */
+            if (count >= 16 && count <= 24) {
+                memcpy(target, src, 16u);
+                memcpy(target + count - 8, src + count - 8, 8u);
+            } else if (count >= 8 && count < 16) {
+                memcpy(target, src, 8u);
+                memcpy(target + count - 8, src + count - 8, 8u);
+            } else
+#endif
+            {
+                memcpy(target, src, (size_t)count);
+            }
         }
     }
 }
@@ -135,10 +169,10 @@ static inline void graph_depth_gather(const graph_spatial_t *s, const int8_t *in
 /**
  * @brief 合并相邻两行各自剩下的一项，再立即扩宽到 INT32。
  * @param[in,out] tile 八个输出位置的整数部分和。
- * @param[in] patch 已补零的局部输入，行距固定为 20 字节。
+ * @param[in] patch 已按 GRAPH_DEPTH_PITCH 补零的局部输入。
  * @param[in] top 本次窗口在局部输入中的首行。
  * @param[in] weights 当前通道的连续方形卷积核。
- * @param[in] width 经分块条件验证的核宽，取 3 或 5。
+ * @param[in] width 经分块条件验证的奇数核宽。
  * @param[in] step 水平步幅，取 1 或 2。
  */
 static inline void graph_depth_pair8(graph_neon_tile_t *tile, const graph_depth_patch_t *patch,
@@ -147,7 +181,7 @@ static inline void graph_depth_pair8(graph_neon_tile_t *tile, const graph_depth_
 {
     int16x8_t tail = vdupq_n_s16(0);
 
-    /* 每行先合并相邻两列，最后一列留给下一行。列数由调用点固定为 3 或 5。 */
+    /* 每行先合并相邻两列，最后一列留给下一行。 */
 
     for (int32_t y = 0; y < width; y++) {
         const int8_t *row = patch->rows[top + y];
@@ -171,7 +205,7 @@ static inline void graph_depth_pair8(graph_neon_tile_t *tile, const graph_depth_
             graph_neon_widen(tile, vmlal_s8(first, b, vdup_n_s8(w[k + 1])));
         }
 
-        /* 最远读取第 4 至 19 字节，均位于已清零的 20 字节行内。 */
+        /* 交织加载最后一个字节的下标为 width - 1 + 15，严格小于行距。 */
         const int8_t *end = row + width - 1;
         const int8x8_t x = step == 2 ? vld2_s8(end).val[0] : vld1_s8(end);
         const int8x8_t last = vdup_n_s8(w[width - 1]);
@@ -188,6 +222,7 @@ static inline void graph_depth_pair8(graph_neon_tile_t *tile, const graph_depth_
 }
 #endif
 
+#if GRAPH_Q28_STATIC
 /**
  * @brief 以八列为单位读入一个通道，重复使用相邻输出行的重叠输入。
  * @param[in] cfg 一进一出的逐通道卷积。
@@ -291,6 +326,7 @@ static void graph_depth_patches(const graph_conv_t *cfg, const int8_t *input,
         }
     }
 }
+#endif
 #endif
 #endif
 #endif

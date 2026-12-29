@@ -343,12 +343,16 @@ def infer_shape(op, inputs, attrs, params):
         if attrs["beta"] <= 0:
             raise ConversionError("Softplus requires beta > 0")
         return x
+    if op == "elu":
+        _fields(attrs, ("alpha",))
+        _float_argument(attrs["alpha"], "alpha")
+        return x
     if op == "leaky_relu":
         _fields(attrs, ("negative_slope",))
         _float_argument(attrs["negative_slope"], "negative_slope")
         return x
     _fields(attrs, ())
     if op in ("identity", "relu", "relu6", "sigmoid", "tanh", "abs", "neg",
-              "silu", "hardswish", "hardsigmoid"):
+              "silu", "hardswish", "hardsigmoid", "mish", "softsign", "logsigmoid", "selu"):
         return x
     raise ConversionError(f"Unsupported graph operator: {op}")

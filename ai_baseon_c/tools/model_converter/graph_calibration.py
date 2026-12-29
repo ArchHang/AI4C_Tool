@@ -124,6 +124,8 @@ _FUNCTIONS = {
     "sigmoid": torch.sigmoid, "tanh": torch.tanh, "silu": F.silu,
     "hardswish": F.hardswish, "hardsigmoid": F.hardsigmoid,
     "leaky_relu": F.leaky_relu, "gelu": F.gelu, "softplus": F.softplus,
+    "mish": F.mish, "softsign": F.softsign, "logsigmoid": F.logsigmoid,
+    "elu": F.elu, "selu": F.selu,
 }
 
 

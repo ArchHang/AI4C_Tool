@@ -5,17 +5,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .model_types import ModelSpec
 from .device import DeviceBudget, resources
+from .model_types import ModelSpec
 
 if TYPE_CHECKING:
     from .graph_resources import GraphLayout
 
 
 DEFAULT_GOAL = "balanced"
+PEAK_POLICIES = ("full", "certified", "predict")
 RECURRENT_POLICIES = ("dynamic", "mixed", "bounded")
 SEARCH_METHODS = ("dynamic_fit", "joint")
-MATCHING_METHODS = ("match", "sensitivity", *SEARCH_METHODS)
+MATCHING_METHODS = ("match", "sensitivity", "algebra", *SEARCH_METHODS)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -27,6 +28,7 @@ class DeploymentOptions:
     mse_min_ratio: float = 0.5
     mse_steps: int = 101
     activation_policy: str = "dynamic"
+    peak_policy: str = "full"
     calibration_method: str = "minmax"
     cache_policy: str = "none"
     cache_budget_bytes: int | None = None
@@ -53,6 +55,10 @@ class DeploymentOptions:
     # None lets the planner account for the shared LUT and Flash ceiling.
     fixed_gates: bool | None = None
     device: DeviceBudget | None = None
+    projection_fusion: bool = False
+    full_range_relu: bool = False
+    replay_profile: str | None = None  # Inline hex record, never a machine-local path.
+    mixed_activations: bool = False
 
     @property
     def bundled_target(self) -> str | None:
@@ -69,6 +75,8 @@ class DeploymentPlan:
     memory: dict
     budget: dict
     layout: GraphLayout | None
+    # Compare the selected graph to the original FP32 program, even after fusion.
+    original: DeploymentPlan | None = None
 
     @property
     def resources(self) -> dict:

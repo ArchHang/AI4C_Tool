@@ -8,9 +8,57 @@ from typing import Protocol
 
 from . import graph_stream
 from .graph_ops import AFFINE, CONVOLUTIONS, FUSED_ACTIVATIONS, VIEWS, tensor_shape
-from .model_types import depthwise_default, RECURRENT_CELLS
+from .model_types import RECURRENT_CELLS, depthwise_default
 from .quantization import INT8, INT16, QuantizationFormat
 from .schema import ConversionError, can_keep_depthwise_fp32, depthwise_indices
+
+
+@dataclass(frozen=True)
+class Band:
+    """The live prefix holds previous pools, followed by one convolution block."""
+
+    pool: int
+    channels: int
+    input_plane: int
+    output_plane: int
+    weights: int
+    width: int
+
+    @property
+    def words(self) -> int:
+        live = self.channels * self.output_plane
+        return live + self.width * (self.input_plane - self.output_plane)
+
+
+@dataclass(frozen=True)
+class ChannelPair:
+    """Consumer node and the verified subrange of the producer's workspace."""
+
+    reader: int
+    tile_word: int
+    tile_bytes: int
+    # Compacted pairs have no space for two independent full-size operators.
+    stride_two: bool = False
+    split_after: int = 0
+    # Row limit for the packed suffix, and private storage on the last channel.
+    band_rows: int = 0
+    tail_bytes: int = 0
+    # Zero keeps spilled depthwise sums in INT32. Other records include a tag.
+    record_bytes: int = 0
+    # Final producer channels written into rows of the consumed input.
+    retire_planes: int = 0
+    stream_rows: int = 0
+    depth_slot: int = 0
+    depth_bits: int = 19
+    # Records between the raw prefix and the separately allocated suffix.
+    middle_records: int = 0
+    # A pointwise plane feeds a stride-two depthwise window before reuse.
+    downsample: bool = False
+
+    @property
+    def compact(self) -> bool:
+        """The physical layout requires this pair even with SIMD disabled."""
+        return self.stride_two or self.downsample or self.split_after > 0
 
 
 class StageObserver(Protocol):
@@ -47,8 +95,31 @@ class GraphPlan:
     q28: dict = field(default_factory=dict)
     # Projection index -> number of trailing output channels to recompute.
     recompute: dict[int, int] = field(default_factory=dict)
+    # Data-free cost pass can isolate replay from a shared single-pass kernel.
+    private_replay: frozenset[int] = frozenset()
+    # Full-plane output scratch and a proven stop for the range pass.
+    peak_replay: frozenset[int] = frozenset()
+    # Per-layer policy for the discarded suffix of a partially retained convolution.
+    suffix_replay: dict[int, str] = field(default_factory=dict)
+    # Input columns retained per four output rows of a pointwise projection.
+    indexed_cols: dict[str, int] = field(default_factory=dict)
+    # Per-matrix byte count for the verified bitmap stream.
+    sparse_fc: dict[str, int] = field(default_factory=dict)
+    # Projection index -> inclusive magnitude bound before bias and rescaling.
+    compact_sums: dict[int, int] = field(default_factory=dict)
+    # The converter verifies each transient allocation against all live reads.
+    retention: dict[int, dict] = field(default_factory=dict)
+    sum_encoder: tuple[str, float, int] | None = None
+    m7_sum_schedule: bool = False
+    # Final byte offset and donor for each post-replay gate, rebuilt after placement.
+    allow_post_gates: bool = False
+    allow_row_bands: bool = False
+    post_gates: dict[int, tuple[int, str]] = field(default_factory=dict)
     # One private pool can receive bytes directly after the final input read.
     direct_pool: int | None = None
+    # Final codes replace the last input only after all projection sums exist.
+    # Each value is the distance to the independent sum region, in arena words.
+    pack_offsets: dict[int, int] = field(default_factory=dict)
     q28_skips: dict = field(default_factory=dict)
     integer_units: dict = field(default_factory=dict)
     # Floating post-processing with a directly encoded, channel-scaled output.
@@ -64,14 +135,51 @@ class GraphPlan:
     stage_observer: StageObserver | None = field(default=None, repr=False, compare=False)
     # Private ReLU producer using all 256 byte codes for the final Linear.
     unsigned_head: int | None = None
+    # Private affine activation edges, keyed by the consuming pointwise convolution.
+    relu_grids: dict[int, int] = field(default_factory=dict)
     # Optional, budgeted table for the single full-range ReLU reader.
     head_offset_bytes: int = 0
     # Filled only on an export copy after the final fixed-point coefficients exist.
     coefficient_bits: dict[int, tuple[int, int]] = field(default_factory=dict)
     # Fixed, materialized convolutions eligible for a direct Arm kernel at export.
     arm_sites: dict[int, str] = field(default_factory=dict)
+    # Optional workspace for private NEON gate edges, keyed by producer in arena words.
+    pair_slots: dict[int, int] = field(default_factory=dict)
+    # The producer and reader select the same physical representation.
+    dynamic_neon: dict[str, list[int]] = field(default_factory=dict)
+    # Cortex-M7 can share two adjacent input planes across two output rows.
+    dynamic_dsp: tuple[int, ...] = ()
+    # Backward displacement in arena words for the temporary first write.
+    head_shift: int = 0
+    # Optional input transposes, in arena words. Only the M7 emitter opts in.
+    transpose_slots: dict[int, int] = field(default_factory=dict)
+    # Producer -> arena word. A position-major panel survives through the next projection.
+    m7_feeds: dict[int, int] = field(default_factory=dict)
+    # Each pooled channel saves one INT32 sum until this node has measured its peak.
+    allow_mean_sums: bool = False
+    mean_slots: dict[int, int] = field(default_factory=dict)
+    # Pool -> (broadcast reader, arena offset in words). No persistent model state.
+    gate_slots: dict[int, tuple[int, int]] = field(default_factory=dict)
+    # Private channel producers whose encoding can be consumed one block at a time.
+    channel_pairs: dict[int, ChannelPair] = field(default_factory=dict)
+    m7_five: tuple[int, ...] = ()
+    m7_transpose: bool = False
+    # A larger projection may justify this kernel only after fixing all row pipelines.
+    m7_extend: bool = False
+    m7_stems: tuple[int, ...] = ()
     # Broadcast multiplies keyed by output node, with the small input as value.
     channel_gates: dict[int, int] = field(default_factory=dict)
+    # Full-plane integer gates. Dispatch still checks the target and the live gain.
+    m7_gates: tuple[int, ...] = ()
+    pool_bands: dict[int, Band] = field(default_factory=dict)
+    # None means disabled. An empty decision set means all nodes stayed on INT8.
+    wide_activations: dict[int, str] | None = None
+    # Single-consumer planes can hold their own temporary codes and step.
+    silu_planes: dict[int, int] = field(default_factory=dict)
+    packed_silu: dict[int, int] = field(default_factory=dict)
+    silu_replay_max_macs: int = 0
+    projection_panels: dict[int, int] = field(default_factory=dict)
+    activation_gains: dict[int, float] = field(default_factory=dict)
 
     @cached_property
     def resize_convs(self):
@@ -96,7 +204,7 @@ class GraphPlan:
     @cached_property
     def scale_slots(self) -> dict[int, int]:
         """Reuse a dynamic scale only once its final reader has loaded it."""
-        last = []
+        last: list[int] = []
         slots = {}
         for index, unit in self.dynamic_units.items():
             slot = next((j for j, end in enumerate(last) if end <= index), len(last))
@@ -177,6 +285,23 @@ class GraphPlan:
             return [nodes[i]["name"] for i in indices]
 
         return {
+            **({"packed_silu": {nodes[i]["name"]: nodes[j]["name"]
+                                for i, j in self.packed_silu.items()}}
+               if self.packed_silu else {}),
+            **({"silu_sum_bytes": 2, "silu_replay_max_macs": self.silu_replay_max_macs}
+               if self.silu_replay_max_macs else {}),
+            **({"m7_projection_offsets_bytes": {nodes[i]["name"]: 4 * slot
+                                                    for i, slot in self.projection_panels.items()}}
+               if self.projection_panels else {}),
+            **({"silu_plane_readers": {nodes[i]["name"]: nodes[j]["name"]
+                                       for i, j in self.silu_planes.items()}}
+               if self.silu_planes else {}),
+            **({"int16_activation_nodes": {nodes[i]["name"]: reason
+                                           for i, reason in self.wide_activations.items()}}
+               if self.wide_activations is not None else {}),
+            **({"activation_gain_inf": {nodes[i]["name"]: value
+                                        for i, value in self.activation_gains.items()}}
+               if self.activation_gains else {}),
             "direct_input": self.reads_external_input,
             "direct_input_planes": self.direct_planes,
             "input_consumer": (nodes[self.input_consumer]["name"]

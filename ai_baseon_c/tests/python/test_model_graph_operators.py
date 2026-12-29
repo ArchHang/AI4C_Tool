@@ -65,6 +65,35 @@ class OperatorTests(unittest.TestCase):
             actual = binary.run(frame.numpy(), "run_fp32")
             np.testing.assert_allclose(actual, ref, atol=atol, rtol=3e-6)
 
+    def test_pointwise_activation_variants(self):
+        class Activations(nn.Module):
+            def forward(self, x):
+                return torch.stack((F.mish(x), F.softsign(x), F.logsigmoid(x),
+                                    F.elu(x, 0.3), F.selu(x)), -1)
+
+        x = torch.tensor([[-1e6, -40., -1., -1e-7, 0., 1e-7, 1., 21., 1e6]])
+        self.compare(Activations(), x)
+        self.compare(nn.Sequential(nn.ELU(0.7), nn.SELU(), nn.Mish(), nn.Softsign(),
+                                   nn.LogSigmoid()), x)
+
+    def test_quantized_activation_variants(self):
+        x = torch.linspace(-2, 2, 60).reshape(1, 2, 5, 6)
+        data = self.root / "frames.npy"
+        np.save(data, np.concatenate([x.numpy(), -x.numpy()]))
+        for activation in (nn.ELU(0.3), nn.SELU(), nn.Mish(), nn.Softsign(), nn.LogSigmoid()):
+            first = nn.Conv2d(2, 2, 1, bias=False)
+            last = nn.Conv2d(2, 2, 1, bias=False)
+            for layer in (first, last):
+                nn.init.dirac_(layer.weight)
+            net = nn.Sequential(first, activation, last)
+            for mode in ("int8", "int16", "static"):
+                opts = dict(activation_policy="static", calibration_data=data) if mode == "static" else {}
+                binary, _, _ = self.export(net, x, "int8" if mode == "static" else mode, **opts)
+                for frame in (x, -x, torch.zeros_like(x)):
+                    reference = net(frame).detach().flatten().numpy()
+                    result = binary.run(frame.numpy(), "run_quantized")
+                    np.testing.assert_allclose(result, reference, rtol=0, atol=0.001 if mode == "int16" else 0.05)
+
     def test_probability_axes_extreme_logits_and_live_branch(self):
         class Branches(nn.Module):
             def forward(self, x):

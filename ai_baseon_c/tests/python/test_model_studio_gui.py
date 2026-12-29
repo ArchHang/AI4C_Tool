@@ -176,6 +176,42 @@ assert controller() is None and tracked() is None
             self.app.import_model()
             self.wait_idle()
 
+    def test_dynamic_range_and_row_scale_survive_project_roundtrip(self):
+        from model_converter import save_graph_checkpoint
+        from model_studio import workflow
+
+        app = self.app
+        nn = torch.nn
+        graph = nn.Sequential(nn.Conv2d(3, 16, 1), nn.ReLU(),
+                              nn.Conv2d(16, 32, 1), nn.ReLU(), nn.Conv2d(32, 4, 1)).eval()
+        with tempfile.TemporaryDirectory() as folder, \
+             patch("model_studio.gui.messagebox.showinfo"), \
+             patch("model_studio.gui.filedialog.askdirectory", return_value=folder):
+            source = Path(folder) / "projection.pth"
+            save_graph_checkpoint(graph, torch.ones(1, 3, 16, 16), source)
+            app.model_path.set(str(source))
+            app.import_model()
+            self.wait_idle()
+            self.assertFalse(self.errors)
+            self.assertEqual(app.peak_policy.get(), "full")
+            self.assertTrue(app.peak_fields.winfo_manager())
+            app.peak_policy.set("predict")
+            app.scaling.set("dc")
+            workflow.save_project(app)
+            self.wait_idle()
+            self.assertFalse(self.errors)
+            saved, = Path(folder).glob("ai4c_project_*/project.ai4c")
+            app.peak_policy.set("full")
+            app.scaling.set("maxabs")
+            with patch("model_studio.gui.filedialog.askopenfilename", return_value=str(saved)):
+                workflow.open_project(app)
+                self.wait_idle()
+            self.assertFalse(self.errors)
+            self.assertEqual(app.peak_policy.get(), "predict")
+            self.assertEqual(app.scaling.get(), "dc")
+            app.precision.set("fp32")
+            self.assertEqual(app.peak_policy.get(), "full")
+
     def test_project_roundtrip_and_report_windows(self):
         from model_studio import review, workflow
 
@@ -190,6 +226,8 @@ assert controller() is None and tracked() is None
             self.assertFalse(self.errors)
             app.prefix.set("test_model")
             app.runtime_target.set("portable")
+            self.assertEqual(app.peak_policy.get(), "full")
+            self.assertFalse(app.peak_fields.winfo_manager())
             app.verify_c.set(True)
             app.export_limits = {"flash_budget_bytes": 8192, "ram_budget_bytes": 16384}
             workflow.save_project(app)
@@ -362,6 +400,57 @@ assert controller() is None and tracked() is None
                 self.assertIn("100 周期", info.call_args.args[1])
                 self.assertEqual(self.app.export_location.get(), tmp)
 
+    def test_measured_backend_requires_a_core_and_verified_reload_mode(self):
+        """A trial build is never presented as a measured winner."""
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp)
+            (package / "manifest.json").write_text("{}", encoding="utf-8")
+            self.app.export_location.set(tmp)
+            for step, goal in enumerate(("default", "measured")):
+                dialog = self.app._open_schedule(measured=True)
+                self.assertEqual(dialog.core.get(), "")
+                dialog.submit()
+                self.assertFalse(self.app.busy)
+                dialog.core.set("A35")
+                self.assertEqual(dialog.compiler.get(), "aarch64-none-elf-gcc")
+                dialog.goal.set(tuple(dialog.goals)[step])
+                dialog.destination.set(str(package / goal))
+                if step:
+                    timing = package / "report.json"
+                    timing.write_text("{}", encoding="utf8")
+                    dialog.timings.set(str(timing))
+                fake = dict(selected="default", compiler="GCC", core="a35", goal=goal,
+                            comparison="whole_graph_v1",
+                            candidates=[dict(id="default", load_bytes=64, max_frame_bytes=16)])
+                if step:
+                    fake["measurement"] = dict(samples=6, reference="default", candidates=[
+                        dict(id="default", mean_ms=1.5, stack_bytes=88)])
+                with patch("model_converter.compiler_schedule.schedule", return_value=fake) as run, \
+                        patch("model_studio.gui.messagebox.showinfo") as info:
+                    dialog.submit()
+                    self.wait_idle()
+                    self.assertTrue(run.call_args.kwargs["compare_kernels"])
+                    self.assertEqual(run.call_args.kwargs["goal"], goal)
+                    self.assertEqual(run.call_args.kwargs["emit_trials"], not step)
+                    self.assertIn("1.5000 ms" if step else "尚未", info.call_args.args[1])
+            self.assertEqual(len(self.errors), 2)
+            self.errors.clear()
+
+    def test_measured_receipt_distinguishes_budget_from_speed(self):
+        from model_studio.scheduling import _receipt
+
+        metrics = [dict(id="default", mean_ms=2, stack_bytes=128),
+                   dict(id="planar", mean_ms=1.9, stack_bytes=64)]
+        timing = dict(reference="default", samples=6, candidates=metrics)
+        report = dict(selected="planar", compiler="GCC", core="a35", measurement=timing,
+                      candidates=[dict(id="planar", load_bytes=64, max_frame_bytes=16)])
+        self.assertIn("5.00%", _receipt(report, Path("chosen")))
+        timing["reference"] = "planar"
+        metrics[1]["mean_ms"] = 3
+        result = _receipt(report, Path("chosen"))
+        self.assertIn("不满足预算", result)
+        self.assertNotIn("平均耗时减少", result)
+
     def test_budget_detects_overflow_exact_fit_and_invalid_limits(self):
         report = report_fixture()
         report["deployment"].update(
@@ -512,6 +601,38 @@ assert controller() is None and tracked() is None
         self.assertEqual(self.app.export_limits, limits)
         press(dialog, "解除限制")
         self.assertFalse(self.app.export_limits)
+
+    def test_silu_precision_preview_matches_export(self):
+        import torch
+        from model_converter import save_graph_checkpoint
+
+        nn = torch.nn
+        layer = nn.Conv2d(4, 4, 3, padding=1, groups=4)
+        layer.weight.detach().fill_(0.25)
+        graph = nn.Sequential(nn.Conv2d(2, 4, 1), nn.SiLU(), layer).eval()
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "network.pth"
+            save_graph_checkpoint(graph, torch.zeros(1, 2, 7, 9), source)
+            self.app.model_path.set(str(source))
+            self.app.import_model()
+            self.wait_idle()
+            self.assertTrue(self.app.silu_panel.winfo_manager())
+            self.app.mixed_activations.set(True)
+            self.app.reanalyze()
+            self.wait_idle()
+            plan = self.app.analysis["deployment"]
+            self.assertEqual(plan["int16_activation_count"], 1)
+            self.assertFalse(self.app._estimate_changed())
+            with patch("model_studio.gui.filedialog.askdirectory", return_value=temp):
+                self.app._export_shortcut()
+                self.wait_idle()
+            self.assertFalse(self.errors)
+            path = Path(self.app.export_location.get()) / "manifest.json"
+            graph_info = json.loads(path.read_bytes())["graph_optimizations"]
+            self.assertEqual(len(graph_info["int16_activation_nodes"]), 1)
+            self.assertEqual(len(graph_info.get("silu_plane_readers", {})), plan["silu_plane_count"])
+            self.app.projection_fusion.set(True)
+            self.assertNotIn("mixed_activations", self.app._report_options())
 
     def test_dynamic_q28_budget_preview_matches_export(self):
         """Checking the budget is reversible and does not alter the selected graph."""
@@ -836,6 +957,76 @@ assert controller() is None and tracked() is None
             self.app.precision.set("fp32")
             self.assertEqual(self.app.gate_mode.get(), "auto")
             self.assertFalse(self.app.gate_fields.winfo_manager())
+
+    def test_projection_fusion_requires_no_samples_and_resets(self) -> None:
+        from model_converter import save_graph_checkpoint
+
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "projection.pth"
+            net = torch.nn.Sequential(torch.nn.Linear(4, 16), torch.nn.Linear(16, 4))
+            save_graph_checkpoint(net.eval(), torch.ones(1, 4), source)
+            self.app.model_path.set(str(source))
+            self.app.import_model()
+            self.wait_idle()
+            self.app._select_step("export")
+            self.assertTrue(self.app.projection_panel.winfo_manager())
+            self.assertFalse(self.app.projection_fusion.get())
+            self.app.projection_fusion.set(True)
+            self.assertTrue(self.app._report_options()["projection_fusion"])
+            with patch("model_studio.gui.filedialog.askdirectory", return_value=temp):
+                self.app._export_shortcut()
+                self.wait_idle()
+            self.assertFalse(self.errors)
+            package = Path(self.app.export_location.get())
+            manifest = json.loads((package / "manifest.json").read_text(encoding="utf8"))
+            self.assertEqual(manifest["projection_fusion"]["evidence"], "structure_only")
+            self.assertEqual(len(manifest["nodes"]), 1)
+            self.assertEqual(len(self.app.current.spec.metadata["nodes"]), 2)
+            self.app.match_check.invoke()
+            self.assertFalse(self.app.projection_fusion.get())
+            self.assertFalse(self.app.projection_panel.winfo_manager())
+
+
+    def test_algebra_export_updates_the_deployed_graph_only(self) -> None:
+        import numpy as np
+        from model_converter import save_graph_checkpoint
+
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp) / "train.npy"
+            np.save(data, np.eye(4, dtype=np.float32).repeat(5, 0))
+            source = Path(temp) / "maps.pth"
+            net = torch.nn.Sequential(torch.nn.Linear(4, 16, bias=False),
+                                      torch.nn.Linear(16, 4, bias=False))
+            with torch.no_grad():
+                net[0].weight.copy_(torch.eye(4).repeat(4, 1))
+                net[1].weight.copy_(torch.eye(4).repeat(1, 4) / 4)
+            save_graph_checkpoint(net.eval(), torch.ones(1, 4), source)
+            self.app.model_path.set(str(source))
+            self.app.import_model()
+            self.wait_idle()
+            self.app._select_step("export")
+            self.app.match_check.invoke()
+            self.assertTrue(self.app.algebra_panel.winfo_manager())
+            self.app.algebra.set(True)
+            self.assertFalse(self.app.joint_search.get())
+            self.assertTrue(self.app.profile_panel.winfo_manager())
+            self.assertEqual(self.app._report_options()["calibration_method"], "algebra")
+            self.app.ptq_data.set(str(data))
+            with patch("model_studio.gui.filedialog.askdirectory", return_value=temp):
+                self.app._export_shortcut()
+                self.wait_idle()
+            self.assertFalse(self.errors)
+            package = Path(self.app.export_location.get())
+            info = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(info["graph_algebra"]["selected"], 1)
+            self.assertEqual(len(self.app.current.spec.metadata["nodes"]), 2)
+            self.assertEqual(len(info["nodes"]), 1)
+            self.app.joint_check.invoke()
+            self.assertFalse(self.app.algebra.get())
+            self.app.algebra.set(True)
+            self.app.precision.set("both")
+            self.assertFalse(self.app.algebra.get())
+            self.assertFalse(self.app.algebra_panel.winfo_manager())
 
     def test_q28_controls_follow_real_graph_and_export(self):
         from model_converter import save_graph_checkpoint
@@ -1770,6 +1961,15 @@ assert controller() is None and tracked() is None
         self.app.pruning.set("几何中位数剪枝 · FPGM")
         self.assertFalse(self.app.calibration_panel.winfo_manager())
 
+    def test_classifier_projection_distinguishes_merge_and_group_pruning(self):
+        self.app.pruning.set("合并分类头 · 可选分组剪枝")
+        self.app.amount.set("0")
+        self.assertFalse(self.app.calibration_panel.winfo_manager())
+        self.assertIn("只合并", self.app.method_hint.get())
+        self.app.amount.set("12.5")
+        self.assertEqual(self.app.calibration_panel.winfo_manager(), "pack")
+        self.assertIn("独立数据", self.app.method_hint.get())
+
     def test_zero_percent_data_driven_methods_skip_calibration(self):
         self.load_fixture()
         self.app.amount.set("0.0")
@@ -1789,7 +1989,7 @@ assert controller() is None and tracked() is None
     def test_recurrent_import_replaces_cnn_only_pruning_choices(self):
         self.load_fixture()
         for architecture in ("rnn", "lstm"):
-            for method in ("svd", "reconstruction"):
+            for method in ("svd", "reconstruction", "head8"):
                 with self.subTest(architecture=architecture, method=method):
                     self.app.pruning.set(method)
                     self.app.model_path.set(architecture + ".pth")

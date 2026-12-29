@@ -34,7 +34,7 @@ MUTED = "#536782"
 ACCENT = "#225dcc"
 SIDEBAR = "#172941"
 DIVIDER = "#dce4ef"
-TARGETS = {"自动选择后端": "auto", "通用 C · 标量内核": "portable"}
+TARGETS = {"自动选择后端 · 编译时适配": "auto", "通用 C · 标量内核": "portable"}
 _ARM_NAMES = labels({"portable": "标量", "arm_dsp": "DSP", "neon": "NEON"})
 TARGETS.update({ARM_TARGETS[cpu].label: cpu for cpu in ARM_CPUS})
 TARGETS.update({f"RISC-V · {target.upper()}": target for target in RISCV_TARGETS})
@@ -171,9 +171,13 @@ class ModelStudio:
         self.recurrent_policy = tk.StringVar(root, "dynamic")
         self.gate_mode = tk.StringVar(root, "auto")
         self.activation_policy = tk.StringVar(root, "dynamic")
+        self.peak_policy = tk.StringVar(root, "full")
         self.runtime_target = tk.StringVar(root, "auto")
         self.calibration_method = tk.StringVar(root, "minmax")
         self.match_weights = tk.BooleanVar(root, False)
+        self.projection_fusion = tk.BooleanVar(root, False)
+        self.mixed_activations = tk.BooleanVar(root, False)
+        self.algebra = tk.BooleanVar(root, False)
         self.joint_search = tk.BooleanVar(root, False)
         self.allow_static = tk.BooleanVar(root, False)
         self.sensitivity = tk.BooleanVar(root, False)
@@ -218,16 +222,19 @@ class ModelStudio:
                          self.cache_policy, self.cache_budget,
                          self.recurrent_block, self.activation_policy, self.calibration_method,
                          self.deployment_goal, self.affine_bits, self.manual_bits, self.recurrent_policy,
-                         self.match_weights, self.joint_search, self.allow_static,
+                         self.match_weights, self.joint_search, self.algebra, self.allow_static,
+                         self.projection_fusion, self.mixed_activations, self.peak_policy,
                          self.sensitivity, self.gate_mode):
             session.add(variable, self._mark_estimate_pending)
         session.add(self.pruning, self._sync_method_options)
         session.add(self.amount, self._sync_method_options)
         session.add(self.activation_policy, self._sync_ptq_options)
+        session.add(self.projection_fusion, self._sync_ptq_options)
         session.add(self.affine_bits, self._sync_fraction_field)
         session.add(self.calibration_method, self._sync_ptq_options)
         session.add(self.match_weights, self._sync_ptq_options)
         session.add(self.joint_search, self._sync_ptq_options)
+        session.add(self.algebra, self._sync_ptq_options)
         session.add(self.sensitivity, self._sync_ptq_options)
         session.add(self.recurrent_policy, self._sync_ptq_options)
         for variable in (self.prefix, self.ptq_data, self.scale, self.zero_point, self.dataset):
@@ -671,7 +678,7 @@ class ModelStudio:
         choices = tk.Frame(form, bg=BACKGROUND)
         choices.pack()
         for index, (title, detail, action, command) in enumerate((
-            (tr("打开 .pth、.pt 或 .onnx"), tr("先自动识别模型结构。\n识别不了时，仍可查看权重。"), tr("选择模型文件…   Ctrl+O"),
+            (tr("打开 PyTorch、ONNX 或 Safetensors"), tr("先自动识别模型结构。\n识别不了时，仍可查看权重。"), tr("选择模型文件…   Ctrl+O"),
              self._open_checkpoint),
             (tr("用训练代码补全结构"), tr("适用于只保存了权重的文件。\n需要模型构造函数和输入形状。"), tr("选择训练代码和权重…"),
              self.open_preparation),
@@ -816,6 +823,23 @@ class ModelStudio:
         self.scaling_host.pack(fill="x")
         self.scaling_box = self._field(self.scaling_host, tr("权重步长估计"), self.scaling, SCALINGS,
                                       help_text=lambda: HELP[self.scaling.get()])
+        self.projection_panel = tk.Frame(self.scaling_host, bg=SIDEBAR)
+        self._help(self.projection_panel, tr(
+            "尝试合并连续线性层、同源卷积分支，或将全局平均提前。"
+            "只接受能节省计算或存储且不增加工作区的方案。INT8 预测可能改变，请用独立样本验证。"), sidebar=True)
+        projection = ttk.Checkbutton(
+            self.projection_panel, variable=self.projection_fusion,
+            style="Side.TCheckbutton", text=tr("允许融合线性子图（无需样本）"))
+        projection.pack(side="left", fill="x")
+        self.controls.append((projection, "normal"))
+        self.silu_panel = tk.Frame(self.scaling_host, bg=SIDEBAR)
+        self._help(self.silu_panel, tr(
+            "无需训练样本。对部分 SiLU 激活临时使用 16 位，权重仍用 INT8。"
+            "可减少小信号误差，也可能增加耗时。导出后请比较原模型和 C 的输出。"), sidebar=True)
+        silu = ttk.Checkbutton(self.silu_panel, variable=self.mixed_activations,
+                               style="Side.TCheckbutton", text=tr("提高 SiLU 精度（INT16）"))
+        silu.pack(side="left", fill="x")
+        self.controls.append((silu, "normal"))
         self.match_check = ttk.Checkbutton(self.scaling_host, variable=self.match_weights,
                                            style="Side.TCheckbutton", text=tr("用训练样本优化量化"),
                                            command=self._suggest_joint_search)
@@ -826,6 +850,13 @@ class ModelStudio:
             style="Side.TCheckbutton", text=tr("动态量化参数搜索"))
         self.joint_check.pack(fill="x", pady=3)
         self.controls.append((self.joint_check, "normal"))
+        self.algebra_panel = tk.Frame(self.match_fields, bg=SIDEBAR)
+        self._help(self.algebra_panel, tr("只尝试可合并的相邻运算。用校准样本比较导出 C 的误差、参数和工作区。有设备记录时按实测周期选择，否则只能预估计算量。请另用独立样本复核。"), sidebar=True)
+        algebra = ttk.Checkbutton(
+            self.algebra_panel, variable=self.algebra, style="Side.TCheckbutton",
+            text=tr("自动合并线性层与卷积"))
+        algebra.pack(side="left", fill="x")
+        self.controls.append((algebra, "normal"))
         self.static_candidate = ttk.Checkbutton(
             self.match_fields, variable=self.allow_static,
             style="Side.TCheckbutton", text=tr("允许搜索静态激活量化方案"))
@@ -880,6 +911,11 @@ class ModelStudio:
         kernel_options = self._foldout(deploy, "kernels", tr("内存与算子设置"))
         self.kernel_options_host = kernel_options.master
         self.coefficient_fields = tk.Frame(kernel_options, bg=SIDEBAR)
+        self.peak_fields = tk.Frame(kernel_options, bg=SIDEBAR)
+        self._field(self.peak_fields, tr("动态量程计算"), self.peak_policy,
+                    {tr("全动态 · 逐帧统计"): "full", tr("上界证明 · 提前停止"): "certified",
+                     tr("步长预测 · 失准重算"): "predict"},
+                    help_text=self._option_help("peak", self.peak_policy))
         self.fraction_policy = self._field(
             self.coefficient_fields, tr("重定标小数精度"), self.affine_bits,
             {tr("自动 · 基于权重"): "standard", tr("手动 · 固定小数位数"): "manual",
@@ -1155,10 +1191,10 @@ class ModelStudio:
     def _build_target_controls(self, parent: tk.Widget) -> None:
         """Keep a single resolved target ID for preview, export and reload."""
         self.cpu_box = self._field(
-            parent, tr("处理器核心或指令集"), None,
+            parent, tr("自动适配或指定处理器"), None,
             tuple(TARGETS), help_text=HELP["target"],
         )
-        self.cpu_box.set(tr("自动选择后端"))
+        self.cpu_box.set(tr("自动选择后端 · 编译时适配"))
         self.cpu_box.bind("<<ComboboxSelected>>", self._choose_cpu)
         self.arm_options = tk.Frame(parent, bg=SIDEBAR)
         self.arm_integer = self._field(
@@ -1169,6 +1205,7 @@ class ModelStudio:
         )
         self.arm_integer.bind("<<ComboboxSelected>>", self._choose_arm_option)
         self.arm_float.bind("<<ComboboxSelected>>", self._choose_arm_option)
+        self._button(parent, tr("实测优化 · Arm…"), lambda: self._open_schedule(measured=True))
         self._view_traces.add(self.runtime_target, self._sync_arm_options)
 
     def _choose_cpu(self, event: tk.Event) -> None:
@@ -1254,6 +1291,12 @@ class ModelStudio:
                     policy += tr(" · 输出重建")
                 elif static and self.calibration_method.get() == "lp3":
                     policy += tr(" · L3 误差最小化")
+                elif self.projection_fusion.get():
+                    policy += tr(" · 允许融合线性子图")
+                elif self.mixed_activations.get():
+                    policy += tr(" · SiLU 混合精度")
+                elif self.algebra.get():
+                    policy += tr(" · 算子合并")
                 elif self.joint_search.get():
                     policy = width + (tr(" · 动态与静态量化搜索") if self.allow_static.get() else tr(" · 动态量化搜索"))
                 elif self.match_weights.get():
@@ -1307,6 +1350,8 @@ class ModelStudio:
         elif target in RISCV_TARGETS:
             flags = " ".join(RISCV_TARGETS[target].flags)
             note = tr("编译和链接使用 {0}。请核对芯片扩展和启动配置，详见 README.txt。", flags)
+        elif arch == "graph" and target == "auto":
+            note = tr("目标编译器决定可用指令，按算子选择内核。动态 INT8 包导出后可用“实测优化”比较 Arm 方案。")
         elif arch == "graph":
             note = tr("按 README.txt 编译 model.c，并用训练时的输入布局和预处理核对输出。")
         elif not supports_arm_dsp(target) and cache == "packed":
@@ -1355,7 +1400,7 @@ class ModelStudio:
             zero_ratio = False  # The user may still be typing the percentage.
         if zero_ratio and method in ("taylor", "reconstruction", "distillation"):
             self.method_hint.set(tr("0% 保留当前权重与结构，此次不需要校准数据。"))
-        if not zero_ratio and method in ("taylor", "reconstruction", "distillation"):
+        if not zero_ratio and method in ("taylor", "reconstruction", "distillation", "head8"):
             self.calibration_panel.pack(fill="x", after=self.calibration_anchor)
         else:
             self.calibration_panel.pack_forget()
@@ -1511,8 +1556,16 @@ class ModelStudio:
         }
         if self.runtime_target.get() != "auto":
             options["runtime_target"] = self.runtime_target.get()
+        if self.mixed_activations.get():
+            options["mixed_activations"] = True
         if options["activation_policy"] == "static":
             options["calibration_method"] = self.calibration_method.get()
+        elif self.peak_policy.get() != "full":
+            options["peak_policy"] = self.peak_policy.get()
+        elif self.projection_fusion.get():
+            options["projection_fusion"] = True
+        elif self.algebra.get():
+            options["calibration_method"] = "algebra"
         elif self.joint_search.get():
             options["calibration_method"] = "joint" if self.allow_static.get() else "dynamic_fit"
         elif self.match_weights.get():
@@ -1574,6 +1627,36 @@ class ModelStudio:
             self.match_fields.pack_forget()
             if self.joint_search.get():
                 self.joint_search.set(False)
+        sample_free = (graph and not nodes and self.precision.get() == "int8" and not self.match_weights.get()
+                       and self.activation_policy.get() == "dynamic"
+                       and self.export_limits.get("usage", "once") == "once")
+        if sample_free:
+            self.projection_panel.pack(fill="x", pady=3)
+        else:
+            self.projection_panel.pack_forget()
+            if self.projection_fusion.get():
+                self.projection_fusion.set(False)
+        if (sample_free and not self.projection_fusion.get() and self.depthwise_mode.get() != "fp32"
+                and any(node["op"] == "silu" and len(node["shape"]) == 4 and min(node["shape"][2:]) > 1
+                        for node in spec.metadata["nodes"])):
+            self.silu_panel.pack(fill="x", pady=3)
+        else:
+            self.silu_panel.pack_forget()
+            if self.mixed_activations.get():
+                self.mixed_activations.set(False)
+        can_fuse = (self.match_weights.get() and self.precision.get() == "int8"
+                    and not nodes and self.export_limits.get("usage", "once") == "once")
+        if can_fuse:
+            self.algebra_panel.pack(fill="x", pady=3, before=self.joint_check)
+        else:
+            self.algebra_panel.pack_forget()
+            if self.algebra.get():
+                self.algebra.set(False)
+        if self.algebra.get() and self.joint_search.get():
+            if args and args[0] == str(self.joint_search):
+                self.algebra.set(False)
+            else:
+                self.joint_search.set(False)
         if self.joint_search.get() and not nodes:
             self.static_candidate.pack(fill="x", pady=3, after=self.joint_check)
         else:
@@ -1593,21 +1676,30 @@ class ModelStudio:
             self.sensitivity_check.pack_forget()
             if self.sensitivity.get():
                 self.sensitivity.set(False)
-        if self.match_weights.get() and (self.sensitivity.get() or self.joint_search.get()):
+        if self.match_weights.get() and (self.sensitivity.get() or self.joint_search.get() or self.algebra.get()):
             self.profile_panel.pack(fill="x", pady=(6, 2))
         else:
             self.profile_panel.pack_forget()
         eligible = False
+        static = self.activation_policy.get() == "static"
         if int8 and graph:
             from model_converter.graph_q28 import available
             from model_converter.schema import ConversionError
 
             try:
-                static = self.activation_policy.get() == "static"
                 eligible = available(self.current.spec, static, self.depthwise_mode.get())
             except ConversionError:
                 # During import the previous graph's channel mode may still be active.
                 eligible = False
+        if (eligible and not nodes and self.precision.get() == "int8" and not static
+                and not self.match_weights.get() and not self.projection_fusion.get()
+                and self.export_limits.get("usage", "once") == "once"
+                and any(node["op"] == "conv2d" for node in spec.metadata["nodes"])):
+            self.peak_fields.pack(fill="x")
+        else:
+            self.peak_fields.pack_forget()
+            if self.peak_policy.get() != "full":
+                self.peak_policy.set("full")
         if eligible:
             self.coefficient_fields.pack(fill="x")
         else:
@@ -1686,7 +1778,7 @@ class ModelStudio:
         elif not optimize.winfo_manager():
             optimize.pack(fill="x", pady=2, before=self.step_buttons["export"])
         choices = [label for label, method in METHODS.items()
-                   if not (arch in ("rnn", "lstm") and method in ("svd", "reconstruction"))]
+                   if not (arch in ("rnn", "lstm") and method in ("svd", "reconstruction", "head8"))]
         self.pruning_box.configure(values=choices)
         spec = self.current.spec if self.current else None
         fp32_only = _fp32_only_graph(spec)
@@ -1839,8 +1931,8 @@ class ModelStudio:
 
     def choose_model(self):
         path = filedialog.askopenfilename(parent=self.root, title=tr("打开模型…"),
-                                         filetypes=[("PyTorch / ONNX", "*.pth *.pt *.onnx"),
-                                                    (tr("PyTorch 模型"), "*.pth *.pt"),
+                                         filetypes=[("PyTorch / ONNX / Safetensors", "*.pth *.pt *.ckpt *.bin *.safetensors *.onnx"),
+                                                    (tr("PyTorch 模型"), "*.pth *.pt *.ckpt *.bin *.safetensors"),
                                                     ("ONNX", "*.onnx"), (tr("所有文件"), "*.*")])
         if path:
             self.model_path.set(path)
@@ -1897,11 +1989,14 @@ class ModelStudio:
         from .analysis import analyze_session, load_session
         session = load_session(path, **options)
         settings = dict(report_options)
-        if settings.get("calibration_method") in ("match", "sensitivity", "dynamic_fit", "joint"):
+        if settings.get("calibration_method") in ("match", "sensitivity", "dynamic_fit", "joint", "algebra"):
             settings.pop("calibration_method")
         settings.pop("usage", None)
         settings.pop("fp32_depthwise", None)
         settings.pop("depthwise_per_channel", None)
+        settings.pop("projection_fusion", None)
+        settings.pop("mixed_activations", None)
+        settings.pop("peak_policy", None)
         settings.pop("adaptive_q28", None)
         settings.pop("fraction_bits", None)
         settings["optimize"] = "balanced"
@@ -1927,6 +2022,9 @@ class ModelStudio:
         self.verify_max_abs.set("")
         self.verify_min_accuracy.set("")
         self.match_weights.set(False)
+        self.projection_fusion.set(False)
+        self.mixed_activations.set(False)
+        self.peak_policy.set("full")
         self.gate_mode.set("auto")
         if not analysis["deployment"].get("streaming"):
             self.export_limits.pop("usage", None)
@@ -1946,7 +2044,7 @@ class ModelStudio:
         self.import_identity = identity
         self.loaded_input_fields = self._import_fields()
         method = METHODS.get(self.pruning.get(), self.pruning.get())
-        if session.spec and session.spec.architecture in ("rnn", "lstm") and method in ("svd", "reconstruction"):
+        if session.spec and session.spec.architecture in ("rnn", "lstm") and method in ("svd", "reconstruction", "head8"):
             self.pruning.set(tr("几何中位数剪枝 · FPGM"))
         self._render()
         self._select_step("import")
@@ -2120,13 +2218,23 @@ class ModelStudio:
                 raise ValueError(tr("请求压缩比例必须在 0%～100% 之间。"))
             method = METHODS.get(self.pruning.get(), self.pruning.get())
             calibration_options = {}
+            if method == "head8":
+                spec = self.current.spec
+                width = spec.dimensions.get("flatten_size", 0)
+                if "ai4c_linear_head" in spec.metadata:
+                    raise ValueError(tr("分类头合并需要先恢复原模型。"))
+                if amount and (width < 16 or width % 8 or spec.dimensions.get("eca_kernel_size")
+                               or spec.schema == "cnn_voice_gap_v1"):
+                    raise ValueError(tr("分类特征数须为 8 的倍数且至少有两组。可填 0 仅合并分类头。"))
+                if amount and not 1 <= int((width // 8) * amount) < width // 8:
+                    raise ValueError(tr("剪枝后至少保留一组。若只需合并两层，请填 0。"))
             if method == "reconstruction" and self.current.spec.architecture != "cnn":
                 raise ValueError(tr("基于重建的通道剪枝当前仅支持本工程 CNN；RNN/LSTM 请使用其他结构化方法。"))
-            if amount > 0 and method in ("taylor", "reconstruction", "distillation"):
+            if amount > 0 and method in ("taylor", "reconstruction", "distillation", "head8"):
                 if not self.calibration.get().strip():
                     raise ValueError(tr("此方法需要独立校准输入，请先在左侧选择校准数据。"))
                 count = int(self.calibration_samples.get())
-                minimum = 8 if method == "distillation" else 1
+                minimum = 16 if method == "head8" else 8 if method == "distillation" else 1
                 if not minimum <= count <= 128:
                     raise ValueError(tr("校准样本数必须在 {0}～128 之间。", minimum))
                 calibration_options = {"data_path": self.calibration.get(),
@@ -2229,7 +2337,7 @@ class ModelStudio:
             calibration = dict(calibration_data=path, calibration_samples=int(self.ptq_samples.get()))
             if self.match_weights.get() and self.protect_decisions.get():
                 calibration["protect_decisions"] = True
-            if self.match_weights.get() and (self.sensitivity.get() or self.joint_search.get()):
+            if self.match_weights.get() and (self.sensitivity.get() or self.joint_search.get() or self.algebra.get()):
                 if self.profile_candidates.get():
                     calibration["profile_candidates"] = True
                 elif self.device_profile.get().strip():
@@ -2304,6 +2412,43 @@ class ModelStudio:
 
     def _show_receipt(self, manifest: dict) -> None:
         summary = tr("已生成 model.c、model.h 和编译说明 README.txt。")
+        policy = manifest.get("peak_policy", "full")
+        if policy != "full":
+            key = "predicted_layers" if policy == "predict" else "certified_layers"
+            count = len(manifest["peak_search"][key])
+            summary += (tr(" 已为 {0} 层生成可选量程路径，实际执行取决于目标后端。", count)
+                        if count else tr(" 本次没有符合条件的层，全部使用当前帧统计。"))
+        optimizations = manifest.get("graph_optimizations", {})
+        if "int16_activation_nodes" in optimizations:
+            count = len(optimizations["int16_activation_nodes"])
+            handoffs = len(optimizations.get("silu_plane_readers", {}))
+            summary += " " + (tr("已提高 {0} 处 SiLU 的精度，其中 {1} 处直接传递编码。", count, handoffs)
+                              if count else tr("未找到适合提高精度的 SiLU，已保留原有精度。"))
+        if "projection_fusion" in manifest:
+            if manifest["projection_fusion"]["selected"]:
+                summary += " " + tr("已融合线性子图，INT8 结果可能变化。请用独立样本与原图比较。")
+            else:
+                summary += " " + tr("未找到符合资源和计算量要求的合并方案，保留原图。")
+        if "graph_algebra" in manifest:
+            report = manifest["graph_algebra"]
+            before = report["trials"][0]
+            chosen = report["trials"][report["selected"]]
+            if "profiling" in report:
+                summary += tr(" 待测模型和填写模板见 benchmark.zip。")
+            if "device_profile" in report:
+                device = report["device_profile"]
+                ticks = device["measurement"]["p95_cycles"]
+                summary += tr(" {0} 实测 P95 为 {1} 周期。", device["device"], ticks)
+            if chosen["changes"]:
+                summary += tr(" 已合并 {0} 处，参数 {1:,} → {2:,} B，复核集 RMSE {3:.4g} → {4:.4g}。",
+                              len(chosen["changes"]), before["parameter_bytes"],
+                              chosen["parameter_bytes"], before["holdout_rmse"],
+                              chosen["holdout_rmse"])
+                summary += (tr(" 已按设备实测周期选择。") if "device_profile" in report
+                            else tr(" 未提供设备计时，按乘加次数估算。"))
+            else:
+                summary += tr(" 保留原图。没有满足全部条件的合并方案。")
+            summary += tr(" 详细选择依据见 manifest.json 的 graph_algebra。")
         if "weight_matching" in manifest:
             report = manifest["weight_matching"]
             selected = report["selected"]
@@ -2363,6 +2508,10 @@ class ModelStudio:
                 count = len(selection["selected_matrices"])
                 size = selection["selected_workspace_bytes"]
                 summary += tr(" {0} 个矩阵使用 INT16 输入，实际工作区 {1:,} B。", count, size)
+        if "sparse_linear" in manifest:
+            sparse = manifest["sparse_linear"]
+            summary += tr(" {0} 个全连接层省下 {1:,} B，读取位置会增加计算。",
+                          len(sparse["layers"]), sparse["saved_bytes"])
         if "q28" in manifest:
             count = len(manifest["q28"]["paths"])
             shift = manifest.get("integer_rescale", {})
@@ -2375,10 +2524,10 @@ class ModelStudio:
             buffers = manifest["q28"].get("dynamic_buffers", {})
             replay = sum(item["dot_passes"] == 2 for item in buffers.values())
             if replay:
-                summary += tr("为满足工作区预算，{0} 层会重算点积。", replay)
+                summary += tr("为满足工作区预算，{0} 层可能重算点积。", replay)
                 partial = sum(item.get("mode") == "partial" for item in buffers.values())
                 if partial:
-                    summary += tr("其中 {0} 层只需重算部分通道。", partial)
+                    summary += tr("其中 {0} 层最多只需重算部分通道。", partial)
             summary += tr("请核对验证集输出。")
         if "resize" in manifest:
             items = manifest["resize"].values()
@@ -2480,6 +2629,7 @@ class ModelStudio:
             changed |= str(deployment.get("recurrent_block", 1)) != self.recurrent_block.get()
         changed |= deployment.get("recurrent", {}).get("policy", "dynamic") != self.recurrent_policy.get()
         changed |= deployment.get("activation_policy", "dynamic") != self.activation_policy.get()
+        changed |= deployment.get("peak_policy", "full") != self.peak_policy.get()
         if "gates" in search:
             changed |= search["gates"]["requested"] != self.gate_mode.get()
         else:
@@ -2498,9 +2648,12 @@ class ModelStudio:
             changed |= deployment.get("calibration_method") != self.calibration_method.get()
         else:
             method = deployment.get("calibration_method")
-            changed |= (method in ("match", "sensitivity", "dynamic_fit", "joint")) != self.match_weights.get()
+            changed |= (method in ("match", "sensitivity", "dynamic_fit", "joint", "algebra")) != self.match_weights.get()
             changed |= (method in ("dynamic_fit", "joint")) != self.joint_search.get()
             changed |= (method == "joint") != self.allow_static.get()
+            changed |= (method == "algebra") != self.algebra.get()
+            changed |= ("projection_fusion" in deployment) != self.projection_fusion.get()
+            changed |= deployment.get("mixed_activations", False) != self.mixed_activations.get()
             changed |= (method == "sensitivity") != self.sensitivity.get()
         return changed
 
@@ -3010,11 +3163,11 @@ class ModelStudio:
 
         return JointDialog(self)
 
-    def _open_schedule(self):
+    def _open_schedule(self, *, measured=False):
         if not self.busy:
             from .scheduling import ScheduleDialog
 
-            return ScheduleDialog(self)
+            return ScheduleDialog(self, measured=measured)
 
     def _open_budget(self):
         """Compare the active model estimate with user-supplied device capacities."""

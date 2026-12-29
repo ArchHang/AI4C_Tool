@@ -18,6 +18,7 @@ from .deployment import DeploymentOptions, DeploymentPlan, plan_deployment
 from .model_types import CNN_FEATURE_SCHEMAS, CNN_REP_SCHEMAS, ConversionError
 from .planning import MATCHING_METHODS
 from .quantization import quantize_rows
+from .linear_head import projected_head
 from .template_resources import (
     quantized_weight, weight_cache_metadata, weight_cache_plan, workspace_members,
 )
@@ -83,7 +84,7 @@ def _plan_static_convolutions(spec, arrays, tables, calibration, zero_point, cac
 
 
 def _write_model_source(stream, spec, prefix, precision, scale, input_zero_point, cache,
-                        calibration, recurrent_block, bundled_target, arrays, tables):
+                        calibration, recurrent_block, bundled_target, arrays, tables, head):
     include_dir = "runtime" if bundled_target is not None else "ai_baseon_c"
     runtime_headers = sorted({"nn_platform", spec.architecture})
     includes = source_intro(prefix, precision, graph=False) + '''
@@ -124,7 +125,9 @@ def _write_model_source(stream, spec, prefix, precision, scale, input_zero_point
         for multiplier, bias in table:
             stream.write(f"    {{{int(multiplier)}LL, {int(bias)}LL}},\n")
         stream.write("};\n\n")
-    graph = (emit_cnn(spec, prefix, precision, scale, input_zero_point, cache, calibration)
+    if head and head.groups:
+        stream.write(embedded_source(LIBRARY / "src/kernels/nn_shared8.h").rstrip() + "\n\n")
+    graph = (emit_cnn(spec, prefix, precision, scale, input_zero_point, cache, calibration, head)
              if spec.architecture == "cnn"
              else emit_recurrent(spec, prefix, precision, scale, input_zero_point, recurrent_block=recurrent_block))
     int8_entry = emit_int8_entry(prefix) if precision in ("int8", "both") else ""
@@ -173,24 +176,25 @@ def emit_resolved(
     device_profile=None, io_contract=None,
 ) -> tuple[dict, DeploymentPlan]:
     """Return the actual selected placement to consumers displaying costs."""
+    reference_plan = deployment.original or deployment
     spec, options = deployment.spec, deployment.options
     activation_policy, calibration_method = options.activation_policy, options.calibration_method
     if type(protect_decisions) is not bool or type(profile_candidates) is not bool:
         raise ConversionError("protect_decisions and profile_candidates must be boolean")
     if protect_decisions and calibration_method not in MATCHING_METHODS:
-        raise ConversionError("Decision protection requires match, sensitivity, dynamic_fit or joint and labels")
+        raise ConversionError("Decision protection requires match, algebra, sensitivity, dynamic_fit or joint and labels")
     if profile_candidates and device_profile is not None:
         raise ConversionError("Profile export and profile selection are separate operations")
     if ((profile_candidates or device_profile is not None)
-            and calibration_method not in ("sensitivity", "dynamic_fit", "joint")):
-        raise ConversionError("Device profiling requires sensitivity or joint calibration, or dynamic_fit")
+            and calibration_method not in ("algebra", "sensitivity", "dynamic_fit", "joint")):
+        raise ConversionError("Device profiling requires algebra, sensitivity, joint or dynamic_fit")
     if static_head_profile is not None and (activation_policy != "static" or calibration_method != "balanced"
                                             or spec.architecture != "cnn" or options.precision == "fp32"):
         raise ConversionError("A static head profile requires a balanced static CNN export with INT8 weights")
     dynamic_only = activation_policy == "dynamic" and calibration_method not in MATCHING_METHODS
     if dynamic_only and calibration_data is not None:
         raise ConversionError("Calibration data requires activation_policy=static or "
-                              "calibration_method=match/sensitivity/dynamic_fit/joint")
+                              "calibration_method=match/algebra/sensitivity/dynamic_fit/joint")
     if calibration_protected_classes and activation_policy != "static":
         raise ConversionError("Balanced calibration requires activation_policy=static")
     io = contract(spec, options.usage, io_contract)
@@ -242,7 +246,16 @@ def emit_resolved(
 
         verify_staged(deployment, Path(output_dir), manifest, verify_data,
                       calibration_data, verify_max_abs, verify_min_accuracy,
-                      emit_reference=emit_deployment, protected=verify_protect)
+                      emit_reference=emit_deployment, protected=verify_protect,
+                      reference_plan=reference_plan if reference_plan.spec is not deployment.spec else None)
+    if "projection_fusion" in manifest:
+        check = manifest.get("host_check", {})
+        manifest["projection_fusion"] = dict(
+            manifest["projection_fusion"],
+            evidence=("labelled" if "labels_sha256" in check else
+                      "unlabelled" if check else "structure_only"),
+            accuracy=("measured" if "accuracy" in check.get("candidate", {}) else "unverified"),
+        )
     manifest["acceptance"] = review(manifest.get("host_check", {}), manifest["resources"])
     (Path(output_dir) / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, allow_nan=False, indent=2) + "\n", encoding="utf-8")
@@ -251,6 +264,7 @@ def emit_resolved(
 
 def _emit_template(deployment, output_dir, checkpoint_sha256, calibration_data,
                    calibration_samples, calibration_protected_classes, static_head_profile):
+    reference_plan = deployment
     spec, options = deployment.spec, deployment.options
     activation_policy, calibration_method = options.activation_policy, options.calibration_method
     prefix, precision, bundled_target = options.prefix, options.precision, options.bundled_target
@@ -276,6 +290,12 @@ def _emit_template(deployment, output_dir, checkpoint_sha256, calibration_data,
         if precision in ("fp32", "both") or not quantized_weight(name):
             arrays[name] = value
     arrays.update(quantized)
+    head = projected_head(spec, precision, activation_policy)
+    if head:
+        head.encode(arrays)
+        del arrays["fc2_weight_q"], arrays["fc2_weight_scale"], metrics["fc2_weight"]
+        if precision == "int8":
+            del arrays["fc2_bias"]
     calibration, tables = None, {}
     if activation_policy == "static":
         from .calibration import calibrate_cnn
@@ -306,7 +326,7 @@ def _emit_template(deployment, output_dir, checkpoint_sha256, calibration_data,
     (output / "model.h").write_text(emit_header(spec, prefix, precision, members), encoding="utf-8")
     with (output / "model.c").open("w", encoding="utf-8") as stream:
         _write_model_source(stream, spec, prefix, precision, scale, input_zero_point, cache,
-                            calibration, recurrent_block, bundled_target, arrays, tables)
+                            calibration, recurrent_block, bundled_target, arrays, tables, head)
     example = f'''/** @file example.c @brief 推理示例。接入应用时请将示例输入替换为实际特征。 */
 
 #include "model.h"
@@ -352,8 +372,8 @@ int main(void)
                 "activation_policy": activation_policy,
                 "weight_quantization_error": metrics,
                 "weight_quantization": {"scale_selection": weight_scaling,
-                    "mse_min_ratio": mse_min_ratio if weight_scaling != "maxabs" else None,
-                    "mse_steps": mse_steps if weight_scaling != "maxabs" else None,
+                    "mse_min_ratio": mse_min_ratio if weight_scaling in ("mse", "refine") else None,
+                    "mse_steps": mse_steps if weight_scaling in ("mse", "refine") else None,
                     "rounding": "ties_to_even", "per_row_mse_not_above_maxabs": True},
                 "runtime_allocation": "none", "input_layout": "CHW, batch=1" if spec.architecture == "cnn"
                 else "[time][feature], batch=1, initial hidden/cell zero",
@@ -366,6 +386,11 @@ int main(void)
         # its byte frames for the float entry point.
         manifest["weight_quantization"] = None
         manifest["activation_quantization"] = None
+    if head:
+        manifest["int8_classifier"] = {"layout": "shared8" if head.groups else "projected",
+            "source_columns": head.width, "stored_columns": head.columns, "mask_bytes": head.mask_bytes,
+            "projection": "explicit", "scratch": "accumulators" if head.groups else None}
+        manifest["activation_quantization"] = "CNN ReLU max/255 dynamic; single affine classifier"
     source_schema = spec.metadata.get("source_schema")
     if not spec.metadata.get("schema"):
         manifest["graph_source"] = "legacy_template_from_state_dict"

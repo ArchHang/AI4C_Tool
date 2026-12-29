@@ -3,6 +3,7 @@
 import builtins
 from math import prod
 import operator
+import sys
 
 import torch
 from torch import nn
@@ -10,6 +11,7 @@ from torch.fx import Node
 import torch.nn.functional as F
 
 from . import graph_ir_lower as lower
+from . import graph_partitions
 from .graph_results import bind_pair, project_pair
 from .model_types import ConversionError
 from .recurrent_graph import capture_recurrent
@@ -129,21 +131,28 @@ _INDEXED_POOLS = {
 _UNARY_TYPES = {nn.ReLU: "relu", nn.ReLU6: "relu6", nn.Sigmoid: "sigmoid", nn.Tanh: "tanh", nn.SiLU: "silu",
                 nn.Hardsigmoid: "hardsigmoid", nn.Hardswish: "hardswish", nn.LeakyReLU: "leaky_relu",
                 nn.GELU: "gelu", nn.Softplus: "softplus",
+                nn.Mish: "mish", nn.Softsign: "softsign", nn.LogSigmoid: "logsigmoid",
+                nn.ELU: "elu", nn.SELU: "selu",
                 nn.Dropout: "identity", nn.Dropout1d: "identity", nn.Dropout2d: "identity",
                 nn.Identity: "identity"}
 _UNARY_FUNCTIONS = {torch.relu: "relu", torch.sigmoid: "sigmoid", torch.tanh: "tanh",
                     operator.neg: "neg", torch.neg: "neg", torch.negative: "neg",
                     F.hardsigmoid: "hardsigmoid", F.hardswish: "hardswish", F.leaky_relu: "leaky_relu",
                     F.gelu: "gelu", F.softplus: "softplus",
+                    F.mish: "mish", F.softsign: "softsign", F.logsigmoid: "logsigmoid",
+                    F.elu: "elu", F.selu: "selu",
                     F.relu: "relu", F.relu6: "relu6", F.sigmoid: "sigmoid", F.tanh: "tanh", F.silu: "silu",
                     builtins.abs: "abs", operator.abs: "abs", torch.abs: "abs", torch.absolute: "abs",
                     torch.abs_: "abs"}
 _ACTIVATION_DEFAULTS = {
+    "elu": {"alpha": 1.0},
     "leaky_relu": {"negative_slope": 0.01},
     "softplus": {"beta": 1.0, "threshold": 20.0},
     "gelu": {"approximate": "none"},
 }
-_INPLACE_ACTIVATIONS = {"relu", "relu6", "silu", "hardsigmoid", "hardswish", "leaky_relu"}
+_INPLACE_ACTIVATIONS = {
+    "relu", "relu6", "silu", "hardsigmoid", "hardswish", "leaky_relu", "mish", "elu", "selu"
+}
 
 
 def _pool_signature(op):
@@ -274,7 +283,13 @@ def _module(ctx, node, module):
         source = _bind(node, ("input",))["input"]
     except ConversionError as exc:
         raise ConversionError(f"{kind.__name__}: {exc}") from exc
-    if kind in (nn.Conv1d, nn.Conv2d):
+    if kind in (nn.PixelShuffle, nn.PixelUnshuffle):
+        inverse = kind is nn.PixelUnshuffle
+        factor = module.downscale_factor if inverse else module.upscale_factor
+        graph_partitions.pixel_shuffle(ctx, node, source, factor, inverse=inverse)
+    elif kind is nn.ChannelShuffle:
+        graph_partitions.channel_shuffle(ctx, node, ctx.tensor(source), module.groups)
+    elif kind in (nn.Conv1d, nn.Conv2d):
         rank = 1 if kind is nn.Conv1d else 2
         lower.convolution(ctx, node, rank, source, module.weight, module.bias,
                           module.stride, module.padding, module.dilation,
@@ -359,7 +374,8 @@ def _reshape(ctx, node, source, sizes):
         if prod(x) % known:
             raise ConversionError("Invalid inferred reshape axis")
         sizes[sizes.index(-1)] = prod(x) // known
-    ctx.add(node, "reshape", [ref], dict(shape=sizes), {})
+    if not graph_partitions.defer_groups(ctx, node, ref, sizes):
+        ctx.add(node, "reshape", [ref], dict(shape=sizes), {})
 
 
 def _squeeze(ctx, node):
@@ -452,7 +468,7 @@ def _unary(ctx, node):
     if target in (torch.abs, torch.absolute):
         defaults["out"] = None
     if op in _INPLACE_ACTIVATIONS and target in (F.relu, F.relu6, F.silu, F.hardsigmoid,
-                                                 F.hardswish, F.leaky_relu):
+                                               F.hardswish, F.leaky_relu, F.elu, F.selu, F.mish):
         defaults["inplace"] = False
     args = _bind(node, ("input", *defaults), defaults)
     source = args.pop("input")
@@ -490,7 +506,33 @@ _COMPARISONS = {fn: op for op in ("lt", "le", "gt", "ge", "eq", "ne")
 
 def _function(ctx, node):
     target = node.target
-    if target in _COMPARISONS:
+    depth = sys.modules.get("torchvision.ops.stochastic_depth")
+    if depth is not None and target is getattr(depth, "stochastic_depth", None):
+        args = _bind(node, ("input", "p", "mode", "training"), dict(training=True))
+        if (args["training"] is not False or args["mode"] not in ("row", "batch")
+                or type(args["p"]) not in (float, int) or not 0 <= args["p"] <= 1):
+            raise ConversionError("Only evaluation-mode stochastic depth is supported")
+        # In eval the operator returns its input tensor, including aliasing.
+        source = args["input"]
+        ref = ctx.tensor(source)
+        if set(source.users) != {node}:
+            ctx.shared_values.add(ref)
+        ctx.refs[node] = ref
+    elif target in (torch.chunk, "chunk", torch.split, "split"):
+        chunk = target in (torch.chunk, "chunk")
+        aliases = {"tensor": "input", "split_size_or_sections": "size",
+                   "split_size": "size", "chunks": "size"}
+        args = _bind(node, ("input", "size", "dim"), dict(dim=0), aliases)
+        graph_partitions.partition(ctx, node, args["input"], args["size"], args["dim"], chunk=chunk)
+    elif target in (F.pixel_shuffle, F.pixel_unshuffle):
+        inverse = target is F.pixel_unshuffle
+        factor = "downscale_factor" if inverse else "upscale_factor"
+        args = _bind(node, ("input", factor))
+        graph_partitions.pixel_shuffle(ctx, node, args["input"], args[factor], inverse=inverse)
+    elif target is torch.channel_shuffle:
+        args = _bind(node, ("input", "groups"))
+        graph_partitions.channel_shuffle(ctx, node, ctx.tensor(args["input"]), args["groups"])
+    elif target in _COMPARISONS:
         args = _bind(node, ("input", "other"))
         if (type(args["other"]) not in (int, float) or not node.users
                 or any(u.target is not torch.where for u in node.users)):
@@ -621,7 +663,7 @@ def capture_call(ctx, node, graph):
             raise ConversionError("Only fixed tensor parameters may be captured as attributes")
         ctx.constants[node] = value
         return
-    if project_pair(ctx, node) or _shape_constant(ctx, node):
+    if project_pair(ctx, node) or graph_partitions.project_partition(ctx, node) or _shape_constant(ctx, node):
         return
     module = graph.get_submodule(node.target) if node.op == "call_module" else None
     if capture_recurrent(ctx, node, module):

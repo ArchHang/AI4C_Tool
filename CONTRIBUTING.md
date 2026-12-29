@@ -19,6 +19,10 @@
 | 独立验收 | [tests/validation/](ai_baseon_c/tests/validation) 验证跨模块流程，[tests/qemu/](ai_baseon_c/tests/qemu) 检查目标指令与数值。实板工具单独放在 [F446](ai_baseon_c/tests/f446)、[H743](ai_baseon_c/tests/h743) 和 [FS01](ai_baseon_c/tests/fs01) 下 |
 | 固定测试输入 | [tests/fixtures/](ai_baseon_c/tests/fixtures) 中的 `recurrent/` 同时保存 C 头文件及 Python 的 NPZ 参考。`benchmark-summary.json` 用于检验报告计算与绘图，`studio_packaged_factory.py` 用于打包流程检查 |
 
+### 研究与实现的入口
+
+先在[研究路线图](docs/algorithms.md#research-map)确定要改善的指标，再按下表找转换阶段和运行代码。算法手册解释原理与适用条件，[验证记录](results/README.md)保存实验条件、正反例和取舍。[使用手册](docs/guide.md)只介绍当前功能。一次实验中跑得快的选项，只有在导出器中具备明确的启用条件和回退路径后，才按可用功能介绍。
+
 ### 从输入到部署包
 
 命令行、Python 和 Studio 都使用 `model_converter/` 下的规划器。修改某个步骤时先检查它接收什么、交给谁，再沿下表定位实现。模型图和权重属于本次请求，规划与导出期间保持只读。剪枝、改输入尺寸或修改部署选项后要重新规划。
@@ -125,13 +129,17 @@ flowchart TD
 |---|---|
 | 部署包、编译和打包结果 | 仓库根目录的 `build/` 或 `ai_baseon_c/build/`。GNU Make 的 `BUILD_DIR` 在后者内。Windows 打包输出到 `windows-x64/`，核验后的候选包放 `releases/<版本>/`，目录和校验清单一起保留 |
 | 一次性文件 | `.work/<任务>/`。确认交付物和复核流程不再使用后清理 |
-| 公开测试结果 | [实板验证报告](results/README.md)记录适用条件、测量方法、取舍和已知风险。[汇总表](results/benchmarks.csv)只包含脱敏的配置和聚合指标 |
+| 公开测试结果 | [实板验证报告](results/README.md)记录适用条件、测量方法、取舍和已知风险。[汇总表](results/benchmarks.csv)和[路线实板对照](results/optimization-map.html)只保留脱敏的配置和聚合指标。更新对照时一并核对原始计时分组、工作区分解、参数个数与字节数、栈和准确率的样本口径 |
 | 原始输出、固件、恢复备份和详细实验记录 | 按项目和日期放在本地 `results/`。无外部路径引用的已结束项目可整组移入 `results/archive/`。保留输入、命令、版本和失败记录 |
-| 训练数据、业务模型及开发环境 | 本地 `datasets/`、`speech/`、`vision/`、`integration/`、`environment_migration/` 等独立目录。公开源码检出不依赖这些内容 |
+| 业务模型、输入与集成 | `speech/` 放语音训练与权重，`vision/` 放视觉应用，`datasets/` 放数据，`integration/` 放本地集成示例。通用导出逻辑留在转换器中 |
+| 参考资料和研究索引 | `literature/index.html` 为本地文献入口。`results/index.html` 为本地实验目录快照，可按主题、模型或日期查找。两者都可离线使用，不随公开源码分发 |
+| 环境与依赖 | `environment_migration/` 放环境迁移清单，`workflow_skills/` 放工作流，`.tools/` 和 `.work/ai4c_planner_stream/` 中的工具与依赖单独维护。公开构建只依赖列明的环境 |
 
 发布前用 `git status --short`、`git diff --cached --stat` 和 `git diff --cached --check` 核对清单。在只含公开文件的副本中复跑回归，以发现忽略规则漏收的依赖。切勿向公开仓库提交个人路径、设备标识、原始采集数据、厂商工具链、构建目录或本地候选包。
 
-**本地历史归档**　先查生产脚本、测试、文档、工程清单与回放工具对原路径的依赖。仍被引用的资料保留原路径。已结束且没有外部引用的实验可以按用途打包，使用 `results/archive/<批次>/index.csv` 记录原目录、文件数、字节数和压缩包 SHA-256。逐文件回读核对后再移除展开副本。恢复时先解到独立目录，核对原路径，避免覆盖现有数据。
+**新增实验**　使用 `results/<主题>_YYYYMMDD/`，先记录模型及权重摘要、输入划分、目标处理器、内存位置、编译选项与对照变量。保留协议、原始测量和可复核结论。只有立项协议时标注为待验证。归档后同步本地目录索引，公开文档只链接经过核验的汇总。尚在复核或被脚本引用的目录保留原路径。
+
+**本地历史归档**　先查生产脚本、测试、文档、工程清单与回放工具对原路径的依赖。已结束且没有外部引用的实验可以按用途打包，使用 `results/archive/<批次>/index.csv` 记录原目录、文件数、字节数和压缩包 SHA-256。逐文件回读核对后再移除展开副本。恢复时先解到独立目录，核对原路径，避免覆盖现有数据。
 
 `tools/train_models.py` 默认在 `ai_baseon_c/build/marker-training/run-*/model/` 生成合成模型的参考数组、头文件、检查点和 C 部署包。只有显式指定 `--refresh-fixtures` 才更新四个固定参考文件。`tools/test_platform_matrix.py` 和 `tools/verify_cnn_model.py` 的默认结果分别位于库内 `build/platform-matrix/` 和 `build/cnn-verification/`。可用 `--output-dir` 指定新目录。
 
@@ -148,6 +156,28 @@ python ai_baseon_c/tools/check_repository.py --build-system cmake
 ```
 
 有桌面显示时加 `--require-gui`。独立 Make 入口使用 `--build-system make`。需要保存检查结果时，传入 `--output build/check.json` 并使用新文件名。默认检查在临时目录内编译 C 测试、生成示例模型、执行转换、编译并运行部署包，再检查 Python 回归。专用工具链和真实数据的验证需单独安排。
+
+<a id="benchmark-protocol"></a>
+### 统一测试方案
+
+`platform.clock_hz` 始终记录 CPU 主频。使用外设计时器时，另填 `timing.counter_hz` 表示实际计数频率，并用同一时间窗的独立时钟交叉检查。未填写该项时，原始读数按 CPU 周期处理。声明计数器宽度和单次计时上限，不能把已经回绕的读数直接换算为耗时。
+
+**先写条件，再写模型和结果。** 参照 [MLPerf Tiny 的测量维度](https://arxiv.org/abs/2106.07597)分开记录任务质量、单次推理延迟和可选能耗。下述是本工程的回归方法。未遵循[官方任务、数据和运行规则](https://github.com/mlcommons/tiny)的实验不得标作 MLPerf 分数。引用论文应写出模型变体、输入分辨率、任务、精度和计时范围，条件不齐时仅比较方法。
+
+| 阶段 | 必须记录和检查的内容 |
+|---|---|
+| 1．冻结实验 | 先定问题和唯一干预项、基线版本、允许误差、资源上限、重复数和否决条件。写明板卡、核心与实际时钟、并行度、缓存、数据与代码位置、编译器及参数、入口、计数器、预热、计时边界和归约公式。 |
+| 2．确定模型身份 | 对原检查点字节、计算图及张量规格、按名称排序的权重分别取 SHA-256。把这三项、输入输出形状、图节点数与参数统计口径写入模型记录。对规范 JSON 再取摘要得到模型 ID。表格可用前 12 位，冲突时加长，比较始终使用完整摘要。只有架构名或文件名不足以认定同一模型。 |
+| 3．确定对照组 | 条件 ID 覆盖模型记录、样本序号和顺序、预处理后的输入字节、验证集、校准集与算法、权重及激活精度、重定标、工作区上限、重算计划、硬件、驱动和计时配置。固件与原始记录单独留摘要。条件不同的实验另列。若研究变量本身是量化或内存策略，明确放开的字段，报告精度、资源和时间三项取舍。 |
+| 4．先验证再计时 | 用完整验证集执行主机参考和前后两版 C 模型，记录误差、任务指标与样本数。边界用例覆盖零值、极值、奇通道、短尾、工作区少一个字节和关闭优化。用模拟器检查兼容性，速度取目标板实测。保留未参与选型的输入或模型并标明留出范围。 |
+| 5．整网比较 | 同一板卡依次装载 A、B、B、A，逐核串行测量。等权平均各次装载、各核、各帧的帧内计时中位数。报告样本数、调用次数和离散范围。分层插桩、冷启动、吞吐和整网热缓存时延分别报告。捕获失败、校验和或栈保护错误均隔离并记录原因。 |
+| 6．决定合入 | 对声明无损的内核核对全部输出位。数值或任务变化单独评估。列明工作区、运行栈水位、参数数组和独立链接的 text+data，不能把已包含的参数再次相加。报告失败和无收益模型，保留可复算数据与恢复记录。 |
+
+[成对检查器](ai_baseon_c/tests/validation/benchmark_protocol.py)仅依赖 Python 标准库。输入由板卡回读工具核对原始数据后生成，格式示例见[协议测试](ai_baseon_c/tests/python/test_benchmark_protocol.py)。`loads` 是每个版本的两次装载，每次按核号存放顺序一致的逐帧周期列表。检查器拒绝条件不一致、缺帧、超预算、复用同一份回读或得分摘要不同的无损对照。它不能代替板卡校验，也不能认证人为填写的记录。以下示例对本地证据设置 5% 的回退提醒，可按项目调整。
+
+```powershell
+python -I -B ai_baseon_c/tests/validation/benchmark_protocol.py results/dynamic_fs01_20261225/mv3.json --max-slowdown-percent 5
+```
 
 ### 验证 Arm 内核
 
@@ -234,7 +264,7 @@ clang-format --dry-run --Werror $files
 py -3.10 -m venv ai_baseon_c/build/studio-venv
 $py = (Resolve-Path -LiteralPath 'ai_baseon_c/build/studio-venv/Scripts/python.exe').Path
 & $py -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch==2.12.1+cpu'
-& $py -m pip install 'numpy==2.2.6' 'pyinstaller==6.22.3' 'pyinstaller-hooks-contrib==2026.10' 'zstandard==0.25.0'
+& $py -m pip install 'numpy==2.2.6' 'pyinstaller==6.22.3' 'pyinstaller-hooks-contrib==2026.10' 'zstandard==0.25.0' 'safetensors==0.6.2'
 & $py -m pip install -r ai_baseon_c/requirements-onnx.txt
 & $py -m PyInstaller --noconfirm --distpath ai_baseon_c/build/windows-x64 --workpath ai_baseon_c/build/studio-work ai_baseon_c/packaging/windows/model_studio.spec
 & $py -B -m unittest discover -s ai_baseon_c/tests/python -p test_model_studio_windows_cpu_kernel.py
@@ -262,7 +292,7 @@ $py = (Resolve-Path -LiteralPath 'ai_baseon_c/build/studio-venv/Scripts/python.e
 
 转换只用 ONNX 解析器，独立数值验收另需 ONNX Runtime。完成打包后用测试环境运行下面的命令。省略 `--exe` 可测试源码。使用能在本机运行的 GCC。
 
-- 三张合成图覆盖二维卷积与归一化、一维分组卷积与残差、全连接与广播。每张图用 17 个输入运行 ONNX Runtime，对照 FP32 和 INT8 C99 的分数。
+- 六张合成图覆盖二维卷积与归一化、一维分组卷积与残差、全连接与广播、DCR 与 CRD 重排、固定轴变换与激活。每张图用 17 个输入运行 ONNX Runtime，对照 FP32 和 INT8 C99 的分数。
 - 以二维卷积图执行项目迁移，核对重放的 `model.c`、`model.h`、`example.c` 和验收记录。分别执行无数据估算和四种精度配置的主机比较，再对照动态与静态量化诊断。主机时间只用来验证测量功能，不作为芯片性能基线。
 - 在 CPU 上构建含深度可分离卷积的 PyTorch 模型，通过 `torch.onnx.export` 的 `dynamo=False` 路径导出 opset 17。用导出前的模块计算 29 组参考分数，分别验证 FP32、INT8 和 INT16 C99。误差上限仅适用于这些固定样例。异常输入由源码入口单独检查。
 

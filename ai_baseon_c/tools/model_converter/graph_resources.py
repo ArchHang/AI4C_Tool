@@ -4,17 +4,37 @@ import math
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 
-from . import graph_integer, graph_q28, graph_resize, graph_stream, recurrent_schedule
+from . import (
+    graph_handoff,
+    graph_integer,
+    graph_pipeline,
+    graph_q28,
+    graph_resize,
+    graph_stream,
+    recurrent_schedule,
+)
 from .budget import WIDTHS, aligned_workspace
-from .graph_memory import ArenaTrace, Scratch, place_scratch
+from .graph_memory import ArenaTrace, Scratch, place_at_live_peak, place_scratch
 from .graph_ops import (
-    ADAPTIVE, AFFINE, EXTRA_ACTIVATIONS, IN_PLACE, OBJECT_LIMIT, POOL, RECURRENT,
-    SILU_TABLE_MIN_ELEMENTS, VIEWS, needs_step, tensor_elements, tensor_shape, weight_fields,
+    AFFINE,
+    IN_PLACE,
+    OBJECT_LIMIT,
+    RECURRENT,
+    SILU_TABLE_MIN_ELEMENTS,
+    VIEWS,
+    needs_step,
+    tensor_elements,
+    tensor_shape,
+    weight_fields,
 )
 from .graph_plan import GraphPlan, compact_intervals, make_plan
 from .model_types import ModelSpec
 from .quantization import INT8, INT16
-from .schema import ConversionError, GRAPH_INT8_POINTWISE, GRAPH_QUANTIZABLE_OPS, validate_precision
+from .schema import (
+    GRAPH_QUANTIZABLE_OPS,
+    ConversionError,
+    validate_precision,
+)
 
 # Bound data movement when a budget misses the ordinary arena by only a few
 # bytes. This is a traffic heuristic, not a target-independent timing model.
@@ -48,9 +68,28 @@ def _parameter_kinds(spec, precision, plan):
 
 
 def _workspace(spec, precision, plan, *, projections=None, split_pool=None,
-               keep_packed=frozenset()):
+               keep_packed=frozenset(), schedule=None):
     """Map aliases and last reads, then first-fit tensor intervals in one float arena."""
+    # A loan belongs to one placement. A later device replay or precision
+    # pass may move the first producer back to offset zero.
+    if plan.head_shift:
+        plan = replace(plan, head_shift=0)
     nodes = graph_stream.state_nodes(spec) if plan.state_only else spec.metadata["nodes"]
+    if schedule is not None and plan.silu_planes:
+        # Spatial contraction normally copies the entire input plane first.
+        # With direct codes, output plane c must end before input plane c.
+        # Input stride >= output stride, so checking c = 0 suffices. Offsets
+        # and the output plane size are both measured in float words.
+        overwritten = {
+            edge.reader for edge in schedule.edges
+            if edge.kind != "float_depth" or (
+                schedule.offsets[edge.reader] + math.prod(nodes[edge.reader]["shape"][-2:])
+                > schedule.offsets[edge.source]
+            )
+        }
+        plan = replace(plan, silu_planes={
+            src: dst for src, dst in plan.silu_planes.items() if dst not in overwritten
+        })
     source_count = tensor_elements(tensor_shape(spec, -1))
     roots, ends, counts = {-1: -1}, {-1: -1}, {-1: source_count}
     quant_scratch = recurrent_scratch_size = 0
@@ -60,6 +99,10 @@ def _workspace(spec, precision, plan, *, projections=None, split_pool=None,
     last_reader = {producer: i for i, producer in plan.reused.items()}
     # In a dual package FP32 still needs the full tensors and pool outputs.
     tails, writes = {}, {}
+    # A pool folded into a float producer publishes just the pooled prefix.
+    # Views of that prefix must keep the same owner live through the last read.
+    for origin, block in plan.pool_bands.items():
+        tails.update((j, origin) for j in range(origin + 1, block.pool + 1))
     if precision == "int8" and plan.scales:
         for i in plan.plane_outputs:
             tails.update((j, i) for j in plan.fused[i])
@@ -75,7 +118,8 @@ def _workspace(spec, precision, plan, *, projections=None, split_pool=None,
             tails.update((j, i if j < split else split) for j in range(i + 1, end + 1))
             layer = projections[i] if projections else graph_q28.projection(spec, plan, i)
             live = (tensor_elements(nodes[end]["shape"]) + 3) // 4
-            writes[i] = max(live, layer.write_words(plan.recompute.get(i, 0)))
+            retained = plan.retention.get(i, {}).get("capacity_bytes", 0)
+            writes[i] = max(live, layer.write_words(plan.recompute.get(i, 0)), (retained + 3) // 4)
     silu_table = False
     for index, node in enumerate(nodes):
         op, sources = node["op"], node["inputs"]
@@ -92,7 +136,7 @@ def _workspace(spec, precision, plan, *, projections=None, split_pool=None,
         for source in sources:
             ends[roots[source]] = index
         if (precision != "fp32" and op in AFFINE and index not in plan.floating
-                and index not in plan.encoded_inputs):
+                and index not in plan.encoded_inputs and index not in plan.silu_planes.values()):
             needed = counts[sources[0]]
             if op == "linear" and node["params"]["weight"] in promoted:
                 needed *= 2
@@ -112,6 +156,7 @@ def _workspace(spec, precision, plan, *, projections=None, split_pool=None,
                 quant_scratch = needed
                 quant_scratch_node = node["name"]
         if (precision in ("int8", "both") and op == "silu" and index not in plan.encoded_tail
+                and index not in (plan.wide_activations or {})
                 and counts[index] >= SILU_TABLE_MIN_ELEMENTS):
             silu_table = True
             requests.append(Scratch("silu_table", index, index, 256))
@@ -138,6 +183,18 @@ def _workspace(spec, precision, plan, *, projections=None, split_pool=None,
         raise ConversionError("Graph output is missing or disagrees with the declared output size")
     ends[roots[output]] = len(nodes)
     graph_q28.compact_counts(plan, counts, precision)
+    # The raw sums live only within the producer. The following nodes see
+    # contiguous INT8 planes with one aligned scale word per channel.
+    for start, end in plan.packed_silu.items():
+        writes[start] = (2 if plan.silu_replay_max_macs else 3) * counts[start] // 4
+        words = counts[start] // 4 + nodes[start]["shape"][1]
+        for j in range(start, end + 1):
+            counts[j] = words
+    # The fused activation is transient. Neither its logical FP32 extent nor
+    # an INT8 projection size describes what the generator actually writes.
+    for origin, block in plan.pool_bands.items():
+        for j in range(origin, block.pool):
+            counts[j] = block.words
     offsets, aliases, active, capacity = {}, {}, {}, 0
     for index in range(-1, len(nodes)):
         if roots[index] == -1 and plan.reads_external_input:
@@ -181,8 +238,24 @@ def _workspace(spec, precision, plan, *, projections=None, split_pool=None,
         capacity = max(capacity, offset + size)
     # A stored dot product is four times wider while the kernel is running.
     # The usual size-ordered compaction is also safe with full write widths.
-    allocation = {**counts, **writes}
-    offsets, capacity = compact_intervals(offsets, aliases, ends, allocation, capacity)
+    if schedule is None:
+        allocation = {**counts, **writes}
+        offsets, capacity = compact_intervals(offsets, aliases, ends, allocation, capacity)
+    else:
+        if not graph_handoff.certified(spec, plan, schedule, projections or {}, aliases):
+            return None
+        records = graph_handoff.bind(schedule, aliases, ends, counts, writes)
+        if records is None:
+            return None
+        # External input views have no arena owner. Preserve their addresses.
+        offsets.update(schedule.offsets)
+        pack_offsets = {
+            edge.reader: counts[aliases[edge.source]]
+            for edge in schedule.edges if edge.kind == "redirect"
+        }
+        plan = replace(plan, pack_offsets=pack_offsets)
+        allocation = {**counts, **writes}
+        capacity = max(offsets[i] + allocation[i] for i in aliases)
     members = [("float", "arena", capacity)]
     if plan.q28 and not plan.scales:
         members.append(("float", "q28_step", max(plan.scale_slots.values()) + 1))
@@ -206,7 +279,7 @@ def _workspace(spec, precision, plan, *, projections=None, split_pool=None,
         return fields, mapping, _workspace_bytes(candidate)
 
     fields, scratch, original_bytes = place(offsets, capacity)
-    if any(size > counts[i] for i, size in writes.items()):
+    if schedule is None and any(size > counts[i] for i, size in writes.items()):
         # Retain the conservative layout when the new placement leaves too
         # little room for temporary codes or an aligned scratch array.
         compact, peak = compact_intervals(offsets, aliases, ends, allocation, capacity,
@@ -215,6 +288,15 @@ def _workspace(spec, precision, plan, *, projections=None, split_pool=None,
             trial, mapping, before = place(compact, peak)
             if _workspace_bytes(trial) < _workspace_bytes(fields):
                 offsets, capacity = compact, peak
+                fields, scratch, original_bytes = trial, mapping, before
+        # Mandatory scratch can move to a separate workspace member. Optional
+        # kernels, keyed by (node, name), must keep a valid window in the arena.
+        bounded = place_at_live_peak(aliases, ends, counts, writes, capacity)
+        if bounded is not None:
+            trial, mapping, before = place(*bounded)
+            if (_workspace_bytes(trial) < _workspace_bytes(fields)
+                    and all(key in mapping for key in scratch if isinstance(key, tuple))):
+                offsets, capacity = bounded
                 fields, scratch, original_bytes = trial, mapping, before
     members = fields
     trace = ArenaTrace(aliases, ends, counts, writes, requests, scratch)
@@ -234,13 +316,69 @@ def _workspace(spec, precision, plan, *, projections=None, split_pool=None,
         "scratch_reuse_bytes": max(0, original_bytes - _workspace_bytes(members)),
         "scratch_offsets_bytes": {nodes[i]["name"]: offset * 4 for i, offset in scratch.items()},
     }
+    if schedule is not None:
+        locations["forward_overwrites"] = records
+        if projections and not plan.recompute:
+            plan, trace, members = graph_pipeline.compact_front(
+                spec, plan, offsets, trace, members, locations
+            )
+            plan, trace, members = graph_pipeline.borrow_head(
+                spec, plan, offsets, trace, members, locations
+            )
     return offsets, members, locations, plan, trace
 
 
 def _finish_layout(spec, kinds, counts, placement):
     """Build weight accounting and the manifest only once for the winning layout."""
     offsets, members, locations, plan, trace = placement
+    if plan.head_shift:
+        start = offsets[0] - plan.head_shift
+        loan = Scratch("head_gap", 0, 0, 4 * plan.head_shift, optional=True)
+        if (start < 0 or plan.head_shift < 0 or loan not in trace.requests
+                or trace.scratch.get((0, "head_gap")) != start or plan.recompute):
+            raise ConversionError("First convolution has no valid scratch reservation")
     locations["arena"] = trace.verify(offsets, members[0][2])
+    if plan.allow_post_gates:
+        plan = replace(plan, post_gates=graph_q28.post_gate_tables(spec, plan, offsets, trace))
+    tiles = graph_q28.transpose_requests(spec, plan)
+    panels = [p for p in tiles if p.name == "transpose"]
+    gates = graph_pipeline.gate_requests(spec, plan)
+    means = [r for r in graph_q28.mean_requests(spec, plan) if r.first not in gates]
+    # Existing scratch has priority. Optional panels may only consume a gap
+    # verified across both stages and all intermediate aliases.
+    reserved = panels + means + list(gates.values())
+    taken = {p.first for p in reserved}
+    pairs = [p for p in graph_pipeline.panel_requests(spec, plan) if p.first not in taken]
+    # The two ISAs are exclusive. Neither may move a shared summary or
+    # reclaim its interval. Prove the additional DSP loans independently.
+    extended = [p for p in tiles if p.name != "transpose" and p.first not in taken]
+    feeds = graph_pipeline.feed_requests(spec, plan, gates, taken)
+    requests = reserved + pairs
+    additional = []
+    if plan.silu_planes and plan.sum_encoder:
+        from .graph_precision import panel_requests
+
+        occupied = {p.first for p in reserved + extended + feeds}
+        additional = [r for r in panel_requests(spec, plan) if r.first not in occupied]
+    if requests or extended or additional or plan.projection_panels:
+        slots = trace.borrow(offsets, members[0][2], requests)
+        extra = {}
+        if extended or feeds or additional:
+            extra = trace.borrow(offsets, members[0][2], reserved + extended + feeds + additional)
+        transpose = {p.first: slots[p.first] for p in panels if p.first in slots}
+        transpose.update({p.first: extra[p.first] for p in extended if p.first in extra})
+        plan = replace(
+            plan,
+            transpose_slots=transpose,
+            # The pointwise projection only borrows from the M7 schedule.
+            projection_panels={
+                r.first: extra[r.first] for r in additional if r.first in extra
+            },
+            m7_feeds={p.first: extra[p.first] for p in feeds if p.first in extra},
+            mean_slots={p.first: slots[p.first] for p in means if p.first in slots},
+            gate_slots={i: (p.last, slots[i]) for i, p in gates.items() if i in slots},
+            pair_slots={p.first: slots[p.first] for p in pairs if p.first in slots},
+        )
     locations.update(graph_q28.describe(spec, plan))
     if plan.recurrent:
         locations["recurrent"] = plan.recurrent
@@ -294,6 +432,10 @@ def _resources(spec, kinds, members, counts, plan):
         sizes.update({f"q28_extra:{i}": n for i, n in extra.items()})
     sizes.update({f"resize:{i}": item.table_bytes for i, item in plan.resizes.items()
                   if item.table_bytes})
+    if plan.wide_activations:
+        from .graph_precision import SILU_ENTRIES
+
+        sizes["mixed_silu:table"] = 2 * SILU_ENTRIES
     total = sum(sizes.values())
     if total > OBJECT_LIMIT:
         raise ConversionError("Parameter arrays exceed the portable signed 32-bit byte limit")
@@ -322,10 +464,18 @@ def plan_layout(spec, precision, fp32_depthwise=False, depthwise_per_channel=Non
                 activation_policy="dynamic", q28=False, ram_budget_bytes=None,
                 resize_policy="auto", *, minimize_workspace=False,
                 float_outputs=frozenset(), recurrent_block=1,
-                recurrent_policy="dynamic", fixed_gates=False) -> GraphLayout:
+                recurrent_policy="dynamic", fixed_gates=False, allow_compact=True,
+                sum_encoder=("maxabs", 0.5, 101), m7_sum_schedule=False,
+                allow_post_gates=False, retention_profile=None, fusion=None,
+                allow_row_bands=False, allow_mean_sums=False,
+                mixed_activations=False) -> GraphLayout:
     """Resolve lifetimes and types before allocating calibration or weight buffers."""
     validate_precision(spec, precision)
     plan = make_plan(spec, precision, fp32_depthwise, depthwise_per_channel)
+    if allow_compact and precision == "int8" and activation_policy == "dynamic":
+        plan = replace(plan, sum_encoder=sum_encoder, m7_sum_schedule=m7_sum_schedule,
+                       allow_post_gates=allow_post_gates, allow_row_bands=allow_row_bands,
+                       allow_mean_sums=allow_mean_sums)
     if fixed_gates:
         plan = replace(plan, gate_owner=recurrent_schedule.gate_owner(spec))
     if precision in ("int8", "both"):
@@ -339,10 +489,57 @@ def plan_layout(spec, precision, fp32_depthwise=False, depthwise_per_channel=Non
         plan = replace(plan, scales=counts, peaks={})
     elif activation_policy != "dynamic":
         raise ConversionError("Unknown activation policy")
+    original = plan
     plan = graph_q28.select(spec, plan, q28, precision, float_outputs=float_outputs)
+    if mixed_activations:
+        from . import graph_precision
+
+        if precision != "int8" or activation_policy != "dynamic" or fp32_depthwise:
+            raise ConversionError("Mixed activations require dynamic INT8")
+        plan = graph_precision.schedule(spec, original, plan, float_outputs)
     plan = graph_resize.select(spec, precision, plan, resize_policy)
+    if fusion is not None:
+        plan = fusion.apply(plan)
     kinds = _parameter_kinds(spec, precision, plan)
     budgeted = type(ram_budget_bytes) is int and 0 <= ram_budget_bytes < 2**63
+
+    def front_candidate(candidate, ordinary):
+        """Bound the search by the *uncontracted* graph, never the final RAM limit."""
+        size = aligned_workspace(ordinary.memory["workspace_members"])
+        report = ordinary.locations["q28"]
+        report["planning"] = {
+            "workspace_bytes": size, "extra_macs": 0, "budget_bytes": ram_budget_bytes,
+            "layouts_evaluated": 1, "optimal_for_fixed_allocator": False,
+        }
+        smaller = _peak_layout(spec, candidate, ordinary, size)
+        if smaller.plan.channel_pairs:
+            return smaller
+        del report["planning"]
+        return ordinary
+
+    def reconsider_front(candidate, current):
+        """A tight cap can hide a legal handoff before its spatial contraction."""
+        if current.plan.channel_pairs or not graph_pipeline.front_tile(spec, candidate):
+            return current
+        report = current.locations["q28"]["planning"]
+        size = report["workspace_bytes"]
+        fits = budgeted and size <= ram_budget_bytes
+        if not minimize_workspace and fits and not report["extra_macs"]:
+            return current
+        ordinary = _finish_layout(spec, kinds, counts, _workspace(spec, precision, candidate))
+        compact = front_candidate(candidate, ordinary)
+        if compact is ordinary:
+            return current
+        proposed = compact.locations["q28"]["planning"]
+        needed = proposed["workspace_bytes"]
+        # Never replace a feasible layout by an oversized one. When no solution
+        # fits, report the smaller verified requirement, not the search ceiling.
+        saves_memory = (minimize_workspace or not fits) and needed < size
+        avoids_replay = report["extra_macs"] > 0 and needed <= size
+        if saves_memory or avoids_replay:
+            proposed["layouts_evaluated"] += report["layouts_evaluated"]
+            return compact
+        return current
 
     def layout(candidate):
         if candidate.q28 and not candidate.scales and precision == "int8":
@@ -359,15 +556,36 @@ def plan_layout(spec, precision, fp32_depthwise=False, depthwise_per_channel=Non
 
                 best = min((trial, smallest), key=rank)
                 other = smallest if best is trial else trial
+                # A RAM-minimizing export must see the same legal handoffs as
+                # a budgeted one. Use the best verified arena as an internal
+                # ceiling, even if the caller did not specify a byte limit.
+                if not candidate.resizes:
+                    bound = rank(best)[0]
+                    moved = _peak_layout(spec, candidate, best, bound)
+                    best = _refine_peak(spec, candidate, moved, bound)
+                    best = reconsider_front(candidate, best)
                 report = best.locations["q28"]["planning"]
                 report["budget_bytes"] = ram_budget_bytes
-                report["target_workspace_bytes"] = ceiling
+                report["target_workspace_bytes"] = report["workspace_bytes"]
                 report["layouts_evaluated"] += other.locations["q28"]["planning"]["layouts_evaluated"]
                 return best
             if budgeted:
                 return _fit_dynamic(spec, candidate, kinds, ram_budget_bytes, allow_move=True)
-        ordinary = _finish_layout(spec, kinds, counts, _workspace(spec, precision, candidate))
+        placement = _workspace(spec, precision, candidate)
+        _, fields, _, _, trace = placement
+        schedule = graph_handoff.contract_spatial(spec, trace, candidate, fields[0][2])
+        if schedule is not None:
+            trial = _workspace(spec, precision, candidate, schedule=schedule)
+            if (trial and _workspace_bytes(trial[1]) < _workspace_bytes(fields)
+                    and all(k in trial[4].scratch for k in trace.scratch if isinstance(k, tuple))):
+                trial[4].verify(trial[0], trial[1][0][2])
+                placement = trial
+        ordinary = _finish_layout(spec, kinds, counts, placement)
         size = aligned_workspace(ordinary.memory["workspace_members"])
+        # With no budget, use the ordinary footprint as a ceiling. A data-free
+        # contraction must not introduce a second dot pass to meet that ceiling.
+        if not budgeted and precision == "int8" and graph_pipeline.front_tile(spec, candidate):
+            return front_candidate(candidate, ordinary)
         if (not budgeted or precision != "int8" or not candidate.integer_units
                 or candidate.resizes or size <= ram_budget_bytes):
             return ordinary
@@ -403,6 +621,22 @@ def plan_layout(spec, precision, fp32_depthwise=False, depthwise_per_channel=Non
         return best
 
     result = layout(plan)
+    if (precision == "int8" and not minimize_workspace and plan.q28 and plan.sum_encoder
+            and allow_row_bands and retention_profile == "a35"):
+        result = _resident_pool(spec, plan, result, ram_budget_bytes, retention_profile)
+    if (allow_compact and budgeted and not minimize_workspace
+            and precision == "int8" and result.plan.recompute):
+        result = _fit_sum_storage(spec, plan, result, ram_budget_bytes)
+        if retention_profile:
+            result = _fit_prefixes(spec, result, ram_budget_bytes, retention_profile)
+    if (budgeted and not minimize_workspace and precision == "int8" and plan.q28
+            and not plan.scales and not plan.resizes):
+        baseline = _peak_layout(spec, plan, result, ram_budget_bytes)
+        result = _refine_peak(spec, plan, baseline, ram_budget_bytes)
+        result = reconsider_front(plan, result)
+    if (allow_compact and plan.silu_planes and not plan.resizes and not plan.channel_tiles
+            and not plan.pool_bands and not plan.recurrent):
+        result = _compact_silu_peak(spec, kinds, plan, result)
     if minimize_workspace or not (budgeted and plan.resizes and resize_policy == "auto"):
         return result
 
@@ -418,6 +652,54 @@ def plan_layout(spec, precision, fp32_depthwise=False, depthwise_per_channel=Non
         if compact.has_resize_window:
             return min(result, layout(compact), key=cost)
     return result
+
+
+def _compact_silu_peak(spec, kinds, plan: GraphPlan, current: GraphLayout) -> GraphLayout:
+    """Keep the preactivation private until every channel has been encoded."""
+    from .graph_precision import packed_candidate
+
+    # The release of the producer may coincide with the allocation of the
+    # depthwise output. A constrained layout can peak at either endpoint.
+    event = current.locations["arena"]["peak_live_index"]
+    for peak in range(event, max(-1, event - 4), -1):
+        packed = packed_candidate(spec, plan, peak)
+        if packed and event <= plan.silu_planes[packed[peak]]:
+            break
+    else:
+        return current
+    proposal = replace(plan, packed_silu=packed)
+    placement = _workspace(spec, "int8", proposal)
+    nodes = spec.metadata["nodes"]
+    parent = nodes[peak]["inputs"][0]
+    channels = int(spec.arrays[nodes[peak]["params"]["weight"]].shape[1])
+    attempts = 1
+    if parent >= 0 and channels <= 16:
+        # Input must survive both passes, including recovery of INT16_MIN.
+        area = math.prod(nodes[peak]["shape"][2:])
+        count = area * nodes[peak]["shape"][1]
+        bound = channels * count
+        narrow = _workspace(spec, "int8", replace(proposal, silu_replay_max_macs=bound))
+        attempts += 1
+        start = narrow[0][peak] * 4
+        source = narrow[0][parent] * 4
+        separate = source + channels * area <= start or start + 2 * count <= source
+        if separate and _aligned_bytes(narrow) < _aligned_bytes(placement):
+            placement = narrow
+    offsets = placement[0]
+    size = _aligned_bytes(placement)
+    if (size >= aligned_workspace(current.memory["workspace_members"])
+            or any(offsets[i] != offsets[peak] for i in range(peak + 1, packed[peak] + 1))):
+        return current
+    trial = _finish_layout(spec, kinds, {}, placement)
+    stats = current.locations.get("q28", {}).get("planning")
+    if stats:
+        # extra_macs counts mandatory replay. Outlier work is data-dependent.
+        trial.locations["q28"]["planning"] = {
+            "layouts_evaluated": stats["layouts_evaluated"] + attempts,
+            "budget_bytes": stats["budget_bytes"], "workspace_bytes": size,
+            "extra_macs": 0, "optimal_for_fixed_allocator": False,
+        }
+    return trial
 
 
 def with_mixed_activations(spec, precision, layout: GraphLayout, keys) -> GraphLayout:
@@ -519,6 +801,434 @@ def _fit_dynamic(spec, plan, kinds, budget, *, allow_move=False):
     return layout
 
 
+def _peak_layout(spec: ModelSpec, plan: GraphPlan, original: GraphLayout, budget: int) -> GraphLayout:
+    """Reprice whole layouts. Never trade a proven placement for a local byte estimate."""
+    if (budget <= 0 or len(spec.metadata["nodes"]) > 512 or original.plan.direct_pool is not None
+            or original.plan.compact_sums or original.plan.retention or original.plan.post_gates):
+        return original
+    if "pool_relocation" in original.locations["q28"]["planning"]:
+        return original
+    edges = graph_handoff.candidates(spec, plan)
+    if not edges:
+        return original
+
+    before = original.locations["q28"]["planning"]
+    layers = {i: graph_q28.projection(spec, plan, i) for i in plan.q28}
+    trace = _workspace(spec, "int8", plan, projections=layers)[-1]
+    fixed = 4 * (max(plan.scale_slots.values()) + 1 + plan.channel_capacity)
+    limit = (min(budget, before["workspace_bytes"]) - fixed) // 4
+    if limit <= 0:
+        return original
+    best = before["extra_macs"], before["workspace_bytes"]
+    result = original
+    seen = set()
+    trials = 0
+    # Smaller arenas change the color of later tensors. Try them only to reduce
+    # an already feasible zero-replay plan, never to infer that a graph cannot fit.
+    for ratio in (100, 95, 90, 85, 80, 70):
+        if ratio < 100 and best[0]:
+            break
+        schedule = graph_handoff.propose(trace, layers, edges, limit * ratio // 100)
+        trials += 1
+        if not schedule or not schedule.edges:
+            continue
+        signature = tuple(schedule.offsets.values()), tuple(schedule.replay.items())
+        if signature in seen:
+            continue
+        seen.add(signature)
+        macs = sum(layers[i].macs_per_channel * r for i, r in schedule.replay.items())
+        if macs > best[0]:
+            continue
+        trial = replace(plan, recompute=schedule.replay)
+        data = _workspace(spec, "int8", trial, projections=layers, schedule=schedule)
+        if data is None or not original.plan.packed.keys() <= data[3].packed.keys():
+            continue
+        size = _aligned_bytes(data)
+        if size > min(budget, before["workspace_bytes"]) or (macs, size) >= best:
+            continue
+        # A variable-width record can already prevent a predicted replay.
+        # Demand a material RAM saving or a large deterministic replay reduction.
+        saves_space = 100 * size <= 95 * before["workspace_bytes"]
+        cuts_replay = (0 < before["extra_macs"] and 2 * macs <= before["extra_macs"]
+                       and not any(graph_q28.adaptive_rows(spec, original.plan, i)
+                                   or graph_q28.adaptive_matrix(spec, original.plan, i)
+                                   for i in original.plan.recompute))
+        # Removing the last adaptive suffix also removes its decoder and
+        # second-pass dispatch. Count only a real reduction in arena bytes.
+        delta = before["workspace_bytes"] - size
+        retires_codec = (
+            not schedule.replay and len(original.plan.recompute) == 1
+            and delta >= 8192 and 50 * delta >= before["workspace_bytes"]
+            and any(graph_q28.adaptive_rows(spec, original.plan, i)
+                    for i in original.plan.recompute)
+        )
+        if before["workspace_bytes"] <= budget and not (saves_space or cuts_replay or retires_codec):
+            continue
+        result = _finish_layout(spec, original.kinds, {}, data)
+        best = macs, size
+
+    if result is not original:
+        result.locations["q28"]["planning"] = {
+            **before, "workspace_bytes": best[1], "extra_macs": best[0],
+            "optimal_for_fixed_allocator": False, "frontier_trials": trials,
+            "previous_workspace_bytes": before["workspace_bytes"],
+            "previous_extra_macs": before["extra_macs"],
+        }
+    return result
+
+
+def reclaim_replay(spec: ModelSpec, layout: GraphLayout) -> GraphLayout:
+    """Reallocate complete depthwise replays after the device has chosen its layers.
+
+    Discard the original forward handoffs. A fresh allocation must protect
+    the entire input during both passes, including the last encoded write.
+    """
+    plan = layout.plan
+    nodes = spec.metadata["nodes"]
+    if (not plan.recompute or len(nodes) > 512 or "replay_cost" not in layout.locations
+            or any(i not in plan.channel_offsets or n != nodes[i]["shape"][1]
+                   for i, n in plan.recompute.items())
+            or plan.scales or plan.retention or plan.post_gates or plan.recurrent
+            or plan.channel_tiles or plan.resizes or plan.direct_pool is not None
+            or plan.compact_sums or plan.pack_offsets or plan.channel_pairs or layout.continuation):
+        return layout
+
+    fresh = replace(plan, packed={}, scratch={}, pair_slots={}, transpose_slots={},
+                    m7_feeds={}, mean_slots={}, gate_slots={})
+    placement = _workspace(spec, "int8", fresh)
+    previous = layout.memory["workspace_bytes_lower_bound"]
+    size = _aligned_bytes(placement)
+    if size * 100 > previous * 95 or not plan.packed.keys() <= placement[3].packed.keys():
+        return layout
+
+    candidate = _finish_layout(spec, layout.kinds, {}, placement)
+    if candidate.payload != layout.payload or candidate.plan.post_gates:
+        return layout
+    candidate.locations["replay_cost"] = dict(
+        layout.locations["replay_cost"], prior_workspace_bytes=previous,
+        reclaimed_bytes=previous - size,
+    )
+    candidate.locations["q28"]["planning"] = dict(
+        layout.locations["q28"]["planning"], workspace_bytes=size,
+    )
+    return candidate
+
+
+def _replay_trade(spec, baseline, trial, layers) -> bool:
+    """Compare suffixes without treating a nominal MAC as a measured cycle.
+
+    For any nonnegative per-layer replay price, component-wise dominance
+    avoids moving work onto a potentially costlier kernel. If storage modes
+    differ, use the old codec's *minimum* replay count for the savings test.
+    Unchanged tails enter both sides at their worst case. A zero-ReLU early
+    exit only avoids work, so the test is conditional on nonzero outputs.
+    """
+    old = baseline.plan
+    tails = trial.recompute
+    buffers = baseline.locations["q28"]["dynamic_buffers"]
+    original = retained = 0
+    for i, count in old.recompute.items():
+        tail = tails.get(i, 0)
+        info = buffers[spec.metadata["nodes"][i]["name"]]
+        if info.get("adaptive_matrix") or graph_q28.adaptive_matrix(spec, trial, i):
+            return False
+        codec = info.get("adaptive_rows")
+        if tail and codec != (graph_q28.adaptive_rows(spec, trial, i) or None):
+            return False
+        if codec and not tail:
+            count = info.get("admission", {}).get("min_replay", 0)
+        original += count * layers[i].macs_per_channel
+        retained += tail * layers[i].macs_per_channel
+    return tails == old.recompute or (original > 0 and 2 * retained <= original)
+
+
+def _resident_pool(spec: ModelSpec, plan: GraphPlan, baseline: GraphLayout,
+                   budget: int | None, profile: str) -> GraphLayout:
+    """Price a lossless pooled record even when the INT32 array already fits.
+
+    Keep fully resident projections and the original activation scales. A35
+    benefits from paired NEON windows. Unknown targets retain the uncompressed
+    layout when it fits, since a scalar build may spend more time decoding.
+    """
+    base = baseline.plan
+    if (base.scales or base.recompute or base.compact_sums or base.channel_readers
+            or base.pack_offsets or base.packed or base.channel_tiles or base.resizes
+            or base.channel_pairs or base.direct_pool is not None or base.recurrent
+            or base.post_gates or base.retention or base.unsigned_head is not None
+            or len(base.q28) > 64):
+        return baseline
+
+    # Only the measured contiguous five-tap family can amortize the codec.
+    # Test the largest pool first. Always compare the final aligned *graph*.
+    nodes = spec.metadata["nodes"]
+    eligible = []
+    for i, edge in base.q28.items():
+        node = nodes[i]
+        if node["op"] != "conv1d" or edge.pool is None or edge.activation != "relu":
+            continue
+        attrs = node["attrs"]
+        weight = spec.arrays[node["params"]["weight"]]
+        if (weight.shape[-1] == 5 and weight.shape[1] >= 24 and node["shape"][-1] >= 16
+                and attrs["groups"] == 1 and not any(attrs["padding"])
+                and attrs["stride"][0] == attrs.get("dilation", (1,))[0] == 1
+                and nodes[edge.pool]["op"] == "maxpool1d"):
+            eligible.append((math.prod(nodes[edge.pool]["shape"]), i))
+    if not eligible:
+        return baseline
+
+    values, index = max(eligible)
+    before = aligned_workspace(baseline.memory["workspace_members"])
+    if values < 256 or 8 * values < before:
+        return baseline
+    bound = graph_q28.compact_sum_bound(spec, plan, index, use_weights=True)
+    if bound is None or graph_q28.sum_width(bound) != 3:
+        return baseline
+
+    candidate = replace(plan, compact_sums={index: bound})
+    data = _workspace(spec, "int8", candidate)
+    size = _aligned_bytes(data)
+    if (8 * size > 7 * before or (budget is not None and size > budget)
+            or data[3].packed):
+        return baseline
+    result = _finish_layout(spec, baseline.kinds, {}, data)
+    initial = baseline.locations["q28"].get("planning", {})
+    result.locations["q28"]["planning"] = {
+        **initial, "workspace_bytes": size, "budget_bytes": budget, "extra_macs": 0,
+        "layouts_evaluated": initial.get("layouts_evaluated", 1) + 1,
+        "optimal_for_fixed_allocator": False, "resident_pool": index,
+        "int32_workspace_bytes": before, "codec_profile": profile,
+    }
+    return result
+
+
+def _refine_peak(spec: ModelSpec, plan: GraphPlan, baseline: GraphLayout, budget: int) -> GraphLayout:
+    """Search smaller arenas without increasing any layer's exposure to replay.
+
+    An adaptive codec can already be retaining an entire suffix. Keep its
+    exact reservation and codec unless it can be made fully resident. This
+    makes the decision independent of the accuracy of the data-free prior.
+    """
+    old = baseline.plan
+    if (budget <= 0 or len(spec.metadata["nodes"]) > 512
+            or old.direct_pool is not None or old.compact_sums or old.retention or old.post_gates):
+        return baseline
+    before = baseline.locations["q28"]["planning"]
+    previous = before["workspace_bytes"]
+    if previous > budget or "pool_relocation" in before:
+        return baseline
+    edges = graph_handoff.candidates(spec, plan, stripes=True)
+    # A fully resident graph can still have holes between a producer's last
+    # transient INT32 row and its consumer. Only explore stripe handoffs that
+    # can use them. The per-layer replay check below then requires zero tails.
+    if not any(e.channels for e in edges):
+        return baseline
+
+    layers = {i: graph_q28.projection(spec, plan, i) for i in plan.q28}
+    trace = _workspace(spec, "int8", plan, projections=layers)[-1]
+    fixed = 4 * (max(plan.scale_slots.values()) + 1 + plan.channel_capacity)
+    winner = baseline
+    # A five-percent step can skip the only capacity at which a replay
+    # disappears. Prefer fewer repeated dots, then the smaller total arena.
+    best = before["extra_macs"], previous
+    trials = 0
+    steps = (100, 99, 98, 97, 96) if old.recompute else ()
+    for percent in (*steps, 95, 90, 85, 80):
+        capacity = (previous * percent // 100 - fixed) // 4
+        if capacity <= 0:
+            break
+        trials += 1
+        schedule = graph_handoff.propose(trace, layers, edges, capacity, beam=24)
+        if not schedule or not any(edge.channels for edge in schedule.edges):
+            continue
+        tails = schedule.replay
+        if any(tail > old.recompute.get(i, 0) for i, tail in tails.items()):
+            continue
+        macs = sum(layers[i].macs_per_channel * tail for i, tail in tails.items())
+        if tails != old.recompute and 2 * macs > before["extra_macs"]:
+            continue
+
+        trial = replace(plan, recompute=tails)
+        data = _workspace(spec, "int8", trial, projections=layers, schedule=schedule)
+        if data is None or not old.packed.keys() <= data[3].packed.keys():
+            continue
+        selected = data[3]
+        if selected.pack_offsets.keys() & selected.packed.keys():
+            continue
+        if not _replay_trade(spec, baseline, selected, layers):
+            continue
+        size = _aligned_bytes(data)
+        if size > previous or (macs, size) >= best:
+            continue
+        if macs == before["extra_macs"] and 100 * size > 95 * previous:
+            continue
+        winner = _finish_layout(spec, baseline.kinds, {}, data)
+        best = macs, size
+
+    if winner is not baseline:
+        winner.locations["q28"]["planning"] = {
+            **before, "workspace_bytes": best[1], "extra_macs": best[0],
+            "optimal_for_fixed_allocator": False, "band_trials": trials,
+            "prior_to_bands_bytes": previous, "prior_to_bands_macs": before["extra_macs"],
+        }
+    return winner
+
+
+def _fit_prefixes(spec, baseline, budget, profile):
+    """Re-run placement for every trial. No unverified padding becomes workspace."""
+    from .graph_retention import matrix_costs
+
+    base = baseline.plan
+    before = baseline.locations["q28"]["planning"]
+    if (base.scales or base.resizes or base.direct_pool is not None or base.channel_tiles
+            or before["workspace_bytes"] > budget or len(base.q28) > 64):
+        return baseline
+
+    matrices = {i: graph_q28.adaptive_matrix(spec, base, i) for i in base.recompute}
+    indices = [i for i, matrix in matrices.items() if matrix]
+    if not indices:
+        return baseline
+
+    decisions = {}
+    trials = 0
+    projections = {i: graph_q28.projection(spec, base, i) for i in base.q28}
+    seed = replace(base, packed={}, scratch={}, post_gates={})
+
+    def place(choices):
+        nonlocal trials
+        trials += 1
+        plan = replace(seed, retention=choices)
+        return _workspace(spec, "int8", plan, projections=projections,
+                          keep_packed=frozenset(base.packed))
+
+    def feasible(candidate):
+        return (_aligned_bytes(candidate) <= budget
+                and base.packed.keys() <= candidate[3].packed.keys())
+
+    def fit(index, low, high):
+        # Placement can be non-monotone. Each accepted point is verified.
+        # A missed island can cost speed but never exceed the memory limit.
+        left, right = (low + 3) // 4, min(high, budget, OBJECT_LIMIT) // 4
+        while left < right:
+            mid = (left + right + 1) // 2
+            trial = place({**decisions, index: {"capacity_bytes": mid * 4}})
+            if feasible(trial):
+                left = mid
+            else:
+                right = mid - 1
+        return min(high, max(low, left * 4))
+
+    # Larger dots first. The resident output is the lower bound even when
+    # every code needs a second dot. The solver only trades *temporary* bytes.
+    for i in sorted(indices, key=lambda j: (-projections[j].macs_per_channel, j)):
+        count = matrices[i]["capacity_bytes"]
+        terms = matrices[i]["terms"]
+        # With short, repeatedly reused rows the M7 hot-dot model
+        # overestimates the value of saving the second pass. Single-row
+        # projections do not reuse their weight matrix in the first pass.
+        repeated = count > projections[i].channels
+        if terms > 1024 or (terms <= 128 and repeated and profile != "a35"):
+            continue
+        capacity = fit(i, count, 4 * count)
+        mode, report = matrix_costs(profile, count, terms, capacity)
+        width = 3 if mode == "s24" else 4
+        decisions[i] = {"capacity_bytes": min(capacity, count * width),
+                            "codec": mode, "prediction": report}
+
+    if not decisions:
+        return baseline
+    candidate = place(decisions)
+    if not feasible(candidate):
+        return baseline
+    result = _finish_layout(spec, baseline.kinds, {}, candidate)
+    if not base.post_gates.keys() <= result.plan.post_gates.keys():
+        return baseline
+    result.locations["q28"]["planning"] = {
+        **before,
+        "layouts_evaluated": before["layouts_evaluated"] + trials,
+        "workspace_bytes": _aligned_bytes(candidate),
+        "optimal_for_fixed_allocator": False,
+        "prefix_trials": trials,
+    }
+    return result
+
+
+def _fit_sum_storage(spec, plan, baseline, budget):
+    """Try denser storage only where avoiding another dot can pay for byte packing.
+
+    Re-run allocation for each width choice. Preserve the baseline on ties,
+    increased scratch traffic, lost packing or a larger tail elsewhere.
+    """
+    from .graph_replay import codec_cost, sum_traffic
+
+    base = baseline.plan
+    before = baseline.locations["q28"]["planning"]
+    if (base.scales or base.resizes or base.direct_pool is not None or base.channel_tiles
+            or before["workspace_bytes"] > budget or len(base.q28) > 64):
+        return baseline
+
+    layers = {i: graph_q28.projection(spec, base, i) for i in base.q28}
+    # Visit the largest replay costs first. Only materialize one set of
+    # quantized rows at a time. Stronger proofs must survive final encoding.
+    bounds = {}
+    for i in sorted(base.recompute, key=lambda k: (-base.recompute[k] * layers[k].macs_per_channel, k)):
+        layer = layers[i]
+        if layer.channels * layer.plane < 128 or layer.macs_per_channel < 128 * layer.plane:
+            continue
+        bound = graph_q28.compact_sum_bound(spec, base, i, use_weights=base.sum_encoder is not None)
+        if bound is not None:
+            bounds[i] = bound
+        if len(bounds) == 3:
+            break
+    if not bounds:
+        return baseline
+
+    # Bound host search to three individual trials and one combined trial.
+    selected = list(bounds)
+    variants = [frozenset((i,)) for i in selected]
+    if len(selected) > 1:
+        variants.append(frozenset(selected))
+
+    traffic = sum_traffic(layers, base.recompute)
+    best = baseline
+    rank = (before["extra_macs"], traffic, before["workspace_bytes"])
+    evaluations = before["layouts_evaluated"]
+    rejected_on_cost = 0
+    for indices in variants:
+        candidate = replace(plan, compact_sums={i: bounds[i] for i in indices})
+        trial = _fit_dynamic(spec, candidate, baseline.kinds, budget)
+        stats = trial.locations["q28"]["planning"]
+        evaluations += stats["layouts_evaluated"]
+        tails = trial.plan.recompute
+        if (stats["workspace_bytes"] > before["workspace_bytes"]
+                or stats["extra_macs"] >= before["extra_macs"]
+                or not base.packed.keys() <= trial.plan.packed.keys()
+                or any(r > base.recompute.get(i, 0) for i, r in tails.items())
+                or any(tails.get(i, 0) >= base.recompute[i] for i in indices)):
+            continue
+
+        widths = {i: graph_q28.projection(spec, trial.plan, i) for i in layers}
+        moved = sum_traffic(widths, tails)
+        finish = not tails and stats["workspace_bytes"] < before["workspace_bytes"]
+        cost = sum(codec_cost(widths[i], tails.get(i, 0), finish=finish, m7=plan.m7_sum_schedule)
+                   for i in indices)
+        score = (stats["extra_macs"] + cost, moved, stats["workspace_bytes"])
+        if score[0] >= before["extra_macs"]:
+            rejected_on_cost += 1
+            continue
+        if moved <= traffic and score < rank:
+            best, rank = trial, score
+
+    report = best.locations["q28"]["planning"]
+    report.update(layouts_evaluated=evaluations, optimal_for_fixed_allocator=False,
+                  storage_trials=len(variants), retained_sum_io_bytes=rank[1],
+                  rejected_on_codec_cost=rejected_on_cost,
+                  codec_profile="m7_dsp" if plan.m7_sum_schedule else "generic",
+                  codec_mac_equivalent=rank[0] - report["extra_macs"],
+                  estimated_net_saved_macs=before["extra_macs"] - rank[0],
+                  int32_sum_io_bytes=traffic, int32_extra_macs=before["extra_macs"])
+    return best
+
+
 def joint_layouts(spec: ModelSpec, ordinary: GraphLayout,
                   ceiling: int) -> Iterator[GraphLayout]:
     """Explore one contiguous arena at several accumulator retention levels.
@@ -565,15 +1275,19 @@ def joint_layouts(spec: ModelSpec, ordinary: GraphLayout,
     replayed = set()
     for limit in dict.fromkeys((upper, (floor + upper) // 2 & ~3, floor)):
         layout = _fit_dynamic(spec, plan, kinds, limit)
-        key = tuple(sorted(layout.plan.recompute.items()))
-        if key and key not in replayed and aligned_workspace(
-                layout.memory["workspace_members"]) <= limit:
-            replayed.add(key)
-            yield layout
+        if not layout.plan.recompute:
+            continue
+        dense = _fit_sum_storage(spec, plan, layout, limit)
+        for option in (layout, dense):
+            key = (tuple(sorted(option.plan.recompute.items())),
+                   tuple(sorted(option.plan.compact_sums.items())))
+            if key not in replayed and aligned_workspace(option.memory["workspace_members"]) <= limit:
+                replayed.add(key)
+                yield option
     # The allocator is heuristic on large graphs. Keep its known feasible
     # minimum even if channel refinement did not rediscover that placement.
     if (smallest.plan.recompute and
-            tuple(sorted(smallest.plan.recompute.items())) not in replayed):
+            (tuple(sorted(smallest.plan.recompute.items())), frozenset()) not in replayed):
         smallest.locations["q28"]["planning"]["budget_bytes"] = floor
         yield smallest
 

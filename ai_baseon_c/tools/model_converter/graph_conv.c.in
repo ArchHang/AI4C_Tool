@@ -10,6 +10,15 @@ typedef struct graph_filter_@KIND@ {
 } graph_filter_@KIND@_t;
 
 #if GRAPH_CONV
+/* 宽寄存器主机采用普通 C 循环，不依赖平台头文件。便携、严格标量和体积优先包
+ * 沿用原有窄窗口。微控制器与 Arm 专用调度不使用主机的寄存器预算。 */
+#if !@QUANT@ && @NORMAL_CONV@ && GRAPH_ALLOW_SIMD && defined(__x86_64__) && defined(__SSE2__)      \
+    && !defined(__OPTIMIZE_SIZE__) && (!defined(NN_FORCE_PORTABLE) || !NN_FORCE_PORTABLE) \
+    && (!defined(NN_FORCE_SCALAR) || !NN_FORCE_SCALAR) && !GRAPH_RESIZE_WINDOW                     \
+    && (!defined(NN_GRAPH_WIDE_POINTWISE) || NN_GRAPH_WIDE_POINTWISE)
+#define GRAPH_F32_HOST_STRIP 1
+#endif
+
 #ifndef NN_GRAPH_USE_POINTWISE
 #define NN_GRAPH_USE_POINTWISE 1
 #endif
@@ -40,6 +49,12 @@ typedef struct graph_filter_@KIND@ {
 
 #if @QUANT@ && defined(GRAPH_NEON_POINTWISE4) && !NN_GRAPH_WIDE_POINTWISE
 @NEON_POST@
+#endif
+/* GCC 15 的宽窗口会把五点下采样和逐点循环内联进同一个大函数。
+ * 有硬门控时保持内联，否则分离两个循环，避免二者争用同一组寄存器。 */
+#if (@QUANT@ && defined(GRAPH_NEON_POINTWISE4) && !NN_GRAPH_WIDE_POINTWISE)                        \
+    || (!@QUANT@ && defined(GRAPH_F32_HOST_STRIP) && defined(GRAPH_STRIDE_TWO_5)                   \
+        && !GRAPH_HARDSWISH && !GRAPH_HARDSIGMOID && defined(__GNUC__) && __GNUC__ == 15)
 /* 限制函数内联和 GCC 常量传播产生的逐层副本，让多层共用同一段向量循环。 */
 #if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 8
 __attribute__((noinline, noclone))
@@ -107,7 +122,8 @@ static void graph_pointwise_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
             }
         }
 
-#elif NN_GRAPH_WIDE_POINTWISE && !(@QUANT@ && GRAPH_DSP_POINTWISE)
+#elif (NN_GRAPH_WIDE_POINTWISE || (!@QUANT@ && defined(GRAPH_F32_HOST_STRIP)))                     \
+    && !(@QUANT@ && GRAPH_DSP_POINTWISE)
         /* 大平面在外部存储器中可能超出数据缓存。固定一段空间位置后，
          * 依次计算各输出通道，以便重用刚读入的输入缓存行。 */
         enum { lanes = @QUANT@ ? 8 : 16 };
@@ -659,12 +675,62 @@ static inline void graph_window_@KIND@(const graph_conv_t *cfg, const @TYPE@ *gr
 }
 
 #if @NORMAL_CONV@
+#if !@QUANT@ && defined(GRAPH_F32_HOST_STRIP)
+/* 只处理水平方向完整的八列。行边界每行判断一次，每个累加器仍按输入通道、
+ * 核行、核列的原顺序更新。下采样的步幅固定为 2，便于编译器生成成组读取。 */
+static inline void graph_strip_fp32(const graph_conv_t *cfg, const float *group,
+                                    const float *filter, graph_window_t win, float sums[8])
+{
+    const graph_spatial_t *s = &cfg->spatial;
+    const int32_t channels = cfg->inputs / cfg->groups;
+    const int32_t plane = s->height * s->width;
+    const int32_t kernel = s->kernel_height * s->kernel_width;
+
+    for (int32_t ic = 0; ic < channels; ic++) {
+        for (int32_t y = 0; y < s->kernel_height; y++) {
+            const int32_t iy = win.y + y * s->dilation_y;
+
+            if ((uint32_t)iy >= (uint32_t)s->height) {
+                continue;
+            }
+
+            const float *row = group + ic * plane + iy * s->width + win.x;
+            const float *weights = filter + ic * kernel + y * s->kernel_width;
+
+            for (int32_t x = 0; x < s->kernel_width; x++) {
+                const float w = weights[x];
+
+                if (s->stride_x == 2) {
+                    for (int32_t lane = 0; lane < 8; lane++) {
+                        sums[lane] += row[x + 2 * lane] * w;
+                    }
+                } else {
+                    for (int32_t lane = 0; lane < 8; lane++) {
+                        sums[lane] += row[x + lane] * w;
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
+
+
 /* 选择一次能完成的列数。每条路径都写同序的原始累加值，统一在外层缩放和激活。 */
 static inline int32_t graph_scan_@KIND@(const graph_conv_t *cfg, const @TYPE@ *group,
                                         const @TYPE@ *filter, graph_window_t win, @ACC@ *sums)
 {
     const graph_spatial_t *s = &cfg->spatial;
 
+#if !@QUANT@ && defined(GRAPH_F32_HOST_STRIP)
+    if (win.x >= 0 && win.outputs >= 8 && s->stride_x <= 2 && s->dilation_x == 1
+        && s->width - win.x - s->kernel_width >= 7 * s->stride_x) {
+        graph_strip_fp32(cfg, group, filter, win, sums);
+
+        return 8;
+    }
+
+#endif
 #if @QUANT@ && !GRAPH_INT16 && defined(GRAPH_USE_FIVE) && defined(GRAPH_FIVE_OUTPUT)
     /* 输出格式只影响缩放和偏置。与整数链共用相同的分组和边界处理。 */
     if (graph_five_matches(cfg)) {
@@ -758,7 +824,7 @@ static void graph_conv_@KIND@(const graph_conv_t *cfg, const @TYPE@ *input,
                 for (int32_t ox = 0; ox < s->output_width;) {
                     const int32_t origin = ox * s->stride_x - s->pad_x;
                     const graph_window_t window = {origin_y, origin, s->output_width - ox};
-#if defined(GRAPH_WIDE_@KIND_UPPER@)
+#if defined(GRAPH_WIDE_@KIND_UPPER@) || (!@QUANT@ && defined(GRAPH_F32_HOST_STRIP))
                     @ACC@ sums[8] = {0};
 #else
                     @ACC@ sums[GRAPH_TILE_WIDTH] = {0};
@@ -867,6 +933,22 @@ static void graph_linear_@KIND@(const graph_dense_t *cfg, const @TYPE@ *input,
         const @TYPE@ *source = input + row * cfg->inputs;
         int32_t oc = 0;
 
+#if @QUANT@ && defined(GRAPH_SPARSE_FC)
+        /* 各行共用当前输入向量。只改变取权重的方式，维持原有浮点恢复顺序。 */
+        if (cfg->sparse_bytes != 0) {
+            graph_sparse_cursor_t cursor = graph_sparse_begin(params->weights, cfg);
+
+            for (; oc < cfg->outputs; ++oc) {
+                const int32_t sum = graph_sparse_dot(&cursor, source, cfg->inputs);
+                const float value = graph_rescale(sum, params->scales[oc], input_scale);
+
+                *output++ = value + (params->bias == NULL ? 0.0f : params->bias[oc]);
+            }
+
+            continue;
+        }
+
+#endif
 #if @QUANT@ && defined(GRAPH_NEON_PANEL8)
         /* 分类头共用整数点积。仅最终输出按各自的尺度还原为浮点数。 */
         for (; oc < cfg->panel_end; oc += 8) {

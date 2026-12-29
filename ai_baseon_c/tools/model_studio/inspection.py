@@ -47,9 +47,12 @@ def import_report(session, precision: str) -> dict:
                "detail": tr("已读取并检查 {0:,} 个张量。", len(session.state))}]
     dimensions = False
     if spec is None:
+        # Import the tensor backend only after opening a file, not at GUI startup.
+        from model_converter.schema import matches_cnn_weights
+
         reason = str(session.warnings[-1]) if session.warnings else ""
         dimensions = declared != "torch_graph_v1" and (
-            "model.0.weight" in session.state or
+            matches_cnn_weights(session.state) or
             any(key.endswith("weight_hh_l0") for key in session.state) or
             any(token in reason for token in ("seq_length", "input_length", "input length", "fc1 input")))
         if declared:

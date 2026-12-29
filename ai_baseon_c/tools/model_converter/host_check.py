@@ -309,7 +309,7 @@ def float_inputs(frames, options):
     return floats
 
 
-def _evaluate(plan, directory, path, compiler, work, emit_reference):
+def _evaluate(plan, directory, path, compiler, work, emit_reference, reference_plan=None):
     frames, labels, expected = _dataset(path, plan.spec)
     o = plan.options
     sequence = stream_samples.load(path, len(frames), plan)
@@ -321,7 +321,8 @@ def _evaluate(plan, directory, path, compiler, work, emit_reference):
     if labels is not None and plan.spec.dimensions["num_classes"] < 2:
         raise ConversionError("Classification labels require multiple outputs")
     floats = float_inputs(frames, o)
-    ref_dir, reference = _baseline(plan, directory, work, emit_reference)
+    # The optimized FP32 graph cannot be its own reference for an algebra rewrite.
+    ref_dir, reference = _baseline(reference_plan or plan, directory, work, emit_reference)
     state, reason = feedback_fit.trace_buffer(plan, sequence, verify=True)
     base, size = _run(compiler, ref_dir, reference, work, floats, "run_fp32",
                       sequence, hidden=state)
@@ -382,7 +383,8 @@ def verify_staged(plan: deployment.DeploymentPlan, directory: Path,
                   manifest: dict, dataset: str | Path | None,
                   calibration: str | Path | None,
                   max_abs: float | None, min_accuracy: float | None, *,
-                  emit_reference, protected: tuple[int, ...] = ()) -> None:
+                  emit_reference, protected: tuple[int, ...] = (),
+                  reference_plan: deployment.DeploymentPlan | None = None) -> None:
     """Validate newly emitted C only. Fail before publishing on any error."""
     if (not isinstance(protected, tuple)
             or any(type(k) is not int or k < 0 for k in protected)
@@ -406,7 +408,7 @@ def verify_staged(plan: deployment.DeploymentPlan, directory: Path,
         raise ConversionError("Host verification requires GCC on PATH")
     with tempfile.TemporaryDirectory(prefix="ai4c-check-") as tmp:
         report = _evaluate(plan, directory.resolve(), path, compiler,
-                           Path(tmp).resolve(), emit_reference)
+                           Path(tmp).resolve(), emit_reference, reference_plan)
     from .acceptance import VerificationError
 
     report.update(max_abs_limit=max_abs, min_accuracy=min_accuracy)

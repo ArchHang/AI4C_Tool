@@ -167,6 +167,9 @@ typedef struct graph_dense {
 #if defined(GRAPH_DENSE_DISPATCH) || defined(GRAPH_DENSE_TRIAL)
     int32_t wide;
 #endif
+#if defined(GRAPH_SPARSE_FC)
+    int32_t sparse_bytes; /* 0 表示该矩阵维持稠密行序。 */
+#endif
 } graph_dense_t;
 
 /* 混合图的 M7 提示由转换器按层生成。实测候选可在一个指定层降低并行度，
@@ -302,6 +305,7 @@ static void graph_pool(const graph_pool_t *cfg, const float *input, float *outpu
         return;
     }
 
+    /* 规划器证明读取不会落到已写区域后，才复用输入前缀。先读完整窗口，再正序写入。 */
     for (int32_t plane = 0; plane < cfg->planes; plane++) {
         const float *source = input + plane * s->height * s->width;
 

@@ -339,4 +339,15 @@ static inline float nn_math_softplus(float value, float beta, float threshold)
     return scaled > 0.0f ? value + correction : correction;
 }
 
+/**
+ * @brief 负半轴使用 expm1f 避免指数接近 1 时相减丢失小信号。
+ * @param[in] value 有限输入。
+ * @param[in] alpha 负半轴缩放系数。
+ * @return 正半轴原值或缩放后的指数差。
+ */
+static inline float nn_math_elu(float value, float alpha)
+{
+    return value > 0.0f ? value : alpha * expm1f(value);
+}
+
 #endif /* AI_BASEON_C_SRC_NN_MATH_H_ */

@@ -94,11 +94,44 @@ def _execute(action: str, args: dict, destination: Path) -> dict:
         budget=budget, schedule=memory.get("optimization", {}).get("decision"),
         verification=_verification(report.get("host_check", {})),
     )
+    if args.get("mixed_activations"):
+        graph = report["graph_optimizations"]
+        result["int16_activation_count"] = len(graph["int16_activation_nodes"])
+        result["silu_plane_count"] = len(graph.get("silu_plane_readers", {}))
+    if "projection_fusion" in memory:
+        # Return bounded summaries even for a graph with many skipped chains.
+        details = memory["projection_fusion"]
+        result["projection_fusion"] = {
+            key: details[key] for key in ("selected", "reason", "accuracy", "original", "candidate", "evidence")
+            if key in details
+        }
     # Only general graphs report this set. A zero on a template would imply
     # incorrectly that its native quantized kernels did no integer work.
-    operators = memory.get("q28", {}).get("integer_operators")
+    integer = memory.get("q28", {})
+    if (result["architecture"] == "graph" and result["precision"] == "int8"
+            and result["activation_policy"] == "dynamic"):
+        # Report the request separately from the layers actually selected.
+        # These are static plan counts, not prediction hits during inference.
+        buffers = integer.get("dynamic_buffers", {}).values()
+        result["peak_search"] = {
+            "policy": args.get("peak_policy", "full"),
+            "predicted_layers": sum(row.get("suffix_schedule", {}).get("method") == "predict"
+                                    for row in buffers),
+            "certified_layers": sum("peak_search" in row or row.get("suffix_schedule", {}).get(
+                "method") in ("plane_bound", "positive_window") for row in buffers),
+        }
+    operators = integer.get("integer_operators")
     if operators is not None:
         result["integer_nodes"] = len(operators)
+    # Keep CLI/MCP responses bounded. Only the full plan and manifest name readers.
+    segments = integer.get("segments")
+    if segments:
+        result["integer_segments"] = {
+            "count": len(segments),
+            "transfers": sum(len(s["transfers"]) for s in segments),
+            "logical_bytes": sum(s["logical_bytes"] for s in segments),
+        }
+
     if action == "plan":
         result["calibration_required"] = report["calibration_required"]
         result["inferred_from_weights"] = report["inferred_from_weights"]

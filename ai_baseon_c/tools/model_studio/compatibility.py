@@ -37,7 +37,7 @@ def load_studio_checkpoint(path, *, trusted_module=False, auto_legacy=True):
         state, metadata, digest = load_checkpoint(path, trusted_module=False)
         return state, metadata, digest, []
     except ConversionError as initial_error:
-        if not auto_legacy or str(path).lower().endswith(".onnx"):
+        if not auto_legacy or str(path).lower().endswith((".onnx", ".safetensors")):
             raise
         try:
             globals_found = set(torch.serialization.get_unsafe_globals_in_checkpoint(path))

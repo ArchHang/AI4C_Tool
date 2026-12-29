@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from math import prod
 
-from . import graph_integer, graph_q28, recurrent_schedule
+from . import branch_fusion, graph_integer, graph_q28, recurrent_schedule
 from .graph_ops import AFFINE
 from .model_types import ModelSpec
 from .planning import DEFAULT_GOAL, DeploymentOptions, DeploymentPlan
@@ -135,7 +135,7 @@ def _cuts(plan: DeploymentPlan):
         yield "without_replay_layers", replay
 
 
-def _candidates(spec, options, evaluate, auto_projection):
+def _candidates(spec, options, evaluate, auto_projection, reports):
     """Only the absence of a legal optional path permits skipping a variant."""
     for variant in _variants(spec, options, auto_projection):
         try:
@@ -147,6 +147,9 @@ def _candidates(spec, options, evaluate, auto_projection):
         yield plan, False, "integer" if variant.q28 else "baseline"
         if not variant.q28:
             continue
+        alternative = branch_fusion.consider(plan, evaluate, reports)
+        if alternative is not None:
+            yield alternative, False, "branch_fusion"
         minimize = (options.optimize == "ram" and variant.precision == "int8"
                     and variant.activation_policy == "dynamic")
         if minimize:
@@ -191,7 +194,8 @@ def choose_plan(spec: ModelSpec, options: DeploymentOptions, evaluate, *,
     rows = []
     best = None
     winner = 0
-    for plan, compact, policy in _candidates(spec, options, evaluate, auto_projection):
+    reports = []
+    for plan, compact, policy in _candidates(spec, options, evaluate, auto_projection, reports):
         cost = _cost(plan, compact, policy)
         if cost in rows:
             continue
@@ -205,6 +209,11 @@ def choose_plan(spec: ModelSpec, options: DeploymentOptions, evaluate, *,
         "require_q28": options.q28,
         "scope": "Analytical schedule comparison. No device timing or accuracy estimate.",
     }
+    if reports:
+        search["branch_fusion"] = {
+            "selected": rows[winner]["policy"] == "branch_fusion",
+            "baseline_routes_and_trials": reports,
+        }
     if best.layout and options.precision in ("int8", "both"):
         graph = best.layout.plan
         nodes = spec.metadata["nodes"]

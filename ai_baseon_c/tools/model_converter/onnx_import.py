@@ -15,7 +15,8 @@ from .model_types import ConversionError
 
 _MAX_BYTES = 64 * 1024**2
 _UNARY = {"Identity": "identity", "Relu": "relu", "Tanh": "tanh", "Abs": "abs",
-          "Neg": "neg", "Sigmoid": "sigmoid", "HardSwish": "hardswish"}
+          "Neg": "neg", "Sigmoid": "sigmoid", "HardSwish": "hardswish",
+          "Softsign": "softsign", "Mish": "mish"}
 _BINARY = {"Add": "add", "Sub": "sub", "Mul": "mul"}
 
 
@@ -91,13 +92,56 @@ def _projection(kind: str, rank: int, attrs: dict, params: list) -> tuple:
     return "linear", {}, values
 
 
+def _change_axes(kind: str, shape: list[int], params: list) -> list[int]:
+    """ONNX unsqueeze axes refer to the final rank, squeeze axes to the input."""
+    if not params and kind == "Squeeze":
+        return [n for n in shape if n != 1]
+    if len(params) != 1 or params[0].ndim != 1:
+        raise ConversionError("Expected a constant INT64 axes vector")
+    rank = len(shape) + (params[0].size if kind == "Unsqueeze" else 0)
+    axes = {_axis(d, rank) for d in params[0].tolist()}
+    if len(axes) != params[0].size:
+        raise ConversionError("Repeated axis in shape operation")
+    if kind == "Squeeze":
+        if any(shape[d] != 1 for d in axes):
+            raise ConversionError("Squeeze requires singleton axes")
+        return [n for i, n in enumerate(shape) if i not in axes]
+    if rank > 4:
+        raise ConversionError("Unsqueeze exceeds rank four")
+    source = iter(shape)
+    return [1 if i in axes else next(source) for i in range(rank)]
+
+
+def _compound_steps(kind: str, shape: list[int], attrs: dict) -> list[tuple[str, dict]]:
+    if kind == "HardSigmoid":
+        # ONNX defaults to 0.2, whereas torch.nn.Hardsigmoid uses 1/6.
+        return [("mul", {"scalar": attrs.get("alpha", 0.2)}),
+                ("add", {"scalar": attrs.get("beta", 0.5)}),
+                ("clamp", {"min": 0.0, "max": 1.0})]
+    from .graph_partitions import spatial_steps
+
+    mode = attrs.get("mode", b"DCR")
+    if mode not in (b"DCR", b"CRD"):
+        raise ConversionError("Unsupported DepthToSpace mode")
+    return spatial_steps(shape, attrs["blocksize"], inverse=kind == "SpaceToDepth", dcr=mode == b"DCR")
+
+
 def _translate(kind: str, shape: list[int], attrs: dict, params: list) -> tuple:
     """Return the IR operation, canonical attributes and constant operands."""
     rank = len(shape)
     if kind in _UNARY:
         return _UNARY[kind], {}, {}
+    if kind in ("Squeeze", "Unsqueeze"):
+        return "reshape", {"shape": _change_axes(kind, shape, params)}, {}
+    if kind == "Softplus":
+        return "softplus", {"beta": 1.0, "threshold": 20.0}, {}
+    if kind == "Dropout" and (not params or (len(params) == 1 and params[0].ndim == 0
+                                           and 0 <= float(params[0]) < 1)):
+        return "identity", {}, {}
     if kind == "LeakyRelu":
         return "leaky_relu", {"negative_slope": attrs.get("alpha", 0.01)}, {}
+    if kind == "Elu":
+        return "elu", {"alpha": attrs.get("alpha", 1.0)}, {}
     if kind == "Gelu":
         return "gelu", {"approximate": attrs.get("approximate", b"none").decode("ascii")}, {}
     if kind in ("Softmax", "LogSoftmax"):
@@ -207,8 +251,18 @@ def _lower(onnx, graph) -> tuple[dict, dict]:
                     raise ConversionError("Expected fixed weights or a supported graph edge")
             for value in params:
                 if value is not None and (value.dtype == np.int64) != (
-                        kind == "Reshape" or kind.startswith("Reduce")):
+                        kind in ("Reshape", "Squeeze", "Unsqueeze") or kind.startswith("Reduce")):
                     raise ConversionError("Invalid ONNX constant type for operator")
+            if kind in ("HardSigmoid", "DepthToSpace", "SpaceToDepth"):
+                ref = inputs[0]
+                for step, (op, config) in enumerate(_compound_steps(kind, shapes[ref], attrs)):
+                    output = infer_shape(op, [shapes[ref]], config, {})
+                    nodes.append(dict(name=f"onnx_{i}_{op}_{step}", op=op, inputs=[ref],
+                                      shape=output, attrs=config, params={}))
+                    ref = len(nodes) - 1
+                    shapes[ref] = output
+                refs[node.output[0]] = ref
+                continue
             with np.errstate(over="raise", divide="raise", invalid="raise"):
                 op, config, weights = _translate(kind, shapes[inputs[0]], attrs, params)
             if reverse and kind == "Sub":

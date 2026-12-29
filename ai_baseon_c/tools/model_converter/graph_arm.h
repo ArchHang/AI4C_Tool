@@ -17,7 +17,20 @@
 #define GRAPH_ARM_ALLOWED 0
 #endif
 
-#if GRAPH_ARM_ALLOWED && defined(__ARM_NEON) && __ARM_NEON                                         \
+/* 工具链可能声明了指令集，却没有随附对应的内建函数头文件。
+ * 支持头文件探测时独立检查两套扩展，缺失的那一套回到通用 C。 */
+#if defined(__has_include)
+#if !__has_include(<arm_neon.h>)
+#define GRAPH_ARM_NO_NEON_HEADER 1
+#endif
+#if !__has_include(<arm_acle.h>)
+#define GRAPH_ARM_NO_ACLE_HEADER 1
+#endif
+#endif
+
+#if GRAPH_ARM_ALLOWED && !defined(GRAPH_ARM_NO_NEON_HEADER) && !defined(__ARMEB__)                 \
+    && !defined(__AARCH64EB__) && (!defined(__ARM_BIG_ENDIAN) || !__ARM_BIG_ENDIAN)                \
+    && defined(__ARM_NEON) && __ARM_NEON                                                           \
     && (!defined(NN_BACKEND) || NN_BACKEND != 2) && (!defined(NN_HAS_NEON) || NN_HAS_NEON)         \
     && (!defined(NN_USE_NEON) || NN_USE_NEON)                                                      \
     && (!defined(NN_GRAPH_USE_NEON) || NN_GRAPH_USE_NEON)
@@ -51,9 +64,10 @@
 #error "NN_GRAPH_NEON_TUNE must be 0 or 1"
 #endif
 
-#if GRAPH_ARM_ALLOWED && defined(__ARM_ARCH_PROFILE) && (__ARM_ARCH_PROFILE == 'M')                \
+#if GRAPH_ARM_ALLOWED && !defined(GRAPH_ARM_NO_ACLE_HEADER)                                        \
+    && defined(__ARM_ARCH_PROFILE) && (__ARM_ARCH_PROFILE == 'M')                                  \
     && defined(__ARM_FEATURE_DSP) && __ARM_FEATURE_DSP && defined(__ARM_FEATURE_SIMD32)            \
-    && __ARM_FEATURE_SIMD32 && defined(__BYTE_ORDER__)                                             \
+    && __ARM_FEATURE_SIMD32 && defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)         \
     && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && (!defined(NN_BACKEND) || NN_BACKEND != 3)      \
     && (!defined(NN_HAS_ARM_DSP) || NN_HAS_ARM_DSP)                                                \
     && (!defined(NN_USE_ARM_DSP) || NN_USE_ARM_DSP)                                                \

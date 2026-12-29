@@ -38,6 +38,8 @@ def _signature(report, checkpoint, indices):
         "task_sha256", "protect_correct_labels")}
     body["programs"] = [_identity(i, report["trials"][i]) for i in indices]
     body["checkpoint"] = checkpoint
+    if "algebra" in report:
+        body["algebra"] = {key: report["algebra"][key] for key in ("target", "goal", "limits")}
     if "joint" in report:
         # Two targets may share source text while requiring different
         # compiler flags. A measurement for one must not rank the other.
@@ -54,6 +56,8 @@ def _signature(report, checkpoint, indices):
 
 def _shortlist(report):
     """One training winner per activation layout, plus the two controls."""
+    if "algebra" in report:
+        return [i for i, item in enumerate(report["trials"]) if not item.get("fit_veto")]
     winners = {}
     trials = report["trials"]
     for i, trial in enumerate(trials):
@@ -85,6 +89,8 @@ def _archive(path, report, indices, signature, render):
                         build="", clock_hz=None, max_rmse_ratio=1.0,
                         min_speedup_percent=0.5,
                         limits=dict.fromkeys(_COSTS), measurements=rows)
+        if "algebra" in report:
+            template["min_speedup_percent"] = 1.0
         if "joint" in report:
             template["limits"][_RAM] = None
             if report["joint"]["goal"] in ("balanced", "ram", "flash"):
@@ -193,12 +199,16 @@ def _allowed(trial, anchor, ratio, split, *, per_group=False):
 
 def _choose(report, data, rows, approve):
     trials = report["trials"]
-    prior = report["selected"]
+    # A device may invalidate a MAC-only forecast. Always compare to unmodified C.
+    algebra = "algebra" in report
+    prior = 0 if algebra else report["selected"]
     anchor = trials[prior]
     ratio = data["max_rmse_ratio"]
     joint = report.get("joint")
     feasible = []
     for index, row in rows.items():
+        if algebra and row["image_bytes"] > rows[0]["image_bytes"]:
+            continue
         usage = dict(row)
         if joint:
             usage[_RAM] = trials[index]["ram_bytes"] + row["stack_bytes"]

@@ -16,6 +16,8 @@ def _fits_comment(text):
 
 def _last_node(plan, index, tail):
     """Include the consumer when a single kernel also produces its result."""
+    if index in plan.channel_pairs:
+        return plan.dynamic_units[plan.channel_pairs[index].reader].end
     if index in plan.dynamic_units:
         return plan.dynamic_units[index].end
     if index not in plan.integer_units:
@@ -45,16 +47,33 @@ def _inputs(nodes, indices):
     return "、".join(labels)
 
 
-def _strategy(plan, index, encoded):
+def _strategy(nodes, plan, index, encoded):
     """Explain only decisions that affect interpretation of intermediate data."""
+    if encoded and index in plan.packed_silu:
+        if plan.silu_replay_max_macs:
+            return "短点积暂存两字节，越界位置原样重算，再按通道向深度卷积直传。"
+        return "逐点卷积无损暂存三字节累加值，按整层步长计算 SiLU，再按通道向深度卷积直传。"
+    if encoded and index in plan.silu_planes:
+        return "整层确定 SiLU 步长，逐平面保留 INT16 中间码，再向深度卷积传递 INT8 和步长。"
     if index in plan.resize_convs:
         if plan.resize_convs[index].strategy == "pointwise_first":
             return "先在小图上完成逐点卷积，再展开输出，减少重复点积。"
         return "卷积直接读取原分辨率的窗口，省去完整的上采样张量。"
+    if index in plan.pool_bands:
+        band = plan.pool_bands[index]
+        if band.width:
+            return f"每次计算 {band.width} 个输出通道，池化后只保留缩小的结果。"
+        return "按分支直接池化到目标通道，省去完整拼接张量。"
+    if encoded and nodes[index]["op"] == "concat":
+        return "所有浮点分支共用一个实测步长，直接编码到连续的目标区间。"
     if not encoded:
         if index in plan.deferred:
             return "先连续计算点积，再单独遍历输出执行后处理。"
         return ""
+    if index in plan.channel_pairs:
+        return "逐通道激活后按块传给深度卷积，归约全部块后统一定标。"
+    if index in plan.gate_slots:
+        return "同一次扫描求通道和与绝对峰值，门控乘法复用峰值。"
     if index in plan.channel_tiles:
         return "按通道分块生成中间特征，由深度卷积直接消费。"
     if index in plan.fused_max_pools or (index in plan.encoded_pools and not plan.scales):
@@ -62,7 +81,7 @@ def _strategy(plan, index, encoded):
     if index == plan.unsigned_head:
         return "ReLU 使用全部 256 个编码。以有符号字节存储，实数零对应 -128。"
     if plan.recompute.get(index):
-        return f"确定步长后重算末尾 {plan.recompute[index]} 个输出通道，节省点积缓存。"
+        return f"确定步长后最多重算末尾 {plan.recompute[index]} 个输出通道，节省点积缓存。"
     if index in plan.channel_links:
         return "保留每个通道的步长，供下游深度卷积使用。"
     if index in plan.channel_readers:
@@ -86,7 +105,8 @@ def stage_comment(nodes, index, tail, offsets, plan, *, quantized, encoded):
     storage = tail
     dtype = "FP32"
     if encoded:
-        storage = index
+        pair = plan.channel_pairs.get(index)
+        storage = pair.reader if pair else index
         if index in plan.channel_tiles:
             storage = plan.channel_tiles[index].reader
         elif (plan.direct_pool is not None and index in plan.q28
@@ -106,7 +126,7 @@ def stage_comment(nodes, index, tail, offsets, plan, *, quantized, encoded):
     if encoded and nodes[index]["op"] in TRANSPORT:
         strategy = "保持输入的对称 INT8 步长，直接处理编码，无需反量化或重新扫描峰值。"
     else:
-        strategy = _strategy(plan, index, encoded)
+        strategy = _strategy(nodes, plan, index, encoded)
     if strategy:
         lines.append(f"/* {strategy} */")
     return "\n".join(lines)
